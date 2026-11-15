@@ -92,8 +92,10 @@ impl ShardSet {
         lambda: f32,
         iters: usize,
     ) -> Result<u64, ShardError> {
-        self.run_placement(name, move |set, job| async move { set.train_in(&job, lambda, iters).await })
-            .await
+        self.run_placement(name, move |set, job| async move {
+            set.train_in(&job, lambda, iters).await
+        })
+        .await
     }
 
     /// Run `body` as the store's placement job on `name`: refused while
@@ -113,7 +115,9 @@ impl ShardSet {
         let row = self
             .vindex_info_scoped(name)
             .await?
-            .ok_or_else(|| ShardError::NotFound { index: name.to_owned() })?;
+            .ok_or_else(|| ShardError::NotFound {
+                index: name.to_owned(),
+            })?;
         let job = Arc::new(PlacementJob {
             name: name.to_owned(),
             generation: IndexGeneration::new(row.generation),
@@ -129,7 +133,9 @@ impl ShardSet {
         }));
         match task.await {
             Ok(result) => result,
-            Err(e) => Err(ShardError::Storage(format!("placement job on '{name}' failed: {e}"))),
+            Err(e) => Err(ShardError::Storage(format!(
+                "placement job on '{name}' failed: {e}"
+            ))),
         }
     }
 
@@ -137,15 +143,24 @@ impl ShardSet {
     /// take: its index still the incarnation it was granted, and the decision
     /// claimed - refused if a cancel won it. The guard returned keeps the
     /// index from being dropped until the commit is done.
-    async fn claim_publication(&self, job: &PlacementJob) -> Result<tokio::sync::MutexGuard<'_, ()>, ShardError> {
+    async fn claim_publication(
+        &self,
+        job: &PlacementJob,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, ShardError> {
         crate::gate_at!(PlacementFailpoint::PlacementBeforeArbitration, &job.name);
         crate::fp_at!(
             WriteFailpoint::PlacementJobError,
             &job.name,
-            Err(ShardError::Storage(format!("placement job on '{}' failed before publishing", job.name)))
+            Err(ShardError::Storage(format!(
+                "placement job on '{}' failed before publishing",
+                job.name
+            )))
         );
         let catalog = self.inner.catalog.lock().await;
-        let current = self.vindex_info_scoped(&job.name).await?.map(|row| IndexGeneration::new(row.generation));
+        let current = self
+            .vindex_info_scoped(&job.name)
+            .await?
+            .map(|row| IndexGeneration::new(row.generation));
         if current != Some(job.generation) {
             return Err(ShardError::InvalidRequest(format!(
                 "vindex '{}' was dropped or recreated while its placement job ran",
@@ -153,14 +168,22 @@ impl ShardSet {
             )));
         }
         if !job.arbiter.claim_publish() {
-            return Err(ShardError::Storage(format!("placement job on '{}' cancelled", job.name)));
+            return Err(ShardError::Storage(format!(
+                "placement job on '{}' cancelled",
+                job.name
+            )));
         }
         crate::gate_at!(PlacementFailpoint::PlacementPublishWon, &job.name);
         Ok(catalog)
     }
 
     /// [`train_router`](Self::train_router)'s work, inside its job.
-    async fn train_in(&self, job: &PlacementJob, lambda: f32, iters: usize) -> Result<u64, ShardError> {
+    async fn train_in(
+        &self,
+        job: &PlacementJob,
+        lambda: f32,
+        iters: usize,
+    ) -> Result<u64, ShardError> {
         const SAMPLE_PER_SHARD: usize = 4096;
         let name = job.name.as_str();
         // The samples, the centroids and the training's assignments, charged
@@ -173,7 +196,9 @@ impl ShardSet {
         // per centroid a sum, a size and a count.
         let scratch = rows
             .saturating_mul(2 * std::mem::size_of::<usize>())
-            .saturating_add(k.saturating_mul(job.dim as usize * 4 + std::mem::size_of::<f32>() + std::mem::size_of::<usize>()));
+            .saturating_add(k.saturating_mul(
+                job.dim as usize * 4 + std::mem::size_of::<f32>() + std::mem::size_of::<usize>(),
+            ));
         let _credit = self
             .inner
             .memory
@@ -220,7 +245,8 @@ impl ShardSet {
             crate::gate_blocking_at!(PlacementFailpoint::PlacementTraining, &key);
             // Typed here: without the failpoints feature the check is a bare
             // `Ok(())` and names no error type of its own.
-            let armed: Result<(), ()> = crate::fp_check_at!(WriteFailpoint::PlacementTrainingPanic, &key, Err(()));
+            let armed: Result<(), ()> =
+                crate::fp_check_at!(WriteFailpoint::PlacementTrainingPanic, &key, Err(()));
             armed.expect("placement training failpoint");
             skeg_vector::balanced_kmeans(&data, n, dim, k, lambda, iters, 0x5eed_5eed)
         })
@@ -243,7 +269,9 @@ impl ShardSet {
         crate::fp_at!(
             WriteFailpoint::RouterSave,
             name,
-            Err(ShardError::Storage("router save failed: failpoint".to_owned()))
+            Err(ShardError::Storage(
+                "router save failed: failpoint".to_owned()
+            ))
         );
         writable
             .save_router(name, &router)
@@ -271,14 +299,22 @@ impl ShardSet {
         iters: usize,
         tenant: u128,
     ) -> Result<u64, ShardError> {
-        self.run_placement(name, move |set, job| async move { set.reshard_in(&job, lambda, iters, tenant).await })
-            .await
+        self.run_placement(name, move |set, job| async move {
+            set.reshard_in(&job, lambda, iters, tenant).await
+        })
+        .await
     }
 
     /// [`reshard`](Self::reshard)'s work, inside its job: the training, then
     /// the moves. Once the router is published the moves follow it; a
     /// cancel after that does not undo them.
-    async fn reshard_in(&self, job: &PlacementJob, lambda: f32, iters: usize, tenant: u128) -> Result<u64, ShardError> {
+    async fn reshard_in(
+        &self,
+        job: &PlacementJob,
+        lambda: f32,
+        iters: usize,
+        tenant: u128,
+    ) -> Result<u64, ShardError> {
         let name = job.name.as_str();
         const BATCH: usize = 512;
         self.train_in(job, lambda, iters).await?;
@@ -506,8 +542,10 @@ impl ShardSet {
         tenant: u128,
         disk_limit: Option<u64>,
     ) -> Result<u64, ShardError> {
-        self.run_placement(name, move |set, job| async move { set.overlap_in(&job, tau, tenant, disk_limit).await })
-            .await
+        self.run_placement(name, move |set, job| async move {
+            set.overlap_in(&job, tau, tenant, disk_limit).await
+        })
+        .await
     }
 
     /// [`overlap_with_disk_limit`](Self::overlap_with_disk_limit)'s work,

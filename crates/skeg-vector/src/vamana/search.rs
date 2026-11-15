@@ -21,8 +21,8 @@ use crate::visited::VisitedBitset;
 use super::build::greedy_search;
 use super::{
     DiskVamanaIndex, EarlyTerm, MAX_R, RUN_DEBT_FALLBACK, Segment, Tq1ProxyController,
-    Tq1ProxyMode, VecId, adaptive_rr, adaptive_rr_tq24, no_rerank,
-    normalized, query_sketch, rerank_floor, rerank_mult, speed_enabled, speed_window,
+    Tq1ProxyMode, VecId, adaptive_rr, adaptive_rr_tq24, no_rerank, normalized, query_sketch,
+    rerank_floor, rerank_mult, speed_enabled, speed_window,
 };
 
 /// Candidate budget the router narrows `s` down to before scoring.
@@ -281,7 +281,17 @@ impl DiskVamanaIndex {
         selectivity: f32,
         rerank: usize,
     ) -> io::Result<(Vec<(u64, f32)>, Option<SearchStats>)> {
-        self.search_inner(query, k, l_search, Some(matches), seeds, selectivity, Some(rerank), None, None)
+        self.search_inner(
+            query,
+            k,
+            l_search,
+            Some(matches),
+            seeds,
+            selectivity,
+            Some(rerank),
+            None,
+            None,
+        )
     }
 
     /// Shared search core. `matches == None` is the plain ANN search; `Some`
@@ -429,7 +439,11 @@ impl DiskVamanaIndex {
             if seg_idx == 0
                 && let Some(cache) = &self.entry_cache
             {
-                match cache.lock().expect("entry cache poisoned").get(sketch, self.base_epoch) {
+                match cache
+                    .lock()
+                    .expect("entry cache poisoned")
+                    .get(sketch, self.base_epoch)
+                {
                     Some(rows) => {
                         stats.entry_cache = EntryCache::Hit;
                         seed_rows.extend(rows.iter().copied().filter(|&r| r < seg.main_n));
@@ -675,14 +689,20 @@ impl DiskVamanaIndex {
         // Flat scan of the delta (small, in RAM). Delta entries are always live.
         for (&id, v) in &self.delta {
             if matches.is_none_or(|m| m(id)) && !excluded(id) {
-                scored.push((OrderedFloat(skeg_simd::cosine_f32_normed(query, q_norm, v)), id));
+                scored.push((
+                    OrderedFloat(skeg_simd::cosine_f32_normed(query, q_norm, v)),
+                    id,
+                ));
             }
         }
         // Flat scan the in-flight flush staging too, skipping ids the delta
         // already covers (delta wins). Empty except during an off-thread flush.
         for (&id, v) in &self.flushing {
             if !self.delta.contains_key(&id) && matches.is_none_or(|m| m(id)) && !excluded(id) {
-                scored.push((OrderedFloat(skeg_simd::cosine_f32_normed(query, q_norm, v)), id));
+                scored.push((
+                    OrderedFloat(skeg_simd::cosine_f32_normed(query, q_norm, v)),
+                    id,
+                ));
             }
         }
 
@@ -850,12 +870,19 @@ impl DiskVamanaIndex {
         k: usize,
         rerank: usize,
     ) -> io::Result<Vec<(u64, f32)>> {
-        let router = self.ivf.as_ref().expect("routed reference without a router");
+        let router = self
+            .ivf
+            .as_ref()
+            .expect("routed reference without a router");
         let s_rows: Vec<u64> = s
             .iter()
             .filter_map(|id| self.base.id_to_main_row.get(id).map(|&r| u64::from(r)))
             .collect();
-        assert_eq!(s_rows.len(), s.len(), "reference: match set outside the base");
+        assert_eq!(
+            s_rows.len(),
+            s.len(),
+            "reference: match set outside the base"
+        );
         let q = normalized(query);
         let short_rows = router.probe(&q, &s_rows, shortlist().max(rerank));
         self.score_routed_shortlist(query, &short_rows, k, rerank)
@@ -1014,8 +1041,16 @@ impl DiskVamanaIndex {
                 #[cfg(all(test, not(feature = "bench-jemalloc")))]
                 super::filtered_trace::record(|t| {
                     t.plan = Some(super::filtered_trace::Plan::Routed);
-                    t.events.extend([super::filtered_trace::Event::Plan, super::filtered_trace::Event::Shortlist]);
-                    t.shortlist = Some(short_rows.iter().map(|&r| self.base.ids[r as usize]).collect());
+                    t.events.extend([
+                        super::filtered_trace::Event::Plan,
+                        super::filtered_trace::Event::Shortlist,
+                    ]);
+                    t.shortlist = Some(
+                        short_rows
+                            .iter()
+                            .map(|&r| self.base.ids[r as usize])
+                            .collect(),
+                    );
                 });
                 let routed = |r: io::Result<(Vec<(u64, f32)>, Option<SearchStats>)>| {
                     published(r.map(|(h, st)| {
@@ -1381,12 +1416,22 @@ mod tests {
     /// The seeds each slot of the entry cache names, as ids of the base the
     /// index holds now.
     fn seeded_ids(idx: &DiskVamanaIndex) -> Vec<(u16, Vec<u64>)> {
-        let cache = idx.entry_cache.as_ref().expect("entry cache").lock().unwrap();
+        let cache = idx
+            .entry_cache
+            .as_ref()
+            .expect("entry cache")
+            .lock()
+            .unwrap();
         cache
             .slots
             .iter()
             .flatten()
-            .map(|(sketch, rows)| (*sketch, rows.iter().map(|&r| idx.base.ids[r as usize]).collect()))
+            .map(|(sketch, rows)| {
+                (
+                    *sketch,
+                    rows.iter().map(|&r| idx.base.ids[r as usize]).collect(),
+                )
+            })
             .collect()
     }
 
@@ -1407,7 +1452,13 @@ mod tests {
     fn entry_cache_follows_its_ids(off_thread: bool) {
         let dim = 16;
         let tmp = tempfile::TempDir::new().unwrap();
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(
+            tmp.path(),
+            dim,
+            64,
+            QuantKind::TurboQuant { bits: 2 },
+        )
+        .unwrap();
         for (i, v) in random_vectors(3000, dim, 81).chunks_exact(dim).enumerate() {
             idx.insert(i as u64, v).unwrap();
         }
@@ -1430,16 +1481,27 @@ mod tests {
         } else {
             idx.consolidate().unwrap().expect_clean();
         }
-        let after: std::collections::HashMap<u16, Vec<u64>> = seeded_ids(&idx).into_iter().collect();
+        let after: std::collections::HashMap<u16, Vec<u64>> =
+            seeded_ids(&idx).into_iter().collect();
         for (sketch, ids) in &before {
             let kept: Vec<u64> = ids.iter().copied().filter(|&id| id != gone).collect();
             if kept.is_empty() {
-                assert!(!after.contains_key(sketch), "slot {sketch} kept with no live seed (off-thread {off_thread})");
+                assert!(
+                    !after.contains_key(sketch),
+                    "slot {sketch} kept with no live seed (off-thread {off_thread})"
+                );
             } else {
-                assert_eq!(after.get(sketch), Some(&kept), "slot {sketch} after the swap (off-thread {off_thread})");
+                assert_eq!(
+                    after.get(sketch),
+                    Some(&kept),
+                    "slot {sketch} after the swap (off-thread {off_thread})"
+                );
             }
         }
-        assert!(after.values().all(|ids| !ids.contains(&gone)), "a deleted id seeds again");
+        assert!(
+            after.values().all(|ids| !ids.contains(&gone)),
+            "a deleted id seeds again"
+        );
     }
 
     /// The recall the carried entry cache buys right after a base swap (MS80's
@@ -1457,7 +1519,11 @@ mod tests {
             return;
         }
         let read = |f: &str| -> Vec<f32> {
-            std::fs::read(dir.join(f)).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+            std::fs::read(dir.join(f))
+                .unwrap()
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
         };
         let (x, q) = (read("corpus.f32"), read("queries.f32"));
         let dim = 104;
@@ -1465,7 +1531,13 @@ mod tests {
         let nq = q.len() / dim;
         let row = |i: usize| &x[i * dim..(i + 1) * dim];
         let tmp = tempfile::TempDir::new().unwrap();
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(
+            tmp.path(),
+            dim,
+            64,
+            QuantKind::TurboQuant { bits: 2 },
+        )
+        .unwrap();
         let start = 2 * n / 3;
         for i in 0..start {
             idx.insert(i as u64, row(i)).unwrap();
@@ -1486,22 +1558,51 @@ mod tests {
             idx.consolidate().unwrap().expect_clean();
             let truth: Vec<Vec<u64>> = (0..nq)
                 .map(|j| {
-                    let mut all: Vec<(f32, u64)> = (0..live).map(|i| (skeg_simd::cosine_f32(qrow(j), row(i)), i as u64)).collect();
+                    let mut all: Vec<(f32, u64)> = (0..live)
+                        .map(|i| (skeg_simd::cosine_f32(qrow(j), row(i)), i as u64))
+                        .collect();
                     all.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
                     all.into_iter().take(10).map(|(_, i)| i).collect()
                 })
                 .collect();
             let recall = |idx: &DiskVamanaIndex| -> f64 {
                 let hit: usize = (0..nq)
-                    .map(|j| idx.search_with_l(qrow(j), 10, 100).unwrap().iter().filter(|(id, _)| truth[j].contains(id)).count())
+                    .map(|j| {
+                        idx.search_with_l(qrow(j), 10, 100)
+                            .unwrap()
+                            .iter()
+                            .filter(|(id, _)| truth[j].contains(id))
+                            .count()
+                    })
                     .sum();
                 hit as f64 / (nq * 10) as f64
             };
-            let carried: Vec<_> = idx.entry_cache.as_ref().unwrap().lock().unwrap().slots.clone();
+            let carried: Vec<_> = idx
+                .entry_cache
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .slots
+                .clone();
             let filled = carried.iter().flatten().count();
             let with_cache = recall(&idx);
-            let after_carried: Vec<_> = idx.entry_cache.as_ref().unwrap().lock().unwrap().slots.clone();
-            idx.entry_cache.as_ref().unwrap().lock().unwrap().slots.iter_mut().for_each(|s| *s = None);
+            let after_carried: Vec<_> = idx
+                .entry_cache
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .slots
+                .clone();
+            idx.entry_cache
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .slots
+                .iter_mut()
+                .for_each(|s| *s = None);
             let emptied = recall(&idx);
             // The next cycle continues with the carried policy's cache.
             idx.entry_cache.as_ref().unwrap().lock().unwrap().slots = after_carried;
@@ -1530,7 +1631,10 @@ mod tests {
         let seeds = super::super::ivf::entry_seed_ids(&cache, &ids, 3);
         assert_eq!(seeds.len(), 1);
         assert_eq!((seeds[0].1, seeds[0].2.to_vec()), (7, vec![5001, 5998]));
-        assert!(super::super::ivf::entry_seed_ids(&cache, &ids, 4).is_empty(), "another epoch's rows read as seeds");
+        assert!(
+            super::super::ivf::entry_seed_ids(&cache, &ids, 4).is_empty(),
+            "another epoch's rows read as seeds"
+        );
     }
 
     /// A repeated query must hit the semantic entry cache and return the
@@ -1629,7 +1733,9 @@ mod routed_plan {
                     SearchPlan::IvfRoute,
                     "the fixture stopped measuring the routed plan"
                 );
-                let want = idx.search_filtered_routed_reference(&q, &s, k, k * 8).unwrap();
+                let want = idx
+                    .search_filtered_routed_reference(&q, &s, k, k * 8)
+                    .unwrap();
                 assert_eq!(got, want, "k={k} seed={query_seed}");
                 assert_eq!(got.len(), k.min(s.len()));
             }
@@ -1677,7 +1783,9 @@ mod routed_plan {
         assert!(rest.len() > super::shortlist(), "still a routed plan");
         let q = vector(31);
         let got = idx.search_filtered_hybrid(&q, &rest, 10, 80).unwrap();
-        let want = idx.search_filtered_routed_reference(&q, &rest, 10, 80).unwrap();
+        let want = idx
+            .search_filtered_routed_reference(&q, &rest, 10, 80)
+            .unwrap();
         assert_eq!(got, want);
         assert!(
             got.iter().all(|(id, _)| !gone.contains(id)),

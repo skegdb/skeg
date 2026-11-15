@@ -206,9 +206,15 @@ pub mod stages {
 
     /// Call `hook` at every stage reached under `prefix` until the returned
     /// guard is dropped.
-    pub fn on(prefix: &Path, hook: impl Fn(BuildStage, &Path) + Send + Sync + 'static) -> Registered {
+    pub fn on(
+        prefix: &Path,
+        hook: impl Fn(BuildStage, &Path) + Send + Sync + 'static,
+    ) -> Registered {
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        HOOKS.lock().unwrap().push((id, prefix.to_path_buf(), Arc::new(hook)));
+        HOOKS
+            .lock()
+            .unwrap()
+            .push((id, prefix.to_path_buf(), Arc::new(hook)));
         Registered(id)
     }
 
@@ -216,7 +222,10 @@ pub mod stages {
 
     impl Drop for Registered {
         fn drop(&mut self) {
-            HOOKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(id, ..)| *id != self.0);
+            HOOKS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(id, ..)| *id != self.0);
         }
     }
 

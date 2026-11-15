@@ -123,7 +123,10 @@ fn brute(corpus: &[Vec<f32>], q: &[f32], k: usize) -> Vec<u64> {
 }
 
 fn study_dir() -> PathBuf {
-    std::env::var("SKEG_STUDY_DIR").map_or_else(|_| std::env::temp_dir().join("skeg_tq1_study"), PathBuf::from)
+    std::env::var("SKEG_STUDY_DIR").map_or_else(
+        |_| std::env::temp_dir().join("skeg_tq1_study"),
+        PathBuf::from,
+    )
 }
 
 fn open_or_build(dir: &Path, corpus: &[Vec<f32>], pad: usize, n: usize) -> (DiskVamanaIndex, f64) {

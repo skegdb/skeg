@@ -855,7 +855,11 @@ fn live_windows_take_each_live_id_once_across_the_layers() {
     let d = tempfile::TempDir::new().unwrap();
     let mut i = idx(d.path());
     let general = |i: &DiskVamanaIndex| {
-        let mut want: Vec<(u64, VectorVersion)> = i.live_ids().into_iter().map(|id| (id, i.version_of(id))).collect();
+        let mut want: Vec<(u64, VectorVersion)> = i
+            .live_ids()
+            .into_iter()
+            .map(|id| (id, i.version_of(id)))
+            .collect();
         want.sort_unstable();
         want
     };
@@ -864,7 +868,10 @@ fn live_windows_take_each_live_id_once_across_the_layers() {
         loop {
             let mut taken = Vec::new();
             let w = i.live_window(at, max, &mut taken);
-            assert!(taken.iter().all(|&(p, _, _)| p >= at && p < w.next), "positions inside the window");
+            assert!(
+                taken.iter().all(|&(p, _, _)| p >= at && p < w.next),
+                "positions inside the window"
+            );
             for &t in &taken {
                 let mut again = Vec::new();
                 i.live_window(t.0, 1, &mut again);
@@ -893,24 +900,32 @@ fn live_windows_take_each_live_id_once_across_the_layers() {
     };
     check(&i, "empty");
     for id in 0..40 {
-        i.insert_versioned(id, &v(id), VectorVersion::new(70 + id)).unwrap();
+        i.insert_versioned(id, &v(id), VectorVersion::new(70 + id))
+            .unwrap();
     }
     check(&i, "delta only");
     flush(&mut i, d.path());
     for id in (5..10).chain(40..60) {
-        i.insert_versioned(id, &v(id + 1), VectorVersion::new(200 + id)).unwrap();
+        i.insert_versioned(id, &v(id + 1), VectorVersion::new(200 + id))
+            .unwrap();
     }
     i.delete_versioned(3, VectorVersion::new(500)).unwrap();
     check(&i, "a run, rewrites of it in the delta, a tombstone");
     fold(&mut i, d.path());
-    i.insert_versioned(11, &v(12), VectorVersion::new(900)).unwrap();
+    i.insert_versioned(11, &v(12), VectorVersion::new(900))
+        .unwrap();
     i.delete_versioned(12, VectorVersion::new(901)).unwrap();
     check(&i, "folded, a base row rewritten and one deleted");
     let mut first = Vec::new();
-    assert_ne!(i.live_window(0, 1, &mut first).shape, {
-        i.insert_versioned(77, &v(77), VectorVersion::new(990)).unwrap();
-        i.live_window(0, 1, &mut first).shape
-    }, "a write changes the walk's shape");
+    assert_ne!(
+        i.live_window(0, 1, &mut first).shape,
+        {
+            i.insert_versioned(77, &v(77), VectorVersion::new(990))
+                .unwrap();
+            i.live_window(0, 1, &mut first).shape
+        },
+        "a write changes the walk's shape"
+    );
 }
 
 /// The insert record says what the write did to the row's payload blob, and

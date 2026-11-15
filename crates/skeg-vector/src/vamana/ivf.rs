@@ -69,7 +69,10 @@ pub(super) struct BaseIdentity {
 pub(super) fn base_generation_id(bdir: &Path) -> io::Result<Option<[u8; 16]>> {
     match std::fs::read(bdir.join(BASE_ID_FILE)) {
         Ok(b) => <[u8; 16]>::try_from(b.as_slice()).map(Some).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("{BASE_ID_FILE}: {} bytes, expected 16", b.len()))
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{BASE_ID_FILE}: {} bytes, expected 16", b.len()),
+            )
         }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -122,9 +125,13 @@ pub(super) fn encode_sidecar(router: &IvfRouter, id: [u8; 16]) -> Vec<u8> {
 /// Decode a sidecar and check it belongs to `base`, in this order: header,
 /// checksum, generation, then the router itself. A base without a
 /// generation id can own no sidecar.
-pub(super) fn check_sidecar(bytes: &[u8], base: BaseIdentity) -> Result<IvfRouter, IvfSidecarVerdict> {
+pub(super) fn check_sidecar(
+    bytes: &[u8],
+    base: BaseIdentity,
+) -> Result<IvfRouter, IvfSidecarVerdict> {
     use IvfSidecarVerdict as V;
-    let u32_at = |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+    let u32_at =
+        |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
     if bytes.len() < 4 || u32_at(0) != SIDECAR_MAGIC {
         return Err(V::Legacy);
     }
@@ -152,14 +159,21 @@ pub(super) fn check_sidecar(bytes: &[u8], base: BaseIdentity) -> Result<IvfRoute
 /// most, as [`check_sidecar`] requires. The header's own sizes are not read yet.
 pub(super) fn sidecar_limit(n: usize, dim: usize) -> u64 {
     let (n, dim) = (n as u64, dim as u64);
-    SIDECAR_HEAD as u64 + 4 + 12 + n.saturating_mul(dim).saturating_mul(4).saturating_add(n.saturating_mul(4))
+    SIDECAR_HEAD as u64
+        + 4
+        + 12
+        + n.saturating_mul(dim)
+            .saturating_mul(4)
+            .saturating_add(n.saturating_mul(4))
 }
 
 /// The file at `path`, or `None` if it holds more than `limit` bytes: no byte
 /// past the limit is read or allocated, whatever the file says it is.
 fn read_bounded(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    std::fs::File::open(path)?
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
     Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 
@@ -180,9 +194,10 @@ pub(super) fn publish_ivf_sidecar(bdir: &Path, bytes: &[u8]) -> SidecarPublish {
     })();
     if let Err(e) = staged {
         return SidecarPublish::NotPublished(match super::fsx::remove_file(&tmp) {
-            Err(r) if r.kind() != io::ErrorKind::NotFound => {
-                io::Error::new(e.kind(), format!("{e}; the temporary {} was not removed: {r}", tmp.display()))
-            }
+            Err(r) if r.kind() != io::ErrorKind::NotFound => io::Error::new(
+                e.kind(),
+                format!("{e}; the temporary {} was not removed: {r}", tmp.display()),
+            ),
             _ => e,
         });
     }
@@ -226,7 +241,13 @@ pub(super) fn entry_seed_ids(
         .enumerate()
         .filter_map(|(i, slot)| {
             let (sketch, rows) = slot.as_ref()?;
-            Some((i, *sketch, rows.iter().filter_map(|&r| ids.get(r as usize).copied()).collect()))
+            Some((
+                i,
+                *sketch,
+                rows.iter()
+                    .filter_map(|&r| ids.get(r as usize).copied())
+                    .collect(),
+            ))
         })
         .collect()
 }
@@ -310,14 +331,18 @@ impl DiskVamanaIndex {
         self.install_router(router);
         match published {
             Ok(SidecarPublish::Durable) => FinishOutcome::Committed,
-            Ok(SidecarPublish::NotPublished(e)) => FinishOutcome::CommittedCleanupFailed(io::Error::new(
-                e.kind(),
-                format!("ivf sidecar not published, the previous one stays: {e}"),
-            )),
-            Ok(SidecarPublish::PublishedNotDurable(e)) => FinishOutcome::CommittedCleanupFailed(io::Error::new(
-                e.kind(),
-                format!("ivf sidecar published but not durable: {e}"),
-            )),
+            Ok(SidecarPublish::NotPublished(e)) => {
+                FinishOutcome::CommittedCleanupFailed(io::Error::new(
+                    e.kind(),
+                    format!("ivf sidecar not published, the previous one stays: {e}"),
+                ))
+            }
+            Ok(SidecarPublish::PublishedNotDurable(e)) => {
+                FinishOutcome::CommittedCleanupFailed(io::Error::new(
+                    e.kind(),
+                    format!("ivf sidecar published but not durable: {e}"),
+                ))
+            }
             Err(e) => FinishOutcome::CommittedCleanupFailed(io::Error::new(
                 e.kind(),
                 format!("ivf sidecar not published: {e}"),
@@ -419,7 +444,13 @@ impl DiskVamanaIndex {
         if let Some(cache) = &self.entry_cache {
             let mut cache = cache.lock().expect("entry cache poisoned");
             let seeds = entry_seed_ids(&cache, &self.base.ids, self.base_epoch);
-            place_entry_seeds(&mut cache, seeds, &base, |id| self.tombstones.contains_key(&id), epoch);
+            place_entry_seeds(
+                &mut cache,
+                seeds,
+                &base,
+                |id| self.tombstones.contains_key(&id),
+                epoch,
+            );
         }
         self.base_epoch = epoch;
         self.base = base;
@@ -467,13 +498,20 @@ impl DiskVamanaIndex {
     /// The live base's sidecar, `None` if it has none.
     fn read_ivf_sidecar(&self) -> Result<Option<IvfRouter>, IvfSidecarVerdict> {
         let bdir = super::base_dir(&self.dir).map_err(|_| IvfSidecarVerdict::Unreadable)?;
-        let bytes = match read_bounded(&sidecar_path(&bdir), sidecar_limit(self.base.main_n as usize, self.dim)) {
+        let bytes = match read_bounded(
+            &sidecar_path(&bdir),
+            sidecar_limit(self.base.main_n as usize, self.dim),
+        ) {
             Ok(Some(b)) => b,
             Ok(None) => return Err(IvfSidecarVerdict::Shape),
             // A router at the index level of a slot layout predates the
             // binding: a migration to report, not a store without a router.
             // The next base install reclaims the file.
-            Err(e) if e.kind() == io::ErrorKind::NotFound && bdir != self.dir && sidecar_path(&self.dir).exists() => {
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && bdir != self.dir
+                    && sidecar_path(&self.dir).exists() =>
+            {
                 return Err(IvfSidecarVerdict::Legacy);
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -484,7 +522,11 @@ impl DiskVamanaIndex {
             super::BaseId::Absent => None,
             super::BaseId::Unreadable => return Err(IvfSidecarVerdict::Unreadable),
         };
-        let base = BaseIdentity { id, n: self.base.main_n as usize, dim: self.dim };
+        let base = BaseIdentity {
+            id,
+            n: self.base.main_n as usize,
+            dim: self.dim,
+        };
         check_sidecar(&bytes, base).map(Some)
     }
 
@@ -724,7 +766,10 @@ mod tests {
         // The adopted base lives in another directory, so its router must not
         // be published into this one: the router is live, its sidecar refused.
         let out = idx.build_ivf(cells, 2).unwrap();
-        assert!(out.cleanup_error().is_some(), "published into another base's directory");
+        assert!(
+            out.cleanup_error().is_some(),
+            "published into another base's directory"
+        );
         for c in 0..cells {
             let rows = idx.ivf.as_ref().unwrap().members_of_cell(c);
             assert!(
@@ -814,7 +859,9 @@ mod tests {
     /// An index over `ids` with vectors from `vec_of(row, j)`, router built.
     fn index_of(dir: &Path, ids: &[u64], vec_of: impl Fn(usize, usize) -> f32) -> DiskVamanaIndex {
         let dim = 8;
-        let vectors: Vec<f32> = (0..ids.len() * dim).map(|i| vec_of(i / dim, i % dim)).collect();
+        let vectors: Vec<f32> = (0..ids.len() * dim)
+            .map(|i| vec_of(i / dim, i % dim))
+            .collect();
         VamanaIndex::build(vectors, ids.to_vec(), dim, &VamanaConfig::default())
             .save(dir)
             .unwrap();
@@ -826,7 +873,11 @@ mod tests {
 
     fn identity_of(dir: &Path, n: usize) -> BaseIdentity {
         let bdir = super::super::base_dir(dir).unwrap();
-        BaseIdentity { id: super::base_generation_id(&bdir).unwrap(), n, dim: 8 }
+        BaseIdentity {
+            id: super::base_generation_id(&bdir).unwrap(),
+            n,
+            dim: 8,
+        }
     }
 
     fn copy_dir(from: &Path, to: &Path) {
@@ -862,11 +913,18 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let long = |r: usize, j: usize| if j == 0 { 1.5e19 } else { wave(r, j) };
         let squared: f32 = (0..8).map(|j| long(0, j) * long(0, j)).sum();
-        assert!(squared.is_finite(), "the fixture's row would be refused at ingress");
+        assert!(
+            squared.is_finite(),
+            "the fixture's row would be refused at ingress"
+        );
         let idx = index_of(tmp.path(), &ids(64), long);
         drop(idx);
         let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
-        assert_eq!(idx.ivf_sidecar_verdict(), V::Adopted, "the open refused what training wrote");
+        assert_eq!(
+            idx.ivf_sidecar_verdict(),
+            V::Adopted,
+            "the open refused what training wrote"
+        );
     }
 
     /// `iters = 0` publishes the seeds as they are bounded, and training leaves
@@ -876,13 +934,23 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let long = |r: usize, j: usize| if j == 0 { 1.5e19 } else { wave(r, j) };
         let mut idx = index_of(tmp.path(), &ids(64), long);
-        let vectors = super::super::base_dir(tmp.path()).unwrap().join(super::super::VECTORS_FILE);
+        let vectors = super::super::base_dir(tmp.path())
+            .unwrap()
+            .join(super::super::VECTORS_FILE);
         let saved = std::fs::read(&vectors).unwrap();
         idx.build_ivf(4, 0).unwrap().expect_clean();
         drop(idx);
         let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
-        assert_eq!(idx.ivf_sidecar_verdict(), V::Adopted, "the open refused the seeds");
-        assert_eq!(std::fs::read(&vectors).unwrap(), saved, "training changed the rows");
+        assert_eq!(
+            idx.ivf_sidecar_verdict(),
+            V::Adopted,
+            "the open refused the seeds"
+        );
+        assert_eq!(
+            std::fs::read(&vectors).unwrap(),
+            saved,
+            "training changed the rows"
+        );
     }
 
     /// Identical rows all go to the first cell and leave the rest empty: an
@@ -894,7 +962,11 @@ mod tests {
         let idx = index_of(tmp.path(), &ids(64), same);
         drop(idx);
         let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
-        assert_eq!(idx.ivf_sidecar_verdict(), V::Adopted, "the open refused an empty cell's seed");
+        assert_eq!(
+            idx.ivf_sidecar_verdict(),
+            V::Adopted,
+            "the open refused an empty cell's seed"
+        );
     }
 
     /// A base with no rows has nothing to route, so nothing
@@ -925,8 +997,14 @@ mod tests {
         let written = idx.ivf.as_ref().unwrap().to_bytes();
         let bdir = super::super::base_dir(tmp.path()).unwrap();
         assert_ne!(bdir, tmp.path(), "the fixture must be on the slot layout");
-        assert!(sidecar(tmp.path()).exists(), "not published in the base slot");
-        assert!(!tmp.path().join(super::IVF_FILE).exists(), "published beside the slot");
+        assert!(
+            sidecar(tmp.path()).exists(),
+            "not published in the base slot"
+        );
+        assert!(
+            !tmp.path().join(super::IVF_FILE).exists(),
+            "published beside the slot"
+        );
         drop(idx);
         let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
         assert_eq!(idx.ivf_sidecar_verdict(), V::Adopted);
@@ -942,12 +1020,18 @@ mod tests {
         let b = tempfile::TempDir::new().unwrap();
         let mut ia = index_of(a.path(), &ids(64), wave);
         let _ib = index_of(b.path(), &ids(64), wave);
-        let id_a = identity_of(a.path(), 64).id.expect("a saved base has an id");
-        let id_b = identity_of(b.path(), 64).id.expect("a saved base has an id");
+        let id_a = identity_of(a.path(), 64)
+            .id
+            .expect("a saved base has an id");
+        let id_b = identity_of(b.path(), 64)
+            .id
+            .expect("a saved base has an id");
         assert_ne!(id_a, id_b, "two bases with identical content share an id");
         ia.insert(1_000, &[0.25; 8]).unwrap();
         ia.consolidate().unwrap().expect_clean();
-        let id_a2 = identity_of(a.path(), 65).id.expect("a consolidated base has an id");
+        let id_a2 = identity_of(a.path(), 65)
+            .id
+            .expect("a consolidated base has an id");
         assert_ne!(id_a, id_a2, "a consolidate kept the old generation id");
     }
 
@@ -982,9 +1066,14 @@ mod tests {
 
         let old = std::fs::read(sidecar(live.path())).unwrap();
         std::fs::remove_dir_all(live.path()).unwrap();
-        VamanaIndex::build((0..64 * 8).map(|i| wave(i / 8, i % 8)).collect(), ids(64), 8, &VamanaConfig::default())
-            .save(live.path())
-            .unwrap();
+        VamanaIndex::build(
+            (0..64 * 8).map(|i| wave(i / 8, i % 8)).collect(),
+            ids(64),
+            8,
+            &VamanaConfig::default(),
+        )
+        .save(live.path())
+        .unwrap();
         let idx = reopen_with(&old);
         assert!(idx.ivf.is_none(), "(c) DROP -> CREATE with identical data");
         assert_eq!(idx.ivf_sidecar_verdict(), V::Generation, "(c)");
@@ -995,7 +1084,10 @@ mod tests {
         let bdir = super::super::base_dir(live.path()).unwrap();
         std::fs::remove_file(bdir.join(super::super::BASE_ID_FILE)).unwrap();
         let idx = reopen_with(&old);
-        assert!(idx.ivf.is_none(), "(d) a base without an id adopted a sidecar");
+        assert!(
+            idx.ivf.is_none(),
+            "(d) a base without an id adopted a sidecar"
+        );
         assert_eq!(idx.ivf_sidecar_verdict(), V::Generation, "(d)");
     }
 
@@ -1011,7 +1103,10 @@ mod tests {
         let live = identity_of(tmp.path(), 64);
         let good = std::fs::read(sidecar(tmp.path())).unwrap();
         drop(idx);
-        assert!(super::check_sidecar(&good, live).is_ok(), "the good one must pass");
+        assert!(
+            super::check_sidecar(&good, live).is_ok(),
+            "the good one must pass"
+        );
 
         for i in 0..good.len() {
             let mut bad = good.clone();
@@ -1021,23 +1116,39 @@ mod tests {
                 4..8 => V::Version,
                 _ => V::Checksum,
             };
-            assert_eq!(super::check_sidecar(&bad, live).err(), Some(want), "bit flipped at byte {i}");
+            assert_eq!(
+                super::check_sidecar(&bad, live).err(),
+                Some(want),
+                "bit flipped at byte {i}"
+            );
         }
         for len in 0..good.len() {
-            assert!(super::check_sidecar(&good[..len], live).is_err(), "truncated to {len} bytes");
+            assert!(
+                super::check_sidecar(&good[..len], live).is_err(),
+                "truncated to {len} bytes"
+            );
         }
 
         let other = tempfile::TempDir::new().unwrap();
         drop(index_of(other.path(), &ids(64), other_wave));
         let foreign = std::fs::read(sidecar(other.path())).unwrap();
-        assert_eq!(super::check_sidecar(&foreign, live).err(), Some(V::Generation));
+        assert_eq!(
+            super::check_sidecar(&foreign, live).err(),
+            Some(V::Generation)
+        );
 
         // Shape and body are checked on an intact sidecar of this generation.
         let id = live.id.unwrap();
         let wide = crate::ivf_router::IvfRouter::build(&vec![0.5; 64 * 4], 64, 4, 4, 2);
-        assert_eq!(super::check_sidecar(&super::encode_sidecar(&wide, id), live).err(), Some(V::Shape));
+        assert_eq!(
+            super::check_sidecar(&super::encode_sidecar(&wide, id), live).err(),
+            Some(V::Shape)
+        );
         let short = crate::ivf_router::IvfRouter::build(&vec![0.5; 63 * 8], 63, 8, 4, 2);
-        assert_eq!(super::check_sidecar(&super::encode_sidecar(&short, id), live).err(), Some(V::Shape));
+        assert_eq!(
+            super::check_sidecar(&super::encode_sidecar(&short, id), live).err(),
+            Some(V::Shape)
+        );
         // A NaN centroid or a cell id past the table, in an intact sidecar of
         // this generation: refused for the body.
         // Layout: header, then the router's own bytes, then a CRC32C of all
@@ -1053,8 +1164,19 @@ mod tests {
             b[end..].copy_from_slice(&crc.to_le_bytes());
             super::check_sidecar(&b, live).err()
         };
-        assert_eq!(body(&|b| b[12..16].copy_from_slice(&f32::NAN.to_le_bytes())), Some(V::Body), "NaN centroid");
-        assert_eq!(body(&|b| { let l = b.len() - 4; b[l..].copy_from_slice(&9_999u32.to_le_bytes()); }), Some(V::Body), "cell out of range");
+        assert_eq!(
+            body(&|b| b[12..16].copy_from_slice(&f32::NAN.to_le_bytes())),
+            Some(V::Body),
+            "NaN centroid"
+        );
+        assert_eq!(
+            body(&|b| {
+                let l = b.len() - 4;
+                b[l..].copy_from_slice(&9_999u32.to_le_bytes());
+            }),
+            Some(V::Body),
+            "cell out of range"
+        );
     }
 
     /// Every path that replaces the base leaves the old router
@@ -1077,7 +1199,10 @@ mod tests {
             }),
             ("delete patch", |idx, dir| {
                 idx.delete(1).unwrap();
-                let job = idx.delete_patch_begin().unwrap().expect("a tombstone to reclaim");
+                let job = idx
+                    .delete_patch_begin()
+                    .unwrap()
+                    .expect("a tombstone to reclaim");
                 let built = job.build(dir).unwrap();
                 idx.delete_patch_finish(built).unwrap().expect_clean();
             }),
@@ -1094,19 +1219,28 @@ mod tests {
 
             replace(&mut idx, tmp.path());
             assert!(idx.ivf.is_none(), "{name}: router survived in memory");
-            assert!(!sidecar(tmp.path()).exists(), "{name}: the new slot has a sidecar");
+            assert!(
+                !sidecar(tmp.path()).exists(),
+                "{name}: the new slot has a sidecar"
+            );
             drop(idx);
 
             std::fs::create_dir_all(&old_slot).unwrap();
             std::fs::write(old_slot.join(super::IVF_FILE), &old).unwrap();
             let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
-            assert!(idx.ivf.is_none(), "{name}: read the router of a surviving old slot");
+            assert!(
+                idx.ivf.is_none(),
+                "{name}: read the router of a surviving old slot"
+            );
             assert_eq!(idx.ivf_sidecar_verdict(), V::Absent, "{name}");
             drop(idx);
 
             std::fs::write(sidecar(tmp.path()), &old).unwrap();
             let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
-            assert!(idx.ivf.is_none(), "{name}: adopted the old router copied into the new slot");
+            assert!(
+                idx.ivf.is_none(),
+                "{name}: adopted the old router copied into the new slot"
+            );
             assert_eq!(idx.ivf_sidecar_verdict(), V::Generation, "{name}");
         }
     }
@@ -1123,32 +1257,69 @@ mod tests {
         let before = std::fs::read(sidecar(tmp.path())).unwrap();
         let id = identity_of(tmp.path(), 64).id.unwrap();
         let rebuilt = crate::ivf_router::IvfRouter::build(
-            &(0..64 * 8).map(|i| wave(i / 8, i % 8)).collect::<Vec<f32>>(), 64, 8, 5, 2);
+            &(0..64 * 8)
+                .map(|i| wave(i / 8, i % 8))
+                .collect::<Vec<f32>>(),
+            64,
+            8,
+            5,
+            2,
+        );
         let next = super::encode_sidecar(&rebuilt, id);
-        assert_ne!(before, next, "the fixture needs a different router to publish");
+        assert_ne!(
+            before, next,
+            "the fixture needs a different router to publish"
+        );
         drop(idx);
         let leftovers = || {
-            std::fs::read_dir(&bdir).unwrap()
-                .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("tmp"))
+            std::fs::read_dir(&bdir)
+                .unwrap()
+                .filter(|e| {
+                    e.as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .contains("tmp")
+                })
                 .count()
         };
 
         failpoint::arm(WriteFailpoint::IvfSidecarWrite);
         let out = super::publish_ivf_sidecar(&bdir, &next);
         failpoint::disarm_all();
-        assert!(failpoint::fired(WriteFailpoint::IvfSidecarWrite), "the write window was never entered");
+        assert!(
+            failpoint::fired(WriteFailpoint::IvfSidecarWrite),
+            "the write window was never entered"
+        );
         assert!(matches!(out, SidecarPublish::NotPublished(_)), "{out:?}");
-        assert_eq!(std::fs::read(sidecar(tmp.path())).unwrap(), before, "the previous sidecar was touched");
+        assert_eq!(
+            std::fs::read(sidecar(tmp.path())).unwrap(),
+            before,
+            "the previous sidecar was touched"
+        );
         assert_eq!(leftovers(), 0, "a temporary was left behind");
 
         failpoint::arm(WriteFailpoint::IvfSidecarDirSync);
         let out = super::publish_ivf_sidecar(&bdir, &next);
         failpoint::disarm_all();
-        assert!(failpoint::fired(WriteFailpoint::IvfSidecarDirSync), "the sync window was never entered");
-        assert!(matches!(out, SidecarPublish::PublishedNotDurable(_)), "{out:?}");
-        assert_eq!(std::fs::read(sidecar(tmp.path())).unwrap(), next, "renamed, so visible");
+        assert!(
+            failpoint::fired(WriteFailpoint::IvfSidecarDirSync),
+            "the sync window was never entered"
+        );
+        assert!(
+            matches!(out, SidecarPublish::PublishedNotDurable(_)),
+            "{out:?}"
+        );
+        assert_eq!(
+            std::fs::read(sidecar(tmp.path())).unwrap(),
+            next,
+            "renamed, so visible"
+        );
 
-        assert!(matches!(super::publish_ivf_sidecar(&bdir, &before), SidecarPublish::Durable));
+        assert!(matches!(
+            super::publish_ivf_sidecar(&bdir, &before),
+            SidecarPublish::Durable
+        ));
         assert_eq!(std::fs::read(sidecar(tmp.path())).unwrap(), before);
         assert_eq!(leftovers(), 0);
 
@@ -1159,13 +1330,20 @@ mod tests {
         let out = idx.build_ivf(5, 2).unwrap();
         failpoint::disarm_all();
         assert!(failpoint::fired(WriteFailpoint::IvfSidecarWrite));
-        assert!(out.cleanup_error().is_some(), "a failed publish reported as clean");
+        assert!(
+            out.cleanup_error().is_some(),
+            "a failed publish reported as clean"
+        );
         assert!(idx.ivf.is_some(), "the router must be live in this process");
         drop(idx);
         let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
         assert_eq!(idx.ivf_sidecar_verdict(), V::Adopted);
         let published = super::check_sidecar(&before, identity_of(tmp.path(), 64)).unwrap();
-        assert_eq!(idx.ivf.as_ref().unwrap().to_bytes(), published.to_bytes(), "not the router published before");
+        assert_eq!(
+            idx.ivf.as_ref().unwrap().to_bytes(),
+            published.to_bytes(),
+            "not the router published before"
+        );
     }
 
     /// The sidecar is named only through the base
@@ -1173,27 +1351,55 @@ mod tests {
     #[test]
     fn the_sidecar_is_reached_only_through_the_base_directory() {
         let src = |f: &str| {
-            let s = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/vamana").join(f)).unwrap();
-            s.split("#[cfg(test)]\nmod tests").next().unwrap().to_string()
+            let s = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("src/vamana")
+                    .join(f),
+            )
+            .unwrap();
+            s.split("#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap()
+                .to_string()
         };
         for f in ["lsm.rs", "mod.rs", "search.rs"] {
             let code = src(f);
-            assert!(!code.contains("IVF_FILE"), "{f} names the IVF sidecar; only ivf.rs may");
+            assert!(
+                !code.contains("IVF_FILE"),
+                "{f} names the IVF sidecar; only ivf.rs may"
+            );
         }
         let code = src("ivf.rs");
-        let uses: Vec<&str> = code.lines().filter(|l| l.contains("IVF_FILE") && !l.trim_start().starts_with("use ")).collect();
-        assert_eq!(uses.len(), 1, "the sidecar path must be built in exactly one place: {uses:#?}");
-        assert!(uses[0].contains("bdir"), "and from the base directory: {}", uses[0]);
+        let uses: Vec<&str> = code
+            .lines()
+            .filter(|l| l.contains("IVF_FILE") && !l.trim_start().starts_with("use "))
+            .collect();
+        assert_eq!(
+            uses.len(),
+            1,
+            "the sidecar path must be built in exactly one place: {uses:#?}"
+        );
+        assert!(
+            uses[0].contains("bdir"),
+            "and from the base directory: {}",
+            uses[0]
+        );
         // The base install removes what the new base supersedes: none of it
         // may discard its error either.
         let modrs = src("mod.rs");
         let install = &modrs[modrs.find("fn install_base_generation(").unwrap()..];
         let install = &install[..install.find("\n}\n").unwrap()];
-        assert!(!install.contains("let _ ="), "install_base_generation discards an error");
+        assert!(
+            !install.contains("let _ ="),
+            "install_base_generation discards an error"
+        );
         for (n, l) in code.lines().enumerate() {
             if l.contains("let _ =") {
-                assert!(!(l.contains("sidecar") || l.contains("ivf") || l.contains("IVF")),
-                    "ivf.rs:{}: a sidecar operation's error is discarded: {l}", n + 1);
+                assert!(
+                    !(l.contains("sidecar") || l.contains("ivf") || l.contains("IVF")),
+                    "ivf.rs:{}: a sidecar operation's error is discarded: {l}",
+                    n + 1
+                );
             }
         }
     }
@@ -1211,7 +1417,10 @@ mod tests {
         let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
         assert!(idx.ivf.is_none(), "a sidecar with no identity was adopted");
         assert_eq!(idx.ivf_sidecar_verdict(), V::Legacy);
-        assert!(skeg_telemetry::counter_value(skeg_telemetry::Counter::IvfSidecarRejected) > before, "not counted");
+        assert!(
+            skeg_telemetry::counter_value(skeg_telemetry::Counter::IvfSidecarRejected) > before,
+            "not counted"
+        );
         // `wants_ivf` is `ivf.is_none()` above a size floor this fixture is
         // under; what it would trigger is checked directly: the rebuild
         // publishes a sidecar the next open adopts.
@@ -1219,7 +1428,11 @@ mod tests {
         idx.build_ivf(4, 2).unwrap().expect_clean();
         drop(idx);
         let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
-        assert_eq!(idx.ivf_sidecar_verdict(), V::Adopted, "the rebuild was not adopted");
+        assert_eq!(
+            idx.ivf_sidecar_verdict(),
+            V::Adopted,
+            "the rebuild was not adopted"
+        );
     }
 
     /// A store whose router still sits at the index
@@ -1240,7 +1453,10 @@ mod tests {
         let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
         assert!(idx.ivf.is_none());
         assert_eq!(idx.ivf_sidecar_verdict(), V::Legacy);
-        assert!(skeg_telemetry::counter_value(skeg_telemetry::Counter::IvfSidecarRejected) > before, "not counted");
+        assert!(
+            skeg_telemetry::counter_value(skeg_telemetry::Counter::IvfSidecarRejected) > before,
+            "not counted"
+        );
     }
 
     /// A base install that fails AFTER `CURRENT` names the new base has
@@ -1265,7 +1481,10 @@ mod tests {
             }),
             ("delete patch", |idx, dir| {
                 idx.delete(7).unwrap();
-                let job = idx.delete_patch_begin().unwrap().expect("a tombstone to reclaim");
+                let job = idx
+                    .delete_patch_begin()
+                    .unwrap()
+                    .expect("a tombstone to reclaim");
                 let built = job.build(dir).unwrap();
                 idx.delete_patch_finish(built).unwrap()
             }),
@@ -1278,12 +1497,25 @@ mod tests {
             failpoint::arm(WriteFailpoint::BaseCurrentDirSync);
             let out = replace(&mut idx, tmp.path());
             failpoint::disarm_all();
-            assert!(failpoint::fired(WriteFailpoint::BaseCurrentDirSync), "{name}: window never entered");
-            assert!(out.cleanup_error().is_some(), "{name}: a commit that is not durable reported clean");
+            assert!(
+                failpoint::fired(WriteFailpoint::BaseCurrentDirSync),
+                "{name}: window never entered"
+            );
+            assert!(
+                out.cleanup_error().is_some(),
+                "{name}: a commit that is not durable reported clean"
+            );
 
             let live_id = identity_of(tmp.path(), idx.base.main_n as usize).id;
-            assert_ne!(live_id, old_id, "{name}: the fixture did not publish a new base");
-            assert_eq!(idx.base.id, super::super::BaseId::Known(live_id.unwrap()), "{name}: RAM still holds the old base");
+            assert_ne!(
+                live_id, old_id,
+                "{name}: the fixture did not publish a new base"
+            );
+            assert_eq!(
+                idx.base.id,
+                super::super::BaseId::Known(live_id.unwrap()),
+                "{name}: RAM still holds the old base"
+            );
 
             idx.build_ivf(4, 2).unwrap().expect_clean();
             drop(idx);
@@ -1294,7 +1526,11 @@ mod tests {
             assert_eq!(idx.ivf_sidecar_verdict(), V::Adopted, "{name}");
             let adopted = idx.ivf.as_ref().unwrap().to_bytes();
             idx.build_ivf(4, 2).unwrap().expect_clean();
-            assert_eq!(adopted, idx.ivf.as_ref().unwrap().to_bytes(), "{name}: adopted a router of the old vectors");
+            assert_eq!(
+                adopted,
+                idx.ivf.as_ref().unwrap().to_bytes(),
+                "{name}: adopted a router of the old vectors"
+            );
         }
     }
 
@@ -1313,7 +1549,8 @@ mod tests {
     #[test]
     fn the_old_generation_survives_until_the_new_current_is_durable() {
         let g_dirs = |dir: &Path| {
-            let mut v: Vec<String> = std::fs::read_dir(dir).unwrap()
+            let mut v: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
                 .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
                 .filter(|n| n == "g0" || n == "g1")
                 .collect();
@@ -1324,29 +1561,55 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut idx = index_of(tmp.path(), &ids(64), wave);
         failpoint::arm(WriteFailpoint::BaseCurrentDirSync);
-        let out = { overwrite_all(&mut idx); idx.consolidate().unwrap() };
+        let out = {
+            overwrite_all(&mut idx);
+            idx.consolidate().unwrap()
+        };
         failpoint::disarm_all();
         assert!(failpoint::fired(WriteFailpoint::BaseCurrentDirSync));
         assert!(out.cleanup_error().is_some());
-        assert!(tmp.path().join("graph.vmn").exists(), "flat base reclaimed before CURRENT was durable");
-        assert!(tmp.path().join("vectors.bin").exists(), "flat vectors reclaimed before CURRENT was durable");
+        assert!(
+            tmp.path().join("graph.vmn").exists(),
+            "flat base reclaimed before CURRENT was durable"
+        );
+        assert!(
+            tmp.path().join("vectors.bin").exists(),
+            "flat vectors reclaimed before CURRENT was durable"
+        );
         idx.insert(1_000, &[0.5; 8]).unwrap();
         idx.consolidate().unwrap().expect_clean();
-        assert!(!tmp.path().join("graph.vmn").exists(), "flat base never reclaimed");
-        assert!(!tmp.path().join("vectors.bin").exists(), "flat vectors never reclaimed");
+        assert!(
+            !tmp.path().join("graph.vmn").exists(),
+            "flat base never reclaimed"
+        );
+        assert!(
+            !tmp.path().join("vectors.bin").exists(),
+            "flat vectors never reclaimed"
+        );
         assert_eq!(g_dirs(tmp.path()).len(), 1, "{:?}", g_dirs(tmp.path()));
 
         // Slot layout: the old slot stays until a durable CURRENT.
         let old_slot = super::super::base_dir(tmp.path()).unwrap();
         failpoint::arm(WriteFailpoint::BaseCurrentDirSync);
-        let out = { overwrite_all(&mut idx); idx.consolidate().unwrap() };
+        let out = {
+            overwrite_all(&mut idx);
+            idx.consolidate().unwrap()
+        };
         failpoint::disarm_all();
         assert!(out.cleanup_error().is_some());
-        assert!(old_slot.join("graph.vmn").exists(), "old slot reclaimed before CURRENT was durable");
+        assert!(
+            old_slot.join("graph.vmn").exists(),
+            "old slot reclaimed before CURRENT was durable"
+        );
         assert_eq!(g_dirs(tmp.path()).len(), 2);
         idx.insert(1_001, &[0.5; 8]).unwrap();
         idx.consolidate().unwrap().expect_clean();
-        assert_eq!(g_dirs(tmp.path()).len(), 1, "old generation never reclaimed: {:?}", g_dirs(tmp.path()));
+        assert_eq!(
+            g_dirs(tmp.path()).len(),
+            1,
+            "old generation never reclaimed: {:?}",
+            g_dirs(tmp.path())
+        );
         drop(idx);
         let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
         assert!(idx.base.main_n > 0);
@@ -1366,9 +1629,15 @@ mod tests {
         // behind the index's back.
         std::fs::write(bdir.join(super::super::BASE_ID_FILE), [0xAB; 16]).unwrap();
         let out = idx.build_ivf(4, 2).unwrap();
-        assert!(out.cleanup_error().is_some(), "published into another generation's directory");
+        assert!(
+            out.cleanup_error().is_some(),
+            "published into another generation's directory"
+        );
         assert!(!sidecar(tmp.path()).exists(), "a sidecar was written there");
-        assert!(idx.ivf.is_some(), "the router is still this base's, live in memory");
+        assert!(
+            idx.ivf.is_some(),
+            "the router is still this base's, live in memory"
+        );
     }
 
     /// A legacy base gets its id minted once, and the base in memory keeps

@@ -208,12 +208,13 @@ impl Write for FsFile {
 }
 
 #[cfg(test)]
-#[allow(unused_imports)] // the engine's tests use `Trace`; a crate that includes this module alone does not
+#[allow(unused_imports)]
+// the engine's tests use `Trace`; a crate that includes this module alone does not
 pub(super) use recorder::{Event, Fault, Trace, fail_next, record};
 
 #[cfg(test)]
 mod recorder {
-    use super::super::crash_model::{Ino, Initial, Op};
+    use super::super::crash_model::{Initial, Ino, Op};
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
     use std::io;
@@ -290,7 +291,10 @@ mod recorder {
     /// Start recording the operations under `root` on this thread. What is
     /// under `root` now is the starting state, taken as durable.
     pub(in super::super) fn record(root: &Path) -> Recording {
-        assert!(STATE.with(|s| s.borrow().is_none()), "already recording on this thread");
+        assert!(
+            STATE.with(|s| s.borrow().is_none()),
+            "already recording on this thread"
+        );
         let session = SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut st = State {
             session,
@@ -300,7 +304,10 @@ mod recorder {
             next: 1,
             events: Vec::new(),
         };
-        let mut initial = Initial { files: vec![], dirs: vec![] };
+        let mut initial = Initial {
+            files: vec![],
+            dirs: vec![],
+        };
         // Only plain files and directories, each with one name: a symlink, a
         // special file or a hard link is something the model would get wrong,
         // so the trace is refused from the start.
@@ -332,12 +339,17 @@ mod recorder {
                 st.dirs.insert(ino);
                 initial.dirs.push((name, ino));
             } else {
-                initial.files.push((name, ino, std::fs::read(&p).expect("read")));
+                initial
+                    .files
+                    .push((name, ino, std::fs::read(&p).expect("read")));
             }
             st.names.insert(rel, ino);
         }
         STATE.with(|s| *s.borrow_mut() = Some(st));
-        Recording { initial, _thread: std::marker::PhantomData }
+        Recording {
+            initial,
+            _thread: std::marker::PhantomData,
+        }
     }
 
     /// A recording in progress. Not `Send`: its state lives on the thread
@@ -349,10 +361,21 @@ mod recorder {
 
     impl Recording {
         pub fn finish(mut self) -> Trace {
-            let st = STATE.with(|s| s.borrow_mut().take()).expect("a recording in progress");
+            let st = STATE
+                .with(|s| s.borrow_mut().take())
+                .expect("a recording in progress");
             FAULT.with(|f| f.set(None));
-            let initial = std::mem::replace(&mut self.initial, Initial { files: vec![], dirs: vec![] });
-            Trace { initial, events: st.events }
+            let initial = std::mem::replace(
+                &mut self.initial,
+                Initial {
+                    files: vec![],
+                    dirs: vec![],
+                },
+            );
+            Trace {
+                initial,
+                events: st.events,
+            }
         }
     }
 
@@ -444,13 +467,21 @@ mod recorder {
             let rel = self.rel(path)?;
             let name = rel.file_name()?.to_string_lossy().into_owned();
             let parent = rel.parent().map(Path::to_path_buf).unwrap_or_default();
-            let dir = if parent.as_os_str().is_empty() { 0 } else { *self.names.get(&parent)? };
+            let dir = if parent.as_os_str().is_empty() {
+                0
+            } else {
+                *self.names.get(&parent)?
+            };
             Some((dir, name, rel))
         }
 
         fn ino_of(&self, path: &Path) -> Option<Ino> {
             let rel = self.rel(path)?;
-            if rel.as_os_str().is_empty() { Some(0) } else { self.names.get(&rel).copied() }
+            if rel.as_os_str().is_empty() {
+                Some(0)
+            } else {
+                self.names.get(&rel).copied()
+            }
         }
 
         fn unmodelled(&mut self, what: String) {
@@ -459,7 +490,12 @@ mod recorder {
     }
 
     pub(super) fn failed(what: String, e: &io::Error) {
-        with(|st| st.events.push(Event::Failed { what, kind: e.kind() }));
+        with(|st| {
+            st.events.push(Event::Failed {
+                what,
+                kind: e.kind(),
+            })
+        });
     }
 
     fn fail_or<T>(what: impl FnOnce() -> String, r: &io::Result<T>) -> bool {
@@ -470,7 +506,11 @@ mod recorder {
         false
     }
 
-    pub(super) fn on_create(path: &Path, existed: bool, r: &io::Result<std::fs::File>) -> Option<Handle> {
+    pub(super) fn on_create(
+        path: &Path,
+        existed: bool,
+        r: &io::Result<std::fs::File>,
+    ) -> Option<Handle> {
         if fail_or(|| format!("create {}", path.display()), r) {
             return None;
         }
@@ -492,7 +532,12 @@ mod recorder {
                     ino
                 }
             };
-            Some(Handle { ino, pos: 0, session: st.session, append: false })
+            Some(Handle {
+                ino,
+                pos: 0,
+                session: st.session,
+                append: false,
+            })
         })
         .flatten()
     }
@@ -506,9 +551,17 @@ mod recorder {
             return None;
         }
         with(|st| match st.ino_of(path) {
-            Some(ino) if !st.dirs.contains(&ino) => Some(Handle { ino, pos: 0, session: st.session, append: true }),
+            Some(ino) if !st.dirs.contains(&ino) => Some(Handle {
+                ino,
+                pos: 0,
+                session: st.session,
+                append: true,
+            }),
             _ => {
-                st.unmodelled(format!("open of a file this recording cannot place: {}", path.display()));
+                st.unmodelled(format!(
+                    "open of a file this recording cannot place: {}",
+                    path.display()
+                ));
                 None
             }
         })
@@ -522,7 +575,9 @@ mod recorder {
         match h {
             Some(h) if h.session == st.session => Some(h),
             _ => {
-                st.unmodelled(format!("{what} through a handle opened outside this recording"));
+                st.unmodelled(format!(
+                    "{what} through a handle opened outside this recording"
+                ));
                 None
             }
         }
@@ -540,7 +595,11 @@ mod recorder {
                 st.unmodelled("write through an append handle: its offset is not recorded".into());
                 return None;
             }
-            st.events.push(Event::Did(Op::Write { ino: mine.ino, off: mine.pos, data: buf[..n].to_vec() }));
+            st.events.push(Event::Did(Op::Write {
+                ino: mine.ino,
+                off: mine.pos,
+                data: buf[..n].to_vec(),
+            }));
             Some(())
         })
         .flatten();
@@ -574,7 +633,10 @@ mod recorder {
     }
 
     pub(super) fn on_rename(from: &Path, to: &Path, r: &io::Result<()>) {
-        if fail_or(|| format!("rename {} -> {}", from.display(), to.display()), r) {
+        if fail_or(
+            || format!("rename {} -> {}", from.display(), to.display()),
+            r,
+        ) {
             return;
         }
         with(|st| {
@@ -583,22 +645,39 @@ mod recorder {
                 return;
             };
             if d1 != d2 {
-                st.unmodelled(format!("rename across directories: {} -> {}", from.display(), to.display()));
+                st.unmodelled(format!(
+                    "rename across directories: {} -> {}",
+                    from.display(),
+                    to.display()
+                ));
                 return;
             }
             // Move the name and everything under it; a replaced target and
             // what was under it are gone.
-            let replaced: Vec<PathBuf> = st.names.keys().filter(|k| k.starts_with(&r2)).cloned().collect();
+            let replaced: Vec<PathBuf> = st
+                .names
+                .keys()
+                .filter(|k| k.starts_with(&r2))
+                .cloned()
+                .collect();
             for k in replaced {
                 st.names.remove(&k);
             }
-            let moved: Vec<(PathBuf, Ino)> =
-                st.names.iter().filter(|(k, _)| k.starts_with(&r1)).map(|(k, v)| (k.clone(), *v)).collect();
+            let moved: Vec<(PathBuf, Ino)> = st
+                .names
+                .iter()
+                .filter(|(k, _)| k.starts_with(&r1))
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
             for (k, v) in moved {
                 st.names.remove(&k);
                 st.names.insert(r2.join(k.strip_prefix(&r1).unwrap()), v);
             }
-            st.events.push(Event::Did(Op::Rename { dir: d1, from: n1, to: n2 }));
+            st.events.push(Event::Did(Op::Rename {
+                dir: d1,
+                from: n1,
+                to: n2,
+            }));
         });
     }
 
@@ -612,7 +691,11 @@ mod recorder {
                 return;
             };
             st.names.remove(&rel);
-            st.events.push(Event::Did(if dir { Op::Rmdir { dir: d, name } } else { Op::Unlink { dir: d, name } }));
+            st.events.push(Event::Did(if dir {
+                Op::Rmdir { dir: d, name }
+            } else {
+                Op::Unlink { dir: d, name }
+            }));
         });
     }
 
@@ -658,7 +741,16 @@ mod tests {
     }
 
     fn ops(events: &[Event]) -> Vec<Op> {
-        events.iter().filter_map(|e| if let Event::Did(op) = e { Some(op.clone()) } else { None }).collect()
+        events
+            .iter()
+            .filter_map(|e| {
+                if let Event::Did(op) = e {
+                    Some(op.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     /// What the recording says is on disk is what is on disk: the model's
@@ -703,9 +795,25 @@ mod tests {
         fail_next(Fault::Write(3));
         assert!(f.write_all(b"abcdef").is_err());
         let trace = rec.finish();
-        let writes: Vec<_> = ops(&trace.events).into_iter().filter(|o| matches!(o, Op::Write { .. })).collect();
-        assert_eq!(writes, vec![Op::Write { ino: writes_ino(&writes), off: 0, data: b"abc".to_vec() }]);
-        assert!(trace.events.iter().any(|e| matches!(e, Event::Failed { .. })), "the failure left no trace");
+        let writes: Vec<_> = ops(&trace.events)
+            .into_iter()
+            .filter(|o| matches!(o, Op::Write { .. }))
+            .collect();
+        assert_eq!(
+            writes,
+            vec![Op::Write {
+                ino: writes_ino(&writes),
+                off: 0,
+                data: b"abc".to_vec()
+            }]
+        );
+        assert!(
+            trace
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::Failed { .. })),
+            "the failure left no trace"
+        );
         assert_eq!(std::fs::read(tmp.path().join("f")).unwrap(), b"abc");
     }
 
@@ -728,7 +836,13 @@ mod tests {
         let trace = rec.finish();
         let data: Vec<u8> = ops(&trace.events)
             .into_iter()
-            .filter_map(|o| if let Op::Write { data, .. } = o { Some(data) } else { None })
+            .filter_map(|o| {
+                if let Op::Write { data, .. } = o {
+                    Some(data)
+                } else {
+                    None
+                }
+            })
             .flatten()
             .collect();
         assert_eq!(data, b"abc");
@@ -749,9 +863,21 @@ mod tests {
         assert!(sync_dir(tmp.path()).is_err());
         let trace = rec.finish();
         let done = ops(&trace.events);
-        assert!(!done.iter().any(|o| matches!(o, Op::SyncFile { .. } | Op::SyncDir { .. })), "{done:?}");
+        assert!(
+            !done
+                .iter()
+                .any(|o| matches!(o, Op::SyncFile { .. } | Op::SyncDir { .. })),
+            "{done:?}"
+        );
         assert!(done.iter().any(|o| matches!(o, Op::Rename { .. })));
-        assert_eq!(trace.events.iter().filter(|e| matches!(e, Event::Failed { .. })).count(), 2);
+        assert_eq!(
+            trace
+                .events
+                .iter()
+                .filter(|e| matches!(e, Event::Failed { .. }))
+                .count(),
+            2
+        );
     }
 
     /// Identities are inodes: a handle keeps its file across a rename; a
@@ -774,10 +900,31 @@ mod tests {
             (Op::Create { ino: x, .. }, Op::Create { ino: y, .. }) => (*x, *y),
             other => panic!("{other:?}"),
         };
-        assert_ne!(ino_a, ino_a2, "a new file under a reused name got the old identity");
-        assert_eq!(done[3], Op::Write { ino: ino_a, off: 0, data: b"1".to_vec() });
-        assert_eq!(done[4], Op::Write { ino: ino_a2, off: 0, data: b"2".to_vec() });
-        assert_eq!(done[5], Op::Truncate { ino: ino_a, len: 0 }, "recreating b must truncate the inode b names");
+        assert_ne!(
+            ino_a, ino_a2,
+            "a new file under a reused name got the old identity"
+        );
+        assert_eq!(
+            done[3],
+            Op::Write {
+                ino: ino_a,
+                off: 0,
+                data: b"1".to_vec()
+            }
+        );
+        assert_eq!(
+            done[4],
+            Op::Write {
+                ino: ino_a2,
+                off: 0,
+                data: b"2".to_vec()
+            }
+        );
+        assert_eq!(
+            done[5],
+            Op::Truncate { ino: ino_a, len: 0 },
+            "recreating b must truncate the inode b names"
+        );
     }
 
     /// What the model cannot represent is refused, never approximated.
@@ -807,7 +954,10 @@ mod tests {
         let trace = rec.finish();
         let done = ops(&trace.events);
         assert_eq!(done.len(), 4, "{done:?}");
-        assert!(matches!(done.last(), Some(Op::Rmdir { name, .. }) if name == "d"), "{done:?}");
+        assert!(
+            matches!(done.last(), Some(Op::Rmdir { name, .. }) if name == "d"),
+            "{done:?}"
+        );
         assert!(!root.join("d").exists());
         let replayed = live(&trace.initial, &trace.ops().unwrap());
         assert_eq!(replayed, tree_on_disk(root));
@@ -896,7 +1046,11 @@ mod tests {
         assert_eq!(std::fs::read(root.join("f")).unwrap(), b"ABC");
         if let Ok(ops) = trace.ops() {
             let replayed = live(&trace.initial, &ops);
-            assert_eq!(replayed, tree_on_disk(root), "an accepted trace replays to other bytes than the disk's");
+            assert_eq!(
+                replayed,
+                tree_on_disk(root),
+                "an accepted trace replays to other bytes than the disk's"
+            );
         }
     }
 }

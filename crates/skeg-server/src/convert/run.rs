@@ -28,7 +28,9 @@
 use std::path::{Path, PathBuf};
 
 use super::copy::{self, Carried, Converted};
-use super::{Change, Destination, Reached, check_destination, create_destination, differences, lock_source};
+use super::{
+    Change, Destination, Reached, check_destination, create_destination, differences, lock_source,
+};
 
 /// The phase a run stopped at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,13 +75,22 @@ pub struct NotDecided {
 impl NotDecided {
     /// Findings listed whole: each line one, none omitted.
     pub(crate) fn listed(examples: Vec<String>) -> Self {
-        Self { total: examples.len() as u64, examples, kinds: Vec::new() }
+        Self {
+            total: examples.len() as u64,
+            examples,
+            kinds: Vec::new(),
+        }
     }
 
     /// What a terminal shows: the first `shown` examples, how many more
     /// there are, each kind's count.
     pub fn summary(&self, shown: usize) -> Vec<String> {
-        let mut lines: Vec<String> = self.examples.iter().take(shown).map(|e| format!("not decided: {e}")).collect();
+        let mut lines: Vec<String> = self
+            .examples
+            .iter()
+            .take(shown)
+            .map(|e| format!("not decided: {e}"))
+            .collect();
         let omitted = self.total.saturating_sub(lines.len() as u64);
         if omitted > 0 {
             lines.push(format!("... and {omitted} more not decided"));
@@ -139,13 +150,23 @@ pub const LISTING_SECOND: &str = "SOURCE-LISTING.second";
 /// Run a conversion of `from` into `to`.
 #[must_use]
 pub fn run(from: &Path, to: &Path) -> Report {
-    run_with(from, to, copy::PrefixedKeys::Undeclared, super::budget::DEFAULT_BUDGET)
+    run_with(
+        from,
+        to,
+        copy::PrefixedKeys::Undeclared,
+        super::budget::DEFAULT_BUDGET,
+    )
 }
 
 /// [`run`] with the operator's declaration of the long keys' owner (see
 /// [`copy::PrefixedKeys`]) and a memory budget in bytes.
 #[must_use]
-pub fn run_with(from: &Path, to: &Path, prefixed: copy::PrefixedKeys, memory_budget: u64) -> Report {
+pub fn run_with(
+    from: &Path,
+    to: &Path,
+    prefixed: copy::PrefixedKeys,
+    memory_budget: u64,
+) -> Report {
     let stop = |phase, why: String| Report {
         stopped: (phase, why),
         outcome: Outcome::Failed,
@@ -193,14 +214,19 @@ pub fn run_with(from: &Path, to: &Path, prefixed: copy::PrefixedKeys, memory_bud
             Ok(d) if d.sha256 == first.sha256 => SourceCheck::Unchanged,
             Ok(_) => match differences(&first_listing, &second_listing) {
                 Ok(changed) => SourceCheck::Changed(changed),
-                Err(e) => SourceCheck::Unverified(format!("the digests differ, and their listings do not compare: {e}")),
+                Err(e) => SourceCheck::Unverified(format!(
+                    "the digests differ, and their listings do not compare: {e}"
+                )),
             },
             Err(e) => SourceCheck::Unverified(e.to_string()),
         };
         let mut listings = Vec::new();
         if let Some(dest) = keep {
             // A second listing cut short by an error is not one.
-            let kept = [(LISTING_FIRST, &first_listing, true), (LISTING_SECOND, &second_listing, second.is_ok())];
+            let kept = [
+                (LISTING_FIRST, &first_listing, true),
+                (LISTING_SECOND, &second_listing, second.is_ok()),
+            ];
             for (name, bytes, whole) in kept {
                 if whole && keep_listing(dest, name, bytes).is_ok() {
                     listings.push(dest.path().join(name));
@@ -214,7 +240,11 @@ pub fn run_with(from: &Path, to: &Path, prefixed: copy::PrefixedKeys, memory_bud
         }
     };
     if !first.special.is_empty() {
-        let named: Vec<String> = first.special.iter().map(|p| p.display().to_string()).collect();
+        let named: Vec<String> = first
+            .special
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
         return verify(
             stop(
                 Phase::Special,
@@ -250,7 +280,10 @@ pub fn run_with(from: &Path, to: &Path, prefixed: copy::PrefixedKeys, memory_bud
             );
         }
     };
-    let marked = DestinationState::Marked { path: destination.path().to_path_buf(), certified: true };
+    let marked = DestinationState::Marked {
+        path: destination.path().to_path_buf(),
+        certified: true,
+    };
     // A runtime of its own, on a thread of its own: the caller may be running
     // one already, and a runtime cannot block inside another.
     let mut converting = super::trace::phase("convert", Some(&governor));
@@ -263,7 +296,9 @@ pub fn run_with(from: &Path, to: &Path, prefixed: copy::PrefixedKeys, memory_bud
                     .max_blocking_threads(super::budget::CONVERT_BLOCKING)
                     .enable_all()
                     .build()
-                    .and_then(|rt| rt.block_on(copy::convert(&locks, &destination, prefixed, &budget)))
+                    .and_then(|rt| {
+                        rt.block_on(copy::convert(&locks, &destination, prefixed, &budget))
+                    })
             })
             .join()
             .unwrap_or_else(|_| Err(std::io::Error::other("the conversion's thread panicked")))
@@ -276,14 +311,23 @@ pub fn run_with(from: &Path, to: &Path, prefixed: copy::PrefixedKeys, memory_bud
     drop(converting);
     let carried = match converted {
         Err(e) => {
-            return verify(Report { destination: marked, ..stop(Phase::Convert, e.to_string()) }, Some(&destination));
+            return verify(
+                Report {
+                    destination: marked,
+                    ..stop(Phase::Convert, e.to_string())
+                },
+                Some(&destination),
+            );
         }
         Ok(Converted::Incomplete(why)) => {
             return verify(
                 Report {
                     destination: marked,
                     outcome: Outcome::Incomplete(why.clone()),
-                    ..stop(Phase::Convert, format!("INCOMPLETE: {} records or files not decided", why.total))
+                    ..stop(
+                        Phase::Convert,
+                        format!("INCOMPLETE: {} records or files not decided", why.total),
+                    )
                 },
                 Some(&destination),
             );
@@ -302,10 +346,19 @@ pub fn run_with(from: &Path, to: &Path, prefixed: copy::PrefixedKeys, memory_bud
     };
     #[cfg(test)]
     converted_probe(from);
-    let report = verify(Report { destination: marked, ..stop(Phase::Publish, String::new()) }, Some(&destination));
+    let report = verify(
+        Report {
+            destination: marked,
+            ..stop(Phase::Publish, String::new())
+        },
+        Some(&destination),
+    );
     if report.source != SourceCheck::Unchanged {
         return Report {
-            stopped: (Phase::Publish, "the source is not known unchanged: nothing published".to_owned()),
+            stopped: (
+                Phase::Publish,
+                "the source is not known unchanged: nothing published".to_owned(),
+            ),
             ..report
         };
     }
@@ -318,23 +371,32 @@ pub fn run_with(from: &Path, to: &Path, prefixed: copy::PrefixedKeys, memory_bud
                 "converted, verified and published".to_owned()
             }),
             outcome: Outcome::Verified(carried),
-            destination: DestinationState::Published { path: destination.path().to_path_buf() },
+            destination: DestinationState::Published {
+                path: destination.path().to_path_buf(),
+            },
             ..report
         },
-        Err(e) => Report { stopped: (Phase::Publish, format!("publishing: {e}")), ..report },
+        Err(e) => Report {
+            stopped: (Phase::Publish, format!("publishing: {e}")),
+            ..report
+        },
     }
 }
 
 /// A probe run once, for a source, after its rows are converted and before
 /// it is digested again: what a writer ignoring the locks would do then.
 #[cfg(test)]
-pub(crate) static CONVERTED_PROBES: parking_lot::Mutex<Vec<super::RootProbe>> = parking_lot::Mutex::new(Vec::new());
+pub(crate) static CONVERTED_PROBES: parking_lot::Mutex<Vec<super::RootProbe>> =
+    parking_lot::Mutex::new(Vec::new());
 
 #[cfg(test)]
 fn converted_probe(from: &Path) {
     let probe = {
         let mut probes = CONVERTED_PROBES.lock();
-        probes.iter().position(|(p, _)| p == from).map(|i| probes.remove(i).1)
+        probes
+            .iter()
+            .position(|(p, _)| p == from)
+            .map(|i| probes.remove(i).1)
     };
     if let Some(probe) = probe {
         probe();

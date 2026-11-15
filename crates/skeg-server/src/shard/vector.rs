@@ -119,8 +119,20 @@ impl ShardSet {
             }
             return pool
                 .submit(super::routed_write_bytes(n, name), || {
-                    let (senders, index) = super::routed_write_buffers(&self.inner.senders, n, name)?;
-                    Ok(RoutedWrite { set: self.clone(), senders, index, router, id, vector, tenant, limit, disk_limit, payload })
+                    let (senders, index) =
+                        super::routed_write_buffers(&self.inner.senders, n, name)?;
+                    Ok(RoutedWrite {
+                        set: self.clone(),
+                        senders,
+                        index,
+                        router,
+                        id,
+                        vector,
+                        tenant,
+                        limit,
+                        disk_limit,
+                        payload,
+                    })
                 })
                 .await?;
         }
@@ -536,7 +548,9 @@ impl ShardSet {
         // any owner map has ever seen then costs nothing - no version, no
         // WAL record, no tombstone.
         let known = self.owner_entry_at(&placement, name, id).map(|(_, _, v)| v);
-        let version = known.map(|known| self.next_version(name, known, id)).transpose()?;
+        let version = known
+            .map(|known| self.next_version(name, known, id))
+            .transpose()?;
         let req = ShardReq::Vdel {
             name: name.to_owned(),
             id,
@@ -644,9 +658,19 @@ impl ShardSet {
         want_payload: bool,
         filter: Option<Filter>,
     ) -> Result<PayloadAnswer, ShardError> {
-        self.vsearch_explained_held(name, query, k, l_search, tenant, want_payload, filter, probe_default(), false)
-            .await
-            .map(|(answer, _)| answer)
+        self.vsearch_explained_held(
+            name,
+            query,
+            k,
+            l_search,
+            tenant,
+            want_payload,
+            filter,
+            probe_default(),
+            false,
+        )
+        .await
+        .map(|(answer, _)| answer)
     }
 
     /// [`vsearch`](Self::vsearch) with an explicit probe width. With a
@@ -745,8 +769,18 @@ impl ShardSet {
         probe: usize,
         explain: bool,
     ) -> Result<(PayloadAnswer, SearchExplain), ShardError> {
-        self.vsearch_explained_held(name, query, k, l_search, tenant, want_payload, filter, probe, explain)
-            .await
+        self.vsearch_explained_held(
+            name,
+            query,
+            k,
+            l_search,
+            tenant,
+            want_payload,
+            filter,
+            probe,
+            explain,
+        )
+        .await
     }
 
     /// [`vsearch_explain`](Self::vsearch_explain) answered with the credit
@@ -766,8 +800,18 @@ impl ShardSet {
         want_payload: bool,
         filter: Option<Filter>,
     ) -> Result<(PayloadAnswer, SearchExplain), ShardError> {
-        self.vsearch_explained_held(name, query, k, l_search, tenant, want_payload, filter, probe_default(), true)
-            .await
+        self.vsearch_explained_held(
+            name,
+            query,
+            k,
+            l_search,
+            tenant,
+            want_payload,
+            filter,
+            probe_default(),
+            true,
+        )
+        .await
     }
 
     /// [`vsearch_explained`](Self::vsearch_explained) with the answer's
@@ -787,7 +831,18 @@ impl ShardSet {
     ) -> Result<(PayloadAnswer, SearchExplain), ShardError> {
         let mut trace = crate::diag_timing::SearchTrace::start(name);
         let out = self
-            .vsearch_traced(name, query, k, l_search, tenant, want_payload, filter, probe, explain, &mut trace)
+            .vsearch_traced(
+                name,
+                query,
+                k,
+                l_search,
+                tenant,
+                want_payload,
+                filter,
+                probe,
+                explain,
+                &mut trace,
+            )
             .await;
         trace.finish(out.is_ok());
         out
@@ -874,7 +929,10 @@ impl ShardSet {
         // cold one builds it first, on this search's permit and deadline.
         let routed = self.router(name).is_some();
         if routed {
-            if let Ok(built) = tokio::time::timeout_at(deadline, self.ensure_owner_map(name)).await { built? } else {
+            if let Ok(built) = tokio::time::timeout_at(deadline, self.ensure_owner_map(name)).await
+            {
+                built?
+            } else {
                 skeg_telemetry::tick_counter(skeg_telemetry::Counter::VsearchDeadlineExpired);
                 return Err(ShardError::Storage(format!(
                     "the owner map of {name} was not built within {allowed:?}"
@@ -904,8 +962,7 @@ impl ShardSet {
             trace.sending(shard);
             let req = self.admit(req)?;
             let (tx, rx) = self.reply_channel(&req)?;
-            match tokio::time::timeout_at(deadline, sender.send(ShardMsg::new(req, tx))).await
-            {
+            match tokio::time::timeout_at(deadline, sender.send(ShardMsg::new(req, tx))).await {
                 Ok(Ok(())) => trace.accepted(shard),
                 Ok(Err(_)) => {
                     trace.ended(shard, "closed");
@@ -926,7 +983,10 @@ impl ShardSet {
         // refusal, the deadline, the caller going away - frees the hits
         // first and their credit after. Merged once every shard has answered.
         let mut fragments: super::Credited<Vec<(usize, Vec<super::VsearchHit>)>> =
-            super::Credited { value: Vec::with_capacity(pending.len()), credit: None };
+            super::Credited {
+                value: Vec::with_capacity(pending.len()),
+                credit: None,
+            };
         let mut per_shard: Vec<(usize, ShardSearchStats)> = Vec::new();
         let mut fan_out = FanOut::new(name);
         // Same deadline on the replies. Fail closed on expiry, for the reason
@@ -1013,9 +1073,7 @@ impl ShardSet {
                     name: name.to_owned(),
                 })?;
                 let (tx, rx) = self.reply_channel(&req)?;
-                match tokio::time::timeout_at(deadline, sender.send(ShardMsg::new(req, tx)))
-                    .await
-                {
+                match tokio::time::timeout_at(deadline, sender.send(ShardMsg::new(req, tx))).await {
                     Ok(sent) => sent.map_err(|_| ShardError::Unavailable)?,
                     Err(_) => return Err(expired(shard, "accept the identity probe of")),
                 }
@@ -1055,20 +1113,30 @@ impl ShardSet {
             // answer itself.
             let containers = (total as u64)
                 .checked_mul(MERGE_HIT_OVERHEAD)
-                .and_then(|m| m.checked_add(k.min(total) as u64 * std::mem::size_of::<(u64, f32, Option<Bytes>)>() as u64))
-                .ok_or(ShardError::Admission(crate::admission::AdmissionError::MemoryAtRead(
-                    crate::memory::MemoryRejected::ArithmeticOverflow { requested: u64::MAX },
-                )))?;
-            let held = self
-                .inner
-                .memory
-                .try_reserve(containers)
-                .map_err(|e| ShardError::Admission(crate::admission::AdmissionError::MemoryAtRead(e)))?;
+                .and_then(|m| {
+                    m.checked_add(
+                        k.min(total) as u64
+                            * std::mem::size_of::<(u64, f32, Option<Bytes>)>() as u64,
+                    )
+                })
+                .ok_or(ShardError::Admission(
+                    crate::admission::AdmissionError::MemoryAtRead(
+                        crate::memory::MemoryRejected::ArithmeticOverflow {
+                            requested: u64::MAX,
+                        },
+                    ),
+                ))?;
+            let held = self.inner.memory.try_reserve(containers).map_err(|e| {
+                ShardError::Admission(crate::admission::AdmissionError::MemoryAtRead(e))
+            })?;
             absorb(&mut fragments.credit, held);
         }
         // The credit passes to the merged hits with nothing fallible left
         // between them and the answer.
-        let mut held = super::Credited { value: Vec::with_capacity(total), credit: fragments.credit.take() };
+        let mut held = super::Credited {
+            value: Vec::with_capacity(total),
+            credit: fragments.credit.take(),
+        };
         let merged: &mut Vec<(u64, f32, Option<Bytes>, usize, u64)> = &mut held.value;
         for (shard, hits) in fragments.value.drain(..) {
             merged.extend(hits.into_iter().map(|(id, s, p, v)| (id, s, p, shard, v)));
@@ -1103,7 +1171,13 @@ impl ShardSet {
             wall_ns: started.elapsed().as_nanos() as u64,
             probe,
         };
-        Ok((PayloadAnswer { hits: merged, overhead: held.credit.take() }, explained))
+        Ok((
+            PayloadAnswer {
+                hits: merged,
+                overhead: held.credit.take(),
+            },
+            explained,
+        ))
     }
 }
 
@@ -1127,19 +1201,37 @@ impl super::routed_pool::Work for RoutedWrite {
     const CELL_FUTURE: usize = 4096;
     fn run(self) -> impl std::future::Future<Output = Self::Out> + Send {
         async move {
-            let Self { set, senders, index, router, id, vector, tenant, limit, disk_limit, payload } = self;
-            set.routed_vset(&senders, &router, &index, id, vector, tenant, limit, disk_limit, payload).await
+            let Self {
+                set,
+                senders,
+                index,
+                router,
+                id,
+                vector,
+                tenant,
+                limit,
+                disk_limit,
+                payload,
+            } = self;
+            set.routed_vset(
+                &senders, &router, &index, id, vector, tenant, limit, disk_limit, payload,
+            )
+            .await
         }
     }
 }
 
 /// What the merge of a payload search allocates per hit merged: its entry and
 /// its place in the dedup's set, with room to spare.
-const MERGE_HIT_OVERHEAD: u64 = std::mem::size_of::<(u64, f32, Option<Bytes>, usize, u64)>() as u64 + 32 + 32;
+const MERGE_HIT_OVERHEAD: u64 =
+    std::mem::size_of::<(u64, f32, Option<Bytes>, usize, u64)>() as u64 + 32 + 32;
 
 /// `held` added to the search's container credit. The shards' workers are
 /// given the set's own governor, so the two always merge.
-fn absorb(into: &mut Option<crate::memory::MemoryReservation>, held: crate::memory::MemoryReservation) {
+fn absorb(
+    into: &mut Option<crate::memory::MemoryReservation>,
+    held: crate::memory::MemoryReservation,
+) {
     match into {
         None => *into = Some(held),
         Some(acc) => {
@@ -1157,8 +1249,14 @@ fn absorb(into: &mut Option<crate::memory::MemoryReservation>, held: crate::memo
 /// primary and an admitted replica are the same copy in two places; any
 /// other shard's is not one the map placed. A row the map does not name has
 /// no authoritative copy.
-pub(in crate::shard) fn authoritative(entry: Option<(u8, Option<u8>, u64)>, shard: u8, version: u64) -> bool {
-    entry.is_some_and(|(primary, replica, v)| v == version && (primary == shard || replica == Some(shard)))
+pub(in crate::shard) fn authoritative(
+    entry: Option<(u8, Option<u8>, u64)>,
+    shard: u8,
+    version: u64,
+) -> bool {
+    entry.is_some_and(|(primary, replica, v)| {
+        v == version && (primary == shard || replica == Some(shard))
+    })
 }
 
 /// A routed search's merged hits `(id, score, payload, shard, version)`, cut
@@ -1179,7 +1277,11 @@ pub(in crate::shard) fn authorise_merged(
     }
     #[allow(clippy::cast_possible_truncation)] // n <= 255 shards
     merged.retain(|&(id, _, _, shard, version)| {
-        authoritative(owners.and_then(|m| m.get(&id).copied()), shard as u8, version)
+        authoritative(
+            owners.and_then(|m| m.get(&id).copied()),
+            shard as u8,
+            version,
+        )
     });
 }
 
@@ -4100,10 +4202,17 @@ pub(in crate::shard) mod tests {
         // describe differently before any search can merge the two.
         shards.shutdown().await.unwrap();
         let sdir = dir.path().join("shard-1");
-        let entry = crate::shard::registry::read_registry(&sdir).unwrap().remove(0);
+        let entry = crate::shard::registry::read_registry(&sdir)
+            .unwrap()
+            .remove(0);
         crate::shard::registry::write_registry(
             &sdir,
-            &[(entry.name.as_str(), entry.dim, entry.kind.unwrap_or(4), mint_generation())],
+            &[(
+                entry.name.as_str(),
+                entry.dim,
+                entry.kind.unwrap_or(4),
+                mint_generation(),
+            )],
         )
         .unwrap();
         let Err(e) = ShardSet::open_mode_with_workers(
@@ -4503,9 +4612,24 @@ pub(in crate::shard) mod tests {
     /// index lock. Process-wide totals also contain maintenance working sets,
     /// which belong to their jobs rather than to this resident index.
     async fn promise_and_resident(shards: &ShardSet, name: &str) -> (u64, u64) {
-        match shards.call_for_test(0, ShardReq::Census { name: name.to_owned() }).await.unwrap() {
+        match shards
+            .call_for_test(
+                0,
+                ShardReq::Census {
+                    name: name.to_owned(),
+                },
+            )
+            .await
+            .unwrap()
+        {
             ShardResp::Census(entries) => {
-                let field = |name| entries.iter().find(|e| e.0 == name).expect("missing census field").1;
+                let field = |name| {
+                    entries
+                        .iter()
+                        .find(|e| e.0 == name)
+                        .expect("missing census field")
+                        .1
+                };
                 (field("memory"), field("resident_bytes"))
             }
             _ => panic!("not a census"),
@@ -4528,7 +4652,10 @@ pub(in crate::shard) mod tests {
         let name = "promise-owner";
         shards.vindex_create(name, 8, 4, 1).await.unwrap();
         for id in 0..64u64 {
-            shards.vset(name, id, cluster_vec(id), 0, None, None).await.unwrap();
+            shards
+                .vset(name, id, cluster_vec(id), 0, None, None)
+                .await
+                .unwrap();
         }
         let key = scope_key(0, name);
         arm_gate_at(PlacementFailpoint::AfterPayloadBarrier, &key);
@@ -4544,7 +4671,10 @@ pub(in crate::shard) mod tests {
         fold.await.unwrap().unwrap();
         shards.shutdown().await.unwrap();
         assert!(total > pair.0, "the paused job must hold separate credit");
-        assert!(covers(pair.0, pair.1), "index promise includes maintenance's credit: pair={pair:?}, total={total}");
+        assert!(
+            covers(pair.0, pair.1),
+            "index promise includes maintenance's credit: pair={pair:?}, total={total}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4555,32 +4685,59 @@ pub(in crate::shard) mod tests {
         let shards = one_pooled_shard(dir.path());
         shards.vindex_create("mp", 8, 4, 1).await.unwrap();
         for id in 0..5_000u64 {
-            shards.vset("mp", id, cluster_vec(id), 0, None, None).await.unwrap();
+            shards
+                .vset("mp", id, cluster_vec(id), 0, None, None)
+                .await
+                .unwrap();
         }
         let mut seen = vec![("written", promise_and_resident(&shards, "mp").await)];
         shards.vindex_consolidate("mp").await.unwrap();
         seen.push(("consolidated", promise_and_resident(&shards, "mp").await));
         // A write charges the whole heap, so the promise is as wide as the
         // graph before the deletes shrink it.
-        shards.vset("mp", 5_000, cluster_vec(5_000), 0, None, None).await.unwrap();
+        shards
+            .vset("mp", 5_000, cluster_vec(5_000), 0, None, None)
+            .await
+            .unwrap();
         seen.push(("written again", promise_and_resident(&shards, "mp").await));
         for id in 0..4_500u64 {
             shards.vdel("mp", id, 0).await.unwrap();
         }
         shards.vindex_consolidate("mp").await.unwrap();
-        seen.push(("deleted and consolidated", promise_and_resident(&shards, "mp").await));
+        seen.push((
+            "deleted and consolidated",
+            promise_and_resident(&shards, "mp").await,
+        ));
         shards.shutdown().await.expect("shutdown");
         drop(shards);
         let shards = one_pooled_shard(dir.path());
         seen.push(("reopened", promise_and_resident(&shards, "mp").await));
-        let parted: Vec<_> = seen.iter().filter(|(_, (held, resident))| !covers(*held, *resident)).collect();
-        assert!(parted.is_empty(), "(held, resident) where they part: {parted:?}");
+        let parted: Vec<_> = seen
+            .iter()
+            .filter(|(_, (held, resident))| !covers(*held, *resident))
+            .collect();
+        assert!(
+            parted.is_empty(),
+            "(held, resident) where they part: {parted:?}"
+        );
     }
 
     /// Census lines of `name` on shard 0 (none once it is gone) and all the
     /// governor holds.
-    async fn charges(shards: &ShardSet, name: &str) -> (std::collections::BTreeMap<&'static str, u64>, u64) {
-        let lines = match shards.call_for_test(0, ShardReq::Census { name: name.to_owned() }).await.unwrap() {
+    async fn charges(
+        shards: &ShardSet,
+        name: &str,
+    ) -> (std::collections::BTreeMap<&'static str, u64>, u64) {
+        let lines = match shards
+            .call_for_test(
+                0,
+                ShardReq::Census {
+                    name: name.to_owned(),
+                },
+            )
+            .await
+            .unwrap()
+        {
             ShardResp::Census(v) => v.into_iter().map(|(k, l, _)| (k, l)).collect(),
             _ => std::collections::BTreeMap::new(),
         };
@@ -4597,11 +4754,15 @@ pub(in crate::shard) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let name = "ev";
         let catalogue = crate::shard::catalogue_entry_bytes(name);
-        let resident = crate::shard::resident_entry_bytes(name) + skeg_vector::index_fixed_heap_bytes() as u64;
+        let resident =
+            crate::shard::resident_entry_bytes(name) + skeg_vector::index_fixed_heap_bytes() as u64;
         let shards = one_pooled_shard(dir.path());
         shards.vindex_create(name, 8, 4, 1).await.unwrap();
         for id in 0..50u64 {
-            shards.vset(name, id, cluster_vec(id), 0, None, None).await.unwrap();
+            shards
+                .vset(name, id, cluster_vec(id), 0, None, None)
+                .await
+                .unwrap();
         }
         shards.vindex_consolidate(name).await.unwrap();
         let mut seen = vec![("made", charges(&shards, name).await)];
@@ -4609,7 +4770,10 @@ pub(in crate::shard) mod tests {
         for (evicted, reopened) in [("evicted", "reopened"), ("evicted again", "reopened again")] {
             assert!(ctl.evict(0, name).await.unwrap(), "fixture: was resident");
             seen.push((evicted, charges(&shards, name).await));
-            shards.vsearch(name, cluster_vec(1), 5, 0, 0, false, None).await.unwrap();
+            shards
+                .vsearch(name, cluster_vec(1), 5, 0, 0, false, None)
+                .await
+                .unwrap();
             seen.push((reopened, charges(&shards, name).await));
         }
         shards.shutdown().await.unwrap();
@@ -4626,17 +4790,23 @@ pub(in crate::shard) mod tests {
                 match *phase {
                     "dropped" => !lines.is_empty() || *reserved != 0,
                     p if p.starts_with("evicted") => {
-                        line("catalogue_memory") != catalogue || line("catalog_memory") != 0 || *reserved != catalogue
+                        line("catalogue_memory") != catalogue
+                            || line("catalog_memory") != 0
+                            || *reserved != catalogue
                     }
                     _ => {
                         line("catalogue_memory") != catalogue
                             || line("catalog_memory") != resident
-                            || *reserved != catalogue + resident + line("memory") + line("payload_memory")
+                            || *reserved
+                                != catalogue + resident + line("memory") + line("payload_memory")
                     }
                 }
             })
             .collect();
-        assert!(wrong.is_empty(), "catalogue {catalogue}, resident {resident}; wrong phases: {wrong:#?}");
+        assert!(
+            wrong.is_empty(),
+            "catalogue {catalogue}, resident {resident}; wrong phases: {wrong:#?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

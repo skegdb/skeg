@@ -19,8 +19,8 @@ use bytes::Bytes;
 use skeg_vector::QuantKind;
 use tempfile::TempDir;
 
-use super::{LegacyForm, ShardSet};
 use super::registry::{VINDEX_REGISTRY, read_registry, write_registry};
+use super::{LegacyForm, ShardSet};
 
 const SHARDS: usize = 2;
 pub(super) const DIM: u32 = 4;
@@ -37,9 +37,16 @@ pub(super) async fn made(dir: &Path, shards: usize, name: &str) {
     let s = ShardSet::open(dir, shards).unwrap();
     s.vindex_create(name, DIM, 1, 1).await.unwrap();
     for id in 0..40u64 {
-        s.vset(name, id, v(id), 0, None, Some(Bytes::from(format!("tag={}", id % 3))))
-            .await
-            .unwrap();
+        s.vset(
+            name,
+            id,
+            v(id),
+            0,
+            None,
+            Some(Bytes::from(format!("tag={}", id % 3))),
+        )
+        .await
+        .unwrap();
     }
     s.vindex_consolidate(name).await.unwrap();
     for id in 40..50u64 {
@@ -56,7 +63,11 @@ pub(super) fn without_generations(dir: &Path, shards: usize, name: &str) {
         let rows: Vec<(&str, usize, u8, super::IndexGeneration)> = entries
             .iter()
             .map(|e| {
-                let generation = if e.name == name { super::IndexGeneration::LEGACY } else { e.generation };
+                let generation = if e.name == name {
+                    super::IndexGeneration::LEGACY
+                } else {
+                    e.generation
+                };
                 (e.name.as_str(), e.dim, e.kind.unwrap_or(0), generation)
             })
             .collect();
@@ -67,7 +78,10 @@ pub(super) fn without_generations(dir: &Path, shards: usize, name: &str) {
 /// `log` in place of every shard's delta log of `name`; `None` removes it.
 fn with_log(dir: &Path, shards: usize, name: &str, log: Option<&[u8]>) {
     for shard in 0..shards {
-        let path = dir.join(format!("shard-{shard}")).join(format!("vindex-{name}")).join("delta.log");
+        let path = dir
+            .join(format!("shard-{shard}"))
+            .join(format!("vindex-{name}"))
+            .join("delta.log");
         match log {
             Some(bytes) => std::fs::write(&path, bytes).unwrap(),
             None => std::fs::remove_file(&path).unwrap(),
@@ -105,7 +119,11 @@ fn every_file(dir: &Path) -> BTreeMap<String, (u64, u64)> {
                 out.insert(key, (u64::MAX, h.finish()));
                 continue;
             }
-            assert!(kind.is_file(), "{} is neither a file, a directory nor a link", p.display());
+            assert!(
+                kind.is_file(),
+                "{} is neither a file, a directory nor a link",
+                p.display()
+            );
             let mut h = std::collections::hash_map::DefaultHasher::new();
             let mut f = std::fs::File::open(&p).unwrap();
             let mut len = 0u64;
@@ -117,7 +135,10 @@ fn every_file(dir: &Path) -> BTreeMap<String, (u64, u64)> {
                 h.write(&buf[..n]);
                 len += n as u64;
             }
-            out.insert(p.strip_prefix(dir).unwrap().display().to_string(), (len, h.finish()));
+            out.insert(
+                p.strip_prefix(dir).unwrap().display().to_string(),
+                (len, h.finish()),
+            );
         }
     }
     out
@@ -127,14 +148,21 @@ fn differences<V: PartialEq>(a: &BTreeMap<String, V>, b: &BTreeMap<String, V>) -
     let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
     keys.sort();
     keys.dedup();
-    keys.into_iter().filter(|k| a.get(*k) != b.get(*k)).cloned().collect()
+    keys.into_iter()
+        .filter(|k| a.get(*k) != b.get(*k))
+        .cloned()
+        .collect()
 }
 
 /// The refusal says what the index is and the remedy for that form, and no
 /// other form's remedy.
 fn names(msg: &str, form: LegacyForm) -> bool {
-    let others = [LegacyForm::Of07, LegacyForm::Rewritten].into_iter().filter(|f| f.remedy() != form.remedy());
-    msg.contains(form.what()) && msg.contains(form.remedy()) && others.into_iter().all(|f| !msg.contains(f.remedy()))
+    let others = [LegacyForm::Of07, LegacyForm::Rewritten]
+        .into_iter()
+        .filter(|f| f.remedy() != form.remedy());
+    msg.contains(form.what())
+        && msg.contains(form.remedy())
+        && others.into_iter().all(|f| !msg.contains(f.remedy()))
 }
 
 /// A named way of turning a store this server made into one it cannot write.
@@ -151,7 +179,10 @@ fn writable_open_refused(dir: &Path, shards: usize, shape: &str, form: LegacyFor
         assert!(names(&e.to_string(), form), "{shape}: {e}");
     }
     let changed = differences(&untouched, &every_file(dir));
-    assert!(changed.is_empty(), "{shape}: a refused open changed {changed:?}");
+    assert!(
+        changed.is_empty(),
+        "{shape}: a refused open changed {changed:?}"
+    );
 }
 
 #[tokio::test]
@@ -159,10 +190,22 @@ async fn a_writable_open_refuses_a_store_that_needs_conversion() {
     // `made` folds the base into a generation slot and logs in V3: without
     // its generation it is not in the layout 0.7 wrote.
     let shapes: [(Shape, LegacyForm); 4] = [
-        (("no generation", |d| without_generations(d, SHARDS, "docs")), LegacyForm::Rewritten),
-        (("V2 log", |d| with_log(d, SHARDS, "docs", Some(b"SKWL\x02"))), LegacyForm::Unversioned),
-        (("headerless log", |d| with_log(d, SHARDS, "docs", Some(b""))), LegacyForm::Unversioned),
-        (("no log", |d| with_log(d, SHARDS, "docs", None)), LegacyForm::Unversioned),
+        (
+            ("no generation", |d| without_generations(d, SHARDS, "docs")),
+            LegacyForm::Rewritten,
+        ),
+        (
+            ("V2 log", |d| with_log(d, SHARDS, "docs", Some(b"SKWL\x02"))),
+            LegacyForm::Unversioned,
+        ),
+        (
+            ("headerless log", |d| with_log(d, SHARDS, "docs", Some(b""))),
+            LegacyForm::Unversioned,
+        ),
+        (
+            ("no log", |d| with_log(d, SHARDS, "docs", None)),
+            LegacyForm::Unversioned,
+        ),
     ];
     for ((shape, make_legacy), form) in shapes {
         let d = TempDir::new().unwrap();
@@ -177,9 +220,10 @@ async fn a_writable_open_refuses_a_store_that_needs_conversion() {
 /// the current index's garbage, not a blob the legacy one may own.
 #[tokio::test]
 async fn a_mixed_store_is_refused_whole() {
-    for (shape, legacy_log, form) in
-        [("no generation", None, LegacyForm::Rewritten), ("V2 log", Some(&b"SKWL\x02"[..]), LegacyForm::Unversioned)]
-    {
+    for (shape, legacy_log, form) in [
+        ("no generation", None, LegacyForm::Rewritten),
+        ("V2 log", Some(&b"SKWL\x02"[..]), LegacyForm::Unversioned),
+    ] {
         let d = TempDir::new().unwrap();
         made(d.path(), SHARDS, "cur").await;
         made(d.path(), SHARDS, "docs").await;
@@ -196,7 +240,10 @@ async fn a_store_this_server_created_opens_for_writing() {
     let d = TempDir::new().unwrap();
     made(d.path(), SHARDS, "docs").await;
     let s = ShardSet::open(d.path(), SHARDS).unwrap();
-    assert!(s.vindex_flush_scoped("docs").await.unwrap(), "the delta flushes");
+    assert!(
+        s.vindex_flush_scoped("docs").await.unwrap(),
+        "the delta flushes"
+    );
     s.vset("docs", 7, v(1000), 0, None, None).await.unwrap();
     assert_eq!(s.vget("docs", 7).await.unwrap(), Some(v(1000)));
     assert!(s.vdel("docs", 7, 0).await.unwrap());
@@ -214,7 +261,10 @@ async fn a_store_this_server_created_opens_for_writing() {
 /// index that a running shard's snapshot pass may write at any moment,
 /// whatever is or is not written.
 fn store_files(dir: &Path) -> BTreeMap<String, (u64, u64)> {
-    every_file(dir).into_iter().filter(|(k, _)| !k.contains("payload.idx")).collect()
+    every_file(dir)
+        .into_iter()
+        .filter(|(k, _)| !k.contains("payload.idx"))
+        .collect()
 }
 
 /// Every mutation refused naming the conversion, no flush, nothing on disk
@@ -228,13 +278,35 @@ async fn refuses_every_write(s: &ShardSet, dir: &Path, shape: &str, form: Legacy
     let counted = s.tenant_vector_count(0);
 
     let named = |e: &super::ShardError| {
-        matches!(e, super::ShardError::IndexNeedsConversion { form: f, .. } if *f == form) && names(&e.to_string(), form)
+        matches!(e, super::ShardError::IndexNeedsConversion { form: f, .. } if *f == form)
+            && names(&e.to_string(), form)
     };
-    let e = s.vset("docs", 7, v(1000), 0, None, Some(Bytes::from_static(b"tag=9"))).await.unwrap_err();
+    let e = s
+        .vset(
+            "docs",
+            7,
+            v(1000),
+            0,
+            None,
+            Some(Bytes::from_static(b"tag=9")),
+        )
+        .await
+        .unwrap_err();
     assert!(named(&e), "{shape}: VSET: {e}");
-    let e = s.vset("docs", 5000, v(5000), 0, None, None).await.unwrap_err();
+    let e = s
+        .vset("docs", 5000, v(5000), 0, None, None)
+        .await
+        .unwrap_err();
     assert!(named(&e), "{shape}: VSET of a new id: {e}");
-    for r in s.vmset("docs", vec![(8, v(1008), None), (6000, v(6000), None)], 0, None).await {
+    for r in s
+        .vmset(
+            "docs",
+            vec![(8, v(1008), None), (6000, v(6000), None)],
+            0,
+            None,
+        )
+        .await
+    {
         let e = r.unwrap_err();
         assert!(named(&e), "{shape}: VMSET: {e}");
     }
@@ -242,22 +314,47 @@ async fn refuses_every_write(s: &ShardSet, dir: &Path, shape: &str, form: Legacy
     assert!(named(&e), "{shape}: VDEL: {e}");
     let e = s.vindex_consolidate("docs").await.unwrap_err();
     assert!(named(&e), "{shape}: CONSOLIDATE: {e}");
-    assert!(!s.vindex_flush_scoped("docs").await.unwrap(), "{shape}: a flush ran");
+    assert!(
+        !s.vindex_flush_scoped("docs").await.unwrap(),
+        "{shape}: a flush ran"
+    );
 
-    assert_eq!(s.tenant_vector_count(0), counted, "{shape}: a refused write moved the quota");
+    assert_eq!(
+        s.tenant_vector_count(0),
+        counted,
+        "{shape}: a refused write moved the quota"
+    );
     let mut rows_after = Vec::new();
     for id in [0u64, 7, 39, 45] {
         rows_after.push(s.vget("docs", id).await.unwrap());
     }
-    assert_eq!(rows_after, rows_before, "{shape}: a refused write changed a row");
-    assert_eq!(s.vget("docs", 5000).await.unwrap(), None, "{shape}: a refused write added a row");
+    assert_eq!(
+        rows_after, rows_before,
+        "{shape}: a refused write changed a row"
+    );
+    assert_eq!(
+        s.vget("docs", 5000).await.unwrap(),
+        None,
+        "{shape}: a refused write added a row"
+    );
     let changed = differences(&files_before, &store_files(dir));
-    assert!(changed.is_empty(), "{shape}: refused writes changed {changed:?}");
+    assert!(
+        changed.is_empty(),
+        "{shape}: refused writes changed {changed:?}"
+    );
 }
 
 async fn evict(s: &ShardSet, shards: usize) {
     for shard in 0..shards {
-        let r = s.call(shard, super::ShardReq::Evict { name: "docs".into() }).await.unwrap();
+        let r = s
+            .call(
+                shard,
+                super::ShardReq::Evict {
+                    name: "docs".into(),
+                },
+            )
+            .await
+            .unwrap();
         assert!(matches!(r, super::ShardResp::Evicted(_)));
     }
 }
@@ -265,8 +362,14 @@ async fn evict(s: &ShardSet, shards: usize) {
 #[tokio::test]
 async fn a_copy_replaced_under_a_running_server_takes_no_write() {
     let shapes: [(Shape, LegacyForm); 2] = [
-        (("no generation", |d| without_generations(d, SHARDS, "docs")), LegacyForm::Rewritten),
-        (("V2 log", |d| with_log(d, SHARDS, "docs", Some(b"SKWL\x02"))), LegacyForm::Unversioned),
+        (
+            ("no generation", |d| without_generations(d, SHARDS, "docs")),
+            LegacyForm::Rewritten,
+        ),
+        (
+            ("V2 log", |d| with_log(d, SHARDS, "docs", Some(b"SKWL\x02"))),
+            LegacyForm::Unversioned,
+        ),
     ];
     for ((shape, make_legacy), form) in shapes {
         let d = TempDir::new().unwrap();
@@ -276,7 +379,13 @@ async fn a_copy_replaced_under_a_running_server_takes_no_write() {
         make_legacy(d.path());
         refuses_every_write(&s, d.path(), shape, form).await;
         evict(&s, SHARDS).await;
-        refuses_every_write(&s, d.path(), &format!("{shape}, evicted and reopened"), form).await;
+        refuses_every_write(
+            &s,
+            d.path(),
+            &format!("{shape}, evicted and reopened"),
+            form,
+        )
+        .await;
         s.shutdown().await.unwrap();
     }
 }
@@ -316,12 +425,21 @@ fn written_072(id: u64) -> Option<Vec<f32>> {
         _ => return None,
     };
     let x = id as f64;
-    Some(vec![1.0, (x * 1e-3) as f32, (generation + 0.01 * (id % 7) as f64) as f32, 0.5])
+    Some(vec![
+        1.0,
+        (x * 1e-3) as f32,
+        (generation + 0.01 * (id % 7) as f64) as f32,
+        0.5,
+    ])
 }
 
 async fn rows_as_written(s: &ShardSet, when: &str) {
     for id in 0..240u64 {
-        assert_eq!(s.vget("docs", id).await.unwrap(), written_072(id), "{when}: row {id}");
+        assert_eq!(
+            s.vget("docs", id).await.unwrap(),
+            written_072(id),
+            "{when}: row {id}"
+        );
     }
 }
 
@@ -329,7 +447,10 @@ async fn rows_as_written(s: &ShardSet, when: &str) {
 async fn a_store_written_by_072_is_refused_for_writing() {
     let d = unpack_072();
     let dir = d.path().join("data");
-    let registries = every_file(&dir).keys().filter(|k| k.ends_with(VINDEX_REGISTRY)).count();
+    let registries = every_file(&dir)
+        .keys()
+        .filter(|k| k.ends_with(VINDEX_REGISTRY))
+        .count();
     assert_eq!(registries, SHARDS_072, "the fixture");
     writable_open_refused(&dir, SHARDS_072, "0.7.2", LegacyForm::Of07);
 }
@@ -362,24 +483,49 @@ async fn a_store_written_by_072_reads_and_is_left_as_it_was() {
 
 #[tokio::test]
 async fn the_open_keeps_every_blob_and_counts_the_unclaimed() {
-    use std::collections::{BTreeSet, HashMap};
     use super::{IndexGeneration, payload_blob_key, payload_key};
+    use std::collections::{BTreeSet, HashMap};
     let d = TempDir::new().unwrap();
     let vlog = skeg_core::VLog::open(d.path()).await.unwrap();
     let current = IndexGeneration::new(9);
     let blobs = [
         ("legacy key, id not live", payload_key(0, "docs", 5), true),
-        ("generation zero, a version no row holds", payload_blob_key(0, IndexGeneration::LEGACY, "docs", 5, 7), true),
-        ("another generation, under the legacy name", payload_blob_key(0, current, "docs", 5, 1), true),
-        ("current index, a version no row took", payload_blob_key(0, current, "cur", 1, 999), false),
-        ("current index, the live row", payload_blob_key(0, current, "cur", 1, 1), true),
-        ("no such index", payload_blob_key(0, current, "gone", 1, 1), false),
+        (
+            "generation zero, a version no row holds",
+            payload_blob_key(0, IndexGeneration::LEGACY, "docs", 5, 7),
+            true,
+        ),
+        (
+            "another generation, under the legacy name",
+            payload_blob_key(0, current, "docs", 5, 1),
+            true,
+        ),
+        (
+            "current index, a version no row took",
+            payload_blob_key(0, current, "cur", 1, 999),
+            false,
+        ),
+        (
+            "current index, the live row",
+            payload_blob_key(0, current, "cur", 1, 1),
+            true,
+        ),
+        (
+            "no such index",
+            payload_blob_key(0, current, "gone", 1, 1),
+            false,
+        ),
     ];
     for (_, key, _) in &blobs {
-        vlog.set(key, b"tag=x", skeg_core::Durability::Kernel).await.unwrap();
+        vlog.set(key, b"tag=x", skeg_core::Durability::Kernel)
+            .await
+            .unwrap();
     }
     let live = HashMap::from([
-        ("docs".to_owned(), (IndexGeneration::LEGACY, BTreeSet::from([(9u64, 0u64)]))),
+        (
+            "docs".to_owned(),
+            (IndexGeneration::LEGACY, BTreeSet::from([(9u64, 0u64)])),
+        ),
         ("cur".to_owned(), (current, BTreeSet::from([(1u64, 1u64)]))),
     ]);
     let unclaimed = blobs.iter().filter(|(_, _, claimed)| !claimed).count() as u64;
@@ -396,28 +542,51 @@ async fn the_open_keeps_every_blob_and_counts_the_unclaimed() {
 
 #[tokio::test]
 async fn an_unconcluded_conversion_is_not_opened_in_any_mode() {
-    use crate::conversion_marker::{CONVERTED, CONVERTED_TMP, CONVERTING, Declared, Manifest, Security};
+    use crate::conversion_marker::{
+        CONVERTED, CONVERTED_TMP, CONVERTING, Declared, Manifest, Security,
+    };
     let declared = Manifest {
         converter: "test".into(),
         source: "ab".repeat(32),
         report: "cd".repeat(32),
-        security: Security { auth: Declared::None, quotas: Declared::None },
+        security: Security {
+            auth: Declared::None,
+            quotas: Declared::None,
+        },
     };
     let undeclared = Manifest {
-        security: Security { auth: Declared::None, quotas: Declared::Undeclared },
+        security: Security {
+            auth: Declared::None,
+            quotas: Declared::Undeclared,
+        },
         ..declared.clone()
     };
     // (state, markers written at the root, what the refusal says)
     type State = (&'static str, Vec<(&'static str, Vec<u8>)>, &'static str);
     let states: [State; 4] = [
-        ("converting", vec![(CONVERTING, Vec::new())], "did not conclude"),
-        ("tmp", vec![(CONVERTED_TMP, declared.encode().unwrap())], "did not conclude"),
         (
-            "both",
-            vec![(CONVERTING, Vec::new()), (CONVERTED, declared.encode().unwrap())],
+            "converting",
+            vec![(CONVERTING, Vec::new())],
             "did not conclude",
         ),
-        ("undeclared", vec![(CONVERTED, undeclared.encode().unwrap())], "activation is blocked"),
+        (
+            "tmp",
+            vec![(CONVERTED_TMP, declared.encode().unwrap())],
+            "did not conclude",
+        ),
+        (
+            "both",
+            vec![
+                (CONVERTING, Vec::new()),
+                (CONVERTED, declared.encode().unwrap()),
+            ],
+            "did not conclude",
+        ),
+        (
+            "undeclared",
+            vec![(CONVERTED, undeclared.encode().unwrap())],
+            "activation is blocked",
+        ),
     ];
     for (state, markers, says) in states {
         let d = TempDir::new().unwrap();
@@ -427,13 +596,17 @@ async fn an_unconcluded_conversion_is_not_opened_in_any_mode() {
         }
         let untouched = every_file(d.path());
         for read_only in [false, true] {
-            let Err(e) = ShardSet::open_mode_with_workers(d.path(), SHARDS, read_only, TIER, 0) else {
+            let Err(e) = ShardSet::open_mode_with_workers(d.path(), SHARDS, read_only, TIER, 0)
+            else {
                 panic!("{state}: opened (read_only {read_only})");
             };
             assert!(e.to_string().contains(says), "{state}: {e}");
         }
         let changed = differences(&untouched, &every_file(d.path()));
-        assert!(changed.is_empty(), "{state}: a refused open changed {changed:?}");
+        assert!(
+            changed.is_empty(),
+            "{state}: a refused open changed {changed:?}"
+        );
     }
 }
 
@@ -451,7 +624,12 @@ async fn a_legacy_entry_is_refused_even_without_its_directory() {
     for shard in 0..SHARDS_072 {
         std::fs::remove_dir_all(dir.join(format!("shard-{shard}")).join("vindex-docs")).unwrap();
     }
-    writable_open_refused(&dir, SHARDS_072, "0.7.2 without its index directories", LegacyForm::Rewritten);
+    writable_open_refused(
+        &dir,
+        SHARDS_072,
+        "0.7.2 without its index directories",
+        LegacyForm::Rewritten,
+    );
 }
 
 #[tokio::test]
@@ -528,11 +706,18 @@ async fn no_other_writer_gets_in_between_the_preflight_and_the_shards() {
         Box::new(move || {
             let mut r = record.lock();
             for shard in 0..SHARDS {
-                let lock = skeg_platform::DirLock::acquire_exclusive(&dir.join(format!("shard-{shard}")));
-                r.push(format!("lock shard-{shard}: {}", lock.map_or_else(|e| format!("{:?}", e.kind()), |_| "taken".into())));
+                let lock =
+                    skeg_platform::DirLock::acquire_exclusive(&dir.join(format!("shard-{shard}")));
+                r.push(format!(
+                    "lock shard-{shard}: {}",
+                    lock.map_or_else(|e| format!("{:?}", e.kind()), |_| "taken".into())
+                ));
             }
             let other = ShardSet::open(&dir, SHARDS);
-            r.push(format!("second open: {}", other.map_or_else(|e| format!("{:?}", e.kind()), |_| "opened".into())));
+            r.push(format!(
+                "second open: {}",
+                other.map_or_else(|e| format!("{:?}", e.kind()), |_| "opened".into())
+            ));
         }),
     ));
     let s = ShardSet::open(d.path(), SHARDS).unwrap();
@@ -540,7 +725,10 @@ async fn no_other_writer_gets_in_between_the_preflight_and_the_shards() {
     let seen = seen.lock().clone();
     assert_eq!(seen.len(), SHARDS + 1, "the probe ran: {seen:?}");
     for line in &seen {
-        assert!(line.ends_with("WouldBlock"), "another writer got in: {seen:?}");
+        assert!(
+            line.ends_with("WouldBlock"),
+            "another writer got in: {seen:?}"
+        );
     }
 }
 
@@ -558,7 +746,9 @@ async fn a_shard_opens_under_the_lock_the_preflight_held() {
             sdir.clone(),
             Box::new(move || {
                 let lock = skeg_platform::DirLock::acquire_exclusive(&sdir);
-                record.lock().push(lock.map_or_else(|e| format!("{:?}", e.kind()), |_| "taken".into()));
+                record
+                    .lock()
+                    .push(lock.map_or_else(|e| format!("{:?}", e.kind()), |_| "taken".into()));
             }),
         ));
     }
@@ -594,8 +784,12 @@ async fn an_unfinished_drop_does_not_excuse_a_missing_directory() {
 async fn an_unfinished_create_is_undone_whatever_a_crash_left_of_its_files() {
     type Left = (&'static str, fn(&Path));
     let lefts: [Left; 2] = [
-        ("no directory", |d| std::fs::remove_dir_all(d.join("shard-1").join("vindex-docs")).unwrap()),
-        ("an empty delta log", |d| std::fs::write(d.join("shard-1").join("vindex-docs").join("delta.log"), b"").unwrap()),
+        ("no directory", |d| {
+            std::fs::remove_dir_all(d.join("shard-1").join("vindex-docs")).unwrap()
+        }),
+        ("an empty delta log", |d| {
+            std::fs::write(d.join("shard-1").join("vindex-docs").join("delta.log"), b"").unwrap()
+        }),
     ];
     for (left, make) in lefts {
         let d = TempDir::new().unwrap();
@@ -605,9 +799,15 @@ async fn an_unfinished_create_is_undone_whatever_a_crash_left_of_its_files() {
         let s = ShardSet::open(d.path(), SHARDS).unwrap_or_else(|e| panic!("{left}: {e}"));
         s.shutdown().await.unwrap();
         for shard in 0..SHARDS {
-            let names: Vec<String> =
-                read_registry(&d.path().join(format!("shard-{shard}"))).unwrap().into_iter().map(|e| e.name).collect();
-            assert!(!names.contains(&"docs".to_owned()), "{left}: shard {shard} still names it");
+            let names: Vec<String> = read_registry(&d.path().join(format!("shard-{shard}")))
+                .unwrap()
+                .into_iter()
+                .map(|e| e.name)
+                .collect();
+            assert!(
+                !names.contains(&"docs".to_owned()),
+                "{left}: shard {shard} still names it"
+            );
         }
     }
 }
@@ -620,7 +820,10 @@ async fn an_unfinished_create_is_undone_whatever_a_crash_left_of_its_files() {
 async fn a_linked_shard_is_locked_and_judged_like_the_others() {
     let elsewhere = TempDir::new().unwrap();
     let link = |root: &Path| {
-        let moved = elsewhere.path().join(format!("shard-1-of-{}", root.file_name().unwrap().to_string_lossy()));
+        let moved = elsewhere.path().join(format!(
+            "shard-1-of-{}",
+            root.file_name().unwrap().to_string_lossy()
+        ));
         std::fs::rename(root.join("shard-1"), &moved).unwrap();
         std::os::unix::fs::symlink(&moved, root.join("shard-1")).unwrap();
     };
@@ -634,7 +837,14 @@ async fn a_linked_shard_is_locked_and_judged_like_the_others() {
     let entries = read_registry(&d.path().join("shard-0")).unwrap();
     let rows: Vec<(&str, usize, u8, super::IndexGeneration)> = entries
         .iter()
-        .map(|e| (e.name.as_str(), e.dim, e.kind.unwrap_or(0), super::IndexGeneration::new(7)))
+        .map(|e| {
+            (
+                e.name.as_str(),
+                e.dim,
+                e.kind.unwrap_or(0),
+                super::IndexGeneration::new(7),
+            )
+        })
         .collect();
     write_registry(&d.path().join("shard-0"), &rows).unwrap();
     let untouched = every_file(elsewhere.path());
@@ -643,8 +853,15 @@ async fn a_linked_shard_is_locked_and_judged_like_the_others() {
         panic!("a legacy registry behind a linked shard opened for writing");
     };
     assert!(names(&e.to_string(), LegacyForm::Rewritten), "{e}");
-    assert_eq!(differences(&untouched, &every_file(elsewhere.path())), Vec::<String>::new());
-    assert_eq!(differences(&root_before, &every_file(d.path())), Vec::<String>::new(), "LAYOUT or anything else written");
+    assert_eq!(
+        differences(&untouched, &every_file(elsewhere.path())),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        differences(&root_before, &every_file(d.path())),
+        Vec::<String>::new(),
+        "LAYOUT or anything else written"
+    );
 
     let d = TempDir::new().unwrap();
     made(d.path(), SHARDS, "docs").await;
@@ -661,7 +878,11 @@ async fn a_linked_shard_is_locked_and_judged_like_the_others() {
     let s = ShardSet::open(d.path(), SHARDS).expect("a healthy store with a linked shard opens");
     assert_eq!(s.vget("docs", 1).await.unwrap(), Some(v(1)));
     s.shutdown().await.unwrap();
-    assert_eq!(seen.lock().as_deref(), Some("WouldBlock"), "the linked shard was not held from the preflight");
+    assert_eq!(
+        seen.lock().as_deref(),
+        Some("WouldBlock"),
+        "the linked shard was not held from the preflight"
+    );
 }
 
 /// A conversion's destination is refused before the open takes any lock:
@@ -677,7 +898,11 @@ async fn an_unconcluded_destination_gets_no_lock_file() {
         panic!("an unconcluded destination opened");
     };
     assert!(e.to_string().contains("did not conclude"), "{e}");
-    assert_eq!(differences(&untouched, &every_file(d.path())), Vec::<String>::new(), "a lock file was made");
+    assert_eq!(
+        differences(&untouched, &every_file(d.path())),
+        Vec::<String>::new(),
+        "a lock file was made"
+    );
 }
 
 // ── A catalogue that went missing ──────────────────────────────────────────
@@ -702,8 +927,15 @@ async fn a_shard_without_its_registry_is_refused_before_any_write() {
             }
         };
         let before = held(d.path()).await;
-        assert_eq!(before, 40, "fixture: one blob per row written with a payload");
-        let registry = |shard: usize| d.path().join(format!("shard-{shard}")).join(VINDEX_REGISTRY);
+        assert_eq!(
+            before, 40,
+            "fixture: one blob per row written with a payload"
+        );
+        let registry = |shard: usize| {
+            d.path()
+                .join(format!("shard-{shard}"))
+                .join(VINDEX_REGISTRY)
+        };
         for &shard in &missing {
             std::fs::rename(registry(shard), registry(shard).with_extension("aside")).unwrap();
         }
@@ -711,8 +943,15 @@ async fn a_shard_without_its_registry_is_refused_before_any_write() {
         let Err(e) = ShardSet::open(d.path(), SHARDS) else {
             panic!("{missing:?}: a store missing its registry opened for writing");
         };
-        assert!(e.to_string().contains(VINDEX_REGISTRY) && e.to_string().contains("docs"), "{e}");
-        assert_eq!(differences(&files, &every_file(d.path())), Vec::<String>::new(), "{missing:?}: written before refusing");
+        assert!(
+            e.to_string().contains(VINDEX_REGISTRY) && e.to_string().contains("docs"),
+            "{e}"
+        );
+        assert_eq!(
+            differences(&files, &every_file(d.path())),
+            Vec::<String>::new(),
+            "{missing:?}: written before refusing"
+        );
         for &shard in &missing {
             std::fs::rename(registry(shard).with_extension("aside"), registry(shard)).unwrap();
         }
@@ -725,9 +964,17 @@ async fn a_shard_without_its_registry_is_refused_before_any_write() {
 #[tokio::test]
 async fn a_shard_with_no_registry_and_no_index_opens() {
     let d = TempDir::new().unwrap();
-    ShardSet::open(d.path(), SHARDS).unwrap().shutdown().await.unwrap();
+    ShardSet::open(d.path(), SHARDS)
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
     for shard in 0..SHARDS {
-        let _ = std::fs::remove_file(d.path().join(format!("shard-{shard}")).join(VINDEX_REGISTRY));
+        let _ = std::fs::remove_file(
+            d.path()
+                .join(format!("shard-{shard}"))
+                .join(VINDEX_REGISTRY),
+        );
     }
     let s = ShardSet::open(d.path(), SHARDS).unwrap();
     s.vindex_create("docs", DIM, 1, 1).await.unwrap();
@@ -743,13 +990,24 @@ async fn an_unfinished_first_create_is_undone_without_its_registry() {
     let d = TempDir::new().unwrap();
     made(d.path(), SHARDS, "docs").await;
     for shard in 0..SHARDS {
-        std::fs::remove_file(d.path().join(format!("shard-{shard}")).join(VINDEX_REGISTRY)).unwrap();
+        std::fs::remove_file(
+            d.path()
+                .join(format!("shard-{shard}"))
+                .join(VINDEX_REGISTRY),
+        )
+        .unwrap();
     }
     crate::catalog_intent::record(d.path(), crate::catalog_intent::Op::Create, "docs").unwrap();
     let s = ShardSet::open(d.path(), SHARDS).unwrap();
     s.shutdown().await.unwrap();
     for shard in 0..SHARDS {
-        assert!(!d.path().join(format!("shard-{shard}")).join("vindex-docs").exists(), "shard {shard}: left behind");
+        assert!(
+            !d.path()
+                .join(format!("shard-{shard}"))
+                .join("vindex-docs")
+                .exists(),
+            "shard {shard}: left behind"
+        );
     }
     let s = ShardSet::open(d.path(), SHARDS).unwrap();
     s.shutdown().await.unwrap();
@@ -770,7 +1028,11 @@ async fn a_settled_drop_is_judged_whatever_lies_beyond_the_shards() {
     let Err(_) = ShardSet::open(d.path(), SHARDS) else {
         panic!("a kept index without its directory opened");
     };
-    assert_eq!(differences(&before, &every_file(d.path())), Vec::<String>::new(), "written before refusing");
+    assert_eq!(
+        differences(&before, &every_file(d.path())),
+        Vec::<String>::new(),
+        "written before refusing"
+    );
 }
 
 /// A first create that fails its registry commit is undone: the shard that
@@ -790,14 +1052,24 @@ async fn a_create_that_fails_its_first_registry_leaves_nothing_unresolved() {
         if dir_stays {
             arm_at(WriteFailpoint::DropDirRemove, "first-docs");
         }
-        assert!(s.vindex_create("first-docs", DIM, 1, 1).await.is_err(), "the commit failed");
+        assert!(
+            s.vindex_create("first-docs", DIM, 1, 1).await.is_err(),
+            "the commit failed"
+        );
         if dir_stays {
             disarm_at(WriteFailpoint::DropDirRemove, "first-docs");
         }
-        assert!(crate::catalog_intent::pending(d.path()).unwrap().is_empty(), "the undo is done");
+        assert!(
+            crate::catalog_intent::pending(d.path()).unwrap().is_empty(),
+            "the undo is done"
+        );
         s.shutdown().await.unwrap();
         std::fs::remove_dir(&blocked).unwrap();
-        assert_eq!(shard1.join("vindex-first-docs").exists(), dir_stays, "dir_stays={dir_stays}");
+        assert_eq!(
+            shard1.join("vindex-first-docs").exists(),
+            dir_stays,
+            "dir_stays={dir_stays}"
+        );
         match ShardSet::open(d.path(), SHARDS) {
             Ok(s) if !dir_stays => s.shutdown().await.unwrap(),
             Err(e) if dir_stays => assert!(e.to_string().contains("first-docs"), "{e}"),
@@ -818,17 +1090,37 @@ async fn a_create_whose_registry_is_published_but_not_certified_is_undone_on_dis
     let s = ShardSet::open(d.path(), SHARDS).unwrap();
     s.vindex_create("keep", DIM, 1, 1).await.unwrap();
     let shard1 = d.path().join("shard-1");
-    arm_at(WriteFailpoint::RegistryDirSync, &shard1.display().to_string());
-    assert!(s.vindex_create("docs", DIM, 1, 1).await.is_err(), "the create reports the failure");
+    arm_at(
+        WriteFailpoint::RegistryDirSync,
+        &shard1.display().to_string(),
+    );
+    assert!(
+        s.vindex_create("docs", DIM, 1, 1).await.is_err(),
+        "the create reports the failure"
+    );
     s.shutdown().await.unwrap();
-    let s = ShardSet::open(d.path(), SHARDS).unwrap_or_else(|e| panic!("the store no longer opens: {e}"));
+    let s = ShardSet::open(d.path(), SHARDS)
+        .unwrap_or_else(|e| panic!("the store no longer opens: {e}"));
     s.shutdown().await.unwrap();
     for shard in 0..SHARDS {
         let sdir = d.path().join(format!("shard-{shard}"));
-        let names: Vec<String> = read_registry(&sdir).unwrap().into_iter().map(|e| e.name).collect();
-        assert!(!names.contains(&"docs".to_owned()), "shard {shard} still lists the undone create");
-        assert!(names.contains(&"keep".to_owned()), "shard {shard} lost an index");
-        assert!(!sdir.join("vindex-docs").exists(), "shard {shard}: directory left");
+        let names: Vec<String> = read_registry(&sdir)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert!(
+            !names.contains(&"docs".to_owned()),
+            "shard {shard} still lists the undone create"
+        );
+        assert!(
+            names.contains(&"keep".to_owned()),
+            "shard {shard} lost an index"
+        );
+        assert!(
+            !sdir.join("vindex-docs").exists(),
+            "shard {shard}: directory left"
+        );
     }
 }
 
@@ -842,25 +1134,53 @@ async fn a_drop_whose_registry_is_published_but_not_certified_stays_dropped() {
     made(d.path(), SHARDS, "docs").await;
     let s = ShardSet::open(d.path(), SHARDS).unwrap();
     let shard1 = d.path().join("shard-1");
-    arm_at(WriteFailpoint::RegistryDirSync, &shard1.display().to_string());
+    arm_at(
+        WriteFailpoint::RegistryDirSync,
+        &shard1.display().to_string(),
+    );
     let dropped = s.vindex_drop("docs", 0).await;
     assert!(dropped.is_err(), "an uncertified drop is reported");
-    let listed = s.vindex_list().await.unwrap().into_iter().any(|r| r.name == "docs");
+    let listed = s
+        .vindex_list()
+        .await
+        .unwrap()
+        .into_iter()
+        .any(|r| r.name == "docs");
     assert!(!listed, "the dropped index is still listed");
     for id in 0..50u64 {
-        assert!(s.vget("docs", id).await.unwrap_or(None).is_none(), "row {id} of the dropped index is still served");
+        assert!(
+            s.vget("docs", id).await.unwrap_or(None).is_none(),
+            "row {id} of the dropped index is still served"
+        );
     }
-    assert!(!crate::catalog_intent::pending(d.path()).unwrap().is_empty(), "the drop's intent is gone before it is certified");
+    assert!(
+        !crate::catalog_intent::pending(d.path()).unwrap().is_empty(),
+        "the drop's intent is gone before it is certified"
+    );
     s.shutdown().await.unwrap();
-    let s = ShardSet::open(d.path(), SHARDS).unwrap_or_else(|e| panic!("the store no longer opens: {e}"));
+    let s = ShardSet::open(d.path(), SHARDS)
+        .unwrap_or_else(|e| panic!("the store no longer opens: {e}"));
     s.shutdown().await.unwrap();
     for shard in 0..SHARDS {
         let sdir = d.path().join(format!("shard-{shard}"));
-        let names: Vec<String> = read_registry(&sdir).unwrap().into_iter().map(|e| e.name).collect();
-        assert!(!names.contains(&"docs".to_owned()), "shard {shard} lists the dropped index");
-        assert!(!sdir.join("vindex-docs").exists(), "shard {shard}: directory left");
+        let names: Vec<String> = read_registry(&sdir)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert!(
+            !names.contains(&"docs".to_owned()),
+            "shard {shard} lists the dropped index"
+        );
+        assert!(
+            !sdir.join("vindex-docs").exists(),
+            "shard {shard}: directory left"
+        );
     }
-    assert!(crate::catalog_intent::pending(d.path()).unwrap().is_empty(), "the next open finished the drop");
+    assert!(
+        crate::catalog_intent::pending(d.path()).unwrap().is_empty(),
+        "the next open finished the drop"
+    );
 }
 
 /// Resolving an unfinished create removes its directory; a removal that
@@ -873,9 +1193,15 @@ async fn a_resolution_that_cannot_remove_the_directory_keeps_its_intent() {
     let d = TempDir::new().unwrap();
     made(d.path(), SHARDS, "unfinished").await;
     for shard in 0..SHARDS {
-        std::fs::remove_file(d.path().join(format!("shard-{shard}")).join(VINDEX_REGISTRY)).unwrap();
+        std::fs::remove_file(
+            d.path()
+                .join(format!("shard-{shard}"))
+                .join(VINDEX_REGISTRY),
+        )
+        .unwrap();
     }
-    crate::catalog_intent::record(d.path(), crate::catalog_intent::Op::Create, "unfinished").unwrap();
+    crate::catalog_intent::record(d.path(), crate::catalog_intent::Op::Create, "unfinished")
+        .unwrap();
     arm_at(WriteFailpoint::DropDirRemove, "unfinished");
     let opened = ShardSet::open(d.path(), SHARDS);
     disarm_at(WriteFailpoint::DropDirRemove, "unfinished");
@@ -886,11 +1212,20 @@ async fn a_resolution_that_cannot_remove_the_directory_keeps_its_intent() {
         }
         Err(e) => assert!(e.to_string().contains("unfinished"), "{e}"),
     }
-    assert!(!crate::catalog_intent::pending(d.path()).unwrap().is_empty(), "the intent was dropped");
+    assert!(
+        !crate::catalog_intent::pending(d.path()).unwrap().is_empty(),
+        "the intent was dropped"
+    );
     let s = ShardSet::open(d.path(), SHARDS).unwrap_or_else(|e| panic!("{e}"));
     s.shutdown().await.unwrap();
     for shard in 0..SHARDS {
-        assert!(!d.path().join(format!("shard-{shard}")).join("vindex-unfinished").exists(), "shard {shard}");
+        assert!(
+            !d.path()
+                .join(format!("shard-{shard}"))
+                .join("vindex-unfinished")
+                .exists(),
+            "shard {shard}"
+        );
     }
     assert!(crate::catalog_intent::pending(d.path()).unwrap().is_empty());
 }
@@ -908,12 +1243,28 @@ async fn resolving_a_drop_the_registry_already_omits_certifies_it() {
     made(d.path(), SHARDS, "certify").await;
     let s = ShardSet::open(d.path(), SHARDS).unwrap();
     let shard1 = d.path().join("shard-1");
-    arm_at(WriteFailpoint::RegistryDirSync, &shard1.display().to_string());
-    assert!(s.vindex_drop("certify", 0).await.is_err(), "fixture: an uncertified drop");
+    arm_at(
+        WriteFailpoint::RegistryDirSync,
+        &shard1.display().to_string(),
+    );
+    assert!(
+        s.vindex_drop("certify", 0).await.is_err(),
+        "fixture: an uncertified drop"
+    );
     s.shutdown().await.unwrap();
-    let names: Vec<String> = read_registry(&shard1).unwrap().into_iter().map(|e| e.name).collect();
-    assert!(!names.contains(&"certify".to_owned()), "fixture: the published registry omits it");
-    assert!(!crate::catalog_intent::pending(d.path()).unwrap().is_empty(), "fixture: the intent stays");
+    let names: Vec<String> = read_registry(&shard1)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert!(
+        !names.contains(&"certify".to_owned()),
+        "fixture: the published registry omits it"
+    );
+    assert!(
+        !crate::catalog_intent::pending(d.path()).unwrap().is_empty(),
+        "fixture: the intent stays"
+    );
     let m = std::fs::metadata(&shard1).unwrap();
     let s = ShardSet::open(d.path(), SHARDS).unwrap();
     s.shutdown().await.unwrap();
@@ -926,8 +1277,12 @@ async fn resolving_a_drop_the_registry_already_omits_certifies_it() {
         .map(|(_, _, from, to)| (*from, *to))
         .expect("the resolution ran on shard-1");
     let id = [(m.dev(), m.ino())];
-    let synced = skeg_platform::sync_log::since(from, &id).len() - skeg_platform::sync_log::since(to, &id).len();
-    assert!(synced > 0, "the resolution finished the drop without syncing the shard directory the rename was left in");
+    let synced = skeg_platform::sync_log::since(from, &id).len()
+        - skeg_platform::sync_log::since(to, &id).len();
+    assert!(
+        synced > 0,
+        "the resolution finished the drop without syncing the shard directory the rename was left in"
+    );
     assert!(crate::catalog_intent::pending(d.path()).unwrap().is_empty());
 }
 
@@ -944,18 +1299,33 @@ async fn a_retried_drop_certifies_before_its_intent_goes() {
     made(d.path(), SHARDS, "retried").await;
     let s = ShardSet::open(d.path(), SHARDS).unwrap();
     let shard1 = d.path().join("shard-1");
-    arm_at(WriteFailpoint::RegistryDirSync, &shard1.display().to_string());
-    assert!(s.vindex_drop("retried", 0).await.is_err(), "fixture: an uncertified drop");
-    assert!(!crate::catalog_intent::pending(d.path()).unwrap().is_empty(), "fixture: its intent stays");
+    arm_at(
+        WriteFailpoint::RegistryDirSync,
+        &shard1.display().to_string(),
+    );
+    assert!(
+        s.vindex_drop("retried", 0).await.is_err(),
+        "fixture: an uncertified drop"
+    );
+    assert!(
+        !crate::catalog_intent::pending(d.path()).unwrap().is_empty(),
+        "fixture: its intent stays"
+    );
     let m = std::fs::metadata(&shard1).unwrap();
     let id = [(m.dev(), m.ino())];
     let mark = skeg_platform::sync_log::mark();
     let retried = s.vindex_drop("retried", 0).await;
     let synced = !skeg_platform::sync_log::since(mark, &id).is_empty();
     let pending = !crate::catalog_intent::pending(d.path()).unwrap().is_empty();
-    assert!(synced || pending, "the intent went with the registry of shard-1 never certified");
+    assert!(
+        synced || pending,
+        "the intent went with the registry of shard-1 never certified"
+    );
     assert!(synced, "the retry did not certify shard-1's registry");
-    assert!(matches!(retried, Err(super::ShardError::NotFound { .. })), "the retry: {retried:?}");
+    assert!(
+        matches!(retried, Err(super::ShardError::NotFound { .. })),
+        "the retry: {retried:?}"
+    );
     assert!(!pending, "certified, and the intent is still there");
     s.shutdown().await.unwrap();
 }
@@ -971,18 +1341,27 @@ async fn a_retried_drop_that_cannot_certify_keeps_its_intent() {
     let s = ShardSet::open(d.path(), SHARDS).unwrap();
     let key = d.path().join("shard-1").display().to_string();
     arm_at(WriteFailpoint::RegistryDirSyncPersistent, &key);
-    assert!(s.vindex_drop("stuck", 0).await.is_err(), "fixture: an uncertified drop");
+    assert!(
+        s.vindex_drop("stuck", 0).await.is_err(),
+        "fixture: an uncertified drop"
+    );
     let retried = s.vindex_drop("stuck", 0).await;
     assert!(
         matches!(retried, Err(ref e) if !matches!(e, super::ShardError::NotFound { .. })),
         "a retry that cannot certify must be a storage error, not success or not-found: {retried:?}"
     );
-    assert!(!crate::catalog_intent::pending(d.path()).unwrap().is_empty(), "the intent went uncertified");
+    assert!(
+        !crate::catalog_intent::pending(d.path()).unwrap().is_empty(),
+        "the intent went uncertified"
+    );
     s.shutdown().await.unwrap();
     disarm_at(WriteFailpoint::RegistryDirSyncPersistent, &key);
     let s = ShardSet::open(d.path(), SHARDS).unwrap();
     s.shutdown().await.unwrap();
-    assert!(crate::catalog_intent::pending(d.path()).unwrap().is_empty(), "the next open did not finish it");
+    assert!(
+        crate::catalog_intent::pending(d.path()).unwrap().is_empty(),
+        "the next open did not finish it"
+    );
 }
 
 // ── The remedy by form ────────────────────────────────────────────────────
@@ -994,7 +1373,8 @@ async fn a_retried_drop_that_cannot_certify_keeps_its_intent() {
 /// The form a copy opened from `vdir` under `generation` refuses a write with,
 /// and the incarnation it answers with.
 fn copy_form(vdir: &Path, generation: super::IndexGeneration) -> (LegacyForm, super::Incarnation) {
-    let idx = skeg_vector::DiskVamanaIndex::open_with_tier_full_read_only(vdir, TIER, false, false).unwrap();
+    let idx = skeg_vector::DiskVamanaIndex::open_with_tier_full_read_only(vdir, TIER, false, false)
+        .unwrap();
     let entry = super::Vindex::new_at(
         super::VectorBackend::Disk(Box::new(idx)),
         4,
@@ -1002,7 +1382,10 @@ fn copy_form(vdir: &Path, generation: super::IndexGeneration) -> (LegacyForm, su
         crate::memory::MemoryGovernor::unlimited_for_tests(),
     );
     let Err(super::ShardError::IndexNeedsConversion { form, .. }) = entry.writable("docs") else {
-        panic!("{}: a copy that takes no write was writable", vdir.display());
+        panic!(
+            "{}: a copy that takes no write was writable",
+            vdir.display()
+        );
     };
     (form, entry.identity().incarnation)
 }
@@ -1011,19 +1394,31 @@ fn copy_form(vdir: &Path, generation: super::IndexGeneration) -> (LegacyForm, su
 async fn a_copy_names_the_conversion_only_in_the_layout_07_wrote() {
     let d = unpack_072();
     let vdir = d.path().join("data").join("shard-0").join("vindex-docs");
-    assert!(!vdir.join("CURRENT").exists() && !skeg_vector::delta_log_records_versions(&vdir).unwrap(), "the fixture");
+    assert!(
+        !vdir.join("CURRENT").exists() && !skeg_vector::delta_log_records_versions(&vdir).unwrap(),
+        "the fixture"
+    );
     assert_eq!(
         copy_form(&vdir, super::IndexGeneration::LEGACY),
-        (LegacyForm::Of07, super::Incarnation::LegacyUnknown(LegacyForm::Of07))
+        (
+            LegacyForm::Of07,
+            super::Incarnation::LegacyUnknown(LegacyForm::Of07)
+        )
     );
 
     let d = TempDir::new().unwrap();
     made(d.path(), SHARDS, "docs").await;
     let vdir = d.path().join("shard-0").join("vindex-docs");
-    assert!(vdir.join("CURRENT").exists(), "the fixture folds into a generation slot");
+    assert!(
+        vdir.join("CURRENT").exists(),
+        "the fixture folds into a generation slot"
+    );
     assert_eq!(
         copy_form(&vdir, super::IndexGeneration::LEGACY),
-        (LegacyForm::Rewritten, super::Incarnation::LegacyUnknown(LegacyForm::Rewritten))
+        (
+            LegacyForm::Rewritten,
+            super::Incarnation::LegacyUnknown(LegacyForm::Rewritten)
+        )
     );
 
     with_log(d.path(), SHARDS, "docs", Some(b"SKWL\x02"));
@@ -1040,11 +1435,23 @@ async fn copies_written_by_072_name_the_conversion() {
     let dir = d.path().join("data");
     let s = ShardSet::open_mode_with_workers(&dir, SHARDS_072, true, TIER, 1).unwrap();
     let report = s.check("docs").await.unwrap();
-    assert!(report.iter().any(|l| l.contains(super::convert_remedy!())), "{report:?}");
-    assert!(report.iter().all(|l| !l.contains(super::legacy_remedy!())), "{report:?}");
-    let refused = s.vsearch_with_probe("docs", vec![1.0, 0.0, 0.5, 0.5], 5, 0, 0, false, None, 1).await;
+    assert!(
+        report.iter().any(|l| l.contains(super::convert_remedy!())),
+        "{report:?}"
+    );
+    assert!(
+        report.iter().all(|l| !l.contains(super::legacy_remedy!())),
+        "{report:?}"
+    );
+    let refused = s
+        .vsearch_with_probe("docs", vec![1.0, 0.0, 0.5, 0.5], 5, 0, 0, false, None, 1)
+        .await;
     match refused {
-        Err(e @ super::ShardError::IndexPredatesGenerations { convertible: true, .. }) => {
+        Err(
+            e @ super::ShardError::IndexPredatesGenerations {
+                convertible: true, ..
+            },
+        ) => {
             assert!(e.to_string().contains(super::convert_remedy!()), "{e}");
         }
         other => panic!("{other:?}"),

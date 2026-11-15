@@ -87,7 +87,11 @@ fn body(version: u8, op: Op) -> Vec<u8> {
     }
 }
 fn invalid_flags(reply: &Frame, case: &str) {
-    assert_eq!(reply.header.op, Op::Err, "unsupported flags were executed: {case}");
+    assert_eq!(
+        reply.header.op,
+        Op::Err,
+        "unsupported flags were executed: {case}"
+    );
     let error = decode_err_response(&reply.payload).expect("typed error response");
     assert_eq!(error.code, Some(ErrCode::InvalidRequest));
     assert!(
@@ -249,7 +253,10 @@ fn scenarios(addr: SocketAddr) {
                 req += 1;
                 let p = payload(encode_set(0, key, b"changed", Flags::empty()));
                 let reply = c.call(&request(version, Op::Set, flags.bits(), req, &p), req);
-                invalid_flags(&reply, &format!("version={version}, SET {key:?}, flags={flags:?}"));
+                invalid_flags(
+                    &reply,
+                    &format!("version={version}, SET {key:?}, flags={flags:?}"),
+                );
                 assert_eq!(
                     snapshot(&mut c, &mut req, version),
                     baseline,
@@ -273,7 +280,10 @@ fn scenarios(addr: SocketAddr) {
                     Flags::empty(),
                 ));
                 let reply = c.call(&request(version, Op::Vset, flags.bits(), req, &p), req);
-                invalid_flags(&reply, &format!("version={version}, VSET id={id}, flags={flags:?}"));
+                invalid_flags(
+                    &reply,
+                    &format!("version={version}, VSET id={id}, flags={flags:?}"),
+                );
                 assert_eq!(
                     snapshot(&mut c, &mut req, version),
                     baseline,

@@ -66,11 +66,17 @@ pub(super) fn write_registry(
     dir: &Path,
     entries: &[(&str, usize, u8, IndexGeneration)],
 ) -> Result<(), RegistryWriteError> {
-    write_registry_io(dir, entries).map_err(|error| RegistryWriteError { error, published: false })?;
+    write_registry_io(dir, entries).map_err(|error| RegistryWriteError {
+        error,
+        published: false,
+    })?;
     // From the rename, the new registry is what the directory names: a
     // failure now is a publication not made durable, not a write that did
     // not happen.
-    certify_registry(dir).map_err(|error| RegistryWriteError { error, published: true })
+    certify_registry(dir).map_err(|error| RegistryWriteError {
+        error,
+        published: true,
+    })
 }
 
 /// Make the registry the directory names now durable: a sync of the shard
@@ -83,11 +89,15 @@ pub(super) fn certify_registry(dir: &Path) -> std::io::Result<()> {
         use crate::failpoint::{WriteFailpoint, armed_at, disarm_at};
         let key = dir.display().to_string();
         if armed_at(WriteFailpoint::RegistryDirSyncPersistent, &key) {
-            return Err(std::io::Error::other("failpoint: registry directory sync refused"));
+            return Err(std::io::Error::other(
+                "failpoint: registry directory sync refused",
+            ));
         }
         if armed_at(WriteFailpoint::RegistryDirSync, &key) {
             disarm_at(WriteFailpoint::RegistryDirSync, &key);
-            return Err(std::io::Error::other("failpoint: registry directory sync refused"));
+            return Err(std::io::Error::other(
+                "failpoint: registry directory sync refused",
+            ));
         }
     }
     skeg_platform::sync_dir(dir)
@@ -116,7 +126,11 @@ impl RegistryWriteError {
 impl std::fmt::Display for RegistryWriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.published {
-            write!(f, "{} (the registry was published; its directory sync failed)", self.error)
+            write!(
+                f,
+                "{} (the registry was published; its directory sync failed)",
+                self.error
+            )
         } else {
             write!(f, "{}", self.error)
         }
@@ -131,7 +145,10 @@ impl From<RegistryWriteError> for std::io::Error {
 
 /// Everything up to and including the rename that publishes the registry.
 #[allow(clippy::cast_possible_truncation)] // index names are short, dims fit u32
-fn write_registry_io(dir: &Path, entries: &[(&str, usize, u8, IndexGeneration)]) -> std::io::Result<()> {
+fn write_registry_io(
+    dir: &Path,
+    entries: &[(&str, usize, u8, IndexGeneration)],
+) -> std::io::Result<()> {
     let bad = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
     // Refuse BEFORE publishing. The reader enforces the same bound, and a file
     // the writer is willing to produce but the reader will not accept is the
@@ -381,7 +398,10 @@ pub(super) fn persist_registry_removing(
                 error = %e,
                 "refusing to rewrite an unreadable vindex registry"
             );
-            return Err(RegistryWriteError { error: e, published: false });
+            return Err(RegistryWriteError {
+                error: e,
+                published: false,
+            });
         }
     };
     let mut by_name: BTreeMap<String, (usize, u8, IndexGeneration)> = existing

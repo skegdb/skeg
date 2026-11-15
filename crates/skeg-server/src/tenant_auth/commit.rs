@@ -35,7 +35,11 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<Commit> {
     let tmp = PathBuf::from(tmp);
     let key = path.display().to_string();
     let published = write_synced(&tmp, bytes, &key).and_then(|()| {
-        crate::fp_at!(W::CredentialRename, &key, Err(io::Error::other("failpoint: credentials not renamed")));
+        crate::fp_at!(
+            W::CredentialRename,
+            &key,
+            Err(io::Error::other("failpoint: credentials not renamed"))
+        );
         std::fs::rename(&tmp, path)?;
         #[cfg(test)]
         trace::note("rename", &tmp);
@@ -67,14 +71,26 @@ fn write_synced(tmp: &Path, bytes: &[u8], key: &str) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(tmp)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(tmp)?;
     #[cfg(test)]
     trace::note("create", tmp);
-    crate::fp_at!(W::CredentialWrite, key, Err(io::Error::other("failpoint: credentials not written")));
+    crate::fp_at!(
+        W::CredentialWrite,
+        key,
+        Err(io::Error::other("failpoint: credentials not written"))
+    );
     f.write_all(bytes)?;
     #[cfg(test)]
     trace::note("write", tmp);
-    crate::fp_at!(W::CredentialFileSync, key, Err(io::Error::other("failpoint: credentials not synced")));
+    crate::fp_at!(
+        W::CredentialFileSync,
+        key,
+        Err(io::Error::other("failpoint: credentials not synced"))
+    );
     skeg_platform::sync_file(&f)?;
     #[cfg(test)]
     trace::note("sync", tmp);
@@ -103,7 +119,10 @@ pub(crate) mod trace {
     }
 
     pub(super) fn note(op: &str, path: &Path) {
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         OPS.with(|o| {
             if let Some(ops) = o.borrow_mut().as_mut() {
                 ops.push((op.to_owned(), name));
@@ -115,8 +134,8 @@ pub(crate) mod trace {
 /// A test holds a replacement of one file between its rename and the return.
 #[cfg(test)]
 pub(crate) mod pause {
-    use std::sync::mpsc::{Receiver, Sender, channel};
     use std::sync::Mutex;
+    use std::sync::mpsc::{Receiver, Sender, channel};
 
     type Held = (String, Sender<()>, Receiver<()>);
     static AT: Mutex<Vec<Held>> = Mutex::new(Vec::new());
@@ -126,7 +145,9 @@ pub(crate) mod pause {
     pub(crate) fn hold(key: &str) -> (Receiver<()>, Sender<()>) {
         let (reached_tx, reached_rx) = channel();
         let (release_tx, release_rx) = channel();
-        AT.lock().unwrap().push((key.to_owned(), reached_tx, release_rx));
+        AT.lock()
+            .unwrap()
+            .push((key.to_owned(), reached_tx, release_rx));
         (reached_rx, release_tx)
     }
 
@@ -143,7 +164,13 @@ pub(crate) mod pause {
 }
 
 fn sync_dir(dir: &Path, key: &str) -> io::Result<()> {
-    crate::fp_at!(W::CredentialDirSync, key, Err(io::Error::other("failpoint: credentials directory not synced")));
+    crate::fp_at!(
+        W::CredentialDirSync,
+        key,
+        Err(io::Error::other(
+            "failpoint: credentials directory not synced"
+        ))
+    );
     skeg_platform::sync_dir(dir)?;
     #[cfg(test)]
     trace::note("syncdir", dir);

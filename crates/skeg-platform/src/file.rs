@@ -298,7 +298,8 @@ impl PlatformFile {
         // Handed back beside the buffer, not dropped in the job: a read
         // nobody awaits any more is dropped there as one value, the buffer
         // first and only then what accounted for it.
-        let (read, hold) = tokio::task::spawn_blocking(move || (pread_sync(&file, offset, size), hold)).await?;
+        let (read, hold) =
+            tokio::task::spawn_blocking(move || (pread_sync(&file, offset, size), hold)).await?;
         drop(hold);
         read
     }
@@ -1023,7 +1024,8 @@ pub fn open_regular_nofollow(path: &Path) -> io::Result<File> {
 /// Any error `lseek` reports but "no data past here" and "not supported".
 pub fn next_data(file: &File, from: u64) -> io::Result<Option<(u64, u64)>> {
     let fd = file.as_raw_fd();
-    let at = libc::off_t::try_from(from).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset past off_t"))?;
+    let at = libc::off_t::try_from(from)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset past off_t"))?;
     // SAFETY: `fd` is open for the life of `file`; lseek reads no memory.
     let start = unsafe { libc::lseek(fd, at, libc::SEEK_DATA) };
     if start < 0 {
@@ -1248,9 +1250,16 @@ mod tests {
         let file = PlatformFile::create(&dir.path().join("delivered")).unwrap();
         file.write_at(0, b"held bytes".to_vec()).await.unwrap();
         let hold = Arc::new(());
-        let read = file.pread_holding(0, 10, Some(Box::new(Arc::clone(&hold)))).await.unwrap();
+        let read = file
+            .pread_holding(0, 10, Some(Box::new(Arc::clone(&hold))))
+            .await
+            .unwrap();
         assert_eq!(read, b"held bytes");
-        assert_eq!(Arc::strong_count(&hold), 1, "the hold outlived a delivered read");
+        assert_eq!(
+            Arc::strong_count(&hold),
+            1,
+            "the hold outlived a delivered read"
+        );
     }
 
     /// A read whose caller went away keeps its hold for as long as the job
@@ -1280,9 +1289,17 @@ mod tests {
             entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
             let hold = Arc::new(());
             let mut read = Box::pin(file.pread_holding(0, 4096, Some(Box::new(Arc::clone(&hold)))));
-            assert!(read.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+            assert!(
+                read.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
             drop(read);
-            assert_eq!(Arc::strong_count(&hold), 2, "the hold went with the await, not with the job");
+            assert_eq!(
+                Arc::strong_count(&hold),
+                2,
+                "the hold went with the await, not with the job"
+            );
             release_tx.send(()).unwrap();
             blocker.await.unwrap();
             tokio::time::timeout(Duration::from_secs(2), async {
@@ -1302,9 +1319,15 @@ mod tests {
         // A directory opens for reading and refuses `pread`.
         let file = PlatformFile::open_read_only(dir.path()).unwrap();
         let hold = Arc::new(());
-        let read = file.pread_holding(0, 16, Some(Box::new(Arc::clone(&hold)))).await;
+        let read = file
+            .pread_holding(0, 16, Some(Box::new(Arc::clone(&hold))))
+            .await;
         assert!(read.is_err(), "a read of a directory succeeded: {read:?}");
-        assert_eq!(Arc::strong_count(&hold), 1, "the hold outlived a failed read");
+        assert_eq!(
+            Arc::strong_count(&hold),
+            1,
+            "the hold outlived a failed read"
+        );
     }
 
     #[test]
@@ -1612,7 +1635,11 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(read_bounded(&p, 64).map_err(|e| e.kind())).unwrap());
         let got = rx.recv_timeout(std::time::Duration::from_secs(10));
-        assert_eq!(got, Ok(Err(io::ErrorKind::InvalidData)), "blocked, or read a FIFO as a file");
+        assert_eq!(
+            got,
+            Ok(Err(io::ErrorKind::InvalidData)),
+            "blocked, or read a FIFO as a file"
+        );
     }
 
     /// The data regions of a sparse file, holes skipped: every byte written
@@ -1622,7 +1649,13 @@ mod tests {
         use std::os::unix::fs::FileExt;
         const MB: u64 = 1 << 20;
         let d = TempDir::new().unwrap();
-        let f = File::options().read(true).write(true).create(true).truncate(true).open(d.path().join("s")).unwrap();
+        let f = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(d.path().join("s"))
+            .unwrap();
         f.set_len(8 * MB).unwrap();
         f.write_all_at(b"x", 2 * MB).unwrap();
         f.write_all_at(b"y", 6 * MB).unwrap();
@@ -1637,7 +1670,10 @@ mod tests {
             at = end;
         }
         for written in [2 * MB, 6 * MB] {
-            assert!(regions.iter().any(|&(s, e)| s <= written && written < e), "{written} not in {regions:?}");
+            assert!(
+                regions.iter().any(|&(s, e)| s <= written && written < e),
+                "{written} not in {regions:?}"
+            );
         }
         let covered: u64 = regions.iter().map(|(s, e)| e - s).sum();
         assert!(covered < 8 * MB, "no hole reported: {regions:?}");
@@ -1748,5 +1784,4 @@ mod page_cache_release_tests {
             "advice on a dirty file must not cost data"
         );
     }
-
 }

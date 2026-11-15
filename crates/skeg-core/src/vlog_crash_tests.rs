@@ -111,8 +111,14 @@ async fn delayed_error_with_pending_append(batch: bool, snapshot: bool) {
         // committer before the barrier (the setup did not happen), or it did
         // and the barrier still answered Ok (a committer that let a failed
         // write through).
-        assert!(fired, "the injected write was never attempted; barrier answered {flush:?}");
-        assert!(flush.is_err(), "the write failed and the barrier after it answered {flush:?}");
+        assert!(
+            fired,
+            "the injected write was never attempted; barrier answered {flush:?}"
+        );
+        assert!(
+            flush.is_err(),
+            "the write failed and the barrier after it answered {flush:?}"
+        );
 
         // The error is ready, but its caller has not consumed it. Another
         // append reserves space before that caller gets its next poll.
@@ -488,13 +494,17 @@ async fn shared_sync_failure_then_a_confirmed_write(batch: bool) {
         let point = CommitFailpoint::SharedBatchSync;
         failpoint::arm_at(point, key);
         let result = if batch {
-            v.set_many(&[(b"k", b"indeterminate".as_slice())], Durability::Power).await
+            v.set_many(&[(b"k", b"indeterminate".as_slice())], Durability::Power)
+                .await
         } else {
             v.set(b"k", b"indeterminate", Durability::Power).await
         };
         assert!(failpoint::fired_at(point, key));
         failpoint::disarm_at(point, key);
-        assert!(result.is_err(), "the injected sync failure was not reported");
+        assert!(
+            result.is_err(),
+            "the injected sync failure was not reported"
+        );
         // Confirmed after the indeterminate one: it must win, whatever the
         // indeterminate write turns out to be.
         v.set(b"k", b"confirmed", Durability::Power).await.unwrap();
@@ -504,7 +514,10 @@ async fn shared_sync_failure_then_a_confirmed_write(batch: bool) {
     // included.
     let v = VLog::open(dir.path()).await.unwrap();
     assert!(v.recovered_from().is_none());
-    assert_eq!(v.get(b"old").await.unwrap().as_deref(), Some(b"before".as_slice()));
+    assert_eq!(
+        v.get(b"old").await.unwrap().as_deref(),
+        Some(b"before".as_slice())
+    );
     assert_eq!(
         v.get(b"k").await.unwrap().as_deref(),
         Some(b"confirmed".as_slice()),
@@ -531,7 +544,10 @@ async fn a_set_confirmed_after_a_failed_shared_batch_wins_over_it() {
 /// written: a write a snapshot names must survive the loss the snapshot
 /// survives. A sync that cannot be made leaves no snapshot behind.
 #[cfg(target_os = "macos")]
-async fn a_snapshot_over_a_sync_that_fails(model: skeg_platform::durability::DurabilityModel, sealed: bool) {
+async fn a_snapshot_over_a_sync_that_fails(
+    model: skeg_platform::durability::DurabilityModel,
+    sealed: bool,
+) {
     use crate::failpoint::{self, CommitFailpoint};
     use skeg_platform::durability::{self, DurabilityModel};
     let _model = failpoint::DURABILITY_MODEL_LOCK.write().await;
@@ -545,16 +561,23 @@ async fn a_snapshot_over_a_sync_that_fails(model: skeg_platform::durability::Dur
     let dir = TempDir::new().unwrap();
     let cap = 4096u64;
     let v = VLog::open_with_max_segment(dir.path(), cap).await.unwrap();
-    v.set(b"relaxed", &[1u8; 512], Durability::Relaxed).await.unwrap();
+    v.set(b"relaxed", &[1u8; 512], Durability::Relaxed)
+        .await
+        .unwrap();
     let file = v.inner.read_segments.borrow()[0].file.clone();
     let key = failpoint::file_key(&file);
     if sealed {
         // Past the cap: the segment holding the Relaxed write is sealed. A
         // Relaxed batch runs no sync, so its bytes are still owed one.
         for i in 0..8u8 {
-            v.set(&[b'f', i], &[2u8; 1024], Durability::Relaxed).await.unwrap();
+            v.set(&[b'f', i], &[2u8; 1024], Durability::Relaxed)
+                .await
+                .unwrap();
         }
-        assert!(v.inner.active.borrow().id > 0, "no rotation: the case proves nothing");
+        assert!(
+            v.inner.active.borrow().id > 0,
+            "no rotation: the case proves nothing"
+        );
     }
     failpoint::arm_at(point, key);
     let written = v.write_snapshot().await;
@@ -564,32 +587,49 @@ async fn a_snapshot_over_a_sync_that_fails(model: skeg_platform::durability::Dur
     let again = v.write_snapshot().await;
     let flushed = v.flush().await;
     failpoint::disarm_at(point, key);
-    assert!(written.is_err(), "a snapshot was written over a sync that failed: {written:?}");
+    assert!(
+        written.is_err(),
+        "a snapshot was written over a sync that failed: {written:?}"
+    );
     assert!(!on_disk, "a snapshot file names a write no sync covered");
-    assert!(again.is_err(), "a second snapshot forgot the sync the first could not make: {again:?}");
-    assert!(flushed.is_err(), "a flush over the store forgot a segment that still owes a sync: {flushed:?}");
-    v.write_snapshot().await.expect("once the sync can be made, so can the snapshot");
+    assert!(
+        again.is_err(),
+        "a second snapshot forgot the sync the first could not make: {again:?}"
+    );
+    assert!(
+        flushed.is_err(),
+        "a flush over the store forgot a segment that still owes a sync: {flushed:?}"
+    );
+    v.write_snapshot()
+        .await
+        .expect("once the sync can be made, so can the snapshot");
 }
 
 #[cfg(target_os = "macos")]
 #[ignore = "red while a snapshot is written without a sync of what it names; serial (process-wide durability model)"]
 #[tokio::test]
 async fn a_snapshot_is_not_written_over_a_failed_sync_of_the_active_segment() {
-    a_snapshot_over_a_sync_that_fails(skeg_platform::durability::DurabilityModel::PerFile, false).await;
+    a_snapshot_over_a_sync_that_fails(skeg_platform::durability::DurabilityModel::PerFile, false)
+        .await;
 }
 
 #[cfg(target_os = "macos")]
 #[ignore = "red while a snapshot is written without a sync of what it names; serial (process-wide durability model)"]
 #[tokio::test]
 async fn a_snapshot_is_not_written_over_a_failed_sync_of_a_sealed_segment() {
-    a_snapshot_over_a_sync_that_fails(skeg_platform::durability::DurabilityModel::PerFile, true).await;
+    a_snapshot_over_a_sync_that_fails(skeg_platform::durability::DurabilityModel::PerFile, true)
+        .await;
 }
 
 #[cfg(target_os = "macos")]
 #[ignore = "red while a snapshot is written without a sync of what it names; serial (process-wide durability model)"]
 #[tokio::test]
 async fn a_snapshot_is_not_written_over_a_failed_shared_sync() {
-    a_snapshot_over_a_sync_that_fails(skeg_platform::durability::DurabilityModel::DeviceGlobal, false).await;
+    a_snapshot_over_a_sync_that_fails(
+        skeg_platform::durability::DurabilityModel::DeviceGlobal,
+        false,
+    )
+    .await;
 }
 
 /// Sealed segments waiting for a barrier are bounded: past `MAX_SEALING`
@@ -614,9 +654,15 @@ async fn sealed_segments_awaiting_a_barrier_are_bounded() {
     };
     while v.inner.active.borrow().id < (MAX_SEALING as u16) {
         let k = write();
-        v.set(&k.to_le_bytes(), &[3u8; 1500], Durability::Relaxed).await.unwrap();
+        v.set(&k.to_le_bytes(), &[3u8; 1500], Durability::Relaxed)
+            .await
+            .unwrap();
     }
-    assert_eq!(v.inner.sealing.borrow().len(), MAX_SEALING, "every rotation so far left its committer waiting");
+    assert_eq!(
+        v.inner.sealing.borrow().len(),
+        MAX_SEALING,
+        "every rotation so far left its committer waiting"
+    );
     // The oldest cannot be made durable: the next rotation is refused.
     let oldest = v.inner.read_segments.borrow()[0].file.clone();
     let key = failpoint::file_key(&oldest);
@@ -625,19 +671,34 @@ async fn sealed_segments_awaiting_a_barrier_are_bounded() {
     let mut refused = false;
     for _ in 0..4 {
         let k = write();
-        if v.set(&k.to_le_bytes(), &[3u8; 1500], Durability::Relaxed).await.is_err() {
+        if v.set(&k.to_le_bytes(), &[3u8; 1500], Durability::Relaxed)
+            .await
+            .is_err()
+        {
             refused = true;
             break;
         }
     }
     failpoint::disarm_at(CommitFailpoint::PerFileBatchSync, key);
-    assert!(refused, "a rotation went ahead past a sealed segment it could not make durable");
-    assert_eq!(v.inner.active.borrow().id, id, "the refused rotation still rotated");
+    assert!(
+        refused,
+        "a rotation went ahead past a sealed segment it could not make durable"
+    );
+    assert_eq!(
+        v.inner.active.borrow().id,
+        id,
+        "the refused rotation still rotated"
+    );
     assert!(v.inner.sealing.borrow().len() <= MAX_SEALING);
     // Once it can, the rotation flushes the oldest and goes ahead.
     let k = write();
-    v.set(&k.to_le_bytes(), &[3u8; 1500], Durability::Relaxed).await.unwrap();
+    v.set(&k.to_le_bytes(), &[3u8; 1500], Durability::Relaxed)
+        .await
+        .unwrap();
     assert!(v.inner.sealing.borrow().len() <= MAX_SEALING);
     v.flush().await.unwrap();
-    assert!(v.inner.sealing.borrow().is_empty(), "a barrier that succeeded left sealed committers waiting");
+    assert!(
+        v.inner.sealing.borrow().is_empty(),
+        "a barrier that succeeded left sealed committers waiting"
+    );
 }

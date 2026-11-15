@@ -75,7 +75,9 @@ impl Manifest {
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         for field in [&self.converter, &self.source, &self.report] {
             if field.is_empty() || field.contains(['\n', '\r']) {
-                return Err(invalid(format!("field {field:?} cannot be written on one line")));
+                return Err(invalid(format!(
+                    "field {field:?} cannot be written on one line"
+                )));
             }
         }
         let body = format!(
@@ -153,7 +155,10 @@ impl Manifest {
 /// own errors.
 pub(crate) fn require_converting(root: &Path) -> io::Result<()> {
     let refuse = |why: &str| {
-        io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a conversion in progress: {why}", root.display()))
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a conversion in progress: {why}", root.display()),
+        )
     };
     if !present(&root.join(CONVERTING))? {
         return Err(refuse("no CONVERTING marker"));
@@ -247,7 +252,12 @@ pub struct LoadedFiles<'a> {
 /// A declared file the server did not read, or one that does not exist.
 pub fn check_backend(declared: &Security, loaded: Option<LoadedFiles<'_>>) -> io::Result<()> {
     for (what, flag, declared, given) in [
-        ("authentication", "--tenant-auth", &declared.auth, loaded.and_then(|l| l.auth)),
+        (
+            "authentication",
+            "--tenant-auth",
+            &declared.auth,
+            loaded.and_then(|l| l.auth),
+        ),
         (
             "quotas",
             "--tenant-auth (its .quotas file)",
@@ -258,7 +268,9 @@ pub fn check_backend(declared: &Security, loaded: Option<LoadedFiles<'_>>) -> io
         let want = match declared {
             Declared::None => continue,
             Declared::Undeclared => {
-                return Err(denied(format!("{what} is undeclared: activation is blocked")));
+                return Err(denied(format!(
+                    "{what} is undeclared: activation is blocked"
+                )));
             }
             Declared::External(want) => want,
         };
@@ -312,7 +324,9 @@ fn encode_declared(d: &Declared) -> io::Result<String> {
             let s = p
                 .to_str()
                 .filter(|s| p.is_absolute() && !s.contains(['\n', '\r']))
-                .ok_or_else(|| invalid(format!("{} is not an absolute one-line path", p.display())))?;
+                .ok_or_else(|| {
+                    invalid(format!("{} is not an absolute one-line path", p.display()))
+                })?;
             format!("external {s}")
         }
     })
@@ -392,7 +406,10 @@ mod tests {
         }
         let mut longer = good.clone();
         longer.extend_from_slice(b"auth none\n");
-        assert!(Manifest::parse(&longer).is_err(), "a line after the checksum");
+        assert!(
+            Manifest::parse(&longer).is_err(),
+            "a line after the checksum"
+        );
         assert!(Manifest::parse(b"").is_err());
     }
 
@@ -412,14 +429,25 @@ mod tests {
     #[test]
     fn the_gate_reads_every_state_of_the_markers() {
         let declared = manifest(Declared::None, Declared::None).encode().unwrap();
-        let undeclared = manifest(Declared::Undeclared, Declared::None).encode().unwrap();
-        let no_quotas = manifest(Declared::None, Declared::Undeclared).encode().unwrap();
+        let undeclared = manifest(Declared::Undeclared, Declared::None)
+            .encode()
+            .unwrap();
+        let no_quotas = manifest(Declared::None, Declared::Undeclared)
+            .encode()
+            .unwrap();
         let mut corrupt = declared.clone();
         corrupt[0] ^= 0x01;
 
-        assert_eq!(gate(root_with(&[]).path()).unwrap(), None, "an ordinary store");
+        assert_eq!(
+            gate(root_with(&[]).path()).unwrap(),
+            None,
+            "an ordinary store"
+        );
         refused(root_with(&[(CONVERTING, b"")]).path(), "did not conclude");
-        refused(root_with(&[(CONVERTED_TMP, &declared)]).path(), "did not conclude");
+        refused(
+            root_with(&[(CONVERTED_TMP, &declared)]).path(),
+            "did not conclude",
+        );
         refused(
             root_with(&[(CONVERTING, b""), (CONVERTED, &declared)]).path(),
             "did not conclude",
@@ -429,8 +457,14 @@ mod tests {
             "did not conclude",
         );
         refused(root_with(&[(CONVERTED, &corrupt)]).path(), "CONVERTED");
-        refused(root_with(&[(CONVERTED, &undeclared)]).path(), "activation is blocked");
-        refused(root_with(&[(CONVERTED, &no_quotas)]).path(), "activation is blocked");
+        refused(
+            root_with(&[(CONVERTED, &undeclared)]).path(),
+            "activation is blocked",
+        );
+        refused(
+            root_with(&[(CONVERTED, &no_quotas)]).path(),
+            "activation is blocked",
+        );
         assert_eq!(
             gate(root_with(&[(CONVERTED, &declared)]).path()).unwrap(),
             Some(Security {
@@ -457,10 +491,22 @@ mod tests {
         );
         let read = |a: &'static str| -> LoadedFiles<'_> {
             match a {
-                "declared" => LoadedFiles { auth: Some(&auth_f), quotas: Some(&quotas_f) },
-                "other auth" => LoadedFiles { auth: Some(&other_f), quotas: Some(&quotas_f) },
-                "other quotas" => LoadedFiles { auth: Some(&auth_f), quotas: Some(&other_f) },
-                _ => LoadedFiles { auth: Some(&auth_f), quotas: None },
+                "declared" => LoadedFiles {
+                    auth: Some(&auth_f),
+                    quotas: Some(&quotas_f),
+                },
+                "other auth" => LoadedFiles {
+                    auth: Some(&other_f),
+                    quotas: Some(&quotas_f),
+                },
+                "other quotas" => LoadedFiles {
+                    auth: Some(&auth_f),
+                    quotas: Some(&other_f),
+                },
+                _ => LoadedFiles {
+                    auth: Some(&auth_f),
+                    quotas: None,
+                },
             }
         };
         let external = Security {
@@ -469,21 +515,39 @@ mod tests {
         };
 
         check_backend(&external, Some(read("declared"))).unwrap();
-        assert!(check_backend(&external, None).is_err(), "started without auth");
-        assert!(check_backend(&external, Some(read("other auth"))).is_err(), "another auth file");
-        assert!(check_backend(&external, Some(read("other quotas"))).is_err(), "other quotas");
-        assert!(check_backend(&external, Some(read("no quotas"))).is_err(), "no quota file read");
+        assert!(
+            check_backend(&external, None).is_err(),
+            "started without auth"
+        );
+        assert!(
+            check_backend(&external, Some(read("other auth"))).is_err(),
+            "another auth file"
+        );
+        assert!(
+            check_backend(&external, Some(read("other quotas"))).is_err(),
+            "other quotas"
+        );
+        assert!(
+            check_backend(&external, Some(read("no quotas"))).is_err(),
+            "no quota file read"
+        );
 
         // The file read, then replaced at the declared path: the held file
         // keeps its inode, so the new one cannot be mistaken for it.
         let fresh = d.path().join("fresh");
         std::fs::write(&fresh, b"y").unwrap();
         std::fs::rename(&fresh, &auth).unwrap();
-        assert!(check_backend(&external, Some(read("declared"))).is_err(), "replaced after the read");
+        assert!(
+            check_backend(&external, Some(read("declared"))).is_err(),
+            "replaced after the read"
+        );
 
         std::fs::remove_file(&quotas).unwrap();
         let now = File::open(&auth).unwrap();
-        let fresh_read = LoadedFiles { auth: Some(&now), quotas: Some(&quotas_f) };
+        let fresh_read = LoadedFiles {
+            auth: Some(&now),
+            quotas: Some(&quotas_f),
+        };
         assert!(
             check_backend(&external, Some(fresh_read)).is_err(),
             "a declared file that does not exist"
@@ -501,11 +565,17 @@ mod tests {
     #[test]
     fn a_marker_that_is_a_fifo_is_refused_without_blocking() {
         let d = tempfile::TempDir::new().unwrap();
-        let fifo = std::process::Command::new("mkfifo").arg(d.path().join(CONVERTED)).status();
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(d.path().join(CONVERTED))
+            .status();
         assert!(fifo.unwrap().success());
         let root = d.path().to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(gate(&root).is_err()).unwrap());
-        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(true), "blocked on the FIFO");
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(true),
+            "blocked on the FIFO"
+        );
     }
 }

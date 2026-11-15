@@ -38,24 +38,37 @@ async fn stamped(dir: &Path) -> ShardSet {
             1 => b"g=1",
             _ => b"g=2",
         };
-        s.vset("idx", id, v(id), 0, None, Some(Bytes::from_static(p))).await.unwrap();
+        s.vset("idx", id, v(id), 0, None, Some(Bytes::from_static(p)))
+            .await
+            .unwrap();
     }
     s.write_snapshot_and_payload_indexes().await;
     for shard in 0..SHARDS {
-        assert!(dir.join(format!("shard-{shard}/vindex-idx/payload.idx")).is_file(), "fixture: a cache on shard {shard}");
+        assert!(
+            dir.join(format!("shard-{shard}/vindex-idx/payload.idx"))
+                .is_file(),
+            "fixture: a cache on shard {shard}"
+        );
     }
     s
 }
 
 fn copy(src: &Path) -> TempDir {
     let dst = TempDir::new().unwrap();
-    let ok = std::process::Command::new("cp").arg("-R").arg(format!("{}/.", src.display())).arg(dst.path()).status().unwrap();
+    let ok = std::process::Command::new("cp")
+        .arg("-R")
+        .arg(format!("{}/.", src.display()))
+        .arg(dst.path())
+        .status()
+        .unwrap();
     assert!(ok.success());
     dst
 }
 
 fn want(sets: [(&str, &[u64]); 3]) -> BTreeMap<String, Vec<u64>> {
-    sets.into_iter().map(|(f, ids)| (f.to_owned(), ids.to_vec())).collect()
+    sets.into_iter()
+        .map(|(f, ids)| (f.to_owned(), ids.to_vec()))
+        .collect()
 }
 
 /// Inspect a copy: the reference, the served sets with the cache allowed and
@@ -64,9 +77,21 @@ async fn check(dir: &Path, expected: &BTreeMap<String, Vec<u64>>) -> Vec<bool> {
     let c = copy(dir);
     let r = inspect_copy(c.path(), &FILTERS, true).await.unwrap();
     for f in FILTERS {
-        assert_eq!(r.matches[f].ids.as_ref(), Some(&expected[f]), "reference {f}");
-        assert_eq!(&r.served[&Served::NoCache].matches[f], &expected[f], "served without the cache {f}");
-        assert_eq!(&r.served[&Served::Cache].matches[f], &expected[f], "served with the cache {f}");
+        assert_eq!(
+            r.matches[f].ids.as_ref(),
+            Some(&expected[f]),
+            "reference {f}"
+        );
+        assert_eq!(
+            &r.served[&Served::NoCache].matches[f],
+            &expected[f],
+            "served without the cache {f}"
+        );
+        assert_eq!(
+            &r.served[&Served::Cache].matches[f],
+            &expected[f],
+            "served with the cache {f}"
+        );
     }
     r.served[&Served::Cache].cache_used.clone()
 }
@@ -79,8 +104,19 @@ async fn rows_deleted_after_the_stamp_leave_the_cached_sets() {
         assert!(s.vdel("idx", id, 0).await.unwrap());
     }
     s.shutdown().await.unwrap();
-    let used = check(d.path(), &want([("g = 1", &[4, 6, 7, 9, 10, 12]), ("g = 2", &[2, 8, 11]), ("h = 5", &[6, 9, 12])])).await;
-    assert!(used.iter().all(|&u| u), "the cache was not taken: this is not the fast path");
+    let used = check(
+        d.path(),
+        &want([
+            ("g = 1", &[4, 6, 7, 9, 10, 12]),
+            ("g = 2", &[2, 8, 11]),
+            ("h = 5", &[6, 9, 12]),
+        ]),
+    )
+    .await;
+    assert!(
+        used.iter().all(|&u| u),
+        "the cache was not taken: this is not the fast path"
+    );
 }
 
 #[tokio::test]
@@ -88,10 +124,23 @@ async fn a_row_deleted_and_inserted_again_answers_with_its_new_fields() {
     let d = TempDir::new().unwrap();
     let s = stamped(d.path()).await;
     assert!(s.vdel("idx", 4, 0).await.unwrap());
-    s.vset("idx", 4, v(40), 0, None, Some(Bytes::from_static(b"g=2"))).await.unwrap();
+    s.vset("idx", 4, v(40), 0, None, Some(Bytes::from_static(b"g=2")))
+        .await
+        .unwrap();
     s.shutdown().await.unwrap();
-    let used = check(d.path(), &want([("g = 1", &[1, 3, 6, 7, 9, 10, 12]), ("g = 2", &[2, 4, 5, 8, 11]), ("h = 5", &[3, 6, 9, 12])])).await;
-    assert!(used.iter().all(|&u| u), "the cache was not taken: this is not the fast path");
+    let used = check(
+        d.path(),
+        &want([
+            ("g = 1", &[1, 3, 6, 7, 9, 10, 12]),
+            ("g = 2", &[2, 4, 5, 8, 11]),
+            ("h = 5", &[3, 6, 9, 12]),
+        ]),
+    )
+    .await;
+    assert!(
+        used.iter().all(|&u| u),
+        "the cache was not taken: this is not the fast path"
+    );
 }
 
 #[tokio::test]
@@ -99,16 +148,35 @@ async fn an_overwrite_that_changes_or_drops_a_field_answers_with_the_new_one() {
     let d = TempDir::new().unwrap();
     let s = stamped(d.path()).await;
     // 3 loses `g`; 6 moves from `g=1 h=5` to `g=2`.
-    s.vset("idx", 3, v(30), 0, None, Some(Bytes::from_static(b"h=5"))).await.unwrap();
-    s.vset("idx", 6, v(60), 0, None, Some(Bytes::from_static(b"g=2"))).await.unwrap();
+    s.vset("idx", 3, v(30), 0, None, Some(Bytes::from_static(b"h=5")))
+        .await
+        .unwrap();
+    s.vset("idx", 6, v(60), 0, None, Some(Bytes::from_static(b"g=2")))
+        .await
+        .unwrap();
     s.shutdown().await.unwrap();
-    let used = check(d.path(), &want([("g = 1", &[1, 4, 7, 9, 10, 12]), ("g = 2", &[2, 5, 6, 8, 11]), ("h = 5", &[3, 9, 12])])).await;
-    assert!(used.iter().all(|&u| u), "the cache was not taken: this is not the fast path");
+    let used = check(
+        d.path(),
+        &want([
+            ("g = 1", &[1, 4, 7, 9, 10, 12]),
+            ("g = 2", &[2, 5, 6, 8, 11]),
+            ("h = 5", &[3, 9, 12]),
+        ]),
+    )
+    .await;
+    assert!(
+        used.iter().all(|&u| u),
+        "the cache was not taken: this is not the fast path"
+    );
 }
 
 #[tokio::test]
 async fn deletes_followed_by_a_flush_or_a_consolidate_before_the_reopen() {
-    let expected = want([("g = 1", &[3, 4, 6, 7, 9, 10, 12]), ("g = 2", &[5, 8, 11]), ("h = 5", &[3, 6, 9, 12])]);
+    let expected = want([
+        ("g = 1", &[3, 4, 6, 7, 9, 10, 12]),
+        ("g = 2", &[5, 8, 11]),
+        ("h = 5", &[3, 6, 9, 12]),
+    ]);
     for fold in [false, true] {
         let d = TempDir::new().unwrap();
         let s = stamped(d.path()).await;
@@ -129,7 +197,11 @@ async fn deletes_followed_by_a_flush_or_a_consolidate_before_the_reopen() {
 
 #[tokio::test]
 async fn deletes_with_the_cache_absent_or_refused_are_rebuilt_from_the_log() {
-    let expected = want([("g = 1", &[3, 4, 6, 7, 9, 10, 12]), ("g = 2", &[5, 8, 11]), ("h = 5", &[3, 6, 9, 12])]);
+    let expected = want([
+        ("g = 1", &[3, 4, 6, 7, 9, 10, 12]),
+        ("g = 2", &[5, 8, 11]),
+        ("h = 5", &[3, 6, 9, 12]),
+    ]);
     for refused in [false, true] {
         let d = TempDir::new().unwrap();
         let s = stamped(d.path()).await;
@@ -138,7 +210,9 @@ async fn deletes_with_the_cache_absent_or_refused_are_rebuilt_from_the_log() {
         }
         s.shutdown().await.unwrap();
         for shard in 0..SHARDS {
-            let p = d.path().join(format!("shard-{shard}/vindex-idx/payload.idx"));
+            let p = d
+                .path()
+                .join(format!("shard-{shard}/vindex-idx/payload.idx"));
             if refused {
                 let len = std::fs::metadata(&p).unwrap().len() as usize;
                 std::fs::write(&p, vec![0x5Au8; len]).unwrap();
@@ -147,7 +221,10 @@ async fn deletes_with_the_cache_absent_or_refused_are_rebuilt_from_the_log() {
             }
         }
         let used = check(d.path(), &expected).await;
-        assert!(used.iter().all(|&u| !u), "a cache that is not there, or not valid, was taken");
+        assert!(
+            used.iter().all(|&u| !u),
+            "a cache that is not there, or not valid, was taken"
+        );
     }
 }
 
@@ -158,17 +235,35 @@ async fn a_cache_from_an_older_stamp_is_refused_not_trusted() {
     // be brought up to date and has to be refused.
     let d = TempDir::new().unwrap();
     let s = stamped(d.path()).await;
-    let old: Vec<Vec<u8>> =
-        (0..SHARDS).map(|i| std::fs::read(d.path().join(format!("shard-{i}/vindex-idx/payload.idx"))).unwrap()).collect();
+    let old: Vec<Vec<u8>> = (0..SHARDS)
+        .map(|i| std::fs::read(d.path().join(format!("shard-{i}/vindex-idx/payload.idx"))).unwrap())
+        .collect();
     assert!(s.vdel("idx", 1, 0).await.unwrap());
-    s.vset("idx", 3, v(30), 0, None, Some(Bytes::from_static(b"h=5"))).await.unwrap();
+    s.vset("idx", 3, v(30), 0, None, Some(Bytes::from_static(b"h=5")))
+        .await
+        .unwrap();
     s.write_snapshot_and_payload_indexes().await;
     s.shutdown().await.unwrap();
     for (i, bytes) in old.iter().enumerate() {
-        std::fs::write(d.path().join(format!("shard-{i}/vindex-idx/payload.idx")), bytes).unwrap();
+        std::fs::write(
+            d.path().join(format!("shard-{i}/vindex-idx/payload.idx")),
+            bytes,
+        )
+        .unwrap();
     }
-    let used = check(d.path(), &want([("g = 1", &[4, 6, 7, 9, 10, 12]), ("g = 2", &[2, 5, 8, 11]), ("h = 5", &[3, 6, 9, 12])])).await;
-    assert!(used.iter().all(|&u| !u), "a cache older than the log's snapshot was taken");
+    let used = check(
+        d.path(),
+        &want([
+            ("g = 1", &[4, 6, 7, 9, 10, 12]),
+            ("g = 2", &[2, 5, 8, 11]),
+            ("h = 5", &[3, 6, 9, 12]),
+        ]),
+    )
+    .await;
+    assert!(
+        used.iter().all(|&u| !u),
+        "a cache older than the log's snapshot was taken"
+    );
 }
 
 /// One shard with a base large enough for the ladder to choose a
@@ -179,7 +274,9 @@ async fn ready_for_a_patch(dir: &Path) -> (super::VectorEntry, std::path::PathBu
     s.vindex_create("idx", DIM, 1, 1).await.unwrap();
     for id in 0..6_000u64 {
         let p: &'static [u8] = if id % 2 == 0 { b"g=1" } else { b"g=2" };
-        s.vset("idx", id, row(id), 0, None, Some(Bytes::from_static(p))).await.unwrap();
+        s.vset("idx", id, row(id), 0, None, Some(Bytes::from_static(p)))
+            .await
+            .unwrap();
     }
     s.vindex_consolidate("idx").await.unwrap();
     s.write_snapshot_and_payload_indexes().await;
@@ -188,11 +285,22 @@ async fn ready_for_a_patch(dir: &Path) -> (super::VectorEntry, std::path::PathBu
     }
     s.shutdown().await.unwrap();
     let shard = dir.join("shard-0");
-    let entry = super::read_registry(&shard).unwrap().into_iter().find(|e| e.name == "idx").unwrap();
-    let tier = entry.kind.and_then(skeg_vector::QuantKind::from_wire).unwrap();
+    let entry = super::read_registry(&shard)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.name == "idx")
+        .unwrap();
+    let tier = entry
+        .kind
+        .and_then(skeg_vector::QuantKind::from_wire)
+        .unwrap();
     let vdir = shard.join("vindex-idx");
     let idx = skeg_vector::DiskVamanaIndex::open_with_tier_full(&vdir, tier, false, false).unwrap();
-    assert_eq!(idx.tombstone_count(), 600, "fixture: the deletes are tombstones");
+    assert_eq!(
+        idx.tombstone_count(),
+        600,
+        "fixture: the deletes are tombstones"
+    );
     let arc = std::sync::Arc::new(super::index_lock::IndexLock::new(
         "idx",
         super::Vindex::recovered(
@@ -218,22 +326,55 @@ async fn deletes_whose_tombstones_a_delete_patch_reclaimed_leave_the_cached_sets
         // Admitted as the ladder is when the fold budget is free, whatever
         // else in this process is folding.
         let rung = super::maintenance_tick_waiting(&arc, &vdir, 0, true, 4096).await;
-        assert_eq!(rung, Some(super::Rung::DeletePatch), "fixture: the ladder chose a delete-patch");
-        assert_eq!(arc.read().backend.tombstone_count(), 0, "the delete-patch reclaimed the tombstones");
+        assert_eq!(
+            rung,
+            Some(super::Rung::DeletePatch),
+            "fixture: the ladder chose a delete-patch"
+        );
+        assert_eq!(
+            arc.read().backend.tombstone_count(),
+            0,
+            "the delete-patch reclaimed the tombstones"
+        );
     }
     drop(arc);
 
-    let tagged = |g: u64| -> Vec<u64> { (0..6_000u64).filter(|id| id % 10 != 0 && id % 2 == g).collect() };
-    let expected: BTreeMap<String, Vec<u64>> =
-        [("g = 1", tagged(0)), ("g = 2", tagged(1)), ("h = 5", vec![])].into_iter().map(|(f, v)| (f.to_owned(), v)).collect();
+    let tagged = |g: u64| -> Vec<u64> {
+        (0..6_000u64)
+            .filter(|id| id % 10 != 0 && id % 2 == g)
+            .collect()
+    };
+    let expected: BTreeMap<String, Vec<u64>> = [
+        ("g = 1", tagged(0)),
+        ("g = 2", tagged(1)),
+        ("h = 5", vec![]),
+    ]
+    .into_iter()
+    .map(|(f, v)| (f.to_owned(), v))
+    .collect();
     let c = copy(d.path());
     let r = inspect_copy(c.path(), &FILTERS, true).await.unwrap();
     for f in FILTERS {
-        assert_eq!(r.matches[f].ids.as_ref(), Some(&expected[f]), "reference {f}");
-        assert_eq!(&r.served[&Served::Cache].matches[f], &expected[f], "served with the cache {f}");
-        assert_eq!(&r.served[&Served::NoCache].matches[f], &expected[f], "served without the cache {f}");
+        assert_eq!(
+            r.matches[f].ids.as_ref(),
+            Some(&expected[f]),
+            "reference {f}"
+        );
+        assert_eq!(
+            &r.served[&Served::Cache].matches[f],
+            &expected[f],
+            "served with the cache {f}"
+        );
+        assert_eq!(
+            &r.served[&Served::NoCache].matches[f],
+            &expected[f],
+            "served without the cache {f}"
+        );
     }
-    assert!(r.served[&Served::Cache].cache_used.iter().all(|&u| u), "the stamped cache was not taken");
+    assert!(
+        r.served[&Served::Cache].cache_used.iter().all(|&u| u),
+        "the stamped cache was not taken"
+    );
 }
 
 // ── What a stale cache would do to the plan and the results ─────────────────
@@ -259,7 +400,9 @@ async fn routed(dir: &Path, tagged: impl Fn(u64) -> bool) -> ShardSet {
     s.vindex_create("idx", DIM, 1, 1).await.unwrap();
     for id in 0..ROWS {
         let p: &'static [u8] = if tagged(id) { b"t=1" } else { b"t=0" };
-        s.vset("idx", id, row(id), 0, None, Some(Bytes::from_static(p))).await.unwrap();
+        s.vset("idx", id, row(id), 0, None, Some(Bytes::from_static(p)))
+            .await
+            .unwrap();
     }
     s.vindex_consolidate("idx").await.unwrap();
     s.write_snapshot_and_payload_indexes().await;
@@ -272,12 +415,30 @@ async fn served_answers(dir: &Path) -> Vec<(Vec<u64>, String, u64)> {
     let mut out = Vec::new();
     for q in 0..20u64 {
         let (hits, ex) = s
-            .vsearch_explained("idx", row(1_000_000 + q), 10, 0, 0, false, Some(crate::payload::parse_filter("t = 1").unwrap()), 0, true)
+            .vsearch_explained(
+                "idx",
+                row(1_000_000 + q),
+                10,
+                0,
+                0,
+                false,
+                Some(crate::payload::parse_filter("t = 1").unwrap()),
+                0,
+                true,
+            )
             .await
             .unwrap();
         let st = &ex.shards[0].1;
-        let plan = st.engine.as_ref().map(|e| format!("{:?}", e.plan)).unwrap_or_default();
-        out.push((hits.into_iter().map(|h| h.0).collect(), plan, st.filter.as_ref().unwrap().matched));
+        let plan = st
+            .engine
+            .as_ref()
+            .map(|e| format!("{:?}", e.plan))
+            .unwrap_or_default();
+        out.push((
+            hits.into_iter().map(|h| h.0).collect(),
+            plan,
+            st.filter.as_ref().unwrap().matched,
+        ));
     }
     s.shutdown().await.unwrap();
     out
@@ -334,9 +495,16 @@ async fn deleted_rows_folded_away_do_not_change_a_routed_plan() {
 #[tokio::test]
 #[ignore = "diagnostic: prints, asserts nothing"]
 async fn stale_cache_effect_probe() {
-    for (what, fold) in [("12,200 live of 12,500, deletes pending", false), ("20,000 live of 30,000, folded", true)] {
+    for (what, fold) in [
+        ("12,200 live of 12,500, deletes pending", false),
+        ("20,000 live of 30,000, folded", true),
+    ] {
         let d = TempDir::new().unwrap();
-        let (tagged, step, upto) = if fold { (30_000, 3, 30_000) } else { (12_500, 1, 300) };
+        let (tagged, step, upto) = if fold {
+            (30_000, 3, 30_000)
+        } else {
+            (12_500, 1, 300)
+        };
         let s = routed(d.path(), |id| id < tagged).await;
         for id in (0..upto).step_by(step) {
             assert!(s.vdel("idx", id, 0).await.unwrap());
@@ -348,12 +516,23 @@ async fn stale_cache_effect_probe() {
         let with = served_answers(d.path()).await;
         std::fs::remove_file(d.path().join("shard-0/vindex-idx/payload.idx")).unwrap();
         let without = served_answers(d.path()).await;
-        let plans: BTreeMap<(String, String), usize> = with.iter().zip(&without).fold(BTreeMap::new(), |mut m, (w, n)| {
-            *m.entry((w.1.clone(), n.1.clone())).or_default() += 1;
-            m
-        });
-        let differing = with.iter().zip(&without).filter(|(w, n)| w.0 != n.0).count();
-        let lost: usize = with.iter().zip(&without).map(|(w, n)| n.0.iter().filter(|id| !w.0.contains(id)).count()).sum();
+        let plans: BTreeMap<(String, String), usize> =
+            with.iter()
+                .zip(&without)
+                .fold(BTreeMap::new(), |mut m, (w, n)| {
+                    *m.entry((w.1.clone(), n.1.clone())).or_default() += 1;
+                    m
+                });
+        let differing = with
+            .iter()
+            .zip(&without)
+            .filter(|(w, n)| w.0 != n.0)
+            .count();
+        let lost: usize = with
+            .iter()
+            .zip(&without)
+            .map(|(w, n)| n.0.iter().filter(|id| !w.0.contains(id)).count())
+            .sum();
         println!(
             "{what}: matches with {} without {}; plans (with, without) {plans:?}; queries with other results {differing}/20; results lost {lost}",
             with[0].2, without[0].2
@@ -377,12 +556,23 @@ fn an_occupied_fold_budget_holds_the_patch_until_it_is_free() {
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         println!("{stdout}");
-        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
-        assert!(stdout.contains("FOLD-BUDGET-CASE held back, then patched"), "{stdout}");
+        assert!(
+            output.status.success(),
+            "the child failed\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("FOLD-BUDGET-CASE held back, then patched"),
+            "{stdout}"
+        );
         return;
     }
     use std::future::Future;
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     let d = TempDir::new().unwrap();
     let (arc, vdir) = rt.block_on(ready_for_a_patch(d.path()));
     rt.block_on(async {
@@ -417,4 +607,3 @@ fn an_occupied_fold_budget_holds_the_patch_until_it_is_free() {
     });
     println!("FOLD-BUDGET-CASE held back, then patched");
 }
-

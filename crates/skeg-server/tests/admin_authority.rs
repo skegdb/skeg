@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use skeg_server::{AnonymousPolicy, QuotaAdminError, Server, TenantBackend, TenantId, TenantLimits, TenantQos};
+use skeg_server::{
+    AnonymousPolicy, QuotaAdminError, Server, TenantBackend, TenantId, TenantLimits, TenantQos,
+};
 
 /// A backend whose admin check answers yes for every tenant, the anonymous
 /// one included: the server must not take that as the login it never saw.
@@ -59,7 +61,10 @@ fn reply(s: &mut TcpStream, buf: &mut Vec<u8>) -> skeg_resp3::Frame {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_admin_command_needs_a_verified_login() {
     let dir = tempfile::tempdir().unwrap();
-    let server = Server::bind_with_shards("127.0.0.1:0", dir.path(), 1, 0).await.unwrap().with_tenant_backend(Arc::new(EveryoneAdmin));
+    let server = Server::bind_with_shards("127.0.0.1:0", dir.path(), 1, 0)
+        .await
+        .unwrap()
+        .with_tenant_backend(Arc::new(EveryoneAdmin));
     let addr = server.local_addr().unwrap();
     let (stop, rx) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(async move {
@@ -80,7 +85,11 @@ async fn an_admin_command_needs_a_verified_login() {
         s.write_all(&command(&["HELLO", "3"])).unwrap();
         let hello = reply(&mut s, &mut buf);
         let mut out = vec![format!("{hello:?}")];
-        for args in [&["SKEG.QUOTA.GET", "acme"][..], &["SKEG.QUOTA.SET", "acme", "1", "1"], &["SKEG.TENANT.ERASE", "acme"]] {
+        for args in [
+            &["SKEG.QUOTA.GET", "acme"][..],
+            &["SKEG.QUOTA.SET", "acme", "1", "1"],
+            &["SKEG.TENANT.ERASE", "acme"],
+        ] {
             s.write_all(&command(args)).unwrap();
             out.push(format!("{:?}", reply(&mut s, &mut buf)));
         }
@@ -88,9 +97,16 @@ async fn an_admin_command_needs_a_verified_login() {
     })
     .await
     .unwrap();
-    assert!(replies[0].starts_with("Map"), "the anonymous HELLO on a lenient server: {}", replies[0]);
+    assert!(
+        replies[0].starts_with("Map"),
+        "the anonymous HELLO on a lenient server: {}",
+        replies[0]
+    );
     for r in &replies[1..] {
-        assert!(r.contains("admin privileges required"), "an admin command ran without a verified login: {r}");
+        assert!(
+            r.contains("admin privileges required"),
+            "an admin command ran without a verified login: {r}"
+        );
     }
     let _ = stop.send(());
     let _ = task.await;
@@ -183,8 +199,14 @@ fn session(addr: std::net::SocketAddr, login: Option<&str>, commands: &[&[&str]]
 async fn only_a_verified_admin_runs_admin_commands() {
     for policy in [AnonymousPolicy::Lenient, AnonymousPolicy::Strict] {
         let dir = tempfile::tempdir().unwrap();
-        let backend = Arc::new(Staff { policy, writes: AtomicUsize::new(0) });
-        let server = Server::bind_with_shards("127.0.0.1:0", dir.path(), 1, 0).await.unwrap().with_tenant_backend(backend.clone());
+        let backend = Arc::new(Staff {
+            policy,
+            writes: AtomicUsize::new(0),
+        });
+        let server = Server::bind_with_shards("127.0.0.1:0", dir.path(), 1, 0)
+            .await
+            .unwrap()
+            .with_tenant_backend(backend.clone());
         let addr = server.local_addr().unwrap();
         let (stop, rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(server.run_resp3_until_with_timeout(
@@ -203,22 +225,45 @@ async fn only_a_verified_admin_runs_admin_commands() {
         let (kept, admin) = tokio::task::spawn_blocking(move || {
             let set = session(addr, Some("acme"), &[&["SET", "k", "kept-value"]]);
             assert!(set[1].contains("OK"), "{policy:?}: acme's SET: {set:?}");
-            for (who, login, refusal) in [("anonymous", None, anonymous_refusal), ("tenant", Some("acme"), "admin privileges required")] {
+            for (who, login, refusal) in [
+                ("anonymous", None, anonymous_refusal),
+                ("tenant", Some("acme"), "admin privileges required"),
+            ] {
                 let replies = session(addr, login, &all);
                 for (args, r) in all.iter().zip(&replies[1..]) {
-                    assert!(r.contains(refusal), "{policy:?}: the {who} ran {args:?}: {r}");
+                    assert!(
+                        r.contains(refusal),
+                        "{policy:?}: the {who} ran {args:?}: {r}"
+                    );
                 }
             }
             let kept = session(addr, Some("acme"), &[&["GET", "k"]]);
-            (kept, session(addr, Some("root"), &[READS[0], READS[1], WRITES[0], WRITES[1]]))
+            (
+                kept,
+                session(
+                    addr,
+                    Some("root"),
+                    &[READS[0], READS[1], WRITES[0], WRITES[1]],
+                ),
+            )
         })
         .await
         .unwrap();
-        assert!(kept[1].contains("kept-value"), "{policy:?}: a refused admin command erased acme's data: {kept:?}");
+        assert!(
+            kept[1].contains("kept-value"),
+            "{policy:?}: a refused admin command erased acme's data: {kept:?}"
+        );
         for r in &admin[1..] {
-            assert!(!r.contains("Error"), "{policy:?}: the verified admin was refused: {admin:?}");
+            assert!(
+                !r.contains("Error"),
+                "{policy:?}: the verified admin was refused: {admin:?}"
+            );
         }
-        assert_eq!(backend.writes.load(Ordering::SeqCst), 2, "{policy:?}: only the admin's two writes reach the store");
+        assert_eq!(
+            backend.writes.load(Ordering::SeqCst),
+            2,
+            "{policy:?}: only the admin's two writes reach the store"
+        );
         let _ = stop.send(());
         task.await.unwrap().unwrap();
     }

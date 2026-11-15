@@ -1228,7 +1228,8 @@ async fn recovery_fallback_stays_within_the_cgroup_budget() {
     // The cgroup's peak, not the recovery's own cost: it is charged for
     // everything this case did, file cache included. It shows the case
     // completed inside the limit and nothing more.
-    let peak = std::fs::read_to_string("/sys/fs/cgroup/memory.peak").map_or_else(|_| "unavailable".to_owned(), |text| text.trim().to_owned());
+    let peak = std::fs::read_to_string("/sys/fs/cgroup/memory.peak")
+        .map_or_else(|_| "unavailable".to_owned(), |text| text.trim().to_owned());
     let cost = reopened.recovery_cost();
     // The temporary structures a full scan is allowed, named one by one:
     //  - the rehash that builds the winners' table: while it grows, the old

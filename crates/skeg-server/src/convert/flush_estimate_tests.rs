@@ -20,16 +20,33 @@ const TIERS: [QuantKind; 4] = [
     QuantKind::TurboQuant { bits: 4 },
 ];
 const PLACEMENTS: [Placement; 3] = [
-    Placement { mmap_tier: false, mmap_graph: false },
-    Placement { mmap_tier: true, mmap_graph: false },
-    Placement { mmap_tier: false, mmap_graph: true },
+    Placement {
+        mmap_tier: false,
+        mmap_graph: false,
+    },
+    Placement {
+        mmap_tier: true,
+        mmap_graph: false,
+    },
+    Placement {
+        mmap_tier: false,
+        mmap_graph: true,
+    },
 ];
 
 fn row(id: u64, dim: usize) -> Vec<f32> {
-    (0..dim).map(|i| ((id as usize * 31 + i) % 97) as f32 / 97.0 + 0.01).collect()
+    (0..dim)
+        .map(|i| ((id as usize * 31 + i) % 97) as f32 / 97.0 + 0.01)
+        .collect()
 }
 
-fn index(dir: &std::path::Path, dim: usize, tier: QuantKind, placement: Placement, rows: std::ops::Range<u64>) -> DiskVamanaIndex {
+fn index(
+    dir: &std::path::Path,
+    dim: usize,
+    tier: QuantKind,
+    placement: Placement,
+    rows: std::ops::Range<u64>,
+) -> DiskVamanaIndex {
     let mut idx = DiskVamanaIndex::create_empty_placed(dir, dim, 64, tier, placement).unwrap();
     idx.set_auto_flush(false);
     for id in rows {
@@ -43,7 +60,13 @@ fn index(dir: &std::path::Path, dim: usize, tier: QuantKind, placement: Placemen
 /// what was live before it, less what those writes hold in the delta and
 /// the tombstones and what the new run's row cache took from the query
 /// cache's own budget, and the estimate taken before its begin.
-fn flush(idx: &mut DiskVamanaIndex, dir: &std::path::Path, limit: usize, during: std::ops::Range<u64>, deleted: std::ops::Range<u64>) -> (u64, u64) {
+fn flush(
+    idx: &mut DiskVamanaIndex,
+    dir: &std::path::Path,
+    limit: usize,
+    during: std::ops::Range<u64>,
+    deleted: std::ops::Range<u64>,
+) -> (u64, u64) {
     let estimate = idx.flush_working_set_bytes(
         limit,
         during.end.saturating_sub(during.start) as usize,
@@ -53,7 +76,10 @@ fn flush(idx: &mut DiskVamanaIndex, dir: &std::path::Path, limit: usize, during:
     let cached = idx.memory_breakdown().query_cache_heap;
     let base = process_live_bytes();
     process_reset_peak();
-    let job = idx.flush_begin_at_most(limit).unwrap().expect("rows to flush");
+    let job = idx
+        .flush_begin_at_most(limit)
+        .unwrap()
+        .expect("rows to flush");
     let before = process_live_bytes();
     for id in during {
         idx.insert(id, &row(id, dim)).unwrap();
@@ -64,14 +90,25 @@ fn flush(idx: &mut DiskVamanaIndex, dir: &std::path::Path, limit: usize, during:
     let written = process_live_bytes().saturating_sub(before);
     let built = job.build(dir).unwrap();
     idx.flush_finish(built).unwrap().expect_clean();
-    let cache = idx.memory_breakdown().query_cache_heap.saturating_sub(cached);
-    let held = process_peak_bytes().saturating_sub(base).saturating_sub(written) as u64;
+    let cache = idx
+        .memory_breakdown()
+        .query_cache_heap
+        .saturating_sub(cached);
+    let held = process_peak_bytes()
+        .saturating_sub(base)
+        .saturating_sub(written) as u64;
     (held.saturating_sub(cache), estimate)
 }
 
 fn check(what: &str, peak: u64, estimate: u64) {
-    println!("FLUSH-ESTIMATE {what} peak={peak} estimate={estimate} ratio={:.2}", estimate as f64 / peak.max(1) as f64);
-    assert!(estimate >= peak, "{what}: a peak of {peak} B over an estimate of {estimate} B");
+    println!(
+        "FLUSH-ESTIMATE {what} peak={peak} estimate={estimate} ratio={:.2}",
+        estimate as f64 / peak.max(1) as f64
+    );
+    assert!(
+        estimate >= peak,
+        "{what}: a peak of {peak} B over an estimate of {estimate} B"
+    );
 }
 
 #[test]
@@ -81,17 +118,30 @@ fn a_flush_holds_no_more_than_its_estimate() {
         for tier in TIERS {
             for placement in PLACEMENTS {
                 for threads in [1usize, 16] {
-                    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                    let pool = rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .build()
+                        .unwrap();
                     let d = tempfile::TempDir::new().unwrap();
                     let dir = d.path().join("vindex-docs");
                     let mut idx = index(&dir, dim, tier, placement, 0..1024);
-                    let (peak, estimate) = pool.install(|| flush(&mut idx, &dir, usize::MAX, 0..0, 0..0));
-                    check(&format!("whole dim={dim} tier={tier:?} {placement:?} threads={threads}"), peak, estimate);
+                    let (peak, estimate) =
+                        pool.install(|| flush(&mut idx, &dir, usize::MAX, 0..0, 0..0));
+                    check(
+                        &format!("whole dim={dim} tier={tier:?} {placement:?} threads={threads}"),
+                        peak,
+                        estimate,
+                    );
                     for id in 1024..2048 {
                         idx.insert(id, &row(id, dim)).unwrap();
                     }
-                    let (peak, estimate) = pool.install(|| flush(&mut idx, &dir, 1024, 2048..3072, 0..0));
-                    check(&format!("written dim={dim} tier={tier:?} {placement:?} threads={threads}"), peak, estimate);
+                    let (peak, estimate) =
+                        pool.install(|| flush(&mut idx, &dir, 1024, 2048..3072, 0..0));
+                    check(
+                        &format!("written dim={dim} tier={tier:?} {placement:?} threads={threads}"),
+                        peak,
+                        estimate,
+                    );
                 }
             }
         }
@@ -124,7 +174,11 @@ fn the_rows_of_a_dropped_flush_are_flushed_within_the_limit_and_the_estimate() {
         let d = tempfile::TempDir::new().unwrap();
         let dir = d.path().join("vindex-docs");
         let mut idx = index(&dir, 256, tier, PLACEMENTS[0], 0..1024);
-        drop(idx.flush_begin_at_most(1024).unwrap().expect("rows to flush"));
+        drop(
+            idx.flush_begin_at_most(1024)
+                .unwrap()
+                .expect("rows to flush"),
+        );
         assert_eq!(idx.delta_len(), 0, "the dropped job's rows are staged");
         for id in 1024..1100 {
             idx.insert(id, &row(id, 256)).unwrap();
@@ -161,7 +215,12 @@ fn a_small_flush_finishing_over_many_tombstones_holds_no_more_than_its_estimate(
         let d = tempfile::TempDir::new().unwrap();
         let dir = d.path().join("vindex-docs");
         let mut idx = index(&dir, 32, tier, PLACEMENTS[0], 0..RUN);
-        let built = idx.flush_begin().unwrap().expect("rows to flush").build(&dir).unwrap();
+        let built = idx
+            .flush_begin()
+            .unwrap()
+            .expect("rows to flush")
+            .build(&dir)
+            .unwrap();
         idx.flush_finish(built).unwrap().expect_clean();
         for id in RUN..RUN + 256 {
             idx.insert(id, &row(id, 32)).unwrap();

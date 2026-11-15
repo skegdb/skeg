@@ -40,12 +40,35 @@ async fn write_store(root: &Path, case: &Value) {
         shards[s].push((ID, vec![1.0f32, if odd { f32::from_bits(1) } else { 0.0 }]));
     }
     shards[0].push((case["alone"].as_u64().unwrap(), vec![0.0, 1.0]));
-    test_store::write(root, SHARDS, &[Index { name, dim: 2, shards }]);
-    std::fs::write(root.join(format!("router-{name}.bin")), test_store::router_v1(3, 2, 7, &[1.0, 0.0, 0.0, 1.0, 0.5, 0.5])).unwrap();
+    test_store::write(
+        root,
+        SHARDS,
+        &[Index {
+            name,
+            dim: 2,
+            shards,
+        }],
+    );
+    std::fs::write(
+        root.join(format!("router-{name}.bin")),
+        test_store::router_v1(3, 2, 7, &[1.0, 0.0, 0.0, 1.0, 0.5, 0.5]),
+    )
+    .unwrap();
     let key = test_store::payload_key(name, ID);
-    for c in case["copies"].as_array().unwrap().iter().chain(case["stray"].as_array().unwrap()) {
+    for c in case["copies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(case["stray"].as_array().unwrap())
+    {
         if let Some(p) = payload(&c["payload"]) {
-            test_store::put_within(root, c["shard"].as_u64().unwrap() as usize, &[(key.clone(), p)], 1 << 20).await;
+            test_store::put_within(
+                root,
+                c["shard"].as_u64().unwrap() as usize,
+                &[(key.clone(), p)],
+                1 << 20,
+            )
+            .await;
         }
     }
     // Every shard's log, in segments small enough to scan quickly.
@@ -55,7 +78,11 @@ async fn write_store(root: &Path, case: &Value) {
 }
 
 fn kinds_of(report: &crate::convert::diagnostics::Report) -> BTreeMap<String, u64> {
-    Undecided::ALL.iter().filter(|k| report.count(**k) > 0).map(|k| (format!("{k:?}"), report.count(*k))).collect()
+    Undecided::ALL
+        .iter()
+        .filter(|k| report.count(**k) > 0)
+        .map(|k| (format!("{k:?}"), report.count(*k)))
+        .collect()
 }
 
 /// The verdict alone, under no declaration: its outcome and kinds, and the
@@ -64,7 +91,12 @@ fn decided(rt: &tokio::runtime::Runtime, root: &Path) -> Value {
     let locks = crate::convert::lock_reopened(root).unwrap();
     let budget = Budget::new(1 << 30).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
-    let (outcome, kinds, counts, error) = match rt.block_on(verdict(&locks, &budget, scratch.path(), PrefixedKeys::Undeclared)) {
+    let (outcome, kinds, counts, error) = match rt.block_on(verdict(
+        &locks,
+        &budget,
+        scratch.path(),
+        PrefixedKeys::Undeclared,
+    )) {
         Ok((counts, report)) => {
             let counts = counts.map(|c| {
                 let floor = c.floor().map(|(f, _)| {
@@ -97,11 +129,12 @@ fn routed_case(rt: &tokio::runtime::Runtime, case: &Value) -> Value {
         let locks = crate::convert::lock_reopened(&root).unwrap();
         let budget = Budget::new(1 << 30).unwrap();
         let scratch = tempfile::TempDir::new().unwrap();
-        let (outcome, kinds, error) = match rt.block_on(read_source(&locks, &budget, scratch.path())) {
-            Ok(Ok(_)) => ("WHOLE", BTreeMap::new(), None),
-            Ok(Err(report)) => ("INCOMPLETE", kinds_of(&report), None),
-            Err(e) => ("ERROR", BTreeMap::new(), Some(e.to_string())),
-        };
+        let (outcome, kinds, error) =
+            match rt.block_on(read_source(&locks, &budget, scratch.path())) {
+                Ok(Ok(_)) => ("WHOLE", BTreeMap::new(), None),
+                Ok(Err(report)) => ("INCOMPLETE", kinds_of(&report), None),
+                Err(e) => ("ERROR", BTreeMap::new(), Some(e.to_string())),
+            };
         json!({ "outcome": outcome, "kinds": kinds, "error": error, "credit_after": budget.reserved() })
     };
     let w = rt.block_on(write_alone(&root, case["index"].as_str().unwrap()));
@@ -131,7 +164,11 @@ fn cc2_routed_bridge_cases() {
     let cases: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let cases = cases["cases"].as_array().expect("a list of cases");
     // The routed writer waits in place: a runtime of more than one thread.
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     for case in cases {
         println!("CC2-ROUTED {}", routed_case(&rt, case));
     }

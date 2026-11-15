@@ -16,7 +16,9 @@ use skeg_vector::{DiskVamanaIndex, VamanaConfig, VamanaIndex};
 const DIM: usize = 8;
 
 fn row(i: u64) -> Vec<f32> {
-    (0..DIM).map(|j| ((i as usize * 31 + j * 17) % 97) as f32 / 97.0 + 0.01).collect()
+    (0..DIM)
+        .map(|j| ((i as usize * 31 + j * 17) % 97) as f32 / 97.0 + 0.01)
+        .collect()
 }
 
 /// A base of 32 rows, one run of 8 rows (100..108), and 4 rows in the WAL
@@ -24,13 +26,20 @@ fn row(i: u64) -> Vec<f32> {
 fn index_with_run_and_wal(dir: &Path) -> PathBuf {
     let ids: Vec<u64> = (0..32).collect();
     let vectors: Vec<f32> = ids.iter().flat_map(|&i| row(i)).collect();
-    VamanaIndex::build(vectors, ids, DIM, &VamanaConfig::default()).save(dir).unwrap();
+    VamanaIndex::build(vectors, ids, DIM, &VamanaConfig::default())
+        .save(dir)
+        .unwrap();
     let mut idx = DiskVamanaIndex::open(dir).unwrap();
     idx.set_auto_flush(false);
     for id in 100..108 {
         idx.insert(id, &row(id)).unwrap();
     }
-    let built = idx.flush_begin().unwrap().expect("a delta to flush").build(dir).unwrap();
+    let built = idx
+        .flush_begin()
+        .unwrap()
+        .expect("a delta to flush")
+        .build(dir)
+        .unwrap();
     idx.flush_finish(built).unwrap().expect_clean();
     for id in 200..204 {
         idx.insert(id, &row(id)).unwrap();
@@ -69,7 +78,9 @@ fn a_wal_that_cannot_be_read_refuses_the_open_even_when_it_can_be_appended_to() 
     index_with_run_and_wal(&dir);
     // Write-only: the read fails, the append open that follows it succeeds.
     let _r = chmod(&dir.join("delta.log"), 0o200);
-    let err = DiskVamanaIndex::open(&dir).err().expect("an open that forgot the WAL's rows");
+    let err = DiskVamanaIndex::open(&dir)
+        .err()
+        .expect("an open that forgot the WAL's rows");
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
 }
 
@@ -80,7 +91,9 @@ fn a_directory_that_cannot_be_listed_refuses_the_open() {
     index_with_run_and_wal(&dir);
     // Searchable, not listable: every file opened by name still opens.
     let _r = chmod(&dir, 0o300);
-    let err = DiskVamanaIndex::open(&dir).err().expect("an open that could not see its runs");
+    let err = DiskVamanaIndex::open(&dir)
+        .err()
+        .expect("an open that could not see its runs");
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
 }
 
@@ -111,7 +124,9 @@ fn an_unreadable_directory_entry_refuses_the_open() {
     let hit = fired(WriteFailpoint::ReopenRunEntry);
     disarm_all();
     assert!(hit, "the point was never reached");
-    let err = got.err().expect("an open that skipped an entry it could not read");
+    let err = got
+        .err()
+        .expect("an open that skipped an entry it could not read");
     assert!(err.to_string().contains("listing runs"), "{err}");
 }
 
@@ -123,9 +138,15 @@ fn a_run_marker_that_cannot_be_checked_refuses_the_open_and_keeps_the_run() {
     let err = {
         // Not searchable: whether `run.ok` exists cannot be known.
         let _r = chmod(&run, 0o000);
-        DiskVamanaIndex::open(&dir).err().expect("an open that took an unknown marker for an absent one")
+        DiskVamanaIndex::open(&dir)
+            .err()
+            .expect("an open that took an unknown marker for an absent one")
     };
     assert!(err.to_string().contains("run.ok"), "{err}");
     assert!(run.join("run.ok").exists(), "the run was removed");
-    assert_eq!(DiskVamanaIndex::open(&dir).unwrap().len(), 44, "the store is whole once readable again");
+    assert_eq!(
+        DiskVamanaIndex::open(&dir).unwrap().len(),
+        44,
+        "the store is whole once readable again"
+    );
 }

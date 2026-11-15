@@ -187,8 +187,8 @@ mod section_tests {
     }
 }
 
-pub mod counter;
 pub(crate) mod compaction_budget;
+pub mod counter;
 pub(crate) mod dir_lock_retry;
 pub mod failpoint;
 pub mod group_commit;

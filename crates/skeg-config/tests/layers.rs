@@ -24,15 +24,14 @@ fn boolean_presence_and_precedence_exhaustively() {
             let r = resolve(true, candidates, true).unwrap();
             let highest = (0..4).rev().find(|b| present & (1 << b) != 0);
             let expected = highest.is_none_or(|b| values & (1 << b) != 0);
-            let origin = highest
-                .map_or(Layer::BuiltIn, |b| {
-                    [
-                        Layer::File,
-                        Layer::Automatic,
-                        Layer::Environment,
-                        Layer::CommandLine,
-                    ][b]
-                });
+            let origin = highest.map_or(Layer::BuiltIn, |b| {
+                [
+                    Layer::File,
+                    Layer::Automatic,
+                    Layer::Environment,
+                    Layer::CommandLine,
+                ][b]
+            });
             assert_eq!(r.effective.value, expected);
             assert_eq!(r.effective.origin.layer, origin);
             assert_eq!(r.shadowed.len(), present.count_ones() as usize);

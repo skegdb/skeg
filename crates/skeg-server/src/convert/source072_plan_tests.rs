@@ -9,11 +9,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use super::NAME_MAX;
+use super::plan::SMALL_FILE_LIMIT;
 use super::*;
 use crate::convert::budget::Budget;
 use crate::convert::fold;
-use super::plan::SMALL_FILE_LIMIT;
-use super::NAME_MAX;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Index {
@@ -25,7 +25,13 @@ struct Index {
 type Read = (BTreeMap<(usize, String), Index>, BTreeSet<String>);
 
 fn named(d: &Defect) -> String {
-    format!("{:?} {} {:?} {}", d.kind, d.file.display(), d.offset, d.detail)
+    format!(
+        "{:?} {} {:?} {}",
+        d.kind,
+        d.file.display(),
+        d.offset,
+        d.detail
+    )
 }
 
 /// What the whole-file reader and the replays make of a store.
@@ -36,7 +42,10 @@ fn whole(locks: &SourceLocks) -> Read {
     for ix in &src.indexes {
         let mut index = Index::default();
         if ix.generation == 0 {
-            index.rows = replay(&ix.base.rows, &ix.wal).into_iter().map(|(id, v)| (id, (v, 0))).collect();
+            index.rows = replay(&ix.base.rows, &ix.wal)
+                .into_iter()
+                .map(|(id, v)| (id, (v, 0)))
+                .collect();
         } else {
             match replay_versioned(Path::new(&ix.name), &ix.base, &ix.runs, &ix.wal) {
                 Ok(r) => {
@@ -67,31 +76,44 @@ fn streamed(locks: &SourceLocks, budget: &Budget) -> Read {
         let mut index = Index::default();
         let mut row = vec![0u8; p.dim as usize * 4];
         let before = defects.len();
-        let memory = plan::ReplayMemory { sort: 64 << 10, window: 4 << 10 };
-        plan::replay_index(locks, p, budget, scratch.path(), memory, &mut defects, |id, decided| {
-            let mut vector_of = |at| {
-                plan::read_vector(locks, p, at, &mut row).unwrap();
-                row.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<u32>>()
-            };
-            match decided {
-                plan::Decided::Legacy(Some(at)) => {
-                    index.rows.insert(id, (vector_of(at), 0));
+        let memory = plan::ReplayMemory {
+            sort: 64 << 10,
+            window: 4 << 10,
+        };
+        plan::replay_index(
+            locks,
+            p,
+            budget,
+            scratch.path(),
+            memory,
+            &mut defects,
+            |id, decided| {
+                let mut vector_of = |at| {
+                    plan::read_vector(locks, p, at, &mut row).unwrap();
+                    row.chunks_exact(4)
+                        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                        .collect::<Vec<u32>>()
+                };
+                match decided {
+                    plan::Decided::Legacy(Some(at)) => {
+                        index.rows.insert(id, (vector_of(at), 0));
+                    }
+                    plan::Decided::Legacy(None) => {}
+                    plan::Decided::Versioned(s) => {
+                        if let Some((at, v)) = s.live {
+                            index.rows.insert(id, (vector_of(at), v));
+                        }
+                        if let Some(t) = s.tombstone {
+                            index.tombstones.insert(id, t);
+                        }
+                        if let Some(r) = s.payload {
+                            index.refs.insert(id, r);
+                        }
+                    }
                 }
-                plan::Decided::Legacy(None) => {}
-                plan::Decided::Versioned(s) => {
-                    if let Some((at, v)) = s.live {
-                        index.rows.insert(id, (vector_of(at), v));
-                    }
-                    if let Some(t) = s.tombstone {
-                        index.tombstones.insert(id, t);
-                    }
-                    if let Some(r) = s.payload {
-                        index.refs.insert(id, r);
-                    }
-                }
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
         .unwrap();
         // An index with a defect of its own is not read on, as a whole read
         // leaves it out; a torn tail alone still reads, as there.
@@ -100,7 +122,12 @@ fn streamed(locks: &SourceLocks, budget: &Budget) -> Read {
             out.insert((p.shard, p.name.clone()), index);
         }
     }
-    let named_all = plan.defects.iter().chain(defects.iter()).map(named).collect();
+    let named_all = plan
+        .defects
+        .iter()
+        .chain(defects.iter())
+        .map(named)
+        .collect();
     drop(defects);
     assert_eq!(budget.reserved(), plan_held, "credit kept past the replays");
     drop(plan);
@@ -111,7 +138,13 @@ fn streamed(locks: &SourceLocks, budget: &Budget) -> Read {
 fn unpack(tgz: &str) -> tempfile::TempDir {
     let d = tempfile::TempDir::new().unwrap();
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{tgz}"));
-    let st = std::process::Command::new("tar").arg("-xzf").arg(path).arg("-C").arg(d.path()).status().unwrap();
+    let st = std::process::Command::new("tar")
+        .arg("-xzf")
+        .arg(path)
+        .arg("-C")
+        .arg(d.path())
+        .status()
+        .unwrap();
     assert!(st.success());
     d
 }
@@ -123,10 +156,17 @@ fn same(root: &Path, what: &str, damaged: bool) {
     let locks = crate::convert::lock_source(root).unwrap();
     let budget = Budget::new(64 << 20).unwrap();
     let (old_rows, old_defects) = whole(&locks);
-    assert!(!damaged || !old_defects.is_empty(), "{what}: the damage made no defect, the case proves nothing");
+    assert!(
+        !damaged || !old_defects.is_empty(),
+        "{what}: the damage made no defect, the case proves nothing"
+    );
     let (new_rows, new_defects) = streamed(&locks, &budget);
     assert_eq!(new_defects, old_defects, "{what}: defects");
-    assert_eq!(new_rows.keys().collect::<Vec<_>>(), old_rows.keys().collect::<Vec<_>>(), "{what}: indexes read");
+    assert_eq!(
+        new_rows.keys().collect::<Vec<_>>(),
+        old_rows.keys().collect::<Vec<_>>(),
+        "{what}: indexes read"
+    );
     for (k, old) in &old_rows {
         assert_eq!(&new_rows[k], old, "{what}: index {k:?}");
     }
@@ -134,7 +174,12 @@ fn same(root: &Path, what: &str, damaged: bool) {
 
 #[test]
 fn every_qualified_store_replays_as_it_reads_whole() {
-    for tgz in ["store-0.7.2.tgz", "store-0.7.0-history.tgz", "store-0.7.2-history.tgz", "store-0.7.2-tenants.tgz"] {
+    for tgz in [
+        "store-0.7.2.tgz",
+        "store-0.7.0-history.tgz",
+        "store-0.7.2-history.tgz",
+        "store-0.7.2-tenants.tgz",
+    ] {
         let d = unpack(tgz);
         same(&d.path().join("data"), tgz, false);
     }
@@ -163,20 +208,39 @@ fn find(root: &Path, name: &str) -> Vec<PathBuf> {
 fn damage_made_for_the_qualified_stores_reads_the_same_streamed() {
     type Damage = fn(&Path);
     let cases: [(&str, &str, Damage); 7] = [
-        ("a base naming an id twice", "store-0.7.2-history.tgz", |root| {
-            let g = &find(root, "graph.vmn")[0];
-            let mut b = std::fs::read(g).unwrap();
-            let id: [u8; 8] = b[64..72].try_into().unwrap();
-            b[72..80].copy_from_slice(&id);
-            std::fs::write(g, b).unwrap();
-        }),
-        ("a log cut in its last record", "store-0.7.2-history.tgz", |root| {
-            let l = find(root, "delta.log").into_iter().find(|p| std::fs::metadata(p).unwrap().len() > 20).unwrap();
-            let len = std::fs::metadata(&l).unwrap().len();
-            std::fs::OpenOptions::new().write(true).open(&l).unwrap().set_len(len - 3).unwrap();
-        }),
+        (
+            "a base naming an id twice",
+            "store-0.7.2-history.tgz",
+            |root| {
+                let g = &find(root, "graph.vmn")[0];
+                let mut b = std::fs::read(g).unwrap();
+                let id: [u8; 8] = b[64..72].try_into().unwrap();
+                b[72..80].copy_from_slice(&id);
+                std::fs::write(g, b).unwrap();
+            },
+        ),
+        (
+            "a log cut in its last record",
+            "store-0.7.2-history.tgz",
+            |root| {
+                let l = find(root, "delta.log")
+                    .into_iter()
+                    .find(|p| std::fs::metadata(p).unwrap().len() > 20)
+                    .unwrap();
+                let len = std::fs::metadata(&l).unwrap().len();
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&l)
+                    .unwrap()
+                    .set_len(len - 3)
+                    .unwrap();
+            },
+        ),
         ("a log checksum", "store-0.7.2-history.tgz", |root| {
-            let l = find(root, "delta.log").into_iter().find(|p| std::fs::metadata(p).unwrap().len() > 20).unwrap();
+            let l = find(root, "delta.log")
+                .into_iter()
+                .find(|p| std::fs::metadata(p).unwrap().len() > 20)
+                .unwrap();
             let mut b = std::fs::read(&l).unwrap();
             let at = b.len() - 1;
             b[at] ^= 0xff;
@@ -185,33 +249,54 @@ fn damage_made_for_the_qualified_stores_reads_the_same_streamed() {
         ("a vectors file one byte short", "store-0.7.2.tgz", |root| {
             let v = &find(root, "vectors.bin")[0];
             let len = std::fs::metadata(v).unwrap().len();
-            std::fs::OpenOptions::new().write(true).open(v).unwrap().set_len(len - 1).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(v)
+                .unwrap()
+                .set_len(len - 1)
+                .unwrap();
         }),
-        ("a log missing", "store-0.7.2.tgz", |root| std::fs::remove_file(&find(root, "delta.log")[0]).unwrap()),
+        ("a log missing", "store-0.7.2.tgz", |root| {
+            std::fs::remove_file(&find(root, "delta.log")[0]).unwrap()
+        }),
         ("a slot naming nothing", "store-0.8pre-mixed.tgz", |root| {
             std::fs::write(&find(&root.join("M-ab/data"), "CURRENT")[0], b"7\n").unwrap();
         }),
-        ("a current index's run older than its base", "store-0.8pre-mixed.tgz", |root| {
-            // The base copied as a marked run whose every row is at version
-            // zero, the base's at five: a newer layer with an older copy.
-            for slot in find(&root.join("M-ab/data"), "base.id") {
-                let g = slot.parent().unwrap();
-                let run = g.parent().unwrap().join("run-1");
-                std::fs::create_dir(&run).unwrap();
-                for f in ["graph.vmn", "vectors.bin"] {
-                    std::fs::copy(g.join(f), run.join(f)).unwrap();
+        (
+            "a current index's run older than its base",
+            "store-0.8pre-mixed.tgz",
+            |root| {
+                // The base copied as a marked run whose every row is at version
+                // zero, the base's at five: a newer layer with an older copy.
+                for slot in find(&root.join("M-ab/data"), "base.id") {
+                    let g = slot.parent().unwrap();
+                    let run = g.parent().unwrap().join("run-1");
+                    std::fs::create_dir(&run).unwrap();
+                    for f in ["graph.vmn", "vectors.bin"] {
+                        std::fs::copy(g.join(f), run.join(f)).unwrap();
+                    }
+                    let len = std::fs::metadata(g.join("versions.bin")).unwrap().len() as usize;
+                    std::fs::write(run.join("versions.bin"), vec![0u8; len]).unwrap();
+                    std::fs::write(
+                        g.join("versions.bin"),
+                        (0..len / 8)
+                            .flat_map(|_| 5u64.to_le_bytes())
+                            .collect::<Vec<u8>>(),
+                    )
+                    .unwrap();
+                    std::fs::write(run.join("run.ok"), b"").unwrap();
                 }
-                let len = std::fs::metadata(g.join("versions.bin")).unwrap().len() as usize;
-                std::fs::write(run.join("versions.bin"), vec![0u8; len]).unwrap();
-                std::fs::write(g.join("versions.bin"), (0..len / 8).flat_map(|_| 5u64.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
-                std::fs::write(run.join("run.ok"), b"").unwrap();
-            }
-        }),
+            },
+        ),
     ];
     for (what, tgz, damage) in cases {
         let d = unpack(tgz);
         damage(d.path());
-        let root = if tgz.contains("mixed") { d.path().join("M-ab/data") } else { d.path().join("data") };
+        let root = if tgz.contains("mixed") {
+            d.path().join("M-ab/data")
+        } else {
+            d.path().join("data")
+        };
         same(&root, what, true);
     }
 }
@@ -281,13 +366,19 @@ fn a_control_file_past_its_limit_is_refused_never_read_as_its_prefix() {
                 std::fs::write(sd.join("vindexes.registry"), past(reg)).unwrap();
                 std::fs::create_dir(sd.join("vindex-i")).unwrap();
             }
-            "slot" => std::fs::write(sd.join("vindex-current/CURRENT"), past(b"1".to_vec())).unwrap(),
-            _ => std::fs::write(d.path().join("catalog-intents"), past(b"SCI1\n".to_vec())).unwrap(),
+            "slot" => {
+                std::fs::write(sd.join("vindex-current/CURRENT"), past(b"1".to_vec())).unwrap()
+            }
+            _ => {
+                std::fs::write(d.path().join("catalog-intents"), past(b"SCI1\n".to_vec())).unwrap()
+            }
         }
         let locks = crate::convert::lock_source(d.path()).unwrap();
         let budget = Budget::new(64 << 20).unwrap();
         match plan::plan_vectors(&locks, &budget) {
-            Err(stream::StreamError::Refused(r)) => assert!(r.to_string().contains("control file"), "{which}: {r}"),
+            Err(stream::StreamError::Refused(r)) => {
+                assert!(r.to_string().contains("control file"), "{which}: {r}")
+            }
             other => panic!("{which}: {other:?}"),
         }
         assert_eq!(budget.reserved(), 0, "{which}: credit kept");
@@ -308,7 +399,11 @@ fn a_vector_buffer_of_another_length_than_a_row_is_refused() {
     for len in [0, 4, row - 1, row + 1, 2 * row] {
         let mut buf = vec![0u8; len];
         let e = plan::read_vector(&locks, p, at, &mut buf).unwrap_err();
-        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "a buffer of {len} for a row of {row}: {e}");
+        assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "a buffer of {len} for a row of {row}: {e}"
+        );
     }
 }
 
@@ -322,10 +417,21 @@ fn plan_memory(root: &Path, what: &str) {
     let before = live_bytes();
     let mut plan = None;
     let governor = budget.governor();
-    let excess = crate::convert::unrecorded(|| excess_over(&governor, || plan = Some(plan::plan_vectors(&locks, &budget).unwrap())));
+    let excess = crate::convert::unrecorded(|| {
+        excess_over(&governor, || {
+            plan = Some(plan::plan_vectors(&locks, &budget).unwrap())
+        })
+    });
     let kept = u64::try_from(live_bytes() - before).unwrap();
-    assert_eq!(excess, 0, "{what}: the plan held up to {excess} B past its credit");
-    assert!(kept <= budget.reserved(), "{what}: the plan keeps {kept} B on a credit of {} B", budget.reserved());
+    assert_eq!(
+        excess, 0,
+        "{what}: the plan held up to {excess} B past its credit"
+    );
+    assert!(
+        kept <= budget.reserved(),
+        "{what}: the plan keeps {kept} B on a credit of {} B",
+        budget.reserved()
+    );
     drop(plan);
     assert_eq!(budget.reserved(), 0, "{what}");
 }
@@ -338,7 +444,11 @@ fn the_plan_holds_no_memory_outside_its_credit() {
     plan_memory(wide_store(1, 2_000, 0).path(), "many indexes");
     let d = wide_store(1, 0, 0);
     for i in 0..3_000 {
-        std::fs::create_dir(d.path().join(format!("shard-0/vindex-orphan-with-a-long-name-{i:05}"))).unwrap();
+        std::fs::create_dir(
+            d.path()
+                .join(format!("shard-0/vindex-orphan-with-a-long-name-{i:05}")),
+        )
+        .unwrap();
     }
     plan_memory(d.path(), "many defects");
     plan_memory(wide_store(2, 150, 120).path(), "a bit of everything");
@@ -354,7 +464,10 @@ fn a_plan_past_its_budget_is_refused_before_it_allocates_past_it() {
     reset_peak();
     let got = crate::convert::unrecorded(|| plan::plan_vectors(&locks, &small));
     let peak = u64::try_from(peak_bytes() - before).unwrap();
-    assert!(matches!(got, Err(stream::StreamError::Refused(_))), "{got:?}");
+    assert!(
+        matches!(got, Err(stream::StreamError::Refused(_))),
+        "{got:?}"
+    );
     assert!(peak <= 32 << 10, "{peak} B allocated before the refusal");
     assert_eq!(small.reserved(), 0);
 }
@@ -446,7 +559,9 @@ fn nested_watches_are_refused_and_nested_unrecorded_sections_restore_what_was() 
     // The refusal's own panic allocates inside the outer watch: what it
     // measures here is not asked.
     let _ = excess_over(&governor, || {
-        let nested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| excess_over(&governor, || {})));
+        let nested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            excess_over(&governor, || {})
+        }));
         inner_refused = nested.is_err();
         assert!(watching(), "a refused inner watch disarmed the outer one");
     });
@@ -454,7 +569,10 @@ fn nested_watches_are_refused_and_nested_unrecorded_sections_restore_what_was() 
     assert!(!watching());
     crate::convert::unrecorded(|| {
         crate::convert::unrecorded(|| {});
-        assert!(!crate::convert::recording(), "an inner section turned recording back on");
+        assert!(
+            !crate::convert::recording(),
+            "an inner section turned recording back on"
+        );
     });
     assert!(crate::convert::recording());
 }
@@ -469,14 +587,25 @@ fn an_index_past_the_runs_a_conversion_lists_is_a_defect_within_the_plan_s_credi
     let locks = crate::convert::lock_reopened(d.path()).unwrap();
     let budget = Budget::new(64 << 20).unwrap();
     let p = plan::plan_vectors(&locks, &budget).unwrap();
-    assert!(p.indexes.iter().all(|ix| ix.name != "current"), "an index past the limit is not planned");
+    assert!(
+        p.indexes.iter().all(|ix| ix.name != "current"),
+        "an index past the limit is not planned"
+    );
     let named = format!("more than {} runs", plan::MAX_RUNS_LISTED);
-    assert!(p.defects.iter().any(|d| d.detail.contains(&named)), "{:?}", p.defects);
+    assert!(
+        p.defects.iter().any(|d| d.detail.contains(&named)),
+        "{:?}",
+        p.defects
+    );
     // At the limit itself the index is planned, every run listed.
     let d = wide_store(1, 0, plan::MAX_RUNS_LISTED);
     let locks = crate::convert::lock_source(d.path()).unwrap();
     let p = plan::plan_vectors(&locks, &budget).unwrap();
-    let current = p.indexes.iter().find(|ix| ix.name == "current").expect("planned at the limit");
+    let current = p
+        .indexes
+        .iter()
+        .find(|ix| ix.name == "current")
+        .expect("planned at the limit");
     assert_eq!(current.runs.len(), plan::MAX_RUNS_LISTED);
 }
 
@@ -485,13 +614,23 @@ fn an_index_past_the_runs_a_conversion_lists_is_a_defect_within_the_plan_s_credi
 #[test]
 fn two_runs_of_one_sequence_are_a_defect_within_the_plan_s_credit() {
     let d = wide_store(1, 0, 2_000);
-    let rd = d.path().join("shard-0").join("vindex-current").join("run-01");
+    let rd = d
+        .path()
+        .join("shard-0")
+        .join("vindex-current")
+        .join("run-01");
     std::fs::create_dir(&rd).unwrap();
     std::fs::write(rd.join("run.ok"), b"").unwrap();
     plan_memory(d.path(), "two runs of one sequence");
     let locks = crate::convert::lock_reopened(d.path()).unwrap();
     let p = plan::plan_vectors(&locks, &Budget::new(64 << 20).unwrap()).unwrap();
-    assert!(p.defects.iter().any(|d| d.detail.contains("are both sequence 1")), "{:?}", p.defects);
+    assert!(
+        p.defects
+            .iter()
+            .any(|d| d.detail.contains("are both sequence 1")),
+        "{:?}",
+        p.defects
+    );
 }
 
 /// The plan's first defect, at the limit and one byte short of it: the
@@ -501,7 +640,14 @@ fn two_runs_of_one_sequence_are_a_defect_within_the_plan_s_credit() {
 #[test]
 fn a_plan_s_first_defect_is_charged_as_the_vector_allocates_it() {
     use crate::counting_allocator::live_bytes;
-    let mk = || defect(Path::new("vindex-a/wal.log"), None, DefectKind::MissingFile, "an index always has it");
+    let mk = || {
+        defect(
+            Path::new("vindex-a/wal.log"),
+            None,
+            DefectKind::MissingFile,
+            "an index always has it",
+        )
+    };
     let strings = {
         let d = mk();
         d.file.capacity() + d.detail.capacity()

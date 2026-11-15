@@ -43,11 +43,10 @@ use tokio::sync::mpsc::Receiver;
 use tracing::error;
 
 use super::{
-    COMPACTION_INTERVAL, IdentityCatalogue, MAX_INFLIGHT_PER_SHARD, SNAPSHOT_INTERVAL,
-    ShardMsg, ShardReady, ShardReq, ShardResp, VectorEntry, VindexSet, VsearchPool,
-    collect_live_rows, idle_maint_interval,
-    recover_vindexes, snapshot_and_payload_indexes, count_dropped_index_blobs, unscope_key,
-    warm_payload_indexes,
+    COMPACTION_INTERVAL, IdentityCatalogue, MAX_INFLIGHT_PER_SHARD, SNAPSHOT_INTERVAL, ShardMsg,
+    ShardReady, ShardReq, ShardResp, VectorEntry, VindexSet, VsearchPool, collect_live_rows,
+    count_dropped_index_blobs, idle_maint_interval, recover_vindexes, snapshot_and_payload_indexes,
+    unscope_key, warm_payload_indexes,
 };
 
 /// Everything a request handler may touch, by reference. `Copy` so a
@@ -103,7 +102,8 @@ pub(in crate::shard) async fn idle_maintenance_sweep(
 
 /// The credit a held request's task takes on this build, the most of the
 /// workers started: what whoever sends such requests leaves room for.
-pub(in crate::shard) static TASK_CREDIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(in crate::shard) static TASK_CREDIT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// Test probe: the shard directories whose worker has finished its startup
 /// and entered its request loop, past what it allocates once after its
@@ -116,16 +116,22 @@ pub(in crate::shard) mod serving {
     static ENTERED: (Mutex<Vec<PathBuf>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
 
     /// Requests a worker held for a place among its tasks, every place taken.
-    pub(in crate::shard) static WAITED_FOR_A_PLACE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    pub(in crate::shard) static WAITED_FOR_A_PLACE: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
     /// The most tasks a worker's set held, ended and not reaped, as a held
     /// request's task was promised.
-    pub(in crate::shard) static ENDED_AT_A_PROMISE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    pub(in crate::shard) static ENDED_AT_A_PROMISE: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
 
     pub(in crate::shard) fn entered(dir: &Path) {
         if !super::super::TEST_REGISTRIES.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        ENTERED.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(dir.to_path_buf());
+        ENTERED
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(dir.to_path_buf());
         ENTERED.1.notify_all();
     }
 
@@ -136,10 +142,19 @@ pub(in crate::shard) mod serving {
     /// If one has not within `bound`: a shard that never starts.
     pub(in crate::shard) fn wait(dirs: &[PathBuf], bound: std::time::Duration) {
         let deadline = std::time::Instant::now() + bound;
-        let mut seen = ENTERED.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seen = ENTERED
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !dirs.iter().all(|d| seen.contains(d)) {
-            let left = deadline.checked_duration_since(std::time::Instant::now()).expect("the shards did not start in time");
-            seen = ENTERED.1.wait_timeout(seen, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+            let left = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("the shards did not start in time");
+            seen = ENTERED
+                .1
+                .wait_timeout(seen, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
         }
     }
 }
@@ -174,7 +189,11 @@ pub(in crate::shard) async fn idle_maintenance_sweep_of(
         let vdir = dir.join(format!("vindex-{name}"));
         // A fold reopens the index: the new object has a stamp of its own,
         // so the next sweep does not take it for quiet.
-        let flush_rows = if flush_only { super::CONVERSION_FLUSH_ROWS } else { super::FLUSH_ROWS };
+        let flush_rows = if flush_only {
+            super::CONVERSION_FLUSH_ROWS
+        } else {
+            super::FLUSH_ROWS
+        };
         super::maintenance_tick_of(&arc, &vdir, shard_id, idle, flush_rows, flush_only).await;
     }
 }
@@ -246,8 +265,7 @@ pub(super) fn run_shard(
     if converting {
         rt.max_blocking_threads(crate::shard::SHARD_IO_CONVERTING);
     }
-    let rt = match rt.build()
-    {
+    let rt = match rt.build() {
         Ok(rt) => rt,
         Err(e) => {
             let msg = format!("shard {shard_id}: runtime build failed: {e}");
@@ -261,7 +279,12 @@ pub(super) fn run_shard(
     let ran = rt.block_on(async move {
         // A converting store's shards recover their logs one after another.
         let one_recovery = if converting {
-            Some(super::maintenance::converting_opens().acquire().await.expect("the conversion's opens are never closed"))
+            Some(
+                super::maintenance::converting_opens()
+                    .acquire()
+                    .await
+                    .expect("the conversion's opens are never closed"),
+            )
         } else {
             None
         };
@@ -269,7 +292,9 @@ pub(super) fn run_shard(
         crate::shard::open_probe(&dir);
         let opened = match (read_only, lock) {
             (true, _) => VLog::open_read_only_with_shared_disk(&dir, disk_counter).await,
-            (false, Some(lock)) => VLog::open_with_shared_disk_locked(&dir, disk_counter, lock).await,
+            (false, Some(lock)) => {
+                VLog::open_with_shared_disk_locked(&dir, disk_counter, lock).await
+            }
             (false, None) => VLog::open_with_shared_disk(&dir, disk_counter).await,
         };
         drop(one_recovery);
@@ -288,7 +313,9 @@ pub(super) fn run_shard(
         super::maintenance::install_blob_log(&vlog, shard_id);
         #[cfg(test)]
         if super::TEST_REGISTRIES.load(std::sync::atomic::Ordering::Relaxed) {
-            super::maintenance::VLOG_FILE_KEYS.lock().push((dir.clone(), vlog.active_file_key()));
+            super::maintenance::VLOG_FILE_KEYS
+                .lock()
+                .push((dir.clone(), vlog.active_file_key()));
         }
         // A conversion reads each value once: a cache would only hold memory
         // its budget charges.
@@ -333,7 +360,15 @@ pub(super) fn run_shard(
         // The read/write locks are uncontended in inline mode (~10ns acquire
         // on M1), so there is no measurable cost for the default path.
         let (vindexes, resolved) = match recover_vindexes(
-            shard_id, &dir, tier, mmap_tier, mmap_graph, read_only, &in_flight, &memory, &mut admitted,
+            shard_id,
+            &dir,
+            tier,
+            mmap_tier,
+            mmap_graph,
+            read_only,
+            &in_flight,
+            &memory,
+            &mut admitted,
         ) {
             Ok((vindexes, resolved)) => (Arc::new(RwLock::new(vindexes)), resolved),
             Err(e) => {
@@ -345,14 +380,18 @@ pub(super) fn run_shard(
         let vindexes: Arc<RwLock<VindexSet>> = vindexes;
         // Nothing else runs on this shard yet, so the per-index reads
         // below contend with no one.
-        let provenance = Arc::new(parking_lot::Mutex::new(crate::shard::provenance::Provenance::load(&dir)));
+        let provenance = Arc::new(parking_lot::Mutex::new(
+            crate::shard::provenance::Provenance::load(&dir),
+        ));
         let catalogue: Arc<RwLock<IdentityCatalogue>> = Arc::new(RwLock::new(
             vindexes
                 .read()
                 .iter()
                 .map(|(name, entry)| {
                     let identity = entry.read().identity();
-                    let held = admitted.as_mut().and_then(|pool| pool.split(crate::shard::catalogue_entry_bytes(name)));
+                    let held = admitted
+                        .as_mut()
+                        .and_then(|pool| pool.split(crate::shard::catalogue_entry_bytes(name)));
                     let cataloged = match held {
                         Some(held) => crate::shard::Cataloged::new(identity, held),
                         None => crate::shard::Cataloged::recovered(name, identity, &memory),
@@ -410,8 +449,15 @@ pub(super) fn run_shard(
             let (kept, collected) =
                 crate::shard::blobs::collect_unclaimed_blobs(&vlog, &live, &provenance).await;
             if collected > 0 {
-                skeg_telemetry::add_counter(skeg_telemetry::Counter::PayloadBlobsReclaimedAtOpen, collected);
-                tracing::info!(shard = shard_id, collected, "collected payload blobs of certified namespaces no live row names");
+                skeg_telemetry::add_counter(
+                    skeg_telemetry::Counter::PayloadBlobsReclaimedAtOpen,
+                    collected,
+                );
+                tracing::info!(
+                    shard = shard_id,
+                    collected,
+                    "collected payload blobs of certified namespaces no live row names"
+                );
             }
             crate::shard::blobs::compact_provenance(&vlog, &live, &provenance);
             if kept > 0 {
@@ -488,7 +534,9 @@ pub(super) fn run_shard(
                         #[cfg(test)]
                         let compaction_tick = compaction_tick.clone();
                         #[cfg(test)]
-                        compaction_tick.loops.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        compaction_tick
+                            .loops
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         background.spawn_local(async move {
                             loop {
                                 #[cfg(test)]
@@ -511,7 +559,9 @@ pub(super) fn run_shard(
                                 match cvlog.maybe_compact().await {
                                     Ok(Some(_seg_id)) => {
                                         #[cfg(test)]
-                                        compaction_tick.worked.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                        compaction_tick
+                                            .worked
+                                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                                         skeg_telemetry::tick_counter(
                                             skeg_telemetry::Counter::CompactionRunsTotal,
                                         );
@@ -522,7 +572,9 @@ pub(super) fn run_shard(
                                     }
                                 }
                                 #[cfg(test)]
-                                compaction_tick.passes.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                compaction_tick
+                                    .passes
+                                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                             }
                         });
                     }
@@ -537,7 +589,9 @@ pub(super) fn run_shard(
                         #[cfg(test)]
                         let snapshot_tick = snapshot_tick.clone();
                         #[cfg(test)]
-                        snapshot_tick.loops.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        snapshot_tick
+                            .loops
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         background.spawn_local(async move {
                             // Stamp of the last cache written per vindex, so an
                             // idle store stops rewriting the same bytes.
@@ -574,7 +628,9 @@ pub(super) fn run_shard(
                                 )
                                 .await;
                                 #[cfg(test)]
-                                snapshot_tick.passes.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                snapshot_tick
+                                    .passes
+                                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                             }
                         });
                     }
@@ -614,7 +670,10 @@ pub(super) fn run_shard(
                                     break;
                                 }
                             }
-                            idle_maintenance_sweep_of(&kvindexes, &kdir, shard_id, &mut prev, converting).await;
+                            idle_maintenance_sweep_of(
+                                &kvindexes, &kdir, shard_id, &mut prev, converting,
+                            )
+                            .await;
                         }
                     });
                 }
@@ -656,36 +715,46 @@ pub(super) fn run_shard(
                         // conversion's flush of its index, and a row the
                         // flush of a full delta, before it is written.
                         let gated = match &req {
-                            ShardReq::Vset { name, .. } | ShardReq::Vdel { name, .. } if credit.is_some() => {
+                            ShardReq::Vset { name, .. } | ShardReq::Vdel { name, .. }
+                                if credit.is_some() =>
+                            {
                                 let row = matches!(req, ShardReq::Vset { .. });
                                 let arc = vindexes.read().get(name).cloned();
                                 match arc {
-                                    Some(arc) => super::maintenance::converted_write_gate(&arc, &dir, name, shard_id, row).await.err(),
+                                    Some(arc) => super::maintenance::converted_write_gate(
+                                        &arc, &dir, name, shard_id, row,
+                                    )
+                                    .await
+                                    .err(),
                                     None => None,
                                 }
                             }
                             _ => None,
                         };
-                        let resp = if let Some(e) = gated { ShardResp::Refused(e) } else { process(
-                            crate::shard::worker::WorkerCx {
-                                vlog: &vlog,
-                                vindexes: &vindexes,
-                                catalogue: &catalogue,
-                                provenance: &provenance,
-                                dir: &dir,
-                                vsearch_pool: vsearch_pool.as_deref(),
-                                quota: &quota,
-                                memory: &memory_task,
-                                tier,
-                                mmap_tier,
-                                mmap_graph,
+                        let resp = if let Some(e) = gated {
+                            ShardResp::Refused(e)
+                        } else {
+                            process(
+                                crate::shard::worker::WorkerCx {
+                                    vlog: &vlog,
+                                    vindexes: &vindexes,
+                                    catalogue: &catalogue,
+                                    provenance: &provenance,
+                                    dir: &dir,
+                                    vsearch_pool: vsearch_pool.as_deref(),
+                                    quota: &quota,
+                                    memory: &memory_task,
+                                    tier,
+                                    mmap_tier,
+                                    mmap_graph,
+                                    read_only,
+                                },
+                                req,
                                 read_only,
-                            },
-                            req,
-                            read_only,
-                            Some(&msg.reply),
-                        )
-                        .await };
+                                Some(&msg.reply),
+                            )
+                            .await
+                        };
                         #[cfg(any(test, feature = "failpoints"))]
                         if let Some(key) = &applied_key {
                             crate::gate_at!(
@@ -707,7 +776,10 @@ pub(super) fn run_shard(
                         }
                         #[cfg(any(test, feature = "failpoints"))]
                         if let Some(key) = answered {
-                            crate::search_gate_at!(crate::failpoint::SearchFailpoint::ShardAnswered, &key);
+                            crate::search_gate_at!(
+                                crate::failpoint::SearchFailpoint::ShardAnswered,
+                                &key
+                            );
                         }
                         let _ = msg.reply.send(resp);
                         #[cfg(any(test, feature = "failpoints"))]
@@ -729,8 +801,17 @@ pub(super) fn run_shard(
                 };
                 let task_bytes = {
                     let (reply, _) = tokio::sync::oneshot::channel();
-                    let probe = ShardMsg { req: ShardReq::VindexExists { name: String::new() }, reply, hold: None };
-                    let permit = inflight.clone().try_acquire_owned().expect("no request is in flight yet");
+                    let probe = ShardMsg {
+                        req: ShardReq::VindexExists {
+                            name: String::new(),
+                        },
+                        reply,
+                        hold: None,
+                    };
+                    let permit = inflight
+                        .clone()
+                        .try_acquire_owned()
+                        .expect("no request is in flight yet");
                     // Built, measured and dropped unpolled: nothing of it runs.
                     std::mem::size_of_val(&make_task(probe, permit))
                 };
@@ -767,8 +848,13 @@ pub(super) fn run_shard(
                         Ok(permit) => permit,
                         Err(_) => {
                             #[cfg(test)]
-                            serving::WAITED_FOR_A_PLACE.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                            inflight.clone().acquire_owned().await.expect("inflight semaphore is never closed")
+                            serving::WAITED_FOR_A_PLACE
+                                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            inflight
+                                .clone()
+                                .acquire_owned()
+                                .await
+                                .expect("inflight semaphore is never closed")
                         }
                     };
                     // A request that carries credit (a store being converted) has
@@ -790,16 +876,22 @@ pub(super) fn run_shard(
                         }
                         #[cfg(test)]
                         serving::ENDED_AT_A_PROMISE.fetch_max(
-                            requests.len().saturating_sub(MAX_INFLIGHT_PER_SHARD - inflight.available_permits() - 1),
+                            requests.len().saturating_sub(
+                                MAX_INFLIGHT_PER_SHARD - inflight.available_permits() - 1,
+                            ),
                             std::sync::atomic::Ordering::AcqRel,
                         );
                         // And the copy of the shard's directory the task takes.
-                        match memory.try_reserve(admitted_bytes(task_bytes) + dir.as_os_str().len() as u64) {
+                        match memory
+                            .try_reserve(admitted_bytes(task_bytes) + dir.as_os_str().len() as u64)
+                        {
                             Ok(credit) => Some(credit),
                             Err(e) => {
-                                let _ = msg.reply.send(ShardResp::Refused(crate::shard::ShardError::Admission(
-                                    crate::admission::AdmissionError::MemoryAtWrite(e),
-                                )));
+                                let _ = msg.reply.send(ShardResp::Refused(
+                                    crate::shard::ShardError::Admission(
+                                        crate::admission::AdmissionError::MemoryAtWrite(e),
+                                    ),
+                                ));
                                 continue;
                             }
                         }
@@ -809,7 +901,10 @@ pub(super) fn run_shard(
                     let task = make_task(msg, permit);
                     match task_credit {
                         Some(credit) => {
-                            requests.spawn_local(Admitted { task: Box::pin(task), credit: Some(credit) });
+                            requests.spawn_local(Admitted {
+                                task: Box::pin(task),
+                                credit: Some(credit),
+                            });
                         }
                         None => {
                             requests.spawn_local(async move { (task.await, None) });
@@ -983,7 +1078,9 @@ fn telemetry_op(req: &ShardReq) -> Option<skeg_telemetry::Op> {
         // first half of the `MgetBounded` that follows it, and counting both
         // would double every KV read in the op counters.
         ShardReq::ValueSizes(..) => None,
-        ShardReq::Set(..) | ShardReq::SetMany(..) | ShardReq::Append(..) | ShardReq::IncrBy(..) => Some(Op::Set),
+        ShardReq::Set(..) | ShardReq::SetMany(..) | ShardReq::Append(..) | ShardReq::IncrBy(..) => {
+            Some(Op::Set)
+        }
         ShardReq::Del(..) => Some(Op::Del),
         ShardReq::Vset { .. } => Some(Op::VSet),
         ShardReq::Vsearch { .. } => Some(Op::VSearch),
@@ -1038,16 +1135,26 @@ struct Admitted<F> {
 impl<F: std::future::Future> std::future::Future for Admitted<F> {
     type Output = (F::Output, Option<crate::memory::MemoryReservation>);
 
-    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
         let this = self.get_mut();
-        this.task.as_mut().poll(cx).map(|out| (out, this.credit.take()))
+        this.task
+            .as_mut()
+            .poll(cx)
+            .map(|out| (out, this.credit.take()))
     }
 }
 
 /// A request's task reaped: it and its cell are freed, so the request's
 /// credit, then the task's, go. A task that failed is said and kept for the
 /// shard's exit.
-fn reaped<A, B>(done: Result<(A, B), tokio::task::JoinError>, shard_id: usize, failures: &mut Vec<String>) {
+fn reaped<A, B>(
+    done: Result<(A, B), tokio::task::JoinError>,
+    shard_id: usize,
+    failures: &mut Vec<String>,
+) {
     match done {
         Ok((credit, task)) => {
             drop(credit);
@@ -1087,7 +1194,10 @@ pub(in crate::shard) fn spawn_admitted<F>(
     F: std::future::Future + 'static,
     F::Output: 'static,
 {
-    set.spawn_local(Admitted { task: Box::pin(task), credit: Some(credit) });
+    set.spawn_local(Admitted {
+        task: Box::pin(task),
+        credit: Some(credit),
+    });
 }
 
 /// A converted write and its credit apart; any other request as it is.
@@ -1252,24 +1362,38 @@ async fn process(
             .await
         }
         ShardReq::LiveIds { name } => crate::shard::worker::vector::on_live_ids(cx, name).await,
-        ShardReq::SetConverted(key, value) => crate::shard::conversion::on_set_converted(cx, key, value).await,
+        ShardReq::SetConverted(key, value) => {
+            crate::shard::conversion::on_set_converted(cx, key, value).await
+        }
         // Unwrapped by the worker before it gets here.
-        ShardReq::Held { .. } => ShardResp::Err("a held request reached the handlers wrapped".to_owned()),
+        ShardReq::Held { .. } => {
+            ShardResp::Err("a held request reached the handlers wrapped".to_owned())
+        }
         #[cfg(test)]
         ShardReq::Contents => crate::shard::conversion::on_contents(cx).await,
         ShardReq::Answered { req, credit } => {
             #[cfg(any(test, feature = "failpoints"))]
             let dir = cx.dir.display().to_string();
             let resp = Box::pin(process(cx, *req, read_only, reply)).await;
-            let answered = ShardResp::Answered(Box::new(crate::shard::conversion::Answered { resp, _credit: credit }));
+            let answered = ShardResp::Answered(Box::new(crate::shard::conversion::Answered {
+                resp,
+                _credit: credit,
+            }));
             #[cfg(any(test, feature = "failpoints"))]
             crate::gate_at!(crate::failpoint::PlacementFailpoint::ReadAnswered, &dir);
             answered
         }
-        ShardReq::ContentsWindow { cursor, records, bytes, credit } => {
+        ShardReq::ContentsWindow {
+            cursor,
+            records,
+            bytes,
+            credit,
+        } => {
             #[cfg(any(test, feature = "failpoints"))]
             let dir = cx.dir.display().to_string();
-            let window = crate::shard::conversion::on_contents_window(cx, cursor, records, bytes, credit).await;
+            let window =
+                crate::shard::conversion::on_contents_window(cx, cursor, records, bytes, credit)
+                    .await;
             #[cfg(any(test, feature = "failpoints"))]
             crate::gate_at!(crate::failpoint::PlacementFailpoint::WindowBuilt, &dir);
             window

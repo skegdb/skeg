@@ -29,12 +29,12 @@ use bytes::Bytes;
 use futures_util::stream::{self, StreamExt};
 
 use super::budget::{Budget, Refusal, floor_bytes};
-use super::source072::{self, Defect};
 use super::source072::stream::Defects;
+use super::source072::{self, Defect};
 use super::{Destination, SourceLocks};
-use crate::shard::{ShardError, ShardSet, shard_for};
 #[cfg(test)]
 use crate::shard::row_write_bytes;
+use crate::shard::{ShardError, ShardSet, shard_for};
 
 /// The 0.7 payload blob key: tenant, marker, name, id.
 const BLOB_MARKER: &[u8] = b"\0vp";
@@ -94,7 +94,12 @@ pub enum PrefixedKeys {
 pub(crate) fn gains_owner(parts: &[&[u8]], prefixed: PrefixedKeys) -> Option<bool> {
     use skeg_core::keyspace::OWNER_LEN;
     let len: usize = parts.iter().map(|p| p.len()).sum();
-    let anonymous = len < OWNER_LEN || parts.iter().flat_map(|p| p.iter()).take(OWNER_LEN).all(|b| *b == 0);
+    let anonymous = len < OWNER_LEN
+        || parts
+            .iter()
+            .flat_map(|p| p.iter())
+            .take(OWNER_LEN)
+            .all(|b| *b == 0);
     match (anonymous, prefixed) {
         (true, _) | (false, PrefixedKeys::Anonymous) => Some(true),
         (false, PrefixedKeys::Tenant) => Some(false),
@@ -104,13 +109,21 @@ pub(crate) fn gains_owner(parts: &[&[u8]], prefixed: PrefixedKeys) -> Option<boo
 
 /// The length of [`destination_key`], without making it.
 pub(crate) fn destination_key_len(key: &[u8], prefixed: PrefixedKeys) -> Option<usize> {
-    if gains_owner(&[key], prefixed)? { key.len().checked_add(skeg_core::keyspace::OWNER_LEN) } else { Some(key.len()) }
+    if gains_owner(&[key], prefixed)? {
+        key.len().checked_add(skeg_core::keyspace::OWNER_LEN)
+    } else {
+        Some(key.len())
+    }
 }
 
 /// A source key's destination in the owner-prefixed key space, or `None`
 /// when only a declaration can say ([`gains_owner`]).
 pub(crate) fn destination_key(key: &[u8], prefixed: PrefixedKeys) -> Option<Vec<u8>> {
-    Some(if gains_owner(&[key], prefixed)? { skeg_core::keyspace::stored(0, key) } else { key.to_vec() })
+    Some(if gains_owner(&[key], prefixed)? {
+        skeg_core::keyspace::stored(0, key)
+    } else {
+        key.to_vec()
+    })
 }
 
 /// What was carried, once verified.
@@ -174,12 +187,22 @@ pub(crate) fn index_tenant(name: &str) -> Result<u128, String> {
     // refuses any other spelling.
     let digits = hex.as_bytes();
     let lower_hex = |b: &u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
-    let bytes: Option<Vec<u8>> = (digits.len() == 32 && digits.iter().all(lower_hex) && !rest.is_empty())
-        .then(|| digits.chunks(2).map(|p| u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok()).collect())
-        .flatten();
+    let bytes: Option<Vec<u8>> =
+        (digits.len() == 32 && digits.iter().all(lower_hex) && !rest.is_empty())
+            .then(|| {
+                digits
+                    .chunks(2)
+                    .map(|p| u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok())
+                    .collect()
+            })
+            .flatten();
     match bytes {
-        Some(b) if b.iter().any(|x| *x != 0) => Ok(u128::from_le_bytes(b.try_into().expect("16 bytes"))),
-        _ => Err(format!("index {name} names no tenant: its prefix is not one tenant's 32 lowercase hex digits")),
+        Some(b) if b.iter().any(|x| *x != 0) => {
+            Ok(u128::from_le_bytes(b.try_into().expect("16 bytes")))
+        }
+        _ => Err(format!(
+            "index {name} names no tenant: its prefix is not one tenant's 32 lowercase hex digits"
+        )),
     }
 }
 
@@ -190,7 +213,13 @@ impl std::fmt::Display for DefectLine<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let d = self.0;
         match d.offset {
-            Some(at) => write!(f, "{} at byte {at}: {:?}: {}", d.file.display(), d.kind, d.detail),
+            Some(at) => write!(
+                f,
+                "{} at byte {at}: {:?}: {}",
+                d.file.display(),
+                d.kind,
+                d.detail
+            ),
             None => write!(f, "{}: {:?}: {}", d.file.display(), d.kind, d.detail),
         }
     }
@@ -199,14 +228,23 @@ impl std::fmt::Display for DefectLine<'_> {
 #[cfg(test)]
 fn defect_line(d: &Defect) -> String {
     match d.offset {
-        Some(at) => format!("{} at byte {at}: {:?}: {}", d.file.display(), d.kind, d.detail),
+        Some(at) => format!(
+            "{} at byte {at}: {:?}: {}",
+            d.file.display(),
+            d.kind,
+            d.detail
+        ),
         None => format!("{}: {:?}: {}", d.file.display(), d.kind, d.detail),
     }
 }
 
 /// The parts of the 0.7 key of a payload of row `id` of index `name`,
 /// little-endian: what [`blob_of`] reads back.
-pub(crate) fn legacy_payload_parts<'a>(tenant: &'a [u8; 16], name: &'a str, id: &'a [u8; 8]) -> [&'a [u8]; 4] {
+pub(crate) fn legacy_payload_parts<'a>(
+    tenant: &'a [u8; 16],
+    name: &'a str,
+    id: &'a [u8; 8],
+) -> [&'a [u8]; 4] {
     [tenant, BLOB_MARKER, name.as_bytes(), id]
 }
 
@@ -219,7 +257,14 @@ pub(crate) fn payload_parts<'a>(
     id: &'a [u8; 8],
     version: &'a [u8; 8],
 ) -> [&'a [u8]; 6] {
-    [tenant, BLOB_MARKER_V2, generation, name.as_bytes(), id, version]
+    [
+        tenant,
+        BLOB_MARKER_V2,
+        generation,
+        name.as_bytes(),
+        id,
+        version,
+    ]
 }
 
 /// `(tenant, name, id)` of a 0.7 payload blob key naming an index of the
@@ -251,7 +296,13 @@ pub(super) fn blob_v2_of(key: &[u8]) -> Option<(u128, u128, &str, u64, u64)> {
     let u128_at = |at: usize| u128::from_le_bytes(key[at..at + 16].try_into().expect("16 bytes"));
     let u64_at = |at: usize| u64::from_le_bytes(key[at..at + 8].try_into().expect("8 bytes"));
     let name = std::str::from_utf8(&key[head..key.len() - 16]).ok()?;
-    Some((u128_at(0), u128_at(16 + BLOB_MARKER_V2.len()), name, u64_at(key.len() - 16), u64_at(key.len() - 8)))
+    Some((
+        u128_at(0),
+        u128_at(16 + BLOB_MARKER_V2.len()),
+        name,
+        u64_at(key.len() - 16),
+        u64_at(key.len() - 8),
+    ))
 }
 
 /// One index of one shard after replay: rows as bits with their version
@@ -293,13 +344,18 @@ struct RowBuffer {
 /// Fail the read once a row's buffer is made: an error on the way out of
 /// a replay that holds one.
 #[cfg(test)]
-pub(crate) static FAIL_AFTER_ROW_BUFFER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static FAIL_AFTER_ROW_BUFFER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// A row as its replay decides it.
 pub(super) enum Replayed<'a> {
     /// Live: its version (zero for a legacy index), what its log declares
     /// of its payload, its vector's bits.
-    Live { version: u64, payload: Option<source072::PayloadRef>, bits: &'a [u8] },
+    Live {
+        version: u64,
+        payload: Option<source072::PayloadRef>,
+        bits: &'a [u8],
+    },
     /// A tombstone at its version.
     Tombstone(u64),
 }
@@ -324,30 +380,59 @@ pub(super) fn replay_vectors(
     // has held the segments to the registry's dim. No live row, or a wrong
     // dim: no buffer.
     let mut row: Option<RowBuffer> = None;
-    replay_index(locks, ix, budget, scratch, memory, defects, |id, decided| {
-        let (at, version, payload) = match decided {
-            Decided::Legacy(Some(at)) => (at, 0, None),
-            Decided::Versioned(IdState { live: Some((at, version)), payload, .. }) => (at, version, payload),
-            Decided::Versioned(IdState { tombstone: Some(version), .. }) => {
-                return each(id, Replayed::Tombstone(version)).map_err(StreamError::Io);
+    replay_index(
+        locks,
+        ix,
+        budget,
+        scratch,
+        memory,
+        defects,
+        |id, decided| {
+            let (at, version, payload) = match decided {
+                Decided::Legacy(Some(at)) => (at, 0, None),
+                Decided::Versioned(IdState {
+                    live: Some((at, version)),
+                    payload,
+                    ..
+                }) => (at, version, payload),
+                Decided::Versioned(IdState {
+                    tombstone: Some(version),
+                    ..
+                }) => {
+                    return each(id, Replayed::Tombstone(version)).map_err(StreamError::Io);
+                }
+                Decided::Legacy(None) | Decided::Versioned(_) => return Ok(()),
+            };
+            if row.is_none() {
+                let width = usize::try_from(ix.dim).ok().and_then(|d| d.checked_mul(4));
+                let width =
+                    width.ok_or_else(|| StreamError::Io(io::Error::other("a row too wide")))?;
+                let charge = budget
+                    .charge("a source row's buffer", width as u64)
+                    .map_err(StreamError::Refused)?;
+                row = Some(RowBuffer {
+                    buf: vec![0u8; width],
+                    _charge: charge,
+                });
+                #[cfg(test)]
+                if FAIL_AFTER_ROW_BUFFER.load(std::sync::atomic::Ordering::Acquire) {
+                    // An error of a kind alone: nothing allocated for it.
+                    return Err(StreamError::Io(io::Error::from(io::ErrorKind::Unsupported)));
+                }
             }
-            Decided::Legacy(None) | Decided::Versioned(_) => return Ok(()),
-        };
-        if row.is_none() {
-            let width = usize::try_from(ix.dim).ok().and_then(|d| d.checked_mul(4));
-            let width = width.ok_or_else(|| StreamError::Io(io::Error::other("a row too wide")))?;
-            let charge = budget.charge("a source row's buffer", width as u64).map_err(StreamError::Refused)?;
-            row = Some(RowBuffer { buf: vec![0u8; width], _charge: charge });
-            #[cfg(test)]
-            if FAIL_AFTER_ROW_BUFFER.load(std::sync::atomic::Ordering::Acquire) {
-                // An error of a kind alone: nothing allocated for it.
-                return Err(StreamError::Io(io::Error::from(io::ErrorKind::Unsupported)));
-            }
-        }
-        let buf = &mut row.as_mut().expect("made above").buf;
-        files.read(at, buf)?;
-        each(id, Replayed::Live { version, payload, bits: buf }).map_err(StreamError::Io)
-    })
+            let buf = &mut row.as_mut().expect("made above").buf;
+            files.read(at, buf)?;
+            each(
+                id,
+                Replayed::Live {
+                    version,
+                    payload,
+                    bits: buf,
+                },
+            )
+            .map_err(StreamError::Io)
+        },
+    )
     .map_err(stream_error)
 }
 
@@ -361,21 +446,41 @@ fn replay_rows(
     defects: &mut Defects,
 ) -> io::Result<Replay> {
     let mut out = Replay::default();
-    replay_vectors(locks, ix, budget, scratch, super::writer::REPLAY, defects, |id, replayed| {
-        match replayed {
-            Replayed::Live { version, payload, bits } => {
-                out.rows.insert(id, (bits.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(), version));
-                // A Blob or Cleared: the fold keeps nothing for an unchanged one.
-                if let Some(p) = payload {
-                    out.refs.insert(id, p);
+    replay_vectors(
+        locks,
+        ix,
+        budget,
+        scratch,
+        super::writer::REPLAY,
+        defects,
+        |id, replayed| {
+            match replayed {
+                Replayed::Live {
+                    version,
+                    payload,
+                    bits,
+                } => {
+                    out.rows.insert(
+                        id,
+                        (
+                            bits.chunks_exact(4)
+                                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                                .collect(),
+                            version,
+                        ),
+                    );
+                    // A Blob or Cleared: the fold keeps nothing for an unchanged one.
+                    if let Some(p) = payload {
+                        out.refs.insert(id, p);
+                    }
+                }
+                Replayed::Tombstone(version) => {
+                    out.tombstones.insert(id, version);
                 }
             }
-            Replayed::Tombstone(version) => {
-                out.tombstones.insert(id, version);
-            }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     Ok(out)
 }
 
@@ -396,7 +501,11 @@ pub(super) fn split_copy_key(k: &[u8]) -> Option<(&str, u64, usize)> {
     if rest.len() != 10 {
         return None;
     }
-    Some((name, u64::from_be_bytes(rest[..8].try_into().ok()?), usize::from(u16::from_be_bytes(rest[8..].try_into().ok()?))))
+    Some((
+        name,
+        u64::from_be_bytes(rest[..8].try_into().ok()?),
+        usize::from(u16::from_be_bytes(rest[8..].try_into().ok()?)),
+    ))
 }
 
 /// A copy's vector, identified by digest. Equal digests do not prove equal
@@ -497,13 +606,20 @@ async fn decide(
         // through the write. An index of two kinds is the two-kinds check's
         // to report, with its shard.
         let kind = ix.kind.unwrap_or(DEFAULT_KIND);
-        let one_kind = plan.indexes.iter().all(|p| p.name != ix.name || p.kind == ix.kind);
+        let one_kind = plan
+            .indexes
+            .iter()
+            .all(|p| p.name != ix.name || p.kind == ix.kind);
         if one_kind && !crate::shard::disk_builds_kind(kind) {
             unheld = true;
             if first {
                 diagnostics
                     .record(Undecided::IndexKindNotBuilt, |w| {
-                        write!(w, "index {} has kind {kind}, which the disk backend does not build", ix.name)
+                        write!(
+                            w,
+                            "index {} has kind {kind}, which the disk backend does not build",
+                            ix.name
+                        )
                     })
                     .map_err(io::Error::other)?;
             }
@@ -514,9 +630,19 @@ async fn decide(
         }
         unheld = true;
         if first {
-            let (max, rule) = (crate::shard::MAX_VINDEX_NAME, crate::shard::VINDEX_NAME_RULE);
+            let (max, rule) = (
+                crate::shard::MAX_VINDEX_NAME,
+                crate::shard::VINDEX_NAME_RULE,
+            );
             diagnostics
-                .record(Undecided::IndexNameNotHeld, |w| write!(w, "index {} ({} bytes): vindex name: 1-{max}{rule}", ix.name, ix.name.len()))
+                .record(Undecided::IndexNameNotHeld, |w| {
+                    write!(
+                        w,
+                        "index {} ({} bytes): vindex name: 1-{max}{rule}",
+                        ix.name,
+                        ix.name.len()
+                    )
+                })
                 .map_err(io::Error::other)?;
         }
     }
@@ -549,12 +675,21 @@ async fn decide(
     // Each index's generation: its first shard's in the plan's order, as
     // the whole read takes it.
     let mut generations: BTreeMap<&str, u128> = BTreeMap::new();
-    for ix in plan.indexes.iter().filter(|ix| index_tenant(&ix.name).is_ok()) {
+    for ix in plan
+        .indexes
+        .iter()
+        .filter(|ix| index_tenant(&ix.name).is_ok())
+    {
         generations.entry(ix.name.as_str()).or_insert(ix.generation);
     }
     // Its dim the same way, looked up in the plan when the floor's counts
     // are made.
-    let dim = |name: &str| plan.indexes.iter().find(|ix| ix.name == name).map(|ix| ix.dim);
+    let dim = |name: &str| {
+        plan.indexes
+            .iter()
+            .find(|ix| ix.name == name)
+            .map(|ix| ix.dim)
+    };
     let routed_names: BTreeSet<String> = routers.keys().cloned().collect();
     // The sorts alive together while a replay feeds the verdict - the
     // classifier's, the routed copies' when an index is routed, the replay's
@@ -566,28 +701,69 @@ async fn decide(
     let memory = super::classify::replay_memory();
     // The registry's dims are not yet held to their bases: past the widest
     // row the engine makes, a row or a record is refused by its own name.
-    let widest = plan.indexes.iter().map(|ix| ix.dim.min(skeg_vector::MAX_VECTOR_DIM as u32)).max().unwrap_or(0);
+    let widest = plan
+        .indexes
+        .iter()
+        .map(|ix| ix.dim.min(skeg_vector::MAX_VECTOR_DIM as u32))
+        .max()
+        .unwrap_or(0);
     let longest = generations.keys().map(|name| name.len()).max().unwrap_or(0) as u64;
-    let slots = (plan.indexes.len() as u64).checked_mul(std::mem::size_of::<Option<Defect>>() as u64);
+    let slots =
+        (plan.indexes.len() as u64).checked_mul(std::mem::size_of::<Option<Defect>>() as u64);
     let others = super::writer::replay_reading_bytes(memory.window, widest as usize)
         .map(|reading| reading.max(u64::from(widest) * 4))
-        .and_then(|replaying| replaying.checked_add(super::classify::FloorCounts::bytes(&generations, n)?)?.checked_add(slots?))
-        .ok_or_else(|| io::Error::other(Refusal::Overflow { what: "the verdict's sorts".into() }))?;
+        .and_then(|replaying| {
+            replaying
+                .checked_add(super::classify::FloorCounts::bytes(&generations, n)?)?
+                .checked_add(slots?)
+        })
+        .ok_or_else(|| {
+            io::Error::other(Refusal::Overflow {
+                what: "the verdict's sorts".into(),
+            })
+        })?;
     // The classifier's record is the longest of the three sorts'.
-    let share = super::spill::sort_quota(budget, "the verdict's sorts", super::classify::sort_charge(), sorts, others, super::classify::fact_max(longest)).map_err(io::Error::other)?;
-    let replay = source072::plan::ReplayMemory { sort: share, ..memory };
-    let mut classifier = Classifier::new(Meta { generations, dim: &dim, routed: &routed_names }, n, prefixed, budget, scratch, share)?;
+    let share = super::spill::sort_quota(
+        budget,
+        "the verdict's sorts",
+        super::classify::sort_charge(),
+        sorts,
+        others,
+        super::classify::fact_max(longest),
+    )
+    .map_err(io::Error::other)?;
+    let replay = source072::plan::ReplayMemory {
+        sort: share,
+        ..memory
+    };
+    let mut classifier = Classifier::new(
+        Meta {
+            generations,
+            dim: &dim,
+            routed: &routed_names,
+        },
+        n,
+        prefixed,
+        budget,
+        scratch,
+        share,
+    )?;
     // Replay every index before deciding any: damage anywhere decides the
     // outcome. A version out of order voids that index on that shard only,
     // its line charged with the damage, which outlives it.
     let mut damage = Defects::default();
-    let _orders = budget.charge_size("each index's version order", slots).map_err(io::Error::other)?;
+    let _orders = budget
+        .charge_size("each index's version order", slots)
+        .map_err(io::Error::other)?;
     let mut orders: Vec<Option<Defect>> = Vec::with_capacity(plan.indexes.len());
     // Each routed copy by (index, id, shard) with its vector's digest; no
     // vector held. A shard whose replay is not taken keeps its copies out of
     // every group.
     let mut copies = match routers.keys().map(String::len).max() {
-        Some(longest) => Some(super::spill::Sorter::new(budget, scratch, share, (2 + longest + 8 + 2 + 16) as u64).map_err(super::classify::spill)?),
+        Some(longest) => Some(
+            super::spill::Sorter::new(budget, scratch, share, (2 + longest + 8 + 2 + 16) as u64)
+                .map_err(super::classify::spill)?,
+        ),
         None => None,
     };
     let mut excluded: BTreeSet<(&str, usize)> = BTreeSet::new();
@@ -599,37 +775,72 @@ async fn decide(
         let found = damage.len();
         if taken && routed {
             let copies = copies.as_mut().expect("made for every routed index");
-            replay_vectors(locks, ix, budget, scratch, replay, &mut damage, |id, replayed| match replayed {
-                Replayed::Live { bits, .. } => copies.push(&copy_key(&ix.name, id, ix.shard), &copy_digest(&ix.name, bits)).map_err(super::classify::spill),
-                Replayed::Tombstone(_) => Ok(()),
-            })?;
+            replay_vectors(
+                locks,
+                ix,
+                budget,
+                scratch,
+                replay,
+                &mut damage,
+                |id, replayed| match replayed {
+                    Replayed::Live { bits, .. } => copies
+                        .push(
+                            &copy_key(&ix.name, id, ix.shard),
+                            &copy_digest(&ix.name, bits),
+                        )
+                        .map_err(super::classify::spill),
+                    Replayed::Tombstone(_) => Ok(()),
+                },
+            )?;
         } else {
             let on = |id: u64| shard_for(&id.to_le_bytes(), n) == ix.shard;
-            replay_index(locks, ix, budget, scratch, replay, &mut damage, |id, decided| {
-                if !taken {
-                    return Ok(());
-                }
-                let (version, payload) = match decided {
-                    Decided::Legacy(Some(_)) => (0, None),
-                    Decided::Versioned(IdState { live: Some((_, version)), payload, .. }) => (version, payload),
-                    Decided::Versioned(IdState { tombstone: Some(_), .. }) => {
-                        return if on(id) { Ok(()) } else { classifier.push_off_tombstone(&ix.name, id, ix.shard).map_err(StreamError::Io) };
+            replay_index(
+                locks,
+                ix,
+                budget,
+                scratch,
+                replay,
+                &mut damage,
+                |id, decided| {
+                    if !taken {
+                        return Ok(());
                     }
-                    Decided::Legacy(None) | Decided::Versioned(_) => return Ok(()),
-                };
-                let pushed = if on(id) {
-                    classifier.push_row(&ix.name, id, ix.shard, version, false, payload)
-                } else {
-                    classifier.push_off_row(&ix.name, id, ix.shard)
-                };
-                pushed.map_err(StreamError::Io)
-            })
+                    let (version, payload) = match decided {
+                        Decided::Legacy(Some(_)) => (0, None),
+                        Decided::Versioned(IdState {
+                            live: Some((_, version)),
+                            payload,
+                            ..
+                        }) => (version, payload),
+                        Decided::Versioned(IdState {
+                            tombstone: Some(_), ..
+                        }) => {
+                            return if on(id) {
+                                Ok(())
+                            } else {
+                                classifier
+                                    .push_off_tombstone(&ix.name, id, ix.shard)
+                                    .map_err(StreamError::Io)
+                            };
+                        }
+                        Decided::Legacy(None) | Decided::Versioned(_) => return Ok(()),
+                    };
+                    let pushed = if on(id) {
+                        classifier.push_row(&ix.name, id, ix.shard, version, false, payload)
+                    } else {
+                        classifier.push_off_row(&ix.name, id, ix.shard)
+                    };
+                    pushed.map_err(StreamError::Io)
+                },
+            )
             .map_err(stream_error)?;
         }
         let order = match damage.take_first(found, source072::DefectKind::VersionOrder) {
             Some(d) => {
                 let file = std::path::PathBuf::from(format!("shard-{}", ix.shard));
-                damage.grow(budget, Some(file.capacity() as u64)).map_err(stream_error)?;
+                damage
+                    .grow(budget, Some(file.capacity() as u64))
+                    .map_err(stream_error)?;
                 classifier.exclude(&ix.name, ix.shard);
                 excluded.insert((ix.name.as_str(), ix.shard));
                 Some(Defect { file, ..d })
@@ -640,7 +851,9 @@ async fn decide(
     }
     if !plan.defects.is_empty() || !damage.is_empty() {
         for d in plan.defects.iter().chain(damage.iter()) {
-            diagnostics.record(Undecided::IndexDamage, |w| write!(w, "{}", DefectLine(d))).map_err(io::Error::other)?;
+            diagnostics
+                .record(Undecided::IndexDamage, |w| write!(w, "{}", DefectLine(d)))
+                .map_err(io::Error::other)?;
         }
         return Ok(None);
     }
@@ -648,31 +861,51 @@ async fn decide(
         return Err(e);
     }
     for d in &router_damage {
-        diagnostics.record(Undecided::RouterDamage, |w| write!(w, "{}", DefectLine(d))).map_err(io::Error::other)?;
+        diagnostics
+            .record(Undecided::RouterDamage, |w| write!(w, "{}", DefectLine(d)))
+            .map_err(io::Error::other)?;
     }
     // Each index as the whole read takes it, shard by shard in the plan's
     // order, against its first shard's dim, kind and generation.
     let mut first: BTreeMap<&str, &source072::plan::IndexPlan> = BTreeMap::new();
     for (ix, order) in plan.indexes.iter().zip(orders) {
         if let Err(why) = index_tenant(&ix.name) {
-            diagnostics.record(Undecided::IndexWithoutTenant, |w| w.write_str(&why)).map_err(io::Error::other)?;
+            diagnostics
+                .record(Undecided::IndexWithoutTenant, |w| w.write_str(&why))
+                .map_err(io::Error::other)?;
             continue;
         }
         let entry = *first.entry(ix.name.as_str()).or_insert(ix);
         if entry.dim != ix.dim {
             diagnostics
-                .record(Undecided::IndexOfTwoDims, |w| write!(w, "index {} has dim {} on shard-{} and {} elsewhere", ix.name, ix.dim, ix.shard, entry.dim))
+                .record(Undecided::IndexOfTwoDims, |w| {
+                    write!(
+                        w,
+                        "index {} has dim {} on shard-{} and {} elsewhere",
+                        ix.name, ix.dim, ix.shard, entry.dim
+                    )
+                })
                 .map_err(io::Error::other)?;
         }
         if entry.kind != ix.kind {
             diagnostics
-                .record(Undecided::IndexOfTwoKinds, |w| write!(w, "index {} has kind {:?} on shard-{} and {:?} elsewhere", ix.name, ix.kind, ix.shard, entry.kind))
+                .record(Undecided::IndexOfTwoKinds, |w| {
+                    write!(
+                        w,
+                        "index {} has kind {:?} on shard-{} and {:?} elsewhere",
+                        ix.name, ix.kind, ix.shard, entry.kind
+                    )
+                })
                 .map_err(io::Error::other)?;
         }
         if entry.generation != ix.generation {
             diagnostics
                 .record(Undecided::IndexOfTwoGenerations, |w| {
-                    write!(w, "index {} has generation {:#x} on shard-{} and {:#x} elsewhere", ix.name, ix.generation, ix.shard, entry.generation)
+                    write!(
+                        w,
+                        "index {} has generation {:#x} on shard-{} and {:#x} elsewhere",
+                        ix.name, ix.generation, ix.shard, entry.generation
+                    )
                 })
                 .map_err(io::Error::other)?;
         }
@@ -685,7 +918,9 @@ async fn decide(
             continue;
         }
         if let Some(d) = order {
-            diagnostics.record(Undecided::VersionOrder, |w| write!(w, "{}", DefectLine(&d))).map_err(io::Error::other)?;
+            diagnostics
+                .record(Undecided::VersionOrder, |w| write!(w, "{}", DefectLine(&d)))
+                .map_err(io::Error::other)?;
         }
     }
     // One logical row per routed id, and only if every copy is the same:
@@ -697,8 +932,11 @@ async fn decide(
         let mut differ = false;
         while let Some(r) = merge.next() {
             let (k, v) = r?;
-            let (name, id, shard) = split_copy_key(k).ok_or_else(|| io::Error::other("a copy record that does not read"))?;
-            let digest: [u8; 16] = v.try_into().map_err(|_| io::Error::other("a copy record that does not read"))?;
+            let (name, id, shard) = split_copy_key(k)
+                .ok_or_else(|| io::Error::other("a copy record that does not read"))?;
+            let digest: [u8; 16] = v
+                .try_into()
+                .map_err(|_| io::Error::other("a copy record that does not read"))?;
             if excluded.contains(&(name, shard)) {
                 continue;
             }
@@ -724,13 +962,17 @@ async fn decide(
     if HAND_ONLY.load(std::sync::atomic::Ordering::Acquire) {
         return Ok(None);
     }
-    classifier.finish(locks, budget, scratch, diagnostics).await.map(Some)
+    classifier
+        .finish(locks, budget, scratch, diagnostics)
+        .await
+        .map(Some)
 }
 
 /// Stop the verdict once every fact is handed, before the keys are read: a
 /// bridge of what the replays hand the classifier needs no value log.
 #[cfg(test)]
-pub(crate) static HAND_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static HAND_ONLY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Read the source. `Ok(Err(..))` lists the undecided; `Err` is I/O or a
 /// budget refusal (a [`Refusal`] inside). Indexes are planned and replayed
@@ -741,7 +983,11 @@ pub(crate) async fn read_source(
     budget: &Budget,
     scratch: &std::path::Path,
 ) -> io::Result<Result<SourceContent, super::diagnostics::Report>> {
-    Ok(read_counted(locks, budget, scratch, PrefixedKeys::Undeclared).await?.map(|(content, _)| content))
+    Ok(
+        read_counted(locks, budget, scratch, PrefixedKeys::Undeclared)
+            .await?
+            .map(|(content, _)| content),
+    )
 }
 
 /// [`read_source`] plus the inputs of the destination's floor as the verdict
@@ -753,11 +999,17 @@ pub(crate) async fn verdict(
     budget: &Budget,
     scratch: &std::path::Path,
     prefixed: PrefixedKeys,
-) -> io::Result<(Option<super::classify::FloorCounts>, Option<super::diagnostics::Report>)> {
+) -> io::Result<(
+    Option<super::classify::FloorCounts>,
+    Option<super::diagnostics::Report>,
+)> {
     let mut diagnostics = super::diagnostics::Diagnostics::new(budget).map_err(io::Error::other)?;
     let plan = source072::plan::plan_vectors(locks, budget).map_err(stream_error)?;
     let counts = decide(locks, &plan, budget, scratch, prefixed, &mut diagnostics).await?;
-    Ok((counts, (!diagnostics.is_empty()).then(|| diagnostics.into_report())))
+    Ok((
+        counts,
+        (!diagnostics.is_empty()).then(|| diagnostics.into_report()),
+    ))
 }
 
 #[cfg(test)]
@@ -781,7 +1033,8 @@ pub(crate) async fn read_counted(
     if !diagnostics.is_empty() {
         return Ok(Err(diagnostics.into_report()));
     }
-    let counts = counts.ok_or_else(|| io::Error::other("a verdict decided whole with nothing counted"))?;
+    let counts =
+        counts.ok_or_else(|| io::Error::other("a verdict decided whole with nothing counted"))?;
     // Second read, with every vector: anything undecided here that the
     // verdict did not report means the two disagree, an error.
     // Replay every index before deciding any: damage anywhere decides the
@@ -792,17 +1045,25 @@ pub(crate) async fn read_counted(
     for ix in &plan.indexes {
         let mut found = Defects::default();
         let replay = replay_rows(locks, ix, budget, scratch, &mut found)?;
-        let (order, other): (Vec<Defect>, Vec<Defect>) = found.iter().cloned().partition(|d| d.kind == source072::DefectKind::VersionOrder);
+        let (order, other): (Vec<Defect>, Vec<Defect>) = found
+            .iter()
+            .cloned()
+            .partition(|d| d.kind == source072::DefectKind::VersionOrder);
         damage.extend(other);
         // Named by its shard, as the index's own undecided line.
         replays.push(match order.into_iter().next() {
-            Some(d) => Err(Defect { file: std::path::PathBuf::from(format!("shard-{}", ix.shard)), ..d }),
+            Some(d) => Err(Defect {
+                file: std::path::PathBuf::from(format!("shard-{}", ix.shard)),
+                ..d
+            }),
             None => Ok(replay),
         });
     }
     if !damage.is_empty() {
         for d in &damage {
-            diagnostics.record(Undecided::IndexDamage, |w| write!(w, "{}", DefectLine(d))).map_err(io::Error::other)?;
+            diagnostics
+                .record(Undecided::IndexDamage, |w| write!(w, "{}", DefectLine(d)))
+                .map_err(io::Error::other)?;
         }
         return Err(disagree(diagnostics));
     }
@@ -818,7 +1079,9 @@ pub(crate) async fn read_counted(
             Some(Ok(r)) => {
                 routers.insert(ix.name.clone(), r);
             }
-            Some(Err(d)) => diagnostics.record(Undecided::RouterDamage, |w| write!(w, "{}", DefectLine(&d))).map_err(io::Error::other)?,
+            Some(Err(d)) => diagnostics
+                .record(Undecided::RouterDamage, |w| write!(w, "{}", DefectLine(&d)))
+                .map_err(io::Error::other)?,
         }
     }
     // Per routed index, every copy of every id, by shard.
@@ -826,35 +1089,56 @@ pub(crate) async fn read_counted(
     let mut copies: BTreeMap<String, Copies> = BTreeMap::new();
     for (ix, replay) in plan.indexes.iter().zip(replays) {
         if let Err(why) = index_tenant(&ix.name) {
-            diagnostics.record(Undecided::IndexWithoutTenant, |w| w.write_str(&why)).map_err(io::Error::other)?;
+            diagnostics
+                .record(Undecided::IndexWithoutTenant, |w| w.write_str(&why))
+                .map_err(io::Error::other)?;
             continue;
         }
         let kind = ix.kind;
-        let entry = content.indexes.entry(ix.name.clone()).or_insert_with(|| SourceIndex {
-            dim: ix.dim,
-            kind,
-            rows: BTreeMap::new(),
-            generation: ix.generation,
-            versions: BTreeMap::new(),
-            tombstones: BTreeMap::new(),
-            declared: BTreeMap::new(),
-        });
+        let entry = content
+            .indexes
+            .entry(ix.name.clone())
+            .or_insert_with(|| SourceIndex {
+                dim: ix.dim,
+                kind,
+                rows: BTreeMap::new(),
+                generation: ix.generation,
+                versions: BTreeMap::new(),
+                tombstones: BTreeMap::new(),
+                declared: BTreeMap::new(),
+            });
         // One index on every shard: the same dim, kind and generation, or
         // nothing decided - never the first copy's word.
         if entry.dim != ix.dim {
             diagnostics
-                .record(Undecided::IndexOfTwoDims, |w| write!(w, "index {} has dim {} on shard-{} and {} elsewhere", ix.name, ix.dim, ix.shard, entry.dim))
+                .record(Undecided::IndexOfTwoDims, |w| {
+                    write!(
+                        w,
+                        "index {} has dim {} on shard-{} and {} elsewhere",
+                        ix.name, ix.dim, ix.shard, entry.dim
+                    )
+                })
                 .map_err(io::Error::other)?;
         }
         if entry.kind != kind {
             diagnostics
-                .record(Undecided::IndexOfTwoKinds, |w| write!(w, "index {} has kind {kind:?} on shard-{} and {:?} elsewhere", ix.name, ix.shard, entry.kind))
+                .record(Undecided::IndexOfTwoKinds, |w| {
+                    write!(
+                        w,
+                        "index {} has kind {kind:?} on shard-{} and {:?} elsewhere",
+                        ix.name, ix.shard, entry.kind
+                    )
+                })
                 .map_err(io::Error::other)?;
         }
         if entry.generation != ix.generation {
             diagnostics
                 .record(Undecided::IndexOfTwoGenerations, |w| {
-                    write!(w, "index {} has generation {:#x} on shard-{} and {:#x} elsewhere", ix.name, ix.generation, ix.shard, entry.generation)
+                    write!(
+                        w,
+                        "index {} has generation {:#x} on shard-{} and {:#x} elsewhere",
+                        ix.name, ix.generation, ix.shard, entry.generation
+                    )
                 })
                 .map_err(io::Error::other)?;
         }
@@ -872,7 +1156,9 @@ pub(crate) async fn read_counted(
             let replayed = match replay {
                 Ok(r) => r,
                 Err(d) => {
-                    diagnostics.record(Undecided::VersionOrder, |w| write!(w, "{}", DefectLine(&d))).map_err(io::Error::other)?;
+                    diagnostics
+                        .record(Undecided::VersionOrder, |w| write!(w, "{}", DefectLine(&d)))
+                        .map_err(io::Error::other)?;
                     continue;
                 }
             };
@@ -882,7 +1168,13 @@ pub(crate) async fn read_counted(
             for (id, (v, version)) in replayed.rows {
                 if shard_for(&id.to_le_bytes(), n) != ix.shard {
                     diagnostics
-                        .record(Undecided::RowOffShard, |w| write!(w, "row {id} of {} is on shard-{}, where no read of it goes", ix.name, ix.shard))
+                        .record(Undecided::RowOffShard, |w| {
+                            write!(
+                                w,
+                                "row {id} of {} is on shard-{}, where no read of it goes",
+                                ix.name, ix.shard
+                            )
+                        })
                         .map_err(io::Error::other)?;
                 } else {
                     entry.rows.insert(id, v);
@@ -893,7 +1185,12 @@ pub(crate) async fn read_counted(
             // Payload declarations of this shard's log, for the rows it
             // keeps. A copy left undecided has no version to hold a blob to
             // and speaks for no other shard's copy.
-            entry.declared.extend(replayed.refs.into_iter().filter(|(id, _)| kept.contains(id)));
+            entry.declared.extend(
+                replayed
+                    .refs
+                    .into_iter()
+                    .filter(|(id, _)| kept.contains(id)),
+            );
             for (id, version) in replayed.tombstones {
                 if shard_for(&id.to_le_bytes(), n) != ix.shard {
                     diagnostics
@@ -910,16 +1207,29 @@ pub(crate) async fn read_counted(
         let replayed = match replay {
             Ok(r) => r,
             Err(d) => {
-                diagnostics.record(Undecided::VersionOrder, |w| write!(w, "{}", DefectLine(&d))).map_err(io::Error::other)?;
+                diagnostics
+                    .record(Undecided::VersionOrder, |w| write!(w, "{}", DefectLine(&d)))
+                    .map_err(io::Error::other)?;
                 continue;
             }
         };
         for (id, (v, _)) in replayed.rows {
             if routed {
-                copies.entry(ix.name.clone()).or_default().entry(id).or_default().push((ix.shard, v));
+                copies
+                    .entry(ix.name.clone())
+                    .or_default()
+                    .entry(id)
+                    .or_default()
+                    .push((ix.shard, v));
             } else if shard_for(&id.to_le_bytes(), n) != ix.shard {
                 diagnostics
-                    .record(Undecided::RowOffShard, |w| write!(w, "row {id} of {} is on shard-{}, where no read of it goes", ix.name, ix.shard))
+                    .record(Undecided::RowOffShard, |w| {
+                        write!(
+                            w,
+                            "row {id} of {} is on shard-{}, where no read of it goes",
+                            ix.name, ix.shard
+                        )
+                    })
                     .map_err(io::Error::other)?;
             } else {
                 entry.rows.insert(id, v);
@@ -934,11 +1244,18 @@ pub(crate) async fn read_counted(
             copy_shards.insert((name.clone(), *id), cs.iter().map(|(s, _)| *s).collect());
             collapsed += cs.len() - 1;
             if cs.iter().all(|(_, v)| *v == cs[0].1) {
-                content.indexes.get_mut(name).expect("an index of the source").rows.insert(*id, cs[0].1.clone());
+                content
+                    .indexes
+                    .get_mut(name)
+                    .expect("an index of the source")
+                    .rows
+                    .insert(*id, cs[0].1.clone());
             } else {
                 let on: Vec<String> = cs.iter().map(|(s, _)| format!("shard-{s}")).collect();
                 diagnostics
-                    .record(Undecided::RoutedCopiesDiffer, |w| write!(w, "copies of row {id} of {name} differ ({})", on.join(", ")))
+                    .record(Undecided::RoutedCopiesDiffer, |w| {
+                        write!(w, "copies of row {id} of {name} differ ({})", on.join(", "))
+                    })
                     .map_err(io::Error::other)?;
             }
         }
@@ -974,7 +1291,9 @@ pub(crate) async fn read_counted(
                 .get(&key)
                 .await
                 .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?
-                .ok_or_else(|| io::Error::other(format!("{}: a listed key has no value", path.display())))?
+                .ok_or_else(|| {
+                    io::Error::other(format!("{}: a listed key has no value", path.display()))
+                })?
                 .to_vec();
             let reached = shard_for(&key, n) == shard;
             if let Some((tenant, generation, name, id, version)) = blob_v2_of(&key) {
@@ -1033,7 +1352,10 @@ pub(crate) async fn read_counted(
                 if routers.contains_key(name) {
                     match copy_shards.get(&(name.to_owned(), id)) {
                         Some(on) if on.contains(&shard) => {
-                            copy_payloads.entry((name.to_owned(), id)).or_default().insert(shard, value.clone());
+                            copy_payloads
+                                .entry((name.to_owned(), id))
+                                .or_default()
+                                .insert(shard, value.clone());
                         }
                         _ => {
                             undecided.push(format!(
@@ -1052,11 +1374,15 @@ pub(crate) async fn read_counted(
                     ));
                     continue;
                 } else if !reached {
-                    undecided.push(format!("shard-{shard} holds a payload-shaped record of {name} {id} no read reaches"));
+                    undecided.push(format!(
+                        "shard-{shard} holds a payload-shaped record of {name} {id} no read reaches"
+                    ));
                     continue;
                 }
             } else if !reached {
-                undecided.push(format!("shard-{shard} holds a record no GET reaches (its key routes elsewhere)"));
+                undecided.push(format!(
+                    "shard-{shard} holds a record no GET reaches (its key routes elsewhere)"
+                ));
                 continue;
             }
             if reached {
@@ -1074,7 +1400,9 @@ pub(crate) async fn read_counted(
                 payloads.insert((name.clone(), *id), p.clone());
             }
         } else {
-            undecided.push(format!("payloads of row {id} of {name} differ between its copies"));
+            undecided.push(format!(
+                "payloads of row {id} of {name} differ between its copies"
+            ));
         }
     }
     // A current index's log and value log must agree: a payload the log
@@ -1096,7 +1424,9 @@ pub(crate) async fn read_counted(
         }
     }
     if let Some(first) = undecided.first() {
-        return Err(io::Error::other(format!("the streamed classification and the whole read disagree: {first}")));
+        return Err(io::Error::other(format!(
+            "the streamed classification and the whole read disagree: {first}"
+        )));
     }
     if !diagnostics.is_empty() {
         return Ok(Err(diagnostics.into_report()));
@@ -1113,7 +1443,9 @@ pub(crate) mod reference {
 
     /// Read what the source holds. `Ok(Err(..))` lists what could not be
     /// decided; `Err` is an I/O failure.
-    pub(crate) async fn read_source(locks: &SourceLocks) -> io::Result<Result<SourceContent, Vec<String>>> {
+    pub(crate) async fn read_source(
+        locks: &SourceLocks,
+    ) -> io::Result<Result<SourceContent, Vec<String>>> {
         let n = locks.shards().len();
         let vectors = source072::read_vectors(locks)?;
         if !vectors.whole() {
@@ -1152,22 +1484,31 @@ pub(crate) mod reference {
                 .and_then(|(_, r)| r.as_ref())
                 .and_then(|r| r.entries.iter().find(|e| e.name == ix.name))
                 .and_then(|e| e.kind);
-            let entry = content.indexes.entry(ix.name.clone()).or_insert_with(|| SourceIndex {
-                dim: ix.base.dim,
-                kind,
-                rows: BTreeMap::new(),
-                generation: ix.generation,
-                versions: BTreeMap::new(),
-                tombstones: BTreeMap::new(),
-                declared: BTreeMap::new(),
-            });
+            let entry = content
+                .indexes
+                .entry(ix.name.clone())
+                .or_insert_with(|| SourceIndex {
+                    dim: ix.base.dim,
+                    kind,
+                    rows: BTreeMap::new(),
+                    generation: ix.generation,
+                    versions: BTreeMap::new(),
+                    tombstones: BTreeMap::new(),
+                    declared: BTreeMap::new(),
+                });
             // One index on every shard: the same dim, kind and generation, or
             // nothing decided - never the first copy's word.
             if entry.dim != ix.base.dim {
-                undecided.push(format!("index {} has dim {} on shard-{} and {} elsewhere", ix.name, ix.base.dim, ix.shard, entry.dim));
+                undecided.push(format!(
+                    "index {} has dim {} on shard-{} and {} elsewhere",
+                    ix.name, ix.base.dim, ix.shard, entry.dim
+                ));
             }
             if entry.kind != kind {
-                undecided.push(format!("index {} has kind {kind:?} on shard-{} and {:?} elsewhere", ix.name, ix.shard, entry.kind));
+                undecided.push(format!(
+                    "index {} has kind {kind:?} on shard-{} and {:?} elsewhere",
+                    ix.name, ix.shard, entry.kind
+                ));
             }
             if entry.generation != ix.generation {
                 undecided.push(format!(
@@ -1185,7 +1526,12 @@ pub(crate) mod reference {
                     ));
                     continue;
                 }
-                let replayed = match source072::replay_versioned(&std::path::PathBuf::from(format!("shard-{}", ix.shard)), &ix.base, &ix.runs, &ix.wal) {
+                let replayed = match source072::replay_versioned(
+                    &std::path::PathBuf::from(format!("shard-{}", ix.shard)),
+                    &ix.base,
+                    &ix.runs,
+                    &ix.wal,
+                ) {
                     Ok(r) => r,
                     Err(d) => {
                         undecided.push(defect_line(&d));
@@ -1197,7 +1543,10 @@ pub(crate) mod reference {
                 let mut kept = BTreeSet::new();
                 for (id, (v, version)) in replayed.rows {
                     if shard_for(&id.to_le_bytes(), n) != ix.shard {
-                        undecided.push(format!("row {id} of {} is on shard-{}, where no read of it goes", ix.name, ix.shard));
+                        undecided.push(format!(
+                            "row {id} of {} is on shard-{}, where no read of it goes",
+                            ix.name, ix.shard
+                        ));
                     } else {
                         entry.rows.insert(id, v);
                         entry.versions.insert(id, version);
@@ -1207,10 +1556,18 @@ pub(crate) mod reference {
                 // Payload declarations of this shard's log, for the rows it
                 // keeps. A copy left undecided has no version to hold a blob to
                 // and speaks for no other shard's copy.
-                entry.declared.extend(replayed.refs.into_iter().filter(|(id, _)| kept.contains(id)));
+                entry.declared.extend(
+                    replayed
+                        .refs
+                        .into_iter()
+                        .filter(|(id, _)| kept.contains(id)),
+                );
                 for (id, version) in replayed.tombstones {
                     if shard_for(&id.to_le_bytes(), n) != ix.shard {
-                        undecided.push(format!("a tombstone of {id} of {} is on shard-{}, where no write of it goes", ix.name, ix.shard));
+                        undecided.push(format!(
+                            "a tombstone of {id} of {} is on shard-{}, where no write of it goes",
+                            ix.name, ix.shard
+                        ));
                     } else {
                         entry.tombstones.insert(id, version);
                     }
@@ -1219,9 +1576,17 @@ pub(crate) mod reference {
             }
             for (id, v) in source072::replay(&ix.base.rows, &ix.wal) {
                 if routed {
-                    copies.entry(ix.name.clone()).or_default().entry(id).or_default().push((ix.shard, v));
+                    copies
+                        .entry(ix.name.clone())
+                        .or_default()
+                        .entry(id)
+                        .or_default()
+                        .push((ix.shard, v));
                 } else if shard_for(&id.to_le_bytes(), n) != ix.shard {
-                    undecided.push(format!("row {id} of {} is on shard-{}, where no read of it goes", ix.name, ix.shard));
+                    undecided.push(format!(
+                        "row {id} of {} is on shard-{}, where no read of it goes",
+                        ix.name, ix.shard
+                    ));
                 } else {
                     entry.rows.insert(id, v);
                 }
@@ -1235,10 +1600,18 @@ pub(crate) mod reference {
                 copy_shards.insert((name.clone(), *id), cs.iter().map(|(s, _)| *s).collect());
                 collapsed += cs.len() - 1;
                 if cs.iter().all(|(_, v)| *v == cs[0].1) {
-                    content.indexes.get_mut(name).expect("an index of the source").rows.insert(*id, cs[0].1.clone());
+                    content
+                        .indexes
+                        .get_mut(name)
+                        .expect("an index of the source")
+                        .rows
+                        .insert(*id, cs[0].1.clone());
                 } else {
                     let on: Vec<String> = cs.iter().map(|(s, _)| format!("shard-{s}")).collect();
-                    undecided.push(format!("copies of row {id} of {name} differ ({})", on.join(", ")));
+                    undecided.push(format!(
+                        "copies of row {id} of {name} differ ({})",
+                        on.join(", ")
+                    ));
                 }
             }
             content.routed.push(RoutedCarried {
@@ -1259,17 +1632,24 @@ pub(crate) mod reference {
             // follows would be missing from source and verification alike. So every
             // segment is read to a determinate end first.
             let scanned = path.clone();
-            let report = tokio::task::spawn_blocking(move || skeg_core::verify::verify_store(&scanned))
-                .await
-                .map_err(io::Error::other)?
-                .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
+            let report =
+                tokio::task::spawn_blocking(move || skeg_core::verify::verify_store(&scanned))
+                    .await
+                    .map_err(io::Error::other)?
+                    .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
             if report.structure != skeg_core::verify::Structure::Intact {
                 let found: Vec<String> = report
                     .segments
                     .iter()
-                    .filter_map(|s| s.finding.as_ref().map(|f| format!("segment {}: {f:?}", s.id)))
-                    .chain((report.snapshot != skeg_core::verify::SnapshotCheck::Absent)
-                        .then(|| format!("snapshot: {:?}", report.snapshot)))
+                    .filter_map(|s| {
+                        s.finding
+                            .as_ref()
+                            .map(|f| format!("segment {}: {f:?}", s.id))
+                    })
+                    .chain(
+                        (report.snapshot != skeg_core::verify::SnapshotCheck::Absent)
+                            .then(|| format!("snapshot: {:?}", report.snapshot)),
+                    )
                     .collect();
                 undecided.push(format!(
                     "shard-{shard}: the value log is {} and its records are not read: {}",
@@ -1288,7 +1668,9 @@ pub(crate) mod reference {
                     .get(&key)
                     .await
                     .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?
-                    .ok_or_else(|| io::Error::other(format!("{}: a listed key has no value", path.display())))?
+                    .ok_or_else(|| {
+                        io::Error::other(format!("{}: a listed key has no value", path.display()))
+                    })?
                     .to_vec();
                 let reached = shard_for(&key, n) == shard;
                 if let Some((tenant, generation, name, id, version)) = blob_v2_of(&key) {
@@ -1347,7 +1729,10 @@ pub(crate) mod reference {
                     if routers.contains_key(name) {
                         match copy_shards.get(&(name.to_owned(), id)) {
                             Some(on) if on.contains(&shard) => {
-                                copy_payloads.entry((name.to_owned(), id)).or_default().insert(shard, value.clone());
+                                copy_payloads
+                                    .entry((name.to_owned(), id))
+                                    .or_default()
+                                    .insert(shard, value.clone());
                             }
                             _ => {
                                 undecided.push(format!(
@@ -1370,7 +1755,9 @@ pub(crate) mod reference {
                         continue;
                     }
                 } else if !reached {
-                    undecided.push(format!("shard-{shard} holds a record no GET reaches (its key routes elsewhere)"));
+                    undecided.push(format!(
+                        "shard-{shard} holds a record no GET reaches (its key routes elsewhere)"
+                    ));
                     continue;
                 }
                 if reached {
@@ -1382,13 +1769,16 @@ pub(crate) mod reference {
         // and empty told apart - or nothing decided.
         for ((name, id), on) in &copy_shards {
             let held = copy_payloads.get(&(name.clone(), *id));
-            let per: Vec<Option<&Vec<u8>>> = on.iter().map(|s| held.and_then(|h| h.get(s))).collect();
+            let per: Vec<Option<&Vec<u8>>> =
+                on.iter().map(|s| held.and_then(|h| h.get(s))).collect();
             if per.iter().all(|p| *p == per[0]) {
                 if let Some(p) = per[0] {
                     payloads.insert((name.clone(), *id), p.clone());
                 }
             } else {
-                undecided.push(format!("payloads of row {id} of {name} differ between its copies"));
+                undecided.push(format!(
+                    "payloads of row {id} of {name} differ between its copies"
+                ));
             }
         }
         // A current index's log and value log must agree: a payload the log
@@ -1411,7 +1801,11 @@ pub(crate) mod reference {
         }
         content.payloads = payloads;
         content.kv = kv;
-        Ok(if undecided.is_empty() { Ok(content) } else { Err(undecided) })
+        Ok(if undecided.is_empty() {
+            Ok(content)
+        } else {
+            Err(undecided)
+        })
     }
 }
 
@@ -1430,7 +1824,9 @@ fn storage(what: &str, e: ShardError, cap: u64) -> io::Error {
 /// for this many before it is opened.
 pub(crate) const WRITES_IN_FLIGHT: usize = 256;
 // The streamed writers send theirs under the same inbox charge.
-const _: () = assert!(super::kv_stream::IN_FLIGHT <= WRITES_IN_FLIGHT && super::writer::IN_FLIGHT <= WRITES_IN_FLIGHT);
+const _: () = assert!(
+    super::kv_stream::IN_FLIGHT <= WRITES_IN_FLIGHT && super::writer::IN_FLIGHT <= WRITES_IN_FLIGHT
+);
 
 /// A writer's error as the run's: a refusal of memory stays one, so the
 /// run ends RESOURCES and not FAILED.
@@ -1452,12 +1848,29 @@ pub(crate) async fn write_rows(
         .map(|(id, v)| async move {
             let source = payloads.get(&(name.to_owned(), *id)).map(Vec::as_slice);
             let credit = budget
-                .charge_size("a converted row in flight", row_write_bytes(name, v.len(), source.map(<[u8]>::len)))
+                .charge_size(
+                    "a converted row in flight",
+                    row_write_bytes(name, v.len(), source.map(<[u8]>::len)),
+                )
                 .map_err(io::Error::other)?;
             let blob = source.map(Bytes::copy_from_slice);
-            s.vset_converted(name, *id, bits_to_f32(v), tenant, None, blob, credit.into_reservation())
-                .await
-                .map_err(|e| write_failed(super::writer::shard_error(&format!("writing rows of {name}"), e, budget.cap())))
+            s.vset_converted(
+                name,
+                *id,
+                bits_to_f32(v),
+                tenant,
+                None,
+                blob,
+                credit.into_reservation(),
+            )
+            .await
+            .map_err(|e| {
+                write_failed(super::writer::shard_error(
+                    &format!("writing rows of {name}"),
+                    e,
+                    budget.cap(),
+                ))
+            })
         })
         .buffer_unordered(WRITES_IN_FLIGHT)
         .try_for_each(|()| std::future::ready(Ok(())))
@@ -1474,20 +1887,34 @@ fn write_failed(e: super::writer::WriteError) -> io::Error {
 /// The source written into the destination, which is marked `CONVERTING`:
 /// its records first, then each index declared, then its rows replayed from
 /// the source's files - a routed index's joined across its shards.
-pub(crate) async fn write(locks: &SourceLocks, dest: &Destination, n: usize, budget: &Budget, prefixed: PrefixedKeys, has_payloads: &(dyn Fn(&str) -> bool + Sync)) -> io::Result<()> {
+pub(crate) async fn write(
+    locks: &SourceLocks,
+    dest: &Destination,
+    n: usize,
+    budget: &Budget,
+    prefixed: PrefixedKeys,
+    has_payloads: &(dyn Fn(&str) -> bool + Sync),
+) -> io::Result<()> {
     let governor = budget.governor();
     let plan = source072::plan::plan_vectors(locks, budget).map_err(stream_error)?;
     if let Some(d) = plan.defects.first() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("the plan found what the verdict did not: {d:?}")));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the plan found what the verdict did not: {d:?}"),
+        ));
     }
     let mut routed = BTreeSet::new();
     for ix in &plan.indexes {
-        if !routed.contains(&ix.name) && source072::read_router(locks, &ix.name, ix.dim)?.is_some() {
+        if !routed.contains(&ix.name) && source072::read_router(locks, &ix.name, ix.dim)?.is_some()
+        {
             routed.insert(ix.name.clone());
         }
     }
     let (set, credit) = open_destination(dest.path(), n, false, budget).await?;
-    let opened = Opened { set, _credit: credit };
+    let opened = Opened {
+        set,
+        _credit: credit,
+    };
     let s = &opened.set;
     let scratch = dest.path().parent().unwrap_or(dest.path());
     let result = async {
@@ -1526,11 +1953,15 @@ pub(crate) async fn write(locks: &SourceLocks, dest: &Destination, n: usize, bud
                 // later write goes below what the source held.
                 s.vindex_create_converted(&ix.name, ix.dim, kind, ix.generation, None)
                     .await
-                    .map_err(|e| storage(&format!("creating index {}", ix.name), e, budget.cap()))?;
+                    .map_err(|e| {
+                        storage(&format!("creating index {}", ix.name), e, budget.cap())
+                    })?;
             } else {
                 s.vindex_create_scoped(&ix.name, ix.dim, kind, DISK_BACKEND)
                     .await
-                    .map_err(|e| storage(&format!("creating index {}", ix.name), e, budget.cap()))?;
+                    .map_err(|e| {
+                        storage(&format!("creating index {}", ix.name), e, budget.cap())
+                    })?;
             }
         }
         #[cfg(test)]
@@ -1543,7 +1974,17 @@ pub(crate) async fn write(locks: &SourceLocks, dest: &Destination, n: usize, bud
         let stats = super::writer::WriterStats::default();
         let flushes = skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceFlush);
         let r = async {
-            super::writer::write_vectors(s, locks, &plan, &routed, has_payloads, budget, scratch, &stats).await?;
+            super::writer::write_vectors(
+                s,
+                locks,
+                &plan,
+                &routed,
+                has_payloads,
+                budget,
+                scratch,
+                &stats,
+            )
+            .await?;
             for name in &routed {
                 super::writer::write_routed(s, locks, &plan, name, budget, scratch, &stats).await?;
             }
@@ -1567,7 +2008,10 @@ pub(crate) async fn write(locks: &SourceLocks, dest: &Destination, n: usize, bud
             vectors.add(c, v.load(Relaxed));
         }
         // Process-wide: a traced run is alone in its process.
-        vectors.add("flushes", skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceFlush) - flushes);
+        vectors.add(
+            "flushes",
+            skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceFlush) - flushes,
+        );
         match r {
             Ok(()) => vectors.ok(),
             Err(super::writer::WriteError::Refused(r)) => {
@@ -1580,13 +2024,17 @@ pub(crate) async fn write(locks: &SourceLocks, dest: &Destination, n: usize, bud
         #[cfg(test)]
         if FLUSH_BEFORE_CLOSE.load(std::sync::atomic::Ordering::Acquire) {
             for name in &created {
-                s.vindex_flush_scoped(name).await.map_err(|e| storage(&format!("flushing index {name}"), e, budget.cap()))?;
+                s.vindex_flush_scoped(name)
+                    .await
+                    .map_err(|e| storage(&format!("flushing index {name}"), e, budget.cap()))?;
             }
         }
         Ok::<(), io::Error>(())
     }
     .await;
-    s.shutdown().await.map_err(|e| io::Error::other(format!("closing the destination: {e:?}")))?;
+    s.shutdown()
+        .await
+        .map_err(|e| io::Error::other(format!("closing the destination: {e:?}")))?;
     drop(opened);
     result
 }
@@ -1595,12 +2043,14 @@ pub(crate) async fn write(locks: &SourceLocks, dest: &Destination, n: usize, bud
 /// before the destination closes: each segment the verification reopens
 /// then holds all its rows, whatever the maintenance tick did.
 #[cfg(test)]
-pub(crate) static FLUSH_BEFORE_CLOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static FLUSH_BEFORE_CLOSE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Refuse the verifying reopen as a budget would: a run's outcome when the
 /// last phase runs short.
 #[cfg(test)]
-pub(crate) static REFUSE_VERIFYING_REOPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static REFUSE_VERIFYING_REOPEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// An open destination and the credit for what it holds. Fields drop in
 /// order: the set - its shards joined - before its credit, whether its user
@@ -1617,15 +2067,30 @@ struct Opened {
 /// resident part, dropped after the set closes. Each shard's disk indexes
 /// are admitted the same way, from their files, before they load: the
 /// shards hold those promises as their indexes' own.
-pub(super) async fn open_destination(dest: &std::path::Path, n: usize, read_only: bool, budget: &Budget) -> io::Result<(ShardSet, super::budget::Charge)> {
+pub(super) async fn open_destination(
+    dest: &std::path::Path,
+    n: usize,
+    read_only: bool,
+    budget: &Budget,
+) -> io::Result<(ShardSet, super::budget::Charge)> {
     use super::source_kv::MEASURING_FIXED;
     // Named by the open's purpose: a refusal says which one ran short.
     let (measured_for, opened_for, indexes_for) = if read_only {
-        ("measuring the destination to verify it", "reopening the destination to verify it (recovery, resident)", "reopening the destination's indexes to verify it")
+        (
+            "measuring the destination to verify it",
+            "reopening the destination to verify it (recovery, resident)",
+            "reopening the destination's indexes to verify it",
+        )
     } else {
-        ("measuring the destination to write it", "opening the destination to write it (recovery, resident)", "opening the destination's indexes to write it")
+        (
+            "measuring the destination to write it",
+            "opening the destination to write it (recovery, resident)",
+            "opening the destination's indexes to write it",
+        )
     };
-    let mut measuring = budget.charge(measured_for, MEASURING_FIXED).map_err(io::Error::other)?;
+    let mut measuring = budget
+        .charge(measured_for, MEASURING_FIXED)
+        .map_err(io::Error::other)?;
     let (mut scratch, mut resident) = (0u64, 0u64);
     let mut indexes = Vec::with_capacity(n);
     for shard in 0..n {
@@ -1640,15 +2105,16 @@ pub(super) async fn open_destination(dest: &std::path::Path, n: usize, read_only
             continue;
         }
         let mut refused = None;
-        let measured = skeg_core::vlog::open_bound_within(skeg_core::vlog::Root::Path(&dir), &mut |total| {
-            match measuring.resize(total.saturating_add(MEASURING_FIXED)) {
-                Ok(()) => std::ops::ControlFlow::Continue(()),
-                Err(r) => {
-                    refused = Some(r);
-                    std::ops::ControlFlow::Break(())
+        let measured =
+            skeg_core::vlog::open_bound_within(skeg_core::vlog::Root::Path(&dir), &mut |total| {
+                match measuring.resize(total.saturating_add(MEASURING_FIXED)) {
+                    Ok(()) => std::ops::ControlFlow::Continue(()),
+                    Err(r) => {
+                        refused = Some(r);
+                        std::ops::ControlFlow::Break(())
+                    }
                 }
-            }
-        });
+            });
         let bound = match (measured, refused) {
             (Ok(b), _) => b,
             (Err(_), Some(r)) => return Err(io::Error::other(r)),
@@ -1660,7 +2126,8 @@ pub(super) async fn open_destination(dest: &std::path::Path, n: usize, read_only
         // source said it would be: a destination holding more keys is
         // admitted for them, or refused.
         if read_only {
-            let keys = super::budget::key_index_bytes(bound.keys, bound.key_bytes).unwrap_or(u64::MAX);
+            let keys =
+                super::budget::key_index_bytes(bound.keys, bound.key_bytes).unwrap_or(u64::MAX);
             resident = resident.saturating_add(keys);
         }
         indexes.push(indexes_bound(&dir)?);
@@ -1668,11 +2135,18 @@ pub(super) async fn open_destination(dest: &std::path::Path, n: usize, read_only
     #[cfg(test)]
     if read_only && REFUSE_VERIFYING_REOPEN.load(std::sync::atomic::Ordering::Acquire) {
         let requested = scratch.saturating_add(resident);
-        return Err(io::Error::other(Refusal::Exceeds { what: opened_for.to_owned().into(), requested, reserved: budget.reserved(), cap: budget.cap() }));
+        return Err(io::Error::other(Refusal::Exceeds {
+            what: opened_for.to_owned().into(),
+            requested,
+            reserved: budget.reserved(),
+            cap: budget.cap(),
+        }));
     }
     // The measures' scan windows went with them: what their charge still
     // covers, until the open's is taken, is a path.
-    measuring.resize(MEASURING_FIXED.min(measuring.bytes())).expect("a charge shrinks");
+    measuring
+        .resize(MEASURING_FIXED.min(measuring.bytes()))
+        .expect("a charge shrinks");
     // The shards recover one at a time (`converting_opens`): the largest
     // recovery, beside what every shard keeps once open.
     let mut open = budget
@@ -1686,10 +2160,26 @@ pub(super) async fn open_destination(dest: &std::path::Path, n: usize, read_only
         .into_reservation();
     let admitted = indexes
         .iter()
-        .map(|&b| admitted.split(b).ok_or_else(|| io::Error::other("the indexes' promise splits short of their sum")))
+        .map(|&b| {
+            admitted
+                .split(b)
+                .ok_or_else(|| io::Error::other("the indexes' promise splits short of their sum"))
+        })
         .collect::<io::Result<Vec<_>>>()?;
-    let (tenants, refused) = budget.held_table(if read_only { "the destination's table of tenants, reopened to verify" } else { "the destination's table of tenants" });
-    let s = ShardSet::open_for_conversion_admitted(dest, n, read_only, budget.governor(), admitted, tenants).map_err(|e| match refused.lock().take() {
+    let (tenants, refused) = budget.held_table(if read_only {
+        "the destination's table of tenants, reopened to verify"
+    } else {
+        "the destination's table of tenants"
+    });
+    let s = ShardSet::open_for_conversion_admitted(
+        dest,
+        n,
+        read_only,
+        budget.governor(),
+        admitted,
+        tenants,
+    )
+    .map_err(|e| match refused.lock().take() {
         Some(r) => io::Error::other(r),
         None => e,
     })?;
@@ -1706,9 +2196,13 @@ fn indexes_bound(shard: &std::path::Path) -> io::Result<u64> {
     for entry in std::fs::read_dir(shard)? {
         let entry = entry?;
         let name = entry.file_name();
-        let Some(index) = name.to_str().and_then(|n| n.strip_prefix("vindex-")) else { continue };
+        let Some(index) = name.to_str().and_then(|n| n.strip_prefix("vindex-")) else {
+            continue;
+        };
         if entry.file_type()?.is_dir() {
-            let bound = crate::shard::admitted_index_bytes(index, &entry.path(), tiers.get(index).copied()).map_err(|e| io::Error::other(format!("{}: {e}", entry.path().display())))?;
+            let bound =
+                crate::shard::admitted_index_bytes(index, &entry.path(), tiers.get(index).copied())
+                    .map_err(|e| io::Error::other(format!("{}: {e}", entry.path().display())))?;
             total = total.saturating_add(bound);
         }
     }
@@ -1718,12 +2212,14 @@ fn indexes_bound(shard: &std::path::Path) -> io::Result<u64> {
 /// Records in one answer of the destination's enumeration when the run
 /// sets none: a test sets a few, to cross the windows' edges.
 #[cfg(test)]
-pub(crate) static WINDOW_RECORDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(crate) static WINDOW_RECORDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// The most records one answer of the destination's enumeration carried,
 /// and how many answers there were, since a test last reset them.
 #[cfg(test)]
-pub(crate) static LARGEST_ANSWER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(crate) static LARGEST_ANSWER: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
 pub(crate) static ANSWERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -1743,7 +2239,12 @@ const REGISTRY_ENTRY: u64 = 512;
 fn dest_shards(dest: &Destination) -> io::Result<usize> {
     let mut n = 0;
     for entry in std::fs::read_dir(dest.path())? {
-        n += usize::from(entry?.file_name().to_str().is_some_and(|name| name.starts_with("shard-")));
+        n += usize::from(
+            entry?
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("shard-")),
+        );
     }
     Ok(n)
 }
@@ -1788,8 +2289,14 @@ fn write_synced(dest: &Destination, name: &str, bytes: &[u8]) -> io::Result<()> 
 /// every open refuses the store. After it the manifest declares neither
 /// authentication nor quotas: activation waits for
 /// `skeg convert --declare-auth … --declare-quotas …`.
-pub(crate) fn publish(dest: &Destination, source_listing_sha256: &[u8; 32], report: &str) -> io::Result<()> {
-    use crate::conversion_marker::{CONVERTED, CONVERTED_TMP, CONVERTING, Declared, Manifest, Security};
+pub(crate) fn publish(
+    dest: &Destination,
+    source_listing_sha256: &[u8; 32],
+    report: &str,
+) -> io::Result<()> {
+    use crate::conversion_marker::{
+        CONVERTED, CONVERTED_TMP, CONVERTING, Declared, Manifest, Security,
+    };
     use sha2::Digest as _;
     let dir = dest.dir();
     write_synced(dest, REPORT_FILE, report.as_bytes())?;
@@ -1797,10 +2304,16 @@ pub(crate) fn publish(dest: &Destination, source_listing_sha256: &[u8; 32], repo
         converter: format!("skeg {}", env!("CARGO_PKG_VERSION")),
         source: hex(source_listing_sha256),
         report: hex(&sha2::Sha256::digest(report.as_bytes())),
-        security: Security { auth: Declared::Undeclared, quotas: Declared::Undeclared },
+        security: Security {
+            auth: Declared::Undeclared,
+            quotas: Declared::Undeclared,
+        },
     };
     write_synced(dest, CONVERTED_TMP, &manifest.encode()?)?;
-    dir.rename_noreplace(std::ffi::OsStr::new(CONVERTED_TMP), std::ffi::OsStr::new(CONVERTED))?;
+    dir.rename_noreplace(
+        std::ffi::OsStr::new(CONVERTED_TMP),
+        std::ffi::OsStr::new(CONVERTED),
+    )?;
     dir.sync()?;
     dir.remove_file(std::ffi::OsStr::new(CONVERTING))?;
     dir.sync()
@@ -1878,7 +2391,10 @@ type DestinationKv = (BTreeMap<Vec<u8>, Vec<u8>>, usize);
 /// Every record's destination key, before anything is written, and how many
 /// only the declaration decided; or why not every one can be decided.
 #[cfg(test)]
-pub(crate) fn destination_kv(content: &SourceContent, prefixed: PrefixedKeys) -> Result<DestinationKv, Vec<String>> {
+pub(crate) fn destination_kv(
+    content: &SourceContent,
+    prefixed: PrefixedKeys,
+) -> Result<DestinationKv, Vec<String>> {
     let mut kv = BTreeMap::new();
     let (mut undeclared, mut declared) = (Vec::new(), 0usize);
     for (key, value) in &content.kv {
@@ -1886,7 +2402,10 @@ pub(crate) fn destination_kv(content: &SourceContent, prefixed: PrefixedKeys) ->
             Some(to) => {
                 declared += usize::from(destination_key(key, PrefixedKeys::Undeclared).is_none());
                 if kv.insert(to, value.clone()).is_some() {
-                    return Err(vec![format!("two records have one destination key ({})", hex(key))]);
+                    return Err(vec![format!(
+                        "two records have one destination key ({})",
+                        hex(key)
+                    )]);
                 }
             }
             None => undeclared.push(key),
@@ -1911,7 +2430,11 @@ pub(crate) fn destination_kv(content: &SourceContent, prefixed: PrefixedKeys) ->
 /// ([`open_destination`]). `None` on overflow. Computed from the whole read:
 /// the oracle for the floor the verdict counts.
 #[cfg(test)]
-fn floor_of(content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, n: usize) -> Option<(super::budget::Floor, Vec<super::budget::KeyTable>)> {
+fn floor_of(
+    content: &SourceContent,
+    kv: &BTreeMap<Vec<u8>, Vec<u8>>,
+    n: usize,
+) -> Option<(super::budget::Floor, Vec<super::budget::KeyTable>)> {
     use super::budget::{Floor, KeyTable};
     let flush = crate::shard::CONVERSION_FLUSH_ROWS as u64;
     let mut tables = vec![KeyTable::default(); n];
@@ -1927,20 +2450,31 @@ fn floor_of(content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, n: usize) 
     // A blob key: tenant, marker, generation, name, id, version; on the
     // shard its row is on.
     for (name, id) in content.payloads.keys() {
-        add(shard_for(&id.to_le_bytes(), n), (16 + 3 + 16 + 8 + 8 + name.len()) as u64)?;
+        add(
+            shard_for(&id.to_le_bytes(), n),
+            (16 + 3 + 16 + 8 + 8 + name.len()) as u64,
+        )?;
     }
     let n = n as u64;
     // Per index and shard: the base, and a run per full flush; a shard's
     // runs are at most its rows over the flush size, rounded up.
     let mut segments = 0u64;
     for ix in content.indexes.values() {
-        segments = segments.checked_add(n.checked_mul(2)?.checked_add(ix.rows.len() as u64 / flush)?)?;
+        segments = segments.checked_add(
+            n.checked_mul(2)?
+                .checked_add(ix.rows.len() as u64 / flush)?,
+        )?;
     }
     let floor = Floor {
         shards: n,
         value_cache_per_shard: 0,
         segments,
-        query_cache_process: super::classify::query_cache_bound(content.indexes.values().map(|ix| (ix.rows.len() as u64, Some(ix.dim)))),
+        query_cache_process: super::classify::query_cache_bound(
+            content
+                .indexes
+                .values()
+                .map(|ix| (ix.rows.len() as u64, Some(ix.dim))),
+        ),
     };
     Some((floor, tables))
 }
@@ -1948,7 +2482,12 @@ fn floor_of(content: &SourceContent, kv: &BTreeMap<Vec<u8>, Vec<u8>>, n: usize) 
 /// What the whole read of the source says a conversion carries, or why it
 /// leaves the source undecided: the oracle the streamed conversion is held to.
 #[cfg(test)]
-pub(crate) async fn carried_by_whole_read(locks: &SourceLocks, budget: &Budget, scratch: &std::path::Path, prefixed: PrefixedKeys) -> io::Result<Result<Carried, super::NotDecided>> {
+pub(crate) async fn carried_by_whole_read(
+    locks: &SourceLocks,
+    budget: &Budget,
+    scratch: &std::path::Path,
+    prefixed: PrefixedKeys,
+) -> io::Result<Result<Carried, super::NotDecided>> {
     let content = match read_counted(locks, budget, scratch, prefixed).await? {
         Ok((content, _)) => content,
         Err(report) => return Ok(Err(report.into_not_decided())),
@@ -1962,14 +2501,22 @@ pub(crate) async fn carried_by_whole_read(locks: &SourceLocks, budget: &Budget, 
         rows: content.indexes.values().map(|ix| ix.rows.len()).sum(),
         payloads: content.payloads.len(),
         kv: kv.len(),
-        reserved_kv: kv.keys().filter(|k| crate::shard::is_reserved_key(k)).count(),
+        reserved_kv: kv
+            .keys()
+            .filter(|k| crate::shard::is_reserved_key(k))
+            .count(),
         routed: content.routed.clone(),
         prefixed: (prefixed, declared),
         current: content
             .indexes
             .iter()
             .filter(|(_, ix)| ix.generation != 0)
-            .map(|(name, ix)| CurrentCarried { name: name.clone(), generation: ix.generation, rows: ix.rows.len(), tombstones: ix.tombstones.len() })
+            .map(|(name, ix)| CurrentCarried {
+                name: name.clone(),
+                generation: ix.generation,
+                rows: ix.rows.len(),
+                tombstones: ix.tombstones.len(),
+            })
             .collect(),
     }))
 }
@@ -1993,13 +2540,18 @@ pub(crate) async fn counted_verdict(
     if !diagnostics.is_empty() {
         return Ok(Err(diagnostics.into_report()));
     }
-    counts.map(Ok).ok_or_else(|| io::Error::other("a verdict decided whole with nothing counted"))
+    counts
+        .map(Ok)
+        .ok_or_else(|| io::Error::other("a verdict decided whole with nothing counted"))
 }
 
 /// A refusal of the budget as the run's outcome, the trace told; any other
 /// error as it is.
 fn out_of_budget(e: io::Error, phase: &mut super::trace::Phase<'_>) -> io::Result<Converted> {
-    match e.get_ref().and_then(|inner| inner.downcast_ref::<Refusal>()) {
+    match e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<Refusal>())
+    {
         Some(refused) => {
             phase.refused();
             super::trace::refused(refused);
@@ -2013,7 +2565,12 @@ fn out_of_budget(e: io::Error, phase: &mut super::trace::Phase<'_>) -> io::Resul
 /// read back as the source is INCOMPLETE; I/O failure is an error. The
 /// source is never held whole: the verdict counts, the writer and the
 /// verification each stream it again.
-pub(crate) async fn convert(locks: &SourceLocks, dest: &Destination, prefixed: PrefixedKeys, budget: &Budget) -> io::Result<Converted> {
+pub(crate) async fn convert(
+    locks: &SourceLocks,
+    dest: &Destination,
+    prefixed: PrefixedKeys,
+    budget: &Budget,
+) -> io::Result<Converted> {
     let n = locks.shard_count();
     let governor = budget.governor();
     let mut read = super::trace::phase("read-source", Some(&governor));
@@ -2034,7 +2591,10 @@ pub(crate) async fn convert(locks: &SourceLocks, dest: &Destination, prefixed: P
     }
     // Engine floor: charged before the destination opens, held until
     // verification closes it.
-    let floor = match budget.charge_size("the engine's floor (value and row caches, key index)", counts.floor().and_then(|(f, t)| floor_bytes(&f, t))) {
+    let floor = match budget.charge_size(
+        "the engine's floor (value and row caches, key index)",
+        counts.floor().and_then(|(f, t)| floor_bytes(&f, t)),
+    ) {
         Ok(c) => c,
         Err(refused) => {
             super::trace::refused(&refused);
@@ -2050,7 +2610,11 @@ pub(crate) async fn convert(locks: &SourceLocks, dest: &Destination, prefixed: P
         }
     };
     let mut written = super::trace::phase("write", Some(&governor));
-    if let Err(e) = write(locks, dest, n, budget, prefixed, &|name| counts.has_payloads(name)).await {
+    if let Err(e) = write(locks, dest, n, budget, prefixed, &|name| {
+        counts.has_payloads(name)
+    })
+    .await
+    {
         return out_of_budget(e, &mut written);
     }
     written.ok();
@@ -2072,7 +2636,9 @@ pub(crate) async fn convert(locks: &SourceLocks, dest: &Destination, prefixed: P
     drop(verified);
     drop((floor, inboxes));
     if !wrong.is_empty() {
-        return Ok(Converted::Incomplete(wrong.into_report().into_not_decided()));
+        return Ok(Converted::Incomplete(
+            wrong.into_report().into_not_decided(),
+        ));
     }
     Ok(Converted::Verified(carried))
 }

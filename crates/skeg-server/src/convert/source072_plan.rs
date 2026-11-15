@@ -18,7 +18,7 @@ use super::*;
 use crate::convert::SourceFile;
 use crate::convert::budget::{Budget, Charge, Refusal};
 use crate::convert::fold::{self, FoldError, IdState, LegacyFold, Location, VersionedFold};
-use crate::convert::spill::{SpillError, Sorter};
+use crate::convert::spill::{Sorter, SpillError};
 
 /// The control files read whole - registries, a slot, the catalogue - at
 /// most this long; past it the file is refused, never read as its prefix.
@@ -45,7 +45,9 @@ struct Held(Charge);
 impl Held {
     fn grow(&mut self, bytes: usize) -> Result<(), StreamError> {
         let want = self.0.bytes().checked_add(bytes as u64).ok_or_else(|| {
-            StreamError::Refused(Refusal::Overflow { what: "the source's plan".into() })
+            StreamError::Refused(Refusal::Overflow {
+                what: "the source's plan".into(),
+            })
         })?;
         self.0.resize(want).map_err(StreamError::Refused)
     }
@@ -58,9 +60,14 @@ impl Held {
     /// Keep a defect, charged as [`DefectGrowth`] says before it is pushed.
     fn defect(&mut self, defects: &mut Vec<Defect>, d: Defect) -> Result<(), StreamError> {
         let growth = DefectGrowth::of(defects, &d);
-        let adds = growth.adds.and_then(|b| usize::try_from(b).ok()).ok_or_else(|| {
-            StreamError::Refused(Refusal::Overflow { what: "the source's plan".into() })
-        })?;
+        let adds = growth
+            .adds
+            .and_then(|b| usize::try_from(b).ok())
+            .ok_or_else(|| {
+                StreamError::Refused(Refusal::Overflow {
+                    what: "the source's plan".into(),
+                })
+            })?;
         self.grow(adds)?;
         let freed = growth.push(defects, d);
         self.shrink(freed as usize);
@@ -90,7 +97,11 @@ fn decode_cost(n: usize) -> usize {
 
 /// A small file whole, its bytes charged while they are held; past the
 /// limit, refused.
-fn read_small(locks: &SourceLocks, rel: &Path, budget: &Budget) -> Result<Option<(Vec<u8>, Charge)>, StreamError> {
+fn read_small(
+    locks: &SourceLocks,
+    rel: &Path,
+    budget: &Budget,
+) -> Result<Option<(Vec<u8>, Charge)>, StreamError> {
     let f = match locks.open(rel) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -99,13 +110,19 @@ fn read_small(locks: &SourceLocks, rel: &Path, budget: &Budget) -> Result<Option
     let len = f.metadata()?.len();
     if len > SMALL_FILE_LIMIT {
         return Err(StreamError::Refused(Refusal::Exceeds {
-            what: format!("the control file {} of the source, longer than a control file is read", rel.display()).into(),
+            what: format!(
+                "the control file {} of the source, longer than a control file is read",
+                rel.display()
+            )
+            .into(),
             requested: len,
             reserved: 0,
             cap: SMALL_FILE_LIMIT,
         }));
     }
-    let charge = budget.charge("a control file of the source", len).map_err(StreamError::Refused)?;
+    let charge = budget
+        .charge("a control file of the source", len)
+        .map_err(StreamError::Refused)?;
     Ok(Some((read_exactly(f, len, rel)?, charge)))
 }
 
@@ -130,7 +147,10 @@ impl IndexPlan {
     /// plan vector grows to at most twice its length), plus its name and
     /// paths.
     fn kept(&self) -> usize {
-        2 * std::mem::size_of::<Self>() + self.name.capacity() + self.dir.capacity() + self.base.capacity()
+        2 * std::mem::size_of::<Self>()
+            + self.name.capacity()
+            + self.dir.capacity()
+            + self.base.capacity()
     }
 }
 
@@ -148,8 +168,15 @@ pub(crate) struct VectorPlan {
 ///
 /// # Errors
 /// I/O, a control file past its limit, or the plan past the budget.
-pub(crate) fn plan_vectors(locks: &SourceLocks, budget: &Budget) -> Result<VectorPlan, StreamError> {
-    let mut held = Held(budget.charge("the source's plan", PLAN_WORK).map_err(StreamError::Refused)?);
+pub(crate) fn plan_vectors(
+    locks: &SourceLocks,
+    budget: &Budget,
+) -> Result<VectorPlan, StreamError> {
+    let mut held = Held(
+        budget
+            .charge("the source's plan", PLAN_WORK)
+            .map_err(StreamError::Refused)?,
+    );
     let mut out = VectorPlan::default();
     held.grow(2 * std::mem::size_of::<(usize, Option<Registry>)>() * locks.shards().len())?;
     out.registries.reserve_exact(locks.shards().len());
@@ -161,18 +188,23 @@ pub(crate) fn plan_vectors(locks: &SourceLocks, budget: &Budget) -> Result<Vecto
             use std::os::unix::ffi::OsStrExt;
             let shard_dir = locks.root.subdir(sdir.as_os_str())?;
             let mut refused = None;
-            shard_dir.for_each_entry(|name, kind| {
-                if !name.starts_with(INDEX_DIR_PREFIX.as_bytes()) {
-                    return Ok(());
-                }
-                if let Err(e) = held.grow(name.len() + 2 * std::mem::size_of::<(OsString, skeg_platform::Kind)>() + 64) {
-                    refused = Some(e);
-                    return Err(io::Error::other("the plan's credit"));
-                }
-                dirs.insert(std::ffi::OsStr::from_bytes(name).to_os_string(), kind);
-                Ok(())
-            })
-            .or_else(|e| refused.take().map_or(Err(StreamError::Io(e)), Err))?;
+            shard_dir
+                .for_each_entry(|name, kind| {
+                    if !name.starts_with(INDEX_DIR_PREFIX.as_bytes()) {
+                        return Ok(());
+                    }
+                    if let Err(e) = held.grow(
+                        name.len()
+                            + 2 * std::mem::size_of::<(OsString, skeg_platform::Kind)>()
+                            + 64,
+                    ) {
+                        refused = Some(e);
+                        return Err(io::Error::other("the plan's credit"));
+                    }
+                    dirs.insert(std::ffi::OsStr::from_bytes(name).to_os_string(), kind);
+                    Ok(())
+                })
+                .or_else(|e| refused.take().map_or(Err(StreamError::Io(e)), Err))?;
         }
         let rel = sdir.join(REGISTRY);
         let registry = match read_small(locks, &rel, budget)? {
@@ -189,7 +221,11 @@ pub(crate) fn plan_vectors(locks: &SourceLocks, budget: &Budget) -> Result<Vecto
                 for d in defects {
                     held.defect(&mut out.defects, d)?;
                 }
-                let kept = reg.entries.iter().map(|e| ENTRY_KEPT + e.name.len()).sum::<usize>();
+                let kept = reg
+                    .entries
+                    .iter()
+                    .map(|e| ENTRY_KEPT + e.name.len())
+                    .sum::<usize>();
                 held.shrink(cost - kept.min(cost));
                 Some(reg)
             }
@@ -200,15 +236,31 @@ pub(crate) fn plan_vectors(locks: &SourceLocks, budget: &Budget) -> Result<Vecto
             match dirs.remove(&dir_name) {
                 None => held.defect(
                     &mut out.defects,
-                    defect(&rel, None, DefectKind::EntryWithoutDirectory, format!("{} is registered and has no directory", entry.name)),
+                    defect(
+                        &rel,
+                        None,
+                        DefectKind::EntryWithoutDirectory,
+                        format!("{} is registered and has no directory", entry.name),
+                    ),
                 )?,
                 Some(skeg_platform::Kind::Dir) => {
-                    if let Some(index) = plan_index(locks, shard, &idir, entry, budget, &mut held, &mut out.defects)? {
+                    if let Some(index) = plan_index(
+                        locks,
+                        shard,
+                        &idir,
+                        entry,
+                        budget,
+                        &mut held,
+                        &mut out.defects,
+                    )? {
                         held.grow(index.kept())?;
                         out.indexes.push(index);
                     }
                 }
-                Some(kind) => held.defect(&mut out.defects, defect(&idir, None, DefectKind::NotADirectory, format!("{kind:?}")))?,
+                Some(kind) => held.defect(
+                    &mut out.defects,
+                    defect(&idir, None, DefectKind::NotADirectory, format!("{kind:?}")),
+                )?,
             }
         }
         for (name, kind) in dirs {
@@ -217,7 +269,11 @@ pub(crate) fn plan_vectors(locks: &SourceLocks, budget: &Budget) -> Result<Vecto
                 defect(
                     &sdir.join(&name),
                     None,
-                    if kind == skeg_platform::Kind::Dir { DefectKind::DirectoryWithoutEntry } else { DefectKind::NotADirectory },
+                    if kind == skeg_platform::Kind::Dir {
+                        DefectKind::DirectoryWithoutEntry
+                    } else {
+                        DefectKind::NotADirectory
+                    },
                     "no registry entry names it",
                 ),
             )?;
@@ -226,18 +282,29 @@ pub(crate) fn plan_vectors(locks: &SourceLocks, budget: &Budget) -> Result<Vecto
     }
     // Every name, and the shards holding it: borrowed from the registries,
     // charged while they are compared.
-    let entries: usize = out.registries.iter().flat_map(|(_, r)| r.iter().map(|r| r.entries.len())).sum();
+    let entries: usize = out
+        .registries
+        .iter()
+        .flat_map(|(_, r)| r.iter().map(|r| r.entries.len()))
+        .sum();
     let n = out.registries.len();
     let compared = entries * (64 + std::mem::size_of::<&str>()) + n * std::mem::size_of::<usize>();
     held.grow(compared)?;
     {
-        let names: BTreeSet<&str> =
-            out.registries.iter().flat_map(|(_, r)| r.iter().flat_map(|r| &r.entries)).map(|e| e.name.as_str()).collect();
+        let names: BTreeSet<&str> = out
+            .registries
+            .iter()
+            .flat_map(|(_, r)| r.iter().flat_map(|r| &r.entries))
+            .map(|e| e.name.as_str())
+            .collect();
         for name in names {
             let on: Vec<usize> = out
                 .registries
                 .iter()
-                .filter(|(_, r)| r.as_ref().is_some_and(|r| r.entries.iter().any(|e| e.name == name)))
+                .filter(|(_, r)| {
+                    r.as_ref()
+                        .is_some_and(|r| r.entries.iter().any(|e| e.name == name))
+                })
                 .map(|(s, _)| *s)
                 .collect();
             for (shard, _) in out.registries.iter().filter(|(s, _)| !on.contains(s)) {
@@ -248,7 +315,10 @@ pub(crate) fn plan_vectors(locks: &SourceLocks, budget: &Budget) -> Result<Vecto
                     &PathBuf::from(format!("shard-{shard}")).join(REGISTRY),
                     None,
                     DefectKind::NotOnEveryShard,
-                    format!("index {name} is registered on {} of {n} shards and not on shard-{shard}", on.len()),
+                    format!(
+                        "index {name} is registered on {} of {n} shards and not on shard-{shard}",
+                        on.len()
+                    ),
                 );
                 held.defect(&mut out.defects, d)?;
                 held.shrink(64 + name.len() + 128);
@@ -267,7 +337,12 @@ pub(crate) fn plan_vectors(locks: &SourceLocks, budget: &Budget) -> Result<Vecto
         match decoded {
             Ok(pending) => {
                 for op in pending {
-                    let d = defect(intents, None, DefectKind::CatalogueIntent, format!("an unfinished catalogue operation: {op}"));
+                    let d = defect(
+                        intents,
+                        None,
+                        DefectKind::CatalogueIntent,
+                        format!("an unfinished catalogue operation: {op}"),
+                    );
                     held.defect(&mut out.defects, d)?;
                 }
             }
@@ -297,7 +372,10 @@ fn plan_index(
             &head[..n]
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            held.defect(defects, defect(&wp, None, DefectKind::MissingFile, "an index always has it"))?;
+            held.defect(
+                defects,
+                defect(&wp, None, DefectKind::MissingFile, "an index always has it"),
+            )?;
             return Ok(None);
         }
         Err(e) => return Err(e.into()),
@@ -322,14 +400,34 @@ fn plan_index(
     }
     let base = match &current {
         None => dir.to_path_buf(),
-        Some((b, _)) => if let Ok(slot @ ("0" | "1")) = std::str::from_utf8(b).map(str::trim) { dir.join(format!("g{slot}")) } else {
-            held.defect(defects, defect(&dir.join(CURRENT), Some(0), DefectKind::CurrentLayout, "names no slot"))?;
-            return Ok(None);
-        },
+        Some((b, _)) => {
+            if let Ok(slot @ ("0" | "1")) = std::str::from_utf8(b).map(str::trim) {
+                dir.join(format!("g{slot}"))
+            } else {
+                held.defect(
+                    defects,
+                    defect(
+                        &dir.join(CURRENT),
+                        Some(0),
+                        DefectKind::CurrentLayout,
+                        "names no slot",
+                    ),
+                )?;
+                return Ok(None);
+            }
+        }
     };
     drop(current);
     if entry.generation != 0 && !v3 {
-        held.defect(defects, defect(&wp, Some(0), DefectKind::CurrentLayout, "a current index's log is not V3"))?;
+        held.defect(
+            defects,
+            defect(
+                &wp,
+                Some(0),
+                DefectKind::CurrentLayout,
+                "a current index's log is not V3",
+            ),
+        )?;
         return Ok(None);
     }
     let mut runs = Vec::new();
@@ -337,7 +435,9 @@ fn plan_index(
         use std::os::unix::ffi::OsStrExt;
         let mut seqs: BTreeMap<u64, OsString> = BTreeMap::new();
         let mut parts = dir.components();
-        let first = parts.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "an empty path"))?;
+        let first = parts
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "an empty path"))?;
         let mut index_dir = locks.root.subdir(first.as_os_str())?;
         for part in parts {
             index_dir = index_dir.subdir(part.as_os_str())?;
@@ -347,7 +447,10 @@ fn plan_index(
         let (mut seen, mut too_many) = (0usize, false);
         index_dir
             .for_each_entry(|name, kind| {
-                let Some(seq) = std::str::from_utf8(name).ok().and_then(|n| n.strip_prefix(RUN_PREFIX)).and_then(|n| n.parse::<u64>().ok())
+                let Some(seq) = std::str::from_utf8(name)
+                    .ok()
+                    .and_then(|n| n.strip_prefix(RUN_PREFIX))
+                    .and_then(|n| n.parse::<u64>().ok())
                 else {
                     return Ok(());
                 };
@@ -393,12 +496,28 @@ fn plan_index(
         if too_many {
             drop(seqs);
             held.shrink(listed);
-            held.defect(defects, defect(dir, None, DefectKind::CurrentLayout, format!("lists more than {MAX_RUNS_LISTED} runs, past what a conversion lists")))?;
+            held.defect(
+                defects,
+                defect(
+                    dir,
+                    None,
+                    DefectKind::CurrentLayout,
+                    format!("lists more than {MAX_RUNS_LISTED} runs, past what a conversion lists"),
+                ),
+            )?;
             return Ok(None);
         }
         if let Some((other, name, seq)) = twice {
             drop(seqs);
-            held.defect(defects, defect(dir, None, DefectKind::CurrentLayout, format!("runs {other:?} and {name:?} are both sequence {seq}")))?;
+            held.defect(
+                defects,
+                defect(
+                    dir,
+                    None,
+                    DefectKind::CurrentLayout,
+                    format!("runs {other:?} and {name:?} are both sequence {seq}"),
+                ),
+            )?;
             held.shrink(listed);
             return Ok(None);
         }
@@ -463,7 +582,8 @@ pub(crate) fn facts_bound(locks: &SourceLocks, plan: &IndexPlan) -> io::Result<u
     let row = (u64::from(plan.dim) * 4).max(1);
     let mut facts = len(plan.dir.join(DELTA_LOG))? / 8;
     for dir in std::iter::once(&plan.base).chain(plan.runs.iter().map(|(_, dir)| dir)) {
-        facts = facts.saturating_add((len(dir.join(GRAPH))? / 8).min(len(dir.join(VECTORS))? / row));
+        facts =
+            facts.saturating_add((len(dir.join(GRAPH))? / 8).min(len(dir.join(VECTORS))? / row));
     }
     Ok(facts)
 }
@@ -486,30 +606,58 @@ pub(crate) fn replay_index(
 ) -> Result<(), StreamError> {
     let mut sorter = Sorter::new(budget, scratch, memory.sort, FACT_MAX)?;
     let ordered = |o: Option<u64>| {
-        o.ok_or_else(|| StreamError::Io(io::Error::new(io::ErrorKind::InvalidData, "a position past what a replay orders")))
+        o.ok_or_else(|| {
+            StreamError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a position past what a replay orders",
+            ))
+        })
     };
     let mut found = defects.len();
     // The base, then the runs oldest first: each a place in the order.
-    let segments = std::iter::once((None, &plan.base)).chain(plan.runs.iter().map(|(seq, dir)| (Some(*seq), dir)));
+    let segments = std::iter::once((None, &plan.base))
+        .chain(plan.runs.iter().map(|(seq, dir)| (Some(*seq), dir)));
     let mut dim = None;
     for (place, (run, dir)) in segments.enumerate() {
-        let shape = segment_facts(locks, dir, run, budget, memory.window, defects, |id, row, f| {
-            sorter.push(&fold::key(id, ordered(fold::segment_order(place, row))?), &fold::encode(&f))?;
-            Ok(())
-        })?;
+        let shape = segment_facts(
+            locks,
+            dir,
+            run,
+            budget,
+            memory.window,
+            defects,
+            |id, row, f| {
+                sorter.push(
+                    &fold::key(id, ordered(fold::segment_order(place, row))?),
+                    &fold::encode(&f),
+                )?;
+                Ok(())
+            },
+        )?;
         let Some(shape) = shape else { return Ok(()) };
         match (run, dim) {
             (None, _) if shape.dim != plan.dim => {
-                defects.push(budget, defect(
-                    &dir.join(GRAPH),
-                    Some(12),
-                    DefectKind::DimMismatch,
-                    format!("dim {}, the registry's {}", shape.dim, plan.dim),
-                ))?;
+                defects.push(
+                    budget,
+                    defect(
+                        &dir.join(GRAPH),
+                        Some(12),
+                        DefectKind::DimMismatch,
+                        format!("dim {}, the registry's {}", shape.dim, plan.dim),
+                    ),
+                )?;
                 return Ok(());
             }
             (Some(seq), Some(base)) if shape.dim != base => {
-                defects.push(budget, defect(&plan.dir, None, DefectKind::DimMismatch, format!("run {seq} has dim {}", shape.dim)))?;
+                defects.push(
+                    budget,
+                    defect(
+                        &plan.dir,
+                        None,
+                        DefectKind::DimMismatch,
+                        format!("run {seq} has dim {}", shape.dim),
+                    ),
+                )?;
                 return Ok(());
             }
             _ => {}
@@ -519,10 +667,21 @@ pub(crate) fn replay_index(
     let wp = plan.dir.join(DELTA_LOG);
     let f = locks.open(&wp)?;
     let total = f.metadata()?.len();
-    let log = log_facts(&wp, f, total, plan.dim, budget, memory.window, |id, i, f| {
-        sorter.push(&fold::key(id, ordered(fold::log_order(i))?), &fold::encode(&f))?;
-        Ok(())
-    })?;
+    let log = log_facts(
+        &wp,
+        f,
+        total,
+        plan.dim,
+        budget,
+        memory.window,
+        |id, i, f| {
+            sorter.push(
+                &fold::key(id, ordered(fold::log_order(i))?),
+                &fold::encode(&f),
+            )?;
+            Ok(())
+        },
+    )?;
     match log {
         Err(d) => {
             defects.push(budget, d)?;
@@ -530,12 +689,15 @@ pub(crate) fn replay_index(
         }
         Ok(shape) => {
             if let Some((at, len)) = shape.torn_tail {
-                defects.push(budget, Defect {
-                    file: wp.clone(),
-                    offset: Some(at),
-                    kind: DefectKind::WalTornTail,
-                    detail: format!("{len} bytes of an incomplete record"),
-                })?;
+                defects.push(
+                    budget,
+                    Defect {
+                        file: wp.clone(),
+                        offset: Some(at),
+                        kind: DefectKind::WalTornTail,
+                        detail: format!("{len} bytes of an incomplete record"),
+                    },
+                )?;
                 // Said, and the records before it still read, as the whole
                 // reader reads them.
                 found = defects.len();
@@ -547,13 +709,23 @@ pub(crate) fn replay_index(
         Legacy(LegacyFold),
         Versioned(VersionedFold),
     }
-    let fresh = || if plan.generation == 0 { Fold::Legacy(LegacyFold::default()) } else { Fold::Versioned(VersionedFold::default()) };
+    let fresh = || {
+        if plan.generation == 0 {
+            Fold::Legacy(LegacyFold::default())
+        } else {
+            Fold::Versioned(VersionedFold::default())
+        }
+    };
     let mut merge = sorter.finish()?;
     let mut current: Option<(u64, Fold)> = None;
     let damaged = |e: FoldError, id: u64| -> Defect {
         let segment = |run: Option<u64>| match run {
             None => plan.base.clone(),
-            Some(seq) => plan.runs.iter().find(|(s, _)| *s == seq).map_or_else(|| plan.dir.clone(), |(_, d)| d.clone()),
+            Some(seq) => plan
+                .runs
+                .iter()
+                .find(|(s, _)| *s == seq)
+                .map_or_else(|| plan.dir.clone(), |(_, d)| d.clone()),
         };
         match e {
             FoldError::Duplicate { run, row } => defect(
@@ -562,11 +734,17 @@ pub(crate) fn replay_index(
                 DefectKind::DuplicateBaseId,
                 format!("id {id}"),
             ),
-            FoldError::OutOfOrder { run, version, known } => defect(
+            FoldError::OutOfOrder {
+                run,
+                version,
+                known,
+            } => defect(
                 Path::new(&plan.name),
                 None,
                 DefectKind::VersionOrder,
-                format!("id {id}: run {run:?} holds version {version} over an older layer's {known}"),
+                format!(
+                    "id {id}: run {run:?} holds version {version} over an older layer's {known}"
+                ),
             ),
         }
     };
@@ -579,7 +757,10 @@ pub(crate) fn replay_index(
     while let Some(r) = merge.next() {
         let (k, v) = r?;
         let (Some(id), Some(fact)) = (fold::id_of(k), fold::decode(v)) else {
-            return Err(StreamError::Io(io::Error::new(io::ErrorKind::InvalidData, "a sort run holds no fact")));
+            return Err(StreamError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a sort run holds no fact",
+            )));
         };
         if current.as_ref().is_some_and(|(c, _)| *c != id) {
             let (c, f) = current.take().expect("just checked");
@@ -612,7 +793,12 @@ pub(crate) fn replay_index(
 /// # Errors
 /// I/O, or a file shorter than the position the replay found.
 #[cfg(test)]
-pub(crate) fn read_vector(locks: &SourceLocks, plan: &IndexPlan, at: Location, out: &mut [u8]) -> io::Result<()> {
+pub(crate) fn read_vector(
+    locks: &SourceLocks,
+    plan: &IndexPlan,
+    at: Location,
+    out: &mut [u8],
+) -> io::Result<()> {
     VectorFiles::new(locks, plan).read(at, out)
 }
 
@@ -669,7 +855,12 @@ impl<'a> VectorFiles<'a> {
                     .iter()
                     .find(|(s, _)| *s == seq)
                     .map(|(_, d)| d.join(VECTORS))
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("run {seq} is not in the plan")))?,
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("run {seq} is not in the plan"),
+                        )
+                    })?,
             };
             let f = self.locks.open(&path)?;
             if self.open.len() == OPEN_FILES {
@@ -687,7 +878,10 @@ impl<'a> VectorFiles<'a> {
     pub(crate) fn read(&mut self, at: Location, out: &mut [u8]) -> io::Result<()> {
         // The row of the format, never the buffer's: a buffer of another
         // length would read across rows.
-        let row_bytes = usize::try_from(self.plan.dim).ok().and_then(|d| d.checked_mul(4)).ok_or_else(too_far)?;
+        let row_bytes = usize::try_from(self.plan.dim)
+            .ok()
+            .and_then(|d| d.checked_mul(4))
+            .ok_or_else(too_far)?;
         if out.len() != row_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -696,13 +890,23 @@ impl<'a> VectorFiles<'a> {
         }
         #[cfg(any(test, feature = "failpoints"))]
         {
-            let key = format!("{}@shard-{}:vector:{}", self.plan.name, self.plan.shard, self.reads);
+            let key = format!(
+                "{}@shard-{}:vector:{}",
+                self.plan.name, self.plan.shard, self.reads
+            );
             self.reads += 1;
-            crate::fp_at!(crate::failpoint::WriteFailpoint::SourceReadError, &key, Err(io::Error::other("failpoint: a source read failed")));
+            crate::fp_at!(
+                crate::failpoint::WriteFailpoint::SourceReadError,
+                &key,
+                Err(io::Error::other("failpoint: a source read failed"))
+            );
         }
         match at {
             Location::Segment { run, row } => {
-                let offset = row.checked_mul(row_bytes as u64).and_then(|b| b.checked_add(HEADER_LEN as u64)).ok_or_else(too_far)?;
+                let offset = row
+                    .checked_mul(row_bytes as u64)
+                    .and_then(|b| b.checked_add(HEADER_LEN as u64))
+                    .ok_or_else(too_far)?;
                 self.file(Source::Segment(run))?.read_exact_at(out, offset)
             }
             Location::Log { offset } => {
@@ -724,7 +928,10 @@ impl<'a> VectorFiles<'a> {
 }
 
 fn too_far() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "a position past what a file holds")
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "a position past what a file holds",
+    )
 }
 
 #[cfg(test)]

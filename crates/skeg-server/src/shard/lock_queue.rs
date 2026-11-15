@@ -57,7 +57,10 @@ impl Queue {
     }
 
     pub(super) fn place(&self) -> Place<'_> {
-        Place { queue: self, ticket: None }
+        Place {
+            queue: self,
+            ticket: None,
+        }
     }
 
     /// `attempt` in this thread's turn, sleeping until it succeeds.
@@ -141,7 +144,9 @@ impl Place<'_> {
 
 impl Drop for Place<'_> {
     fn drop(&mut self) {
-        let Some(ticket) = self.ticket.take() else { return };
+        let Some(ticket) = self.ticket.take() else {
+            return;
+        };
         let mut state = self.queue.lock();
         if let Some(at) = state.waiting.iter().position(|t| *t == ticket) {
             state.waiting.remove(at);

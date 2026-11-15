@@ -30,10 +30,17 @@ fn finish_scalar(a: &[f32], a_norm: f32, dot: f64, nb: f64) -> f32 {
     let a_norm = if a_norm.is_normal() {
         f64::from(a_norm)
     } else {
-        a.iter().map(|x| f64::from(*x) * f64::from(*x)).sum::<f64>().sqrt()
+        a.iter()
+            .map(|x| f64::from(*x) * f64::from(*x))
+            .sum::<f64>()
+            .sqrt()
     };
     let denom = a_norm * nb.sqrt();
-    if denom == 0.0 { 0.0 } else { (dot / denom) as f32 }
+    if denom == 0.0 {
+        0.0
+    } else {
+        (dot / denom) as f32
+    }
 }
 
 /// Smallest norm of a `len`-long row whose f32 sums keep f32 accuracy. A
@@ -69,7 +76,11 @@ fn cosine_f64(a: &[f32], b: &[f32]) -> f32 {
         nb += y * y;
     }
     let denom = na.sqrt() * nb.sqrt();
-    if denom == 0.0 { 0.0 } else { (dot / denom) as f32 }
+    if denom == 0.0 {
+        0.0
+    } else {
+        (dot / denom) as f32
+    }
 }
 
 /// Longest input a popcount kernel answers exactly: the result is a u32 and
@@ -261,7 +272,11 @@ unsafe fn byte_popcount_neon(a: &[u8], b: &[u8], and: bool) -> u32 {
                 for (k, acc_k) in acc.iter_mut().enumerate() {
                     let va = vld1q_u8(a.as_ptr().add(i + k * 16));
                     let vb = vld1q_u8(b.as_ptr().add(i + k * 16));
-                    let bits = if and { vandq_u8(va, vb) } else { veorq_u8(va, vb) };
+                    let bits = if and {
+                        vandq_u8(va, vb)
+                    } else {
+                        veorq_u8(va, vb)
+                    };
                     *acc_k = vpadalq_u8(*acc_k, vcntq_u8(bits));
                 }
                 i += 64;
@@ -274,7 +289,11 @@ unsafe fn byte_popcount_neon(a: &[u8], b: &[u8], and: bool) -> u32 {
         }
     }
     for i in i..n {
-        sum += if and { (a[i] & b[i]).count_ones() } else { (a[i] ^ b[i]).count_ones() };
+        sum += if and {
+            (a[i] & b[i]).count_ones()
+        } else {
+            (a[i] ^ b[i]).count_ones()
+        };
     }
     sum
 }
@@ -1144,7 +1163,9 @@ mod tests {
         assert!((MAX_POPCOUNT_BYTES as u64 + 1) * 8 > u64::from(u32::MAX));
         assert_popcount_domain(0);
         assert_popcount_domain(MAX_POPCOUNT_BYTES);
-        assert!(std::panic::catch_unwind(|| assert_popcount_domain(MAX_POPCOUNT_BYTES + 1)).is_err());
+        assert!(
+            std::panic::catch_unwind(|| assert_popcount_domain(MAX_POPCOUNT_BYTES + 1)).is_err()
+        );
     }
 
     /// Refused before any byte is read: the zeroed buffers are never touched.
@@ -1515,7 +1536,9 @@ mod normed_tests {
         let mut state = seed;
         (0..n)
             .map(|_| {
-                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
             })
             .collect()
@@ -1526,11 +1549,17 @@ mod normed_tests {
     /// without a tail, a zero query and a zero row.
     #[test]
     fn a_normed_cosine_is_the_cosine_bit_for_bit() {
-        for dim in [1usize, 3, 15, 16, 17, 31, 32, 33, 63, 100, 104, 384, 768, 1020, 1536] {
+        for dim in [
+            1usize, 3, 15, 16, 17, 31, 32, 33, 63, 100, 104, 384, 768, 1020, 1536,
+        ] {
             let q = rows(dim as u64, dim);
             for r in 0..8u64 {
                 let b = rows(1000 + r * 7 + dim as u64, dim);
-                assert_eq!(cosine_f32_normed(&q, norm_f32(&q), &b).to_bits(), cosine_f32(&q, &b).to_bits(), "dim {dim}");
+                assert_eq!(
+                    cosine_f32_normed(&q, norm_f32(&q), &b).to_bits(),
+                    cosine_f32(&q, &b).to_bits(),
+                    "dim {dim}"
+                );
                 assert_eq!(
                     cosine_f32_normed_scalar(&q, norm_f32_scalar(&q), &b).to_bits(),
                     cosine_f32_scalar(&q, &b).to_bits(),
@@ -1538,8 +1567,14 @@ mod normed_tests {
                 );
             }
             let zero = vec![0.0f32; dim];
-            assert_eq!(cosine_f32_normed(&zero, norm_f32(&zero), &q).to_bits(), cosine_f32(&zero, &q).to_bits());
-            assert_eq!(cosine_f32_normed(&q, norm_f32(&q), &zero).to_bits(), cosine_f32(&q, &zero).to_bits());
+            assert_eq!(
+                cosine_f32_normed(&zero, norm_f32(&zero), &q).to_bits(),
+                cosine_f32(&zero, &q).to_bits()
+            );
+            assert_eq!(
+                cosine_f32_normed(&q, norm_f32(&q), &zero).to_bits(),
+                cosine_f32(&q, &zero).to_bits()
+            );
         }
     }
 
@@ -1564,7 +1599,11 @@ mod normed_tests {
                 }
                 best
             };
-            let old = time(&|| rs.iter().map(|b| cosine_f32(std::hint::black_box(&q), b)).sum());
+            let old = time(&|| {
+                rs.iter()
+                    .map(|b| cosine_f32(std::hint::black_box(&q), b))
+                    .sum()
+            });
             let new = time(&|| {
                 let qn = norm_f32(std::hint::black_box(&q));
                 rs.iter().map(|b| cosine_f32_normed(&q, qn, b)).sum()
@@ -1582,7 +1621,8 @@ mod admitted_rows_tests {
     /// The server's admission of a dense row: finite components and a finite
     /// squared norm, summed in this order with `mul_add`.
     fn admitted(v: &[f32]) -> bool {
-        v.iter().all(|x| x.is_finite()) && v.iter().fold(0.0f32, |s, x| x.mul_add(*x, s)).is_finite()
+        v.iter().all(|x| x.is_finite())
+            && v.iter().fold(0.0f32, |s, x| x.mul_add(*x, s)).is_finite()
     }
 
     fn truth(a: &[f32], b: &[f32]) -> f64 {
@@ -1598,7 +1638,9 @@ mod admitted_rows_tests {
 
     /// Components spread over both signs, scaled to `length` in `f64`.
     fn spread(dim: usize, length: f64) -> Vec<f32> {
-        let raw: Vec<f64> = (0..dim).map(|j| ((j * 977 + 131) % 1000) as f64 / 1000.0 - 0.5).collect();
+        let raw: Vec<f64> = (0..dim)
+            .map(|j| ((j * 977 + 131) % 1000) as f64 / 1000.0 - 0.5)
+            .collect();
         let norm = raw.iter().map(|x| x * x).sum::<f64>().sqrt();
         raw.iter().map(|x| (x / norm * length) as f32).collect()
     }
@@ -1611,11 +1653,18 @@ mod admitted_rows_tests {
         let normed = cosine_f32_normed_scalar(a, norm_f32_scalar(a), b);
         let dispatch = cosine_f32(a, b);
         let normed_dispatch = cosine_f32_normed(a, norm_f32(a), b);
-        [("scalar", plain), ("normed scalar", normed), ("dispatch", dispatch), ("normed dispatch", normed_dispatch)]
-            .into_iter()
-            .filter(|(_, got)| (f64::from(*got) - want).abs().partial_cmp(&1e-3) != Some(std::cmp::Ordering::Less))
-            .map(|(kernel, got)| format!("{kernel} {what}: {got} for {want}"))
-            .collect()
+        [
+            ("scalar", plain),
+            ("normed scalar", normed),
+            ("dispatch", dispatch),
+            ("normed dispatch", normed_dispatch),
+        ]
+        .into_iter()
+        .filter(|(_, got)| {
+            (f64::from(*got) - want).abs().partial_cmp(&1e-3) != Some(std::cmp::Ordering::Less)
+        })
+        .map(|(kernel, got)| format!("{kernel} {what}: {got} for {want}"))
+        .collect()
     }
 
     /// Every admitted row, at the top of the admitted lengths and far below
@@ -1635,7 +1684,13 @@ mod admitted_rows_tests {
         let a = [f32::from_bits(0x5f43_a9fd), f32::from_bits(0xdf25_149f)];
         let b = [f32::from_bits(0x5f43_a9fc), f32::from_bits(0xdf25_14a0)];
         assert!(admitted(&a) && admitted(&b), "both rows are admitted");
-        assert!(!a.iter().zip(&b).fold(0.0f32, |s, (x, y)| s + x * y).is_finite(), "their dot leaves f32");
+        assert!(
+            !a.iter()
+                .zip(&b)
+                .fold(0.0f32, |s, (x, y)| s + x * y)
+                .is_finite(),
+            "their dot leaves f32"
+        );
         check("near-parallel at the top", &a, &b);
         check("near-parallel at the top", &b, &a);
         // Components on the subnormal grid: the norm is not a normal f32 either.
@@ -1648,9 +1703,19 @@ mod admitted_rows_tests {
         // sum of equal terms, at its worst near (1.8977, 1.1012).
         for dim in [1024usize, 65_536] {
             let least = f64::from(least_norm(dim)) / (dim as f64).sqrt();
-            for (x, y) in [(4.3e-22, 4.73e-22), (5e-22, 7e-22), (least * 0.99, least * 1.01), (least * 1.01, least * 1.5), (1.0, 1.1), (1.897_741_1, 1.101_240_2)] {
+            for (x, y) in [
+                (4.3e-22, 4.73e-22),
+                (5e-22, 7e-22),
+                (least * 0.99, least * 1.01),
+                (least * 1.01, least * 1.5),
+                (1.0, 1.1),
+                (1.897_741_1, 1.101_240_2),
+            ] {
                 let (a, b) = (vec![x as f32; dim], vec![y as f32; dim]);
-                assert!(admitted(&a) && admitted(&b), "constant rows {x:e}, {y:e} are admitted");
+                assert!(
+                    admitted(&a) && admitted(&b),
+                    "constant rows {x:e}, {y:e} are admitted"
+                );
                 let what = format!("constant dim {dim} {x:e}/{y:e}");
                 check(&what, &a, &b);
                 check(&what, &b, &a);

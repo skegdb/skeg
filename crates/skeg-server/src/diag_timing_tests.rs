@@ -15,7 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::diag_timing::{self, Record};
-use crate::failpoint::{SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached};
+use crate::failpoint::{
+    SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached,
+};
 use crate::shard::ShardSet;
 
 const HOLD: Duration = Duration::from_millis(300);
@@ -65,25 +67,71 @@ fn requests_of(name: &str, all: &mut Vec<Record>) -> BTreeMap<u64, Seen> {
     let tag = diag_timing::index_tag(name);
     let mut out: BTreeMap<u64, Seen> = BTreeMap::new();
     for r in all.iter() {
-        if let Record::Merge { req, index, targets, start, merge_start, merge_end, outcome } = *r
+        if let Record::Merge {
+            req,
+            index,
+            targets,
+            start,
+            merge_start,
+            merge_end,
+            outcome,
+        } = *r
             && index == tag
         {
-            out.entry(req).or_default().merge = Some((targets, start, merge_start, merge_end, outcome));
+            out.entry(req).or_default().merge =
+                Some((targets, start, merge_start, merge_end, outcome));
         }
     }
     for r in all.iter() {
         match *r {
-            Record::Coord { req, shard, send_start, send_accepted, collected, end } => {
+            Record::Coord {
+                req,
+                shard,
+                send_start,
+                send_accepted,
+                collected,
+                end,
+            } => {
                 if let Some(s) = out.get_mut(&req) {
-                    once(&mut s.coord, shard, (send_start, send_accepted, collected, end));
+                    once(
+                        &mut s.coord,
+                        shard,
+                        (send_start, send_accepted, collected, end),
+                    );
                 }
             }
-            Record::Task { req, shard, received, read_from, read_acquired, wait_from, reply_ready, outcome } => {
+            Record::Task {
+                req,
+                shard,
+                received,
+                read_from,
+                read_acquired,
+                wait_from,
+                reply_ready,
+                outcome,
+            } => {
                 if let Some(s) = out.get_mut(&req) {
-                    once(&mut s.task, shard, (received, read_from, read_acquired, wait_from, reply_ready, outcome));
+                    once(
+                        &mut s.task,
+                        shard,
+                        (
+                            received,
+                            read_from,
+                            read_acquired,
+                            wait_from,
+                            reply_ready,
+                            outcome,
+                        ),
+                    );
                 }
             }
-            Record::Walk { req, shard, dequeued, lock_acquired, search_end } => {
+            Record::Walk {
+                req,
+                shard,
+                dequeued,
+                lock_acquired,
+                search_end,
+            } => {
                 if let Some(s) = out.get_mut(&req) {
                     once(&mut s.walk, shard, (dequeued, lock_acquired, search_end));
                 }
@@ -101,7 +149,11 @@ async fn requests_ended(name: &str) -> BTreeMap<u64, Seen> {
     let mut all = Vec::new();
     for _ in 0..200 {
         let reqs = requests_of(name, &mut all);
-        if !reqs.is_empty() && reqs.values().all(|s| s.task.len() == s.merge.unwrap().0 as usize) {
+        if !reqs.is_empty()
+            && reqs
+                .values()
+                .all(|s| s.task.len() == s.merge.unwrap().0 as usize)
+        {
             return reqs;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -133,17 +185,38 @@ async fn every_shard_of_every_search_is_stamped_once_in_causal_order() {
     for seen in reqs.values() {
         let (targets, start, merge_start, merge_end, outcome) = seen.merge.unwrap();
         assert_eq!((targets, outcome), (2, "ok"), "{seen:?}");
-        assert_eq!((seen.coord.len(), seen.task.len(), seen.walk.len()), (2, 2, 2), "{seen:?}");
+        assert_eq!(
+            (seen.coord.len(), seen.task.len(), seen.walk.len()),
+            (2, 2, 2),
+            "{seen:?}"
+        );
         for shard in 0..2u32 {
             let (send_start, send_accepted, collected, end) = seen.coord[&shard];
-            let (received, read_from, read_acquired, wait_from, reply_ready, task_outcome) = seen.task[&shard];
+            let (received, read_from, read_acquired, wait_from, reply_ready, task_outcome) =
+                seen.task[&shard];
             let (dequeued, lock_acquired, search_end) = seen.walk[&shard];
-            assert_eq!((end, task_outcome, dequeued), ("reply", "ok", 0), "{seen:?}");
-            assert!(start > 0 && ordered(&[start, send_start, send_accepted]), "{seen:?}");
+            assert_eq!(
+                (end, task_outcome, dequeued),
+                ("reply", "ok", 0),
+                "{seen:?}"
+            );
+            assert!(
+                start > 0 && ordered(&[start, send_start, send_accepted]),
+                "{seen:?}"
+            );
             assert!(
                 ordered(&[
-                    send_start, received, read_from, read_acquired, wait_from, lock_acquired, search_end, reply_ready, collected,
-                    merge_start, merge_end
+                    send_start,
+                    received,
+                    read_from,
+                    read_acquired,
+                    wait_from,
+                    lock_acquired,
+                    search_end,
+                    reply_ready,
+                    collected,
+                    merge_start,
+                    merge_end
                 ]),
                 "shard {shard}: {seen:?}"
             );
@@ -152,7 +225,16 @@ async fn every_shard_of_every_search_is_stamped_once_in_causal_order() {
 }
 
 fn pooled(dir: &std::path::Path, shards: usize) -> Arc<ShardSet> {
-    Arc::new(ShardSet::open_mode_with_workers(dir, shards, false, skeg_vector::QuantKind::TurboQuant { bits: 2 }, 2).unwrap())
+    Arc::new(
+        ShardSet::open_mode_with_workers(
+            dir,
+            shards,
+            false,
+            skeg_vector::QuantKind::TurboQuant { bits: 2 },
+            2,
+        )
+        .unwrap(),
+    )
 }
 
 /// Park one walk on `name` with the index's write lock held, run `second`
@@ -183,7 +265,13 @@ async fn a_search_waiting_for_the_lock_is_counted_waiting_not_searching() {
     let s = pooled(dir.path(), 1);
     index(&s, "wait").await;
     let other = Arc::clone(&s);
-    park_then(&s, "wait", async move { other.vsearch("wait", v(2), 5, 0, 0, false, None).await.unwrap() }).await;
+    park_then(&s, "wait", async move {
+        other
+            .vsearch("wait", v(2), 5, 0, 0, false, None)
+            .await
+            .unwrap()
+    })
+    .await;
     let reqs = requests_ended("wait").await;
     assert_eq!(reqs.len(), 2, "{reqs:?}");
     // The held one searched through the hold; the other waited through it,
@@ -193,7 +281,16 @@ async fn a_search_waiting_for_the_lock_is_counted_waiting_not_searching() {
         let (received, read_from, read_acquired, wait_from, reply_ready, _) = seen.task[&0];
         let (dequeued, lock_acquired, search_end) = seen.walk[&0];
         assert!(
-            ordered(&[received, read_from, read_acquired, wait_from, dequeued, lock_acquired, search_end, reply_ready]),
+            ordered(&[
+                received,
+                read_from,
+                read_acquired,
+                wait_from,
+                dequeued,
+                lock_acquired,
+                search_end,
+                reply_ready
+            ]),
             "{seen:?}"
         );
         let wait = (read_acquired - read_from) + (lock_acquired - wait_from);
@@ -202,7 +299,10 @@ async fn a_search_waiting_for_the_lock_is_counted_waiting_not_searching() {
             assert!(wait < HOLD_NS, "the held walk also waited: {seen:?}");
         } else {
             waited += 1;
-            assert!(wait >= HOLD_NS, "the wait was not counted as waiting: {seen:?}");
+            assert!(
+                wait >= HOLD_NS,
+                "the wait was not counted as waiting: {seen:?}"
+            );
             // And nothing else in the task took the hold's time.
             assert!(reply_ready - received - wait < HOLD_NS, "{seen:?}");
         }
@@ -219,8 +319,14 @@ async fn a_walk_waiting_for_its_write_lock_is_counted_waiting_not_searching() {
         diag_timing::drain();
         let dir = tempfile::tempdir().unwrap();
         let s = Arc::new(
-            ShardSet::open_mode_with_workers(dir.path(), 1, false, skeg_vector::QuantKind::TurboQuant { bits: 2 }, workers)
-                .unwrap(),
+            ShardSet::open_mode_with_workers(
+                dir.path(),
+                1,
+                false,
+                skeg_vector::QuantKind::TurboQuant { bits: 2 },
+                workers,
+            )
+            .unwrap(),
         );
         index(&s, "walkwait").await;
         arm_search_gate_at(SearchFailpoint::CheckHoldsTheIndexLock, "walkwait");
@@ -242,9 +348,18 @@ async fn a_walk_waiting_for_its_write_lock_is_counted_waiting_not_searching() {
         let seen = reqs.values().next().unwrap();
         let (_, read_from, read_acquired, wait_from, _, _) = seen.task[&0];
         let (_, lock_acquired, search_end) = seen.walk[&0];
-        assert!(read_acquired - read_from < HOLD_NS, "workers {workers}: a read beside a read waited: {seen:?}");
-        assert!(lock_acquired - wait_from >= HOLD_NS, "workers {workers}: the write lock's wait not counted: {seen:?}");
-        assert!(search_end - lock_acquired < HOLD_NS, "workers {workers}: the wait counted as search: {seen:?}");
+        assert!(
+            read_acquired - read_from < HOLD_NS,
+            "workers {workers}: a read beside a read waited: {seen:?}"
+        );
+        assert!(
+            lock_acquired - wait_from >= HOLD_NS,
+            "workers {workers}: the write lock's wait not counted: {seen:?}"
+        );
+        assert!(
+            search_end - lock_acquired < HOLD_NS,
+            "workers {workers}: the wait counted as search: {seen:?}"
+        );
     }
 }
 
@@ -259,7 +374,16 @@ async fn a_reply_ready_before_its_turn_is_counted_ready_not_collected() {
     let s = Arc::new(ShardSet::open(dir.path(), 2).unwrap());
     s.vindex_create("turn", 4, 1, 1).await.unwrap();
     for id in 0..40u64 {
-        s.vset("turn", id, v(id), 0, None, Some(bytes::Bytes::from(vec![1u8; 8]))).await.unwrap();
+        s.vset(
+            "turn",
+            id,
+            v(id),
+            0,
+            None,
+            Some(bytes::Bytes::from(vec![1u8; 8])),
+        )
+        .await
+        .unwrap();
     }
     // Reopened: a blob still cached is answered without the read the gate
     // parks.
@@ -267,8 +391,15 @@ async fn a_reply_ready_before_its_turn_is_counted_ready_not_collected() {
     drop(s);
     let s = Arc::new(ShardSet::open(dir.path(), 2).unwrap());
     // A row shard 0 answers with: the search is run once to see which.
-    let hits = s.vsearch("turn", v(1), 10, 0, 0, false, None).await.unwrap();
-    let on_0 = hits.iter().map(|h| h.0).find(|id| crate::shard::shard_for(&id.to_le_bytes(), 2) == 0).unwrap();
+    let hits = s
+        .vsearch("turn", v(1), 10, 0, 0, false, None)
+        .await
+        .unwrap();
+    let on_0 = hits
+        .iter()
+        .map(|h| h.0)
+        .find(|id| crate::shard::shard_for(&id.to_le_bytes(), 2) == 0)
+        .unwrap();
     diag_timing::drain();
     let key = on_0.to_string();
     arm_search_gate_at(SearchFailpoint::PayloadReadHolds, &key);
@@ -284,8 +415,14 @@ async fn a_reply_ready_before_its_turn_is_counted_ready_not_collected() {
     assert_eq!(reqs.len(), 1, "{reqs:?}");
     let seen = reqs.values().next().unwrap();
     let ready_to_collected = |sh: u32| seen.coord[&sh].2 - seen.task[&sh].4;
-    assert!(ready_to_collected(1) >= HOLD_NS, "shard 1 waited for its turn uncounted: {seen:?}");
-    assert!(ready_to_collected(0) < HOLD_NS, "shard 0 was collected as soon as it was ready: {seen:?}");
+    assert!(
+        ready_to_collected(1) >= HOLD_NS,
+        "shard 1 waited for its turn uncounted: {seen:?}"
+    );
+    assert!(
+        ready_to_collected(0) < HOLD_NS,
+        "shard 0 was collected as soon as it was ready: {seen:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -295,7 +432,9 @@ async fn a_refused_search_is_recorded_ended_not_in_flight() {
     let dir = tempfile::tempdir().unwrap();
     let s = ShardSet::open(dir.path(), 2).unwrap();
     index(&s, "refused").await;
-    s.vsearch("refused", vec![1.0; 3], 5, 0, 0, false, None).await.unwrap_err();
+    s.vsearch("refused", vec![1.0; 3], 5, 0, 0, false, None)
+        .await
+        .unwrap_err();
     let reqs = requests_ended("refused").await;
     assert_eq!(reqs.len(), 1, "{reqs:?}");
     let seen = reqs.values().next().unwrap();
@@ -316,7 +455,9 @@ async fn a_shard_past_the_deadline_is_recorded_expired() {
     index(&s, "late").await;
     s.set_vsearch_deadline(Duration::from_millis(100));
     arm_search_gate_at(SearchFailpoint::ShardHoldsTheReply, "late");
-    s.vsearch("late", v(1), 5, 0, 0, false, None).await.unwrap_err();
+    s.vsearch("late", v(1), 5, 0, 0, false, None)
+        .await
+        .unwrap_err();
     release_search_gate_at(SearchFailpoint::ShardHoldsTheReply, "late");
     let reqs = requests_ended("late").await;
     assert_eq!(reqs.len(), 1, "{reqs:?}");
@@ -336,7 +477,11 @@ async fn a_search_dropped_before_its_answer_is_recorded_cancelled() {
     let s = ShardSet::open(dir.path(), 1).unwrap();
     index(&s, "dropped").await;
     arm_search_gate_at(SearchFailpoint::ShardHoldsTheReply, "dropped");
-    let gone = tokio::time::timeout(Duration::from_millis(100), s.vsearch("dropped", v(1), 5, 0, 0, false, None)).await;
+    let gone = tokio::time::timeout(
+        Duration::from_millis(100),
+        s.vsearch("dropped", v(1), 5, 0, 0, false, None),
+    )
+    .await;
     assert!(gone.is_err(), "the search was to be dropped mid-flight");
     release_search_gate_at(SearchFailpoint::ShardHoldsTheReply, "dropped");
     let reqs = requests_ended("dropped").await;
@@ -345,14 +490,23 @@ async fn a_search_dropped_before_its_answer_is_recorded_cancelled() {
     assert_eq!(seen.merge.unwrap().4, "cancelled", "{seen:?}");
     let (_, _, collected, end) = seen.coord[&0];
     assert_eq!((collected, end), (0, "abandoned"), "{seen:?}");
-    assert!(seen.task.contains_key(&0), "the shard task ended too: {seen:?}");
+    assert!(
+        seen.task.contains_key(&0),
+        "the shard task ended too: {seen:?}"
+    );
 }
 
 #[test]
 fn the_record_is_bounded_and_counts_what_it_drops() {
     let _one = SERIAL.blocking_lock();
     diag_timing::drain();
-    let walk = |i| Record::Walk { req: 0, shard: 0, dequeued: i, lock_acquired: i, search_end: i };
+    let walk = |i| Record::Walk {
+        req: 0,
+        shard: 0,
+        dequeued: i,
+        lock_acquired: i,
+        search_end: i,
+    };
     for i in 0..(diag_timing::CAPACITY as u64 + 10) {
         diag_timing::record(walk(i));
     }
@@ -368,7 +522,11 @@ fn the_capacity_is_read_from_its_variable_or_left_at_the_default() {
     assert_eq!(diag_timing::capacity_from(None), diag_timing::CAPACITY);
     assert_eq!(diag_timing::capacity_from(Some("5000000")), 5_000_000);
     for bad in ["", "0", "-1", "lots", "1e6"] {
-        assert_eq!(diag_timing::capacity_from(Some(bad)), diag_timing::CAPACITY, "{bad:?}");
+        assert_eq!(
+            diag_timing::capacity_from(Some(bad)),
+            diag_timing::CAPACITY,
+            "{bad:?}"
+        );
     }
 }
 
@@ -376,11 +534,41 @@ fn the_capacity_is_read_from_its_variable_or_left_at_the_default() {
 fn a_dump_is_one_line_per_record_then_the_counts() {
     let text = diag_timing::render(
         &[
-            Record::Coord { req: 1, shard: 0, send_start: 1, send_accepted: 2, collected: 9, end: "reply" },
-            Record::Merge { req: 1, index: 5, targets: 1, start: 0, merge_start: 10, merge_end: 11, outcome: "ok" },
+            Record::Coord {
+                req: 1,
+                shard: 0,
+                send_start: 1,
+                send_accepted: 2,
+                collected: 9,
+                end: "reply",
+            },
+            Record::Merge {
+                req: 1,
+                index: 5,
+                targets: 1,
+                start: 0,
+                merge_start: 10,
+                merge_end: 11,
+                outcome: "ok",
+            },
         ],
-        diag_timing::Counts { dropped: 3, contended: 4, open: 0, capacity: 7 },
+        diag_timing::Counts {
+            dropped: 3,
+            contended: 4,
+            open: 0,
+            capacity: 7,
+        },
     );
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines, ["C 1 0 1 2 9 reply", "M 1 5 1 0 10 11 ok", "dropped 3", "contended 4", "open 0", "capacity 7"]);
+    assert_eq!(
+        lines,
+        [
+            "C 1 0 1 2 9 reply",
+            "M 1 5 1 0 10 11 ok",
+            "dropped 3",
+            "contended 4",
+            "open 0",
+            "capacity 7"
+        ]
+    );
 }

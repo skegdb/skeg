@@ -71,8 +71,17 @@ async fn a_read_holding_the_shared_credit_refuses_the_other_shards_read() {
     let governor = std::sync::Arc::new(
         skeg_server::memory::MemoryGovernor::new(room.clone(), None, Some(0)).expect("a governor"),
     );
-    let shards = ShardSet::open_mode_full_governed(dir.path(), SHARDS, false, QuantKind::F32, 1, false, false, governor.clone())
-        .expect("a two-shard store");
+    let shards = ShardSet::open_mode_full_governed(
+        dir.path(),
+        SHARDS,
+        false,
+        QuantKind::F32,
+        1,
+        false,
+        false,
+        governor.clone(),
+    )
+    .expect("a two-shard store");
     shards.vindex_create("v", 4, 0, 0).await.expect("create");
 
     let on_zero = id_on_shard(0, 0, SHARDS);
@@ -103,7 +112,10 @@ async fn a_read_holding_the_shared_credit_refuses_the_other_shards_read() {
     }
     // Room for one read and the containers of both searches, not for two
     // reads.
-    room.0.store(governor.reserved_bytes() + ONE_READ + (8 << 20), Ordering::Relaxed);
+    room.0.store(
+        governor.reserved_bytes() + ONE_READ + (8 << 20),
+        Ordering::Relaxed,
+    );
 
     let zero_key = on_zero.to_string();
     let one_key = on_one.to_string();
@@ -146,5 +158,8 @@ async fn a_read_holding_the_shared_credit_refuses_the_other_shards_read() {
          the credit is not actually shared across shards"
     );
     let refused = searched.expect_err("a search over two reads' worth of credit answered");
-    assert!(refused.to_string().contains("memory"), "refused, but not for memory: {refused}");
+    assert!(
+        refused.to_string().contains("memory"),
+        "refused, but not for memory: {refused}"
+    );
 }

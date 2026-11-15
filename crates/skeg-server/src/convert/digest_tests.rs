@@ -28,12 +28,19 @@ fn listing(locks: &crate::convert::SourceLocks) -> Vec<u8> {
 fn the_same_tree_twice_is_the_same_digest_and_listing() {
     let d = source();
     std::fs::create_dir_all(d.path().join("shard-0/vindex-a/g0")).unwrap();
-    for (p, b) in [("shard-0/x", &b"1"[..]), ("shard-0/vindex-a/g0/y", b"22"), ("ROOT-FILE", b"")] {
+    for (p, b) in [
+        ("shard-0/x", &b"1"[..]),
+        ("shard-0/vindex-a/g0/y", b"22"),
+        ("ROOT-FILE", b""),
+    ] {
         std::fs::write(d.path().join(p), b).unwrap();
     }
     let locks = lock_source(d.path()).unwrap();
     assert_eq!(listing(&locks), listing(&locks));
-    assert_eq!(locks.digest(None).unwrap().sha256, locks.digest(None).unwrap().sha256);
+    assert_eq!(
+        locks.digest(None).unwrap().sha256,
+        locks.digest(None).unwrap().sha256
+    );
 }
 
 #[test]
@@ -41,9 +48,17 @@ fn the_listing_starts_with_its_version_and_the_root() {
     let d = source();
     let l = listing(&lock_source(d.path()).unwrap());
     assert_eq!(&l[..4], b"SKDG");
-    assert_eq!(u32::from_le_bytes(l[4..8].try_into().unwrap()), 1, "version");
+    assert_eq!(
+        u32::from_le_bytes(l[4..8].try_into().unwrap()),
+        1,
+        "version"
+    );
     assert_eq!(l[8], 1, "the root is a directory");
-    assert_eq!(u32::from_le_bytes(l[9..13].try_into().unwrap()), 0, "with no component");
+    assert_eq!(
+        u32::from_le_bytes(l[9..13].try_into().unwrap()),
+        0,
+        "with no component"
+    );
 }
 
 /// Every change the digest is meant to see changes it.
@@ -51,13 +66,20 @@ fn the_listing_starts_with_its_version_and_the_root() {
 fn every_recorded_change_changes_the_digest() {
     type Change = (&'static str, fn(&Path));
     let changes: [Change; 7] = [
-        ("a byte of a file", |r| std::fs::write(r.join("shard-0/f"), b"y").unwrap()),
+        ("a byte of a file", |r| {
+            std::fs::write(r.join("shard-0/f"), b"y").unwrap()
+        }),
         ("a file's mode", |r| {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(r.join("shard-0/f"), std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(r.join("shard-0/f"), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
         }),
-        ("an empty directory added", |r| std::fs::create_dir(r.join("shard-0/empty-2")).unwrap()),
-        ("an empty directory removed", |r| std::fs::remove_dir(r.join("shard-0/empty")).unwrap()),
+        ("an empty directory added", |r| {
+            std::fs::create_dir(r.join("shard-0/empty-2")).unwrap()
+        }),
+        ("an empty directory removed", |r| {
+            std::fs::remove_dir(r.join("shard-0/empty")).unwrap()
+        }),
         ("a link's target", |r| {
             std::fs::remove_file(r.join("shard-0/l")).unwrap();
             std::os::unix::fs::symlink("elsewhere", r.join("shard-0/l")).unwrap();
@@ -67,9 +89,14 @@ fn every_recorded_change_changes_the_digest() {
             std::fs::write(r.join("shard-0/l"), b"somewhere").unwrap();
         }),
         ("the mtime of a file whose bytes stay", |r| {
-            let f = std::fs::File::options().write(true).open(r.join("shard-0/f")).unwrap();
-            f.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(12345))
+            let f = std::fs::File::options()
+                .write(true)
+                .open(r.join("shard-0/f"))
                 .unwrap();
+            f.set_modified(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(12345),
+            )
+            .unwrap();
         }),
     ];
     for (what, change) in changes {
@@ -81,7 +108,11 @@ fn every_recorded_change_changes_the_digest() {
         let locks = lock_source(r).unwrap();
         let before = locks.digest(None).unwrap().sha256;
         change(r);
-        assert_ne!(locks.digest(None).unwrap().sha256, before, "{what} went unseen");
+        assert_ne!(
+            locks.digest(None).unwrap().sha256,
+            before,
+            "{what} went unseen"
+        );
     }
 }
 
@@ -95,7 +126,13 @@ fn nothing_is_followed_and_nothing_but_a_file_is_opened() {
     std::fs::write(outside.path().join("f"), b"1").unwrap();
     std::os::unix::fs::symlink(outside.path(), d.path().join("shard-0/out")).unwrap();
     let fifo = d.path().join("shard-0/fifo");
-    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
     // Off this thread: a digest that opened the FIFO would wait on it.
     let (tx, rx) = std::sync::mpsc::channel();
     let root = d.path().to_path_buf();
@@ -106,17 +143,27 @@ fn nothing_is_followed_and_nothing_but_a_file_is_opened() {
     });
     let Ok((before, special, locks)) = rx.recv_timeout(std::time::Duration::from_secs(5)) else {
         use std::os::unix::fs::OpenOptionsExt;
-        let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo);
         panic!("the digest opened the FIFO and waited on it");
     };
     assert_eq!(
         special,
-        vec![std::path::PathBuf::from("shard-0/fifo"), std::path::PathBuf::from("shard-0/out")],
+        vec![
+            std::path::PathBuf::from("shard-0/fifo"),
+            std::path::PathBuf::from("shard-0/out")
+        ],
         "the FIFO and the link, reported"
     );
     std::fs::write(outside.path().join("f"), b"2").unwrap();
     std::fs::write(outside.path().join("g"), b"3").unwrap();
-    assert_eq!(locks.digest(None).unwrap().sha256, before, "the link was followed");
+    assert_eq!(
+        locks.digest(None).unwrap().sha256,
+        before,
+        "the link was followed"
+    );
 }
 
 /// The files read by the digest are read after every lock, and recorded.
@@ -127,7 +174,10 @@ fn the_digest_reads_after_the_locks() {
     let locks = lock_source(d.path()).unwrap();
     locks.digest(None).unwrap();
     let events = events_of(d.path());
-    let last_lock = events.iter().rposition(|e| matches!(e, SourceEvent::Locked(_))).unwrap();
+    let last_lock = events
+        .iter()
+        .rposition(|e| matches!(e, SourceEvent::Locked(_)))
+        .unwrap();
     let read = events
         .iter()
         .position(|e| *e == SourceEvent::Opened("shard-0/f".into()))
@@ -152,7 +202,11 @@ fn names_are_bytes() {
         r.join(std::ffi::OsStr::from_bytes(b"n\xfe")),
     )
     .unwrap();
-    assert_ne!(locks.digest(None).unwrap().sha256, before, "a name that differs in bytes only went unseen");
+    assert_ne!(
+        locks.digest(None).unwrap().sha256,
+        before,
+        "a name that differs in bytes only went unseen"
+    );
 }
 
 /// One entry of a listing, read back field by field.
@@ -210,7 +264,19 @@ fn parse(listing: &[u8]) -> Vec<Listed> {
             }
             _ => {}
         }
-        out.push(Listed { tag, path, mode, uid, gid, size, mtime, ctime, nlink, content, target });
+        out.push(Listed {
+            tag,
+            path,
+            mode,
+            uid,
+            gid,
+            size,
+            mtime,
+            ctime,
+            nlink,
+            content,
+            target,
+        });
     }
     assert_eq!(i, listing.len(), "the listing parses to its end");
     out
@@ -234,7 +300,12 @@ fn each_entry_records_what_the_file_system_holds() {
     std::fs::hard_link(r.join("f"), r.join("f-again")).unwrap();
     std::os::unix::fs::symlink("a/target", r.join("l")).unwrap();
     let listed = parse(&listing(&lock_source(d.path()).unwrap()));
-    let find = |name: &[u8]| listed.iter().find(|l| l.path.last().map(Vec::as_slice) == Some(name)).unwrap();
+    let find = |name: &[u8]| {
+        listed
+            .iter()
+            .find(|l| l.path.last().map(Vec::as_slice) == Some(name))
+            .unwrap()
+    };
 
     let (f, m) = (find(b"f"), std::fs::symlink_metadata(r.join("f")).unwrap());
     assert_eq!(f.tag, 2);
@@ -250,7 +321,11 @@ fn each_entry_records_what_the_file_system_holds() {
 
     let l = find(b"l");
     assert_eq!(l.tag, 3);
-    assert_eq!(l.target.as_deref(), Some(&b"a/target"[..]), "the link's target");
+    assert_eq!(
+        l.target.as_deref(),
+        Some(&b"a/target"[..]),
+        "the link's target"
+    );
     assert_eq!(l.content, None);
 }
 
@@ -285,7 +360,11 @@ fn the_digest_is_the_hash_of_the_listing() {
     let with = locks.digest(Some(&mut out)).unwrap().sha256;
     let hashed: [u8; 32] = sha2::Sha256::digest(&out).into();
     assert_eq!(with, hashed, "the hash of the listing written");
-    assert_eq!(locks.digest(None).unwrap().sha256, with, "the same without a listing");
+    assert_eq!(
+        locks.digest(None).unwrap().sha256,
+        with,
+        "the same without a listing"
+    );
 }
 
 /// A listing that cannot be written in full is an error, never a digest
@@ -311,7 +390,10 @@ fn a_listing_that_cannot_be_written_is_an_error() {
     let locks = lock_source(d.path()).unwrap();
     for n in [0, 3, 9, 40, 120] {
         let mut w = FailsAfter(n);
-        assert!(locks.digest(Some(&mut w)).is_err(), "a write failing after {n} bytes went unreported");
+        assert!(
+            locks.digest(Some(&mut w)).is_err(),
+            "a write failing after {n} bytes went unreported"
+        );
     }
 }
 
@@ -333,7 +415,10 @@ fn a_file_replaced_between_stat_and_open_is_an_error() {
             std::fs::rename(&tmp, &f).unwrap();
         },
     );
-    assert!(locks.digest(None).is_err(), "one file's metadata with another's bytes");
+    assert!(
+        locks.digest(None).is_err(),
+        "one file's metadata with another's bytes"
+    );
     assert!(!armed.is_armed(), "the replacement happened in this walk");
 }
 
@@ -343,9 +428,16 @@ fn a_probe_armed_for_one_source_is_left_to_it() {
     for d in [&a, &b] {
         std::fs::write(d.path().join("shard-0/f"), b"x").unwrap();
     }
-    let armed = crate::convert::digest::arm_between_stat_and_open(a.path(), std::path::Path::new("shard-0/f"), || {});
+    let armed = crate::convert::digest::arm_between_stat_and_open(
+        a.path(),
+        std::path::Path::new("shard-0/f"),
+        || {},
+    );
     lock_source(b.path()).unwrap().digest(None).unwrap();
-    assert!(armed.is_armed(), "another source with the same file took the probe");
+    assert!(
+        armed.is_armed(),
+        "another source with the same file took the probe"
+    );
     lock_source(a.path()).unwrap().digest(None).unwrap();
     assert!(!armed.is_armed(), "its own source ran it");
 }
@@ -362,7 +454,11 @@ fn two_listings_name_what_differs() {
     std::fs::write(s.join("gone"), b"x").unwrap();
     let locks = lock_source(d.path()).unwrap();
     let first = listing(&locks);
-    assert_eq!(differences(&first, &first).unwrap(), Vec::new(), "a listing against itself");
+    assert_eq!(
+        differences(&first, &first).unwrap(),
+        Vec::new(),
+        "a listing against itself"
+    );
     std::thread::sleep(std::time::Duration::from_millis(20));
     std::fs::write(s.join("a"), b"two").unwrap();
     std::fs::remove_file(s.join("gone")).unwrap();
@@ -390,7 +486,10 @@ fn a_listing_that_is_not_whole_is_refused() {
     let whole = listing(&locks);
     for (what, bad) in [
         ("cut short", whole[..whole.len() - 1].to_vec()),
-        ("another version", [&b"SKDG"[..], &2u32.to_le_bytes(), &whole[8..]].concat()),
+        (
+            "another version",
+            [&b"SKDG"[..], &2u32.to_le_bytes(), &whole[8..]].concat(),
+        ),
         ("not a listing", b"hello".to_vec()),
     ] {
         assert!(differences(&whole, &bad).is_err(), "{what}");
@@ -427,11 +526,21 @@ fn a_sparse_file_is_hashed_whole_and_its_holes_are_not_read() {
     };
     assert!(covered < 8 * MB, "fixture: the filesystem reports no holes");
     let logical = std::fs::read(&p).unwrap();
-    let record = [&(logical.len() as u64).to_le_bytes()[..], &sha2::Sha256::digest(&logical)[..]].concat();
+    let record = [
+        &(logical.len() as u64).to_le_bytes()[..],
+        &sha2::Sha256::digest(&logical)[..],
+    ]
+    .concat();
     let locks = lock_source(d.path()).unwrap();
     crate::convert::digest::BYTES_READ.with(|b| b.set(0));
     let out = listing(&locks);
     let read = crate::convert::digest::BYTES_READ.with(std::cell::Cell::get);
-    assert!(out.windows(record.len()).any(|w| w == record), "the listing does not hold the file's length and SHA-256");
-    assert!(read <= covered, "{read} bytes read for {covered} bytes of data");
+    assert!(
+        out.windows(record.len()).any(|w| w == record),
+        "the listing does not hold the file's length and SHA-256"
+    );
+    assert!(
+        read <= covered,
+        "{read} bytes read for {covered} bytes of data"
+    );
 }

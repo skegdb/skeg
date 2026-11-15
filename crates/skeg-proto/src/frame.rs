@@ -462,7 +462,11 @@ mod tests {
                 let mut parser = FrameParser::new();
                 let mut buf = BytesMut::from(&raw[..]);
                 assert!(parser.feed(&mut buf).unwrap().is_none());
-                assert_eq!(parser.payload_bound(), declared, "the bound is the declared length");
+                assert_eq!(
+                    parser.payload_bound(),
+                    declared,
+                    "the bound is the declared length"
+                );
                 let mut sent = 0;
                 while sent < declared - 1 {
                     let n = chunk.min(declared - 1 - sent);
@@ -470,12 +474,19 @@ mod tests {
                     assert!(parser.feed(&mut part).unwrap().is_none());
                     sent += n;
                     let held = parser.buffered_capacity();
-                    assert!(held <= declared, "declared {declared}, chunk {chunk}: {held} held past the frame");
+                    assert!(
+                        held <= declared,
+                        "declared {declared}, chunk {chunk}: {held} held past the frame"
+                    );
                 }
                 let mut last = BytesMut::from(&[3u8][..]);
                 let frame = parser.feed(&mut last).unwrap().expect("complete");
                 assert_eq!(frame.payload.len(), declared);
-                assert_eq!(parser.payload_bound(), 0, "nothing in flight once the frame is out");
+                assert_eq!(
+                    parser.payload_bound(),
+                    0,
+                    "nothing in flight once the frame is out"
+                );
             }
         }
     }
@@ -512,15 +523,34 @@ mod tests {
     /// itself admitted exactly.
     #[test]
     fn a_payload_length_is_admitted_at_the_limit_and_refused_one_past_it() {
-        for (asked, limit) in [(4096, 4096), (u32::MAX, MAX_FRAME_SIZE), (MAX_FRAME_SIZE + 1, MAX_FRAME_SIZE)] {
-            assert_eq!(FrameParser::with_limit(asked).limit(), limit, "asked {asked}");
+        for (asked, limit) in [
+            (4096, 4096),
+            (u32::MAX, MAX_FRAME_SIZE),
+            (MAX_FRAME_SIZE + 1, MAX_FRAME_SIZE),
+        ] {
+            assert_eq!(
+                FrameParser::with_limit(asked).limit(),
+                limit,
+                "asked {asked}"
+            );
             let mut parser = FrameParser::with_limit(asked);
             let mut at = BytesMut::from(&make_raw_header(MAGIC, VERSION, Op::Ok as u8, limit)[..]);
-            assert!(parser.feed(&mut at).unwrap().is_none(), "asked {asked}: {limit} refused");
+            assert!(
+                parser.feed(&mut at).unwrap().is_none(),
+                "asked {asked}: {limit} refused"
+            );
             assert_eq!(parser.buffered_capacity(), 0, "asked {asked}");
-            let mut past = BytesMut::from(&make_raw_header(MAGIC, VERSION, Op::Ok as u8, limit + 1)[..]);
+            let mut past =
+                BytesMut::from(&make_raw_header(MAGIC, VERSION, Op::Ok as u8, limit + 1)[..]);
             let err = FrameParser::with_limit(asked).feed(&mut past).unwrap_err();
-            assert_eq!(err, ParseError::FrameTooLarge { len: limit + 1, max: limit }, "asked {asked}");
+            assert_eq!(
+                err,
+                ParseError::FrameTooLarge {
+                    len: limit + 1,
+                    max: limit
+                },
+                "asked {asked}"
+            );
         }
     }
 

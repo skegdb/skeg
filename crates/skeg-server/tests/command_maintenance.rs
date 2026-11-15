@@ -12,8 +12,8 @@
 
 use skeg_server::admission::AdmissionError;
 use skeg_server::failpoint::{
-    PlacementFailpoint, WriteFailpoint, arm_at, arm_gate_at, disarm_at, fired_at, fired_gate_at, release_gate_at,
-    training_thread, wait_reached,
+    PlacementFailpoint, WriteFailpoint, arm_at, arm_gate_at, disarm_at, fired_at, fired_gate_at,
+    release_gate_at, training_thread, wait_reached,
 };
 use skeg_server::shard::{ShardError, ShardSet};
 use skeg_vector::QuantKind;
@@ -56,9 +56,15 @@ fn open(dir: &std::path::Path) -> ShardSet {
 }
 
 async fn index(shards: &ShardSet, tenant: u128, name: &str) {
-    shards.vindex_create_scoped(name, DIM as u32, 4, 1).await.unwrap();
+    shards
+        .vindex_create_scoped(name, DIM as u32, 4, 1)
+        .await
+        .unwrap();
     for id in 0..ROWS {
-        shards.vset(name, id, cluster_vec(id), tenant, LIMIT, None).await.unwrap();
+        shards
+            .vset(name, id, cluster_vec(id), tenant, LIMIT, None)
+            .await
+            .unwrap();
     }
 }
 
@@ -76,7 +82,10 @@ async fn until(what: &str, deadline: Duration, mut f: impl AsyncFnMut() -> bool)
 }
 
 fn busy(r: &Result<u64, ShardError>) -> bool {
-    matches!(r, Err(ShardError::Admission(AdmissionError::PlacementJobBusy)))
+    matches!(
+        r,
+        Err(ShardError::Admission(AdmissionError::PlacementJobBusy))
+    )
 }
 
 /// One permit per store: tenant B is refused while A's job lives - its
@@ -96,10 +105,16 @@ async fn a_second_tenant_s_job_waits_for_the_first_job_s_task_not_its_caller() {
         tokio::spawn(async move { s.train_router(&n, 0.25, 5).await })
     };
     wait_reached(TRAINING, &a).await;
-    assert!(shards.memory().reserved_bytes() > baseline, "the training's samples are charged");
+    assert!(
+        shards.memory().reserved_bytes() > baseline,
+        "the training's samples are charged"
+    );
     caller.abort();
     let _ = caller.await;
-    assert!(busy(&shards.train_router(&b, 0.25, 5).await), "B ran beside A's live job");
+    assert!(
+        busy(&shards.train_router(&b, 0.25, 5).await),
+        "B ran beside A's live job"
+    );
     release_gate_at(TRAINING, &a);
     assert!(fired_gate_at(TRAINING, &a));
 
@@ -108,9 +123,16 @@ async fn a_second_tenant_s_job_waits_for_the_first_job_s_task_not_its_caller() {
     })
     .await;
     assert!(shards.router(&b).is_some(), "B's router published");
-    assert!(shards.router(&a).is_none(), "A's job was cancelled by its caller going away");
+    assert!(
+        shards.router(&a).is_none(),
+        "A's job was cancelled by its caller going away"
+    );
     assert!(!router_file(dir.path(), &a).exists());
-    assert_eq!(shards.memory().reserved_bytes(), baseline, "every job's credit back");
+    assert_eq!(
+        shards.memory().reserved_bytes(),
+        baseline,
+        "every job's credit back"
+    );
 }
 
 /// A cancel that wins the decision: nothing published, the permit back
@@ -132,11 +154,18 @@ async fn a_cancel_before_the_decision_publishes_nothing() {
     caller.abort();
     let _ = caller.await;
     release_gate_at(BEFORE, &a);
-    until("the permit back", Duration::from_secs(20), async || !busy(&shards.train_router(&a, 0.25, 5).await)).await;
+    until("the permit back", Duration::from_secs(20), async || {
+        !busy(&shards.train_router(&a, 0.25, 5).await)
+    })
+    .await;
     // The probe above trained and published once: what matters is what the
     // cancelled job left, so look before it - the cancelled reshard moved
     // nothing and published no router of its own (epoch 1 is the probe's).
-    assert_eq!(shards.router(&a).map(|r| r.epoch), Some(1), "only the probe's router, the cancelled job's none");
+    assert_eq!(
+        shards.router(&a).map(|r| r.epoch),
+        Some(1),
+        "only the probe's router, the cancelled job's none"
+    );
     assert_eq!(shards.memory().reserved_bytes(), baseline);
 }
 
@@ -158,9 +187,19 @@ async fn a_cancel_after_publication_won_does_not_undo_it() {
     caller.abort();
     let _ = caller.await;
     release_gate_at(WON, &a);
-    until("the job ends", Duration::from_secs(20), async || shards.router(&a).is_some()).await;
-    assert_eq!(shards.router(&a).map(|r| r.epoch), Some(1), "exactly one commit");
-    assert!(router_file(dir.path(), &a).exists(), "the commit is on disk");
+    until("the job ends", Duration::from_secs(20), async || {
+        shards.router(&a).is_some()
+    })
+    .await;
+    assert_eq!(
+        shards.router(&a).map(|r| r.epoch),
+        Some(1),
+        "exactly one commit"
+    );
+    assert!(
+        router_file(dir.path(), &a).exists(),
+        "the commit is on disk"
+    );
 }
 
 /// An index dropped and recreated while its job ran: the job refuses to
@@ -182,8 +221,14 @@ async fn a_job_for_a_recreated_index_publishes_nothing_for_the_new_one() {
     index(&shards, 5, &a).await;
     release_gate_at(BEFORE, &a);
     let got = job.await.unwrap();
-    assert!(matches!(&got, Err(ShardError::InvalidRequest(m)) if m.contains("recreated")), "{got:?}");
-    assert!(shards.router(&a).is_none(), "the new incarnation got the old one's router");
+    assert!(
+        matches!(&got, Err(ShardError::InvalidRequest(m)) if m.contains("recreated")),
+        "{got:?}"
+    );
+    assert!(
+        shards.router(&a).is_none(),
+        "the new incarnation got the old one's router"
+    );
     assert!(!router_file(dir.path(), &a).exists());
 }
 
@@ -208,12 +253,16 @@ async fn a_job_that_fails_after_its_caller_left_gives_everything_back() {
     let _ = caller.await;
     release_gate_at(TRAINING, &a);
     until("the permit back", Duration::from_secs(20), async || {
-        fired_at(WriteFailpoint::PlacementJobError, &a) && shards.memory().reserved_bytes() == baseline
+        fired_at(WriteFailpoint::PlacementJobError, &a)
+            && shards.memory().reserved_bytes() == baseline
     })
     .await;
     disarm_at(WriteFailpoint::PlacementJobError, &a);
     assert!(shards.router(&a).is_none());
-    assert!(!busy(&shards.train_router(&a, 0.25, 5).await), "the permit came back");
+    assert!(
+        !busy(&shards.train_router(&a, 0.25, 5).await),
+        "the permit came back"
+    );
 }
 
 /// A training that panics: the caller hears a failure, nothing is
@@ -230,7 +279,10 @@ async fn a_training_that_panics_is_a_failure_and_releases_once_over() {
     let got = shards.train_router(&a, 0.25, 5).await;
     assert!(fired_at(WriteFailpoint::PlacementTrainingPanic, &a));
     disarm_at(WriteFailpoint::PlacementTrainingPanic, &a);
-    assert!(matches!(&got, Err(ShardError::Storage(m)) if m.contains("training")), "{got:?}");
+    assert!(
+        matches!(&got, Err(ShardError::Storage(m)) if m.contains("training")),
+        "{got:?}"
+    );
     assert!(shards.router(&a).is_none());
     assert_eq!(shards.memory().reserved_bytes(), baseline);
     assert!(!busy(&shards.train_router(&a, 0.25, 5).await));
@@ -249,7 +301,10 @@ async fn a_failed_commit_after_publication_won_is_reported_not_hidden() {
     let got = shards.train_router(&a, 0.25, 5).await;
     assert!(fired_at(WriteFailpoint::RouterSave, &a));
     disarm_at(WriteFailpoint::RouterSave, &a);
-    assert!(matches!(&got, Err(ShardError::Storage(m)) if m.contains("router save failed")), "{got:?}");
+    assert!(
+        matches!(&got, Err(ShardError::Storage(m)) if m.contains("router save failed")),
+        "{got:?}"
+    );
     assert!(shards.router(&a).is_none(), "an unsaved router served");
     assert!(!router_file(dir.path(), &a).exists());
     assert!(!busy(&shards.train_router(&a, 0.25, 5).await));
@@ -260,7 +315,11 @@ async fn a_failed_commit_after_publication_won_is_reported_not_hidden() {
 /// that worker.
 #[test]
 fn a_training_parked_on_its_thread_leaves_the_runtime_serving() {
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
     let dir = tempfile::TempDir::new().unwrap();
     let a = scoped(9, "cm-runtime");
     let shards = rt.block_on(async {
@@ -268,7 +327,11 @@ fn a_training_parked_on_its_thread_leaves_the_runtime_serving() {
         index(&shards, 9, &a).await;
         shards
     });
-    let worker = rt.block_on(async { tokio::spawn(async { std::thread::current().id() }).await.unwrap() });
+    let worker = rt.block_on(async {
+        tokio::spawn(async { std::thread::current().id() })
+            .await
+            .unwrap()
+    });
     arm_gate_at(TRAINING, &a);
     let job = {
         let (s, n) = (shards.clone(), a.clone());
@@ -277,15 +340,28 @@ fn a_training_parked_on_its_thread_leaves_the_runtime_serving() {
     rt.block_on(wait_reached(TRAINING, &a));
     let read = rt.block_on(async {
         let (s, n) = (shards.clone(), a.clone());
-        tokio::time::timeout(Duration::from_secs(10), rt_spawned(async move { s.vget(&n, 3).await })).await
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            rt_spawned(async move { s.vget(&n, 3).await }),
+        )
+        .await
     });
     release_gate_at(TRAINING, &a);
-    assert!(matches!(read, Ok(Ok(Some(_)))), "a read waited on the parked training: {read:?}");
-    assert_ne!(training_thread(&a), Some(worker), "the training ran on the runtime's worker");
+    assert!(
+        matches!(read, Ok(Ok(Some(_)))),
+        "a read waited on the parked training: {read:?}"
+    );
+    assert_ne!(
+        training_thread(&a),
+        Some(worker),
+        "the training ran on the runtime's worker"
+    );
     assert!(rt.block_on(job).unwrap().is_ok());
 }
 
-async fn rt_spawned<T: Send + 'static>(f: impl std::future::Future<Output = T> + Send + 'static) -> T {
+async fn rt_spawned<T: Send + 'static>(
+    f: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
     tokio::spawn(f).await.unwrap()
 }
 
@@ -373,13 +449,20 @@ mod cross_tenant {
             [
                 call(&mut s, &mut r, &["SKEG.VINDEX.RESHARD", "shared-name"]),
                 call(&mut s, &mut r, &["SKEG.VINDEX.OVERLAP", "shared-name"]),
-                call(&mut s, &mut r, &["SKEG.VINDEX.RESHARD", &format!("{b_scope}::shared-name")]),
+                call(
+                    &mut s,
+                    &mut r,
+                    &["SKEG.VINDEX.RESHARD", &format!("{b_scope}::shared-name")],
+                ),
             ]
         })
         .await
         .unwrap();
         for id in [0u64, 7, ROWS - 1] {
-            assert!(shards.vget(&b_index, id).await.unwrap().is_some(), "B's row {id}");
+            assert!(
+                shards.vget(&b_index, id).await.unwrap().is_some(),
+                "B's row {id}"
+            );
         }
         let _ = stop.send(());
         let _ = tokio::time::timeout(Duration::from_secs(20), task).await;

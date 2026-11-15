@@ -54,7 +54,10 @@ pub fn segment_file_name(id: u16) -> String {
 /// reads names; `None` for any other entry.
 #[must_use]
 pub fn segment_id_of(name: &[u8]) -> Option<u16> {
-    std::str::from_utf8(name.strip_suffix(b".seg")?).ok()?.parse().ok()
+    std::str::from_utf8(name.strip_suffix(b".seg")?)
+        .ok()?
+        .parse()
+        .ok()
 }
 
 /// [`list_segments`] of a directory held open: an entry named like a
@@ -347,7 +350,10 @@ pub(crate) fn for_each_record_chunked_in(
     // The chunk at `at`: no wider than what is left of the file, nothing
     // past its end.
     let chunk = |at: u64| -> io::Result<usize> {
-        Ok(usize::try_from(pf.size()?.saturating_sub(at).min(chunk_max as u64)).expect("bounded by the chunk"))
+        Ok(
+            usize::try_from(pf.size()?.saturating_sub(at).min(chunk_max as u64))
+                .expect("bounded by the chunk"),
+        )
     };
 
     let stop = loop {

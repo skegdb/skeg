@@ -61,7 +61,10 @@ fn main() {
     assert!(rows >= N + QUERIES);
     let vector = |i: usize| &data[i * DIM..(i + 1) * DIM];
 
-    let dir: PathBuf = std::env::var("MXBAI_BENCH_DIR").map_or_else(|_| std::env::temp_dir().join("mxbai-100k-bench"), PathBuf::from);
+    let dir: PathBuf = std::env::var("MXBAI_BENCH_DIR").map_or_else(
+        |_| std::env::temp_dir().join("mxbai-100k-bench"),
+        PathBuf::from,
+    );
     let tier = QuantKind::TurboQuant { bits: 2 };
     let idx = DiskVamanaIndex::open_with_tier(&dir, tier)
         .expect("run the mxbai_100k bench first: this one reads the index it left");

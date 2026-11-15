@@ -16,10 +16,10 @@ use skeg_vector::{PayloadRef, QuantKind, VectorVersion};
 use crate::payload::{Filter, parse_fields};
 
 use super::super::{
-    Admitted, BlobScope, LiveIdsAnswer, MoveRow,
-    PAYLOAD_DURABILITY, ShardError, ShardResp, StagePayloadError, VectorBackend, VectorEntry,
-    VindexSet, attach_payloads, disk_quota_refused, ensure_payload_loaded, get_or_reopen,
-    read_payload_blob, search_vindex, stage_payload_blob, unscope_key,
+    Admitted, BlobScope, LiveIdsAnswer, MoveRow, PAYLOAD_DURABILITY, ShardError, ShardResp,
+    StagePayloadError, VectorBackend, VectorEntry, VindexSet, attach_payloads, disk_quota_refused,
+    ensure_payload_loaded, get_or_reopen, read_payload_blob, search_vindex, stage_payload_blob,
+    unscope_key,
 };
 use super::WorkerCx;
 
@@ -88,7 +88,10 @@ pub(in crate::shard) async fn on_vset(
     // write is admitted for are exactly the fields it indexes - never a
     // second, possibly different, parse of the same blob.
     let fields = payload.as_ref().map(|blob| parse_fields(blob));
-    crate::gate_at!(crate::failpoint::PlacementFailpoint::VsetHeld, &format!("{name}#{id}"));
+    crate::gate_at!(
+        crate::failpoint::PlacementFailpoint::VsetHeld,
+        &format!("{name}#{id}")
+    );
 
     // Outer read to look up the entry; clone the Arc and drop the
     // outer lock before taking the per-vindex write. This lets
@@ -308,7 +311,9 @@ pub(in crate::shard) async fn on_vset(
         Err(StagePayloadError::Other(e)) => {
             refund(&admitted);
             return match crate::shard::memory_refused(&e) {
-                Some(why) => ShardResp::Refused(ShardError::Admission(crate::admission::AdmissionError::MemoryAtWrite(why))),
+                Some(why) => ShardResp::Refused(ShardError::Admission(
+                    crate::admission::AdmissionError::MemoryAtWrite(why),
+                )),
                 None => ShardResp::Err(format!("vset payload failed: {e}")),
             };
         }
@@ -444,7 +449,9 @@ pub(in crate::shard) async fn on_vset(
             &name,
             Err("failpoint: post-commit blob cleanup refused".to_owned())
         );
-        let outcome = if let Err(e) = refused { Err(e) } else {
+        let outcome = if let Err(e) = refused {
+            Err(e)
+        } else {
             let mut out = Ok(());
             for key in std::iter::once(scope.key(id, old)).chain(scope.legacy_key(id)) {
                 if let Err(e) = vlog.del(&key, PAYLOAD_DURABILITY).await {
@@ -545,9 +552,11 @@ pub(in crate::shard) async fn on_vdel(
                     // touches neither the vector nor the payload.
                     let growth = g.payload.estimate_remove_growth_bytes(id);
                     let want = g.payload.payload_heap_bytes().saturating_add(growth);
-                    if let Err(e) = g.reserve_payload_memory(memory, want) { Err(ShardResp::Refused(ShardError::Admission(
-                        crate::admission::AdmissionError::MemoryAtWrite(e),
-                    ))) } else {
+                    if let Err(e) = g.reserve_payload_memory(memory, want) {
+                        Err(ShardResp::Refused(ShardError::Admission(
+                            crate::admission::AdmissionError::MemoryAtWrite(e),
+                        )))
+                    } else {
                         let r = g.backend.delete(id, version);
                         if matches!(r, Ok(true)) {
                             g.payload.remove(id);
@@ -599,7 +608,9 @@ pub(in crate::shard) async fn on_vdel(
                             crate::failpoint::WriteFailpoint::VdelBlobDelete,
                             &name,
                             Err("failpoint: blob reclamation refused".to_owned())
-                        ) { Err(e) } else {
+                        ) {
+                            Err(e)
+                        } else {
                             let mut out = Ok(());
                             for key in
                                 std::iter::once(scope.key(id, held)).chain(scope.legacy_key(id))
@@ -650,7 +661,21 @@ pub(in crate::shard) async fn on_vsearch(
     wanted: Option<&tokio::sync::oneshot::Sender<ShardResp>>,
 ) -> ShardResp {
     let mut trace = crate::diag_timing::TaskTrace::start(diag);
-    let resp = vsearch_on_shard(cx, name, query, k, l_search, tenant, want_payload, filter, explain, authority, &mut trace, wanted).await;
+    let resp = vsearch_on_shard(
+        cx,
+        name,
+        query,
+        k,
+        l_search,
+        tenant,
+        want_payload,
+        filter,
+        explain,
+        authority,
+        &mut trace,
+        wanted,
+    )
+    .await;
     trace.finish(match resp {
         ShardResp::Vsearch(..) => "ok",
         ShardResp::VsearchRefused(..) | ShardResp::Refused(_) => "refused",
@@ -782,7 +807,15 @@ async fn vsearch_on_shard(
                     crate::failpoint::SearchFailpoint::WalkHoldsTheIndexLock,
                     &walk_name
                 );
-                let out = search_vindex(&mut idx, &walk_name, &query, k, l_search, &filter, authority.as_ref());
+                let out = search_vindex(
+                    &mut idx,
+                    &walk_name,
+                    &query,
+                    k,
+                    l_search,
+                    &filter,
+                    authority.as_ref(),
+                );
                 walked(tag, dequeued, lock_acquired);
                 out
             }) {
@@ -799,7 +832,8 @@ async fn vsearch_on_shard(
         None => {
             arc.with_write(|idx| {
                 let lock_acquired = crate::diag_timing::now();
-                let out = search_vindex(idx, &name, &query, k, l_search, &filter, authority.as_ref());
+                let out =
+                    search_vindex(idx, &name, &query, k, l_search, &filter, authority.as_ref());
                 walked(tag, 0, lock_acquired);
                 out
             })
@@ -808,7 +842,10 @@ async fn vsearch_on_shard(
     };
     // A test parks the search here, the walk's guard released, to land a
     // write on a row the walk scored.
-    crate::search_gate_at!(crate::failpoint::SearchFailpoint::WalkReleasedTheIndex, &name);
+    crate::search_gate_at!(
+        crate::failpoint::SearchFailpoint::WalkReleasedTheIndex,
+        &name
+    );
     match hits {
         Err(e) => ShardResp::Err(e),
         // Fetch a payload per local hit; some get trimmed by the global
@@ -834,7 +871,9 @@ async fn vsearch_on_shard(
                     // and relabelling it would pair the two.
                     {
                         let idx = versioned.read_async().await;
-                        out.retain(|&(id, _, version, _)| idx.backend.version_of(id).get() == version);
+                        out.retain(|&(id, _, version, _)| {
+                            idx.backend.version_of(id).get() == version
+                        });
                     }
                     ShardResp::Vsearch(
                         out.into_iter()
@@ -934,14 +973,21 @@ pub(in crate::shard) async fn on_vget_with_payload(
         let payload = match vector {
             None => None,
             Some(_) => {
-                let scope = BlobScope { tenant, generation, name: &name };
+                let scope = BlobScope {
+                    tenant,
+                    generation,
+                    name: &name,
+                };
                 match read_payload_blob(vlog, scope, id, version).await {
                     Ok(p) => p,
                     Err(e) => return ShardResp::Err(e.to_string()),
                 }
             }
         };
-        crate::search_gate_at!(crate::failpoint::SearchFailpoint::RowReadBeforeRecheck, &name);
+        crate::search_gate_at!(
+            crate::failpoint::SearchFailpoint::RowReadBeforeRecheck,
+            &name
+        );
         // Gone since the first look is a change, and the next attempt
         // answers it as a missing index. Any other failure is the shard's
         // own and is answered as it is, never as contention.

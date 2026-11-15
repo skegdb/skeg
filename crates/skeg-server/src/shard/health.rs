@@ -10,7 +10,6 @@
 //! `control_handle`, which the vector and vindex planes use to read what is
 //! resident.
 
-
 use super::{
     ControlHandle, CopiesVerdict, FanOut, IdentityAnswer, ShardError, ShardMsg, ShardReq,
     ShardResp, ShardSet, validate_vindex_name, verdict_over_copies,
@@ -260,11 +259,18 @@ impl ShardSet {
         }
         match copies {
             CopiesVerdict::OneIndex => {}
-            CopiesVerdict::Uncertified { copies, convertible } => out.push(format!(
+            CopiesVerdict::Uncertified {
+                copies,
+                convertible,
+            } => out.push(format!(
                 "legacy_multi_shard_unadopted {copies} of {} shards; nothing \
                  tells the copies apart, so every search of it is refused; {}",
                 self.inner.n,
-                if convertible { crate::shard::convert_remedy!() } else { crate::shard::legacy_remedy!() }
+                if convertible {
+                    crate::shard::convert_remedy!()
+                } else {
+                    crate::shard::legacy_remedy!()
+                }
             )),
             CopiesVerdict::NotOneIndex { copies } => out.push(format!(
                 "copies_are_not_one_index {copies} of {} shards; they differ \
@@ -432,12 +438,19 @@ impl ShardSet {
         // name findings the files themselves cannot show.
         match self.copies_verdict(name).await? {
             CopiesVerdict::OneIndex => {}
-            CopiesVerdict::Uncertified { copies, convertible } => out.push(format!(
+            CopiesVerdict::Uncertified {
+                copies,
+                convertible,
+            } => out.push(format!(
                 "held by {copies} of {} shards with no incarnation to compare \
                  (written before index generations): every search of it is \
                  refused; {}",
                 self.inner.n,
-                if convertible { crate::shard::convert_remedy!() } else { crate::shard::legacy_remedy!() }
+                if convertible {
+                    crate::shard::convert_remedy!()
+                } else {
+                    crate::shard::legacy_remedy!()
+                }
             )),
             CopiesVerdict::NotOneIndex { copies } => out.push(format!(
                 "{copies} of {} shards hold copies that differ in incarnation \
@@ -594,7 +607,11 @@ mod tests {
         let Err(e @ ShardError::IndexPredatesGenerations { .. }) = refused else {
             panic!("{refused:?}");
         };
-        assert!(e.to_string().contains("load its rows from their source into a new store"), "{e}");
+        assert!(
+            e.to_string()
+                .contains("load its rows from their source into a new store"),
+            "{e}"
+        );
         // The store opens only read-only, so no remedy can be to recreate
         // the index in it.
         let said = health
@@ -658,7 +675,11 @@ mod tests {
             let set = match (read_only, opened) {
                 (false, Err(e)) => {
                     drop(guard);
-                    assert!(e.to_string().contains(crate::shard::LegacyForm::Rewritten.remedy()), "{e}");
+                    assert!(
+                        e.to_string()
+                            .contains(crate::shard::LegacyForm::Rewritten.remedy()),
+                        "{e}"
+                    );
                     continue;
                 }
                 (false, Ok(_)) => panic!("a writable open accepted a store that needs conversion"),
@@ -672,7 +693,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("read_only {read_only}: {lines:?}"));
             assert!(named.contains("index=lg"), "{named}");
             assert!(
-                named.contains("load its rows from their source into a new store") && !named.to_lowercase().contains("recreate"),
+                named.contains("load its rows from their source into a new store")
+                    && !named.to_lowercase().contains("recreate"),
                 "{named}"
             );
             assert!(

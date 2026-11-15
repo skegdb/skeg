@@ -146,8 +146,12 @@ impl DynOp {
 /// path is `handle[shard_id & (MAX_SHARDS - 1)].fetch_add(1, Relaxed)`.
 /// If you don't have a shard concept, pass `0` - the cost is the same.
 pub fn register_counter(name: &'static str) -> &'static CounterRow {
-    let mut reg = COUNTER_REGISTRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let idx = if let Some(&idx) = reg.get(name) { idx } else {
+    let mut reg = COUNTER_REGISTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let idx = if let Some(&idx) = reg.get(name) {
+        idx
+    } else {
         let idx = reg.len();
         assert!(
             idx < COUNTER_POOL_SIZE,
@@ -162,8 +166,12 @@ pub fn register_counter(name: &'static str) -> &'static CounterRow {
 
 /// Register (or look up) a histogram by name.
 pub fn register_histogram(name: &'static str) -> &'static DynHistogram {
-    let mut reg = HIST_REGISTRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let idx = if let Some(&idx) = reg.get(name) { idx } else {
+    let mut reg = HIST_REGISTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let idx = if let Some(&idx) = reg.get(name) {
+        idx
+    } else {
         let idx = reg.len();
         assert!(
             idx < HIST_POOL_SIZE,
@@ -184,8 +192,12 @@ pub fn register_histogram(name: &'static str) -> &'static DynHistogram {
 /// stored / counter deleted" instead if you want a process-wide
 /// invariant computed in dashboards.
 pub fn register_gauge(name: &'static str) -> &'static AtomicU64 {
-    let mut reg = GAUGE_REGISTRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let idx = if let Some(&idx) = reg.get(name) { idx } else {
+    let mut reg = GAUGE_REGISTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let idx = if let Some(&idx) = reg.get(name) {
+        idx
+    } else {
         let idx = reg.len();
         assert!(
             idx < GAUGE_POOL_SIZE,
@@ -223,7 +235,9 @@ pub(crate) fn dump_text(out: &mut String) {
     use core::fmt::Write;
 
     // Counters.
-    let counters = COUNTER_REGISTRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let counters = COUNTER_REGISTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !counters.is_empty() {
         out.push('\n');
         for (name, &idx) in counters.iter() {
@@ -234,7 +248,9 @@ pub(crate) fn dump_text(out: &mut String) {
     drop(counters);
 
     // Histograms.
-    let hists = HIST_REGISTRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let hists = HIST_REGISTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !hists.is_empty() {
         out.push('\n');
         for (name, &idx) in hists.iter() {
@@ -260,7 +276,9 @@ pub(crate) fn dump_text(out: &mut String) {
     drop(hists);
 
     // Gauges.
-    let gauges = GAUGE_REGISTRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let gauges = GAUGE_REGISTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !gauges.is_empty() {
         out.push('\n');
         for (name, &idx) in gauges.iter() {

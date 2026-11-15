@@ -10,8 +10,8 @@ use skeg_core::Durability;
 
 use super::worker::WorkerCx;
 use super::{
-    BlobScope, IndexGeneration, Persistence, ShardError, ShardReq, ShardResp, ShardSet, read_payload_blob, shard_for,
-    unscope_key,
+    BlobScope, IndexGeneration, Persistence, ShardError, ShardReq, ShardResp, ShardSet,
+    read_payload_blob, shard_for, unscope_key,
 };
 
 /// One shard as verification reads it: every KV key (payload blobs
@@ -40,10 +40,17 @@ pub(crate) enum Phase {
     /// Declarations after this name; `None` from the first.
     Indexes { after: Option<String> },
     /// The rows of `index` from position `at` of its walk, read over `shape`.
-    Rows { index: String, at: usize, shape: Option<u64> },
+    Rows {
+        index: String,
+        at: usize,
+        shape: Option<u64>,
+    },
     /// The keys from `at` in the walk of the store's records, read at
     /// `revision`.
-    Keys { at: skeg_core::vlog::KeyCursor, revision: Option<u64> },
+    Keys {
+        at: skeg_core::vlog::KeyCursor,
+        revision: Option<u64>,
+    },
 }
 
 /// A shard's enumeration, resumable: the phase and the records answered
@@ -56,7 +63,10 @@ pub(crate) struct Cursor {
 
 impl Cursor {
     pub(crate) fn start() -> Self {
-        Self { phase: Phase::Indexes { after: None }, emitted: 0 }
+        Self {
+            phase: Phase::Indexes { after: None },
+            emitted: 0,
+        }
     }
 }
 
@@ -84,7 +94,9 @@ impl Record {
     pub(crate) fn heap_bytes(&self) -> usize {
         match self {
             Self::Index { name, .. } => name.len(),
-            Self::Row { index, payload, .. } => index.len() + payload.as_ref().map_or(0, Bytes::len),
+            Self::Row { index, payload, .. } => {
+                index.len() + payload.as_ref().map_or(0, Bytes::len)
+            }
             Self::Key(k) => k.len(),
         }
     }
@@ -145,7 +157,13 @@ pub(crate) struct Window {
 /// version. `None` for any other key, a pre-generation blob's included.
 pub(crate) fn payload_blob_of(key: &[u8]) -> Option<(u128, u128, &str, u64, u64)> {
     let b = super::blobs::parse_payload_blob_key(key)?;
-    Some((b.tenant, b.generation?.get(), std::str::from_utf8(b.name).ok()?, b.id, b.version?))
+    Some((
+        b.tenant,
+        b.generation?.get(),
+        std::str::from_utf8(b.name).ok()?,
+        b.id,
+        b.version?,
+    ))
 }
 
 /// What a window of `records` records and `bytes` held bytes holds in all:
@@ -156,7 +174,11 @@ pub(crate) fn window_bytes(records: usize, bytes: usize) -> Option<u64> {
     let total = records
         .checked_mul(std::mem::size_of::<Record>())?
         .checked_add(bytes.checked_mul(2)?)?
-        .checked_add(records.checked_mul(std::mem::size_of::<(usize, u64, skeg_vector::VectorVersion)>())?)?
+        .checked_add(records.checked_mul(std::mem::size_of::<(
+            usize,
+            u64,
+            skeg_vector::VectorVersion,
+        )>())?)?
         .checked_add(std::mem::size_of::<Window>())?;
     u64::try_from(total).ok()
 }
@@ -237,7 +259,9 @@ fn short_credit(holds: u64, needs: Option<u64>) -> Option<ShardError> {
 }
 
 fn foreign_credit() -> ShardError {
-    ShardError::InvalidRequest("a converted write's credit is not the destination's authority's".to_owned())
+    ShardError::InvalidRequest(
+        "a converted write's credit is not the destination's authority's".to_owned(),
+    )
 }
 
 /// A shard's answer to a request that answers `Done`, and only that.
@@ -280,9 +304,15 @@ impl ShardSet {
             return Err(e);
         }
         let shard = shard_for(&key, self.inner.n);
-        let req = ShardReq::Held { req: Box::new(ShardReq::SetConverted(key, value)), credit };
+        let req = ShardReq::Held {
+            req: Box::new(ShardReq::SetConverted(key, value)),
+            credit,
+        };
         let answered = self.call(shard, req).await;
-        crate::gate_at!(crate::failpoint::PlacementFailpoint::ConvertedRecordAcked, "");
+        crate::gate_at!(
+            crate::failpoint::PlacementFailpoint::ConvertedRecordAcked,
+            ""
+        );
         match answered? {
             ShardResp::Done => Ok(()),
             ShardResp::Err(e) => Err(ShardError::Storage(e)),
@@ -295,7 +325,10 @@ impl ShardSet {
     /// conversion writes.
     #[cfg(test)]
     pub(crate) fn test_credit(&self, bytes: u64) -> crate::memory::MemoryReservation {
-        self.inner.memory.try_reserve(bytes).expect("a test's credit")
+        self.inner
+            .memory
+            .try_reserve(bytes)
+            .expect("a test's credit")
     }
 
     /// Drop `name` on one shard only, as a partial failure would: a
@@ -334,21 +367,39 @@ impl ShardSet {
             version,
             payload,
         };
-        let req = ShardReq::Held { req: Box::new(req), credit: self.test_credit(1 << 20) };
+        let req = ShardReq::Held {
+            req: Box::new(req),
+            credit: self.test_credit(1 << 20),
+        };
         done(self.call(shard, req).await?)
     }
 
     /// Write a record on `shard`, wherever its key routes.
     #[cfg(test)]
-    pub(crate) async fn set_converted_on(&self, shard: usize, key: Bytes, value: Bytes) -> Result<(), ShardError> {
-        let req = ShardReq::Held { req: Box::new(ShardReq::SetConverted(key, value)), credit: self.test_credit(1 << 20) };
+    pub(crate) async fn set_converted_on(
+        &self,
+        shard: usize,
+        key: Bytes,
+        value: Bytes,
+    ) -> Result<(), ShardError> {
+        let req = ShardReq::Held {
+            req: Box::new(ShardReq::SetConverted(key, value)),
+            credit: self.test_credit(1 << 20),
+        };
         done(self.call(shard, req).await?)
     }
 
     /// Delete a record on `shard`, wherever its key routes.
     #[cfg(test)]
-    pub(crate) async fn del_converted_on(&self, shard: usize, key: Bytes) -> Result<(), ShardError> {
-        let req = ShardReq::Held { req: Box::new(ShardReq::Del(key, skeg_core::Durability::Kernel)), credit: self.test_credit(1 << 20) };
+    pub(crate) async fn del_converted_on(
+        &self,
+        shard: usize,
+        key: Bytes,
+    ) -> Result<(), ShardError> {
+        let req = ShardReq::Held {
+            req: Box::new(ShardReq::Del(key, skeg_core::Durability::Kernel)),
+            credit: self.test_credit(1 << 20),
+        };
         match self.call(shard, req).await? {
             ShardResp::Existed(true) => Ok(()),
             ShardResp::Existed(false) => Err(ShardError::InvalidRequest("no such key".to_owned())),
@@ -359,8 +410,16 @@ impl ShardSet {
     /// Create a durable disk index on one shard only, under `generation`: a
     /// destination whose shards disagree, for a test of its verification.
     #[cfg(test)]
-    pub(crate) async fn create_index_on(&self, shard: usize, name: &str, dim: usize, kind: u8, generation: u128) -> Result<(), ShardError> {
-        let kind = skeg_vector::QuantKind::from_wire(kind).ok_or_else(|| ShardError::InvalidRequest(format!("unknown kind {kind}")))?;
+    pub(crate) async fn create_index_on(
+        &self,
+        shard: usize,
+        name: &str,
+        dim: usize,
+        kind: u8,
+        generation: u128,
+    ) -> Result<(), ShardError> {
+        let kind = skeg_vector::QuantKind::from_wire(kind)
+            .ok_or_else(|| ShardError::InvalidRequest(format!("unknown kind {kind}")))?;
         let req = ShardReq::VindexCreate {
             name: name.to_owned(),
             dim,
@@ -392,7 +451,9 @@ impl ShardSet {
             return Err(not_converting());
         }
         if generation == 0 {
-            return Err(ShardError::InvalidRequest("a carried index's generation is never zero".to_owned()));
+            return Err(ShardError::InvalidRequest(
+                "a carried index's generation is never zero".to_owned(),
+            ));
         }
         self.vindex_create_of(
             scoped,
@@ -449,8 +510,14 @@ impl ShardSet {
             version,
             payload,
         };
-        let req = ShardReq::Held { req: Box::new(req), credit };
-        match self.call(shard_for(&id.to_le_bytes(), self.inner.n), req).await? {
+        let req = ShardReq::Held {
+            req: Box::new(req),
+            credit,
+        };
+        match self
+            .call(shard_for(&id.to_le_bytes(), self.inner.n), req)
+            .await?
+        {
             ShardResp::Done => Ok(()),
             ShardResp::Err(e) => Err(ShardError::Storage(e)),
             ShardResp::Refused(e) => Err(e),
@@ -488,8 +555,14 @@ impl ShardSet {
             effect: crate::quota::QuotaEffect::Delete,
             version: Some(version),
         };
-        let req = ShardReq::Held { req: Box::new(req), credit };
-        match self.call(shard_for(&id.to_le_bytes(), self.inner.n), req).await? {
+        let req = ShardReq::Held {
+            req: Box::new(req),
+            credit,
+        };
+        match self
+            .call(shard_for(&id.to_le_bytes(), self.inner.n), req)
+            .await?
+        {
             ShardResp::Existed(_) => Ok(()),
             ShardResp::Err(e) => Err(ShardError::Storage(e)),
             ShardResp::Refused(e) => Err(e),
@@ -521,8 +594,18 @@ impl ShardSet {
             return Err(not_converting());
         }
         let mut credit = credit;
-        let task = credit.split(request_bytes()).ok_or_else(|| ShardError::Storage("a window's credit short of its request".to_owned()))?;
-        let req = ShardReq::Held { req: Box::new(ShardReq::ContentsWindow { cursor, records, bytes, credit }), credit: task };
+        let task = credit.split(request_bytes()).ok_or_else(|| {
+            ShardError::Storage("a window's credit short of its request".to_owned())
+        })?;
+        let req = ShardReq::Held {
+            req: Box::new(ShardReq::ContentsWindow {
+                cursor,
+                records,
+                bytes,
+                credit,
+            }),
+            credit: task,
+        };
         match self.call(shard, req).await? {
             ShardResp::Window(w) => Ok(*w),
             ShardResp::Err(e) => Err(ShardError::Storage(e)),
@@ -538,14 +621,31 @@ impl ShardSet {
     /// # Errors
     /// Store not opened for conversion, credit short, or the shard's error.
     #[cfg(test)]
-    pub(crate) async fn vget_answered(&self, name: &str, id: u64, credit: crate::memory::MemoryReservation) -> Result<ReadBack<Option<Vec<f32>>>, ShardError> {
+    pub(crate) async fn vget_answered(
+        &self,
+        name: &str,
+        id: u64,
+        credit: crate::memory::MemoryReservation,
+    ) -> Result<ReadBack<Option<Vec<f32>>>, ShardError> {
         let shard = {
             let placement = self.placement_shared(name).await?;
             self.point_shard_at(&placement, name, id)
         };
-        let a = self.answered(shard, ShardReq::Vget { name: name.to_owned(), id }, credit).await?;
+        let a = self
+            .answered(
+                shard,
+                ShardReq::Vget {
+                    name: name.to_owned(),
+                    id,
+                },
+                credit,
+            )
+            .await?;
         match a.resp {
-            ShardResp::Vector(value) => Ok(ReadBack { value, _credit: a._credit }),
+            ShardResp::Vector(value) => Ok(ReadBack {
+                value,
+                _credit: a._credit,
+            }),
             _ => Err(ShardError::Unavailable),
         }
     }
@@ -556,10 +656,27 @@ impl ShardSet {
     ///
     /// # Errors
     /// As [`Self::vget_answered`].
-    pub(crate) async fn row_answered(&self, name: &str, id: u64, credit: crate::memory::MemoryReservation) -> Result<ReadBack<Option<Box<RowRead>>>, ShardError> {
-        let a = self.answered(shard_for(&id.to_le_bytes(), self.inner.n), ShardReq::RowRead { name: name.to_owned(), id }, credit).await?;
+    pub(crate) async fn row_answered(
+        &self,
+        name: &str,
+        id: u64,
+        credit: crate::memory::MemoryReservation,
+    ) -> Result<ReadBack<Option<Box<RowRead>>>, ShardError> {
+        let a = self
+            .answered(
+                shard_for(&id.to_le_bytes(), self.inner.n),
+                ShardReq::RowRead {
+                    name: name.to_owned(),
+                    id,
+                },
+                credit,
+            )
+            .await?;
         match a.resp {
-            ShardResp::RowRead(value) => Ok(ReadBack { value, _credit: a._credit }),
+            ShardResp::RowRead(value) => Ok(ReadBack {
+                value,
+                _credit: a._credit,
+            }),
             _ => Err(ShardError::Unavailable),
         }
     }
@@ -569,21 +686,47 @@ impl ShardSet {
     ///
     /// # Errors
     /// As [`Self::vget_answered`].
-    pub(crate) async fn get_answered(&self, key: &[u8], credit: crate::memory::MemoryReservation) -> Result<ReadBack<Option<Bytes>>, ShardError> {
-        let a = self.answered(shard_for(key, self.inner.n), ShardReq::Get(Bytes::copy_from_slice(key), 0), credit).await?;
+    pub(crate) async fn get_answered(
+        &self,
+        key: &[u8],
+        credit: crate::memory::MemoryReservation,
+    ) -> Result<ReadBack<Option<Bytes>>, ShardError> {
+        let a = self
+            .answered(
+                shard_for(key, self.inner.n),
+                ShardReq::Get(Bytes::copy_from_slice(key), 0),
+                credit,
+            )
+            .await?;
         match a.resp {
-            ShardResp::Value(value) => Ok(ReadBack { value, _credit: a._credit }),
+            ShardResp::Value(value) => Ok(ReadBack {
+                value,
+                _credit: a._credit,
+            }),
             _ => Err(ShardError::Unavailable),
         }
     }
 
-    async fn answered(&self, shard: usize, req: ShardReq, credit: crate::memory::MemoryReservation) -> Result<Answered, ShardError> {
+    async fn answered(
+        &self,
+        shard: usize,
+        req: ShardReq,
+        credit: crate::memory::MemoryReservation,
+    ) -> Result<Answered, ShardError> {
         if !self.inner.converting {
             return Err(not_converting());
         }
         let mut credit = credit;
-        let task = credit.split(request_bytes()).ok_or_else(|| ShardError::Storage("a read's credit short of its request".to_owned()))?;
-        let req = ShardReq::Held { req: Box::new(ShardReq::Answered { req: Box::new(req), credit }), credit: task };
+        let task = credit.split(request_bytes()).ok_or_else(|| {
+            ShardError::Storage("a read's credit short of its request".to_owned())
+        })?;
+        let req = ShardReq::Held {
+            req: Box::new(ShardReq::Answered {
+                req: Box::new(req),
+                credit,
+            }),
+            credit: task,
+        };
         match self.call(shard, req).await? {
             ShardResp::Answered(a) => match a.resp {
                 ShardResp::Err(e) => Err(ShardError::Storage(e)),
@@ -622,7 +765,8 @@ pub(super) async fn on_set_converted(cx: WorkerCx<'_>, key: Bytes, value: Bytes)
     // An import stays user data: it never lands in a namespace the shard
     // certified as the engine's, which would make it collectable.
     if let Some(b) = super::blobs::parse_payload_blob_key(&key)
-        && b.generation.is_some_and(|g| cx.provenance.lock().certifies(b.name, g.get()))
+        && b.generation
+            .is_some_and(|g| cx.provenance.lock().certifies(b.name, g.get()))
     {
         return ShardResp::Refused(ShardError::InvalidRequest(
             "an imported record would fall in a certified blob namespace".to_owned(),
@@ -636,7 +780,9 @@ pub(super) async fn on_set_converted(cx: WorkerCx<'_>, key: Bytes, value: Bytes)
     match cx.vlog.set(&key, &value, Durability::Kernel).await {
         Ok(()) => ShardResp::Done,
         Err(e) => match super::memory_refused(&e) {
-            Some(why) => ShardResp::Refused(ShardError::Admission(crate::admission::AdmissionError::MemoryAtWrite(why))),
+            Some(why) => ShardResp::Refused(ShardError::Admission(
+                crate::admission::AdmissionError::MemoryAtWrite(why),
+            )),
             None => ShardResp::Err(e.to_string()),
         },
     }
@@ -646,17 +792,35 @@ pub(super) async fn on_set_converted(cx: WorkerCx<'_>, key: Bytes, value: Bytes)
 /// after `k` of its records.
 #[cfg(any(test, feature = "failpoints"))]
 fn enumeration_fault(dir: &std::path::Path, k: usize) -> Option<ShardResp> {
-    use crate::failpoint::WriteFailpoint::{VerifyEnumerationError, VerifyEnumerationInterrupted, VerifyEnumerationRefused};
+    use crate::failpoint::WriteFailpoint::{
+        VerifyEnumerationError, VerifyEnumerationInterrupted, VerifyEnumerationRefused,
+    };
     let key = format!("{}:{k}", dir.display());
-    crate::fp_at!(VerifyEnumerationError, &key, Some(ShardResp::Err("failpoint: the enumeration's read failed".to_owned())));
+    crate::fp_at!(
+        VerifyEnumerationError,
+        &key,
+        Some(ShardResp::Err(
+            "failpoint: the enumeration's read failed".to_owned()
+        ))
+    );
     crate::fp_at!(
         VerifyEnumerationRefused,
         &key,
-        Some(ShardResp::Refused(ShardError::Admission(crate::admission::AdmissionError::MemoryAtWrite(
-            crate::memory::MemoryRejected::NoHeadroom { reserved: 0, requested: 1, usable: 0 }
-        ))))
+        Some(ShardResp::Refused(ShardError::Admission(
+            crate::admission::AdmissionError::MemoryAtWrite(
+                crate::memory::MemoryRejected::NoHeadroom {
+                    reserved: 0,
+                    requested: 1,
+                    usable: 0
+                }
+            )
+        )))
     );
-    crate::fp_at!(VerifyEnumerationInterrupted, &key, Some(ShardResp::Refused(ShardError::Unavailable)));
+    crate::fp_at!(
+        VerifyEnumerationInterrupted,
+        &key,
+        Some(ShardResp::Refused(ShardError::Unavailable))
+    );
     None
 }
 
@@ -668,7 +832,9 @@ fn enumeration_fault(_: &std::path::Path, _: usize) -> Option<ShardResp> {
 /// Row `id` of `name` as this shard holds it: the index as declared here,
 /// never loaded or created by the read.
 pub(super) async fn on_row_read(cx: WorkerCx<'_>, name: String, id: u64) -> ShardResp {
-    let Some(entry) = super::vindex_entry(cx.vindexes, &name) else { return ShardResp::RowRead(None) };
+    let Some(entry) = super::vindex_entry(cx.vindexes, &name) else {
+        return ShardResp::RowRead(None);
+    };
     let (vector, version, generation) = {
         let g = entry.read();
         match g.backend.get(id) {
@@ -678,13 +844,29 @@ pub(super) async fn on_row_read(cx: WorkerCx<'_>, name: String, id: u64) -> Shar
     };
     drop(entry);
     let payload = match vector {
-        Some(_) => match read_payload_blob(cx.vlog, BlobScope { tenant: unscope_key(&name).0, generation, name: &name }, id, version).await {
+        Some(_) => match read_payload_blob(
+            cx.vlog,
+            BlobScope {
+                tenant: unscope_key(&name).0,
+                generation,
+                name: &name,
+            },
+            id,
+            version,
+        )
+        .await
+        {
             Ok(p) => p,
             Err(e) => return ShardResp::Err(e.to_string()),
         },
         None => None,
     };
-    ShardResp::RowRead(Some(Box::new(RowRead { vector, version, generation: generation.get(), payload })))
+    ShardResp::RowRead(Some(Box::new(RowRead {
+        vector,
+        version,
+        generation: generation.get(),
+        payload,
+    })))
 }
 
 /// The first index after `after` by name, with its generation.
@@ -697,7 +879,9 @@ fn index_after(cx: &WorkerCx<'_>, after: Option<&str>) -> Option<(String, u128)>
 }
 
 fn changed(what: &str) -> ShardResp {
-    ShardResp::Err(format!("the destination changed during its verification: {what}"))
+    ShardResp::Err(format!(
+        "the destination changed during its verification: {what}"
+    ))
 }
 
 /// One window of the shard's enumeration from `cursor`: records in the
@@ -706,13 +890,26 @@ fn changed(what: &str) -> ShardResp {
 /// size of a record no window of these bytes can hold. Nothing is held
 /// beyond the window: declarations are found by name, rows and keys by
 /// their walks' positions.
-pub(super) async fn on_contents_window(cx: WorkerCx<'_>, cursor: Cursor, records: usize, bytes: usize, credit: crate::memory::MemoryReservation) -> ShardResp {
+pub(super) async fn on_contents_window(
+    cx: WorkerCx<'_>,
+    cursor: Cursor,
+    records: usize,
+    bytes: usize,
+    credit: crate::memory::MemoryReservation,
+) -> ShardResp {
     let dir = cx.dir;
     // The records are built inside their window: whatever way this returns,
     // the window drops them before its credit.
-    let mut w = Window { records: Vec::with_capacity(records), next: Next::End, _credit: credit };
+    let mut w = Window {
+        records: Vec::with_capacity(records),
+        next: Next::End,
+        _credit: credit,
+    };
     let mut held = 0usize;
-    let Cursor { mut phase, mut emitted } = cursor;
+    let Cursor {
+        mut phase,
+        mut emitted,
+    } = cursor;
     loop {
         if w.records.len() >= records {
             return answer(w, Next::More(Cursor { phase, emitted }));
@@ -721,14 +918,28 @@ pub(super) async fn on_contents_window(cx: WorkerCx<'_>, cursor: Cursor, records
             Phase::Indexes { after } => {
                 let Some((name, generation)) = index_after(&cx, after.as_deref()) else {
                     phase = match index_after(&cx, None) {
-                        Some((index, _)) => Phase::Rows { index, at: 0, shape: None },
-                        None => Phase::Keys { at: skeg_core::vlog::KeyCursor::START, revision: None },
+                        Some((index, _)) => Phase::Rows {
+                            index,
+                            at: 0,
+                            shape: None,
+                        },
+                        None => Phase::Keys {
+                            at: skeg_core::vlog::KeyCursor::START,
+                            revision: None,
+                        },
                     };
                     continue;
                 };
-                let record = Record::Index { name: name.clone(), generation };
+                let record = Record::Index {
+                    name: name.clone(),
+                    generation,
+                };
                 if held.saturating_add(record.heap_bytes()) > bytes {
-                    let next = if w.records.is_empty() { Next::Oversize(record.heap_bytes() as u64) } else { Next::More(Cursor { phase, emitted }) };
+                    let next = if w.records.is_empty() {
+                        Next::Oversize(record.heap_bytes() as u64)
+                    } else {
+                        Next::More(Cursor { phase, emitted })
+                    };
                     return answer(w, next);
                 }
                 if let Some(r) = enumeration_fault(dir, emitted) {
@@ -740,29 +951,51 @@ pub(super) async fn on_contents_window(cx: WorkerCx<'_>, cursor: Cursor, records
                 phase = Phase::Indexes { after: Some(name) };
             }
             Phase::Rows { index, at, shape } => {
-                let Some(entry) = super::vindex_entry(cx.vindexes, &index) else { return changed("an index went away") };
+                let Some(entry) = super::vindex_entry(cx.vindexes, &index) else {
+                    return changed("an index went away");
+                };
                 let mut batch = Vec::with_capacity(records - w.records.len());
                 let (window, generation) = {
                     let g = entry.read();
-                    (g.backend.live_window(at, records - w.records.len(), &mut batch), g.generation)
+                    (
+                        g.backend
+                            .live_window(at, records - w.records.len(), &mut batch),
+                        g.generation,
+                    )
                 };
                 drop(entry);
                 if shape.is_some_and(|s| s != window.shape) {
                     return changed("an index's rows");
                 }
-                let scope = BlobScope { tenant: unscope_key(&index).0, generation, name: &index };
+                let scope = BlobScope {
+                    tenant: unscope_key(&index).0,
+                    generation,
+                    name: &index,
+                };
                 for (position, id, version) in batch {
                     let payload = match read_payload_blob(cx.vlog, scope, id, version.get()).await {
                         Ok(p) => p,
                         Err(e) => return ShardResp::Err(e.to_string()),
                     };
-                    let record = Record::Row { index: index.clone(), id, version: version.get(), payload };
+                    let record = Record::Row {
+                        index: index.clone(),
+                        id,
+                        version: version.get(),
+                        payload,
+                    };
                     if held.saturating_add(record.heap_bytes()) > bytes {
                         // The row is taken again from its own position.
                         let next = if w.records.is_empty() {
                             Next::Oversize(record.heap_bytes() as u64)
                         } else {
-                            Next::More(Cursor { phase: Phase::Rows { index: index.clone(), at: position, shape: Some(window.shape) }, emitted })
+                            Next::More(Cursor {
+                                phase: Phase::Rows {
+                                    index: index.clone(),
+                                    at: position,
+                                    shape: Some(window.shape),
+                                },
+                                emitted,
+                            })
                         };
                         return answer(w, next);
                     }
@@ -774,11 +1007,22 @@ pub(super) async fn on_contents_window(cx: WorkerCx<'_>, cursor: Cursor, records
                     w.records.push(record);
                 }
                 phase = if window.next < window.len {
-                    Phase::Rows { index, at: window.next, shape: Some(window.shape) }
+                    Phase::Rows {
+                        index,
+                        at: window.next,
+                        shape: Some(window.shape),
+                    }
                 } else {
                     match index_after(&cx, Some(&index)) {
-                        Some((index, _)) => Phase::Rows { index, at: 0, shape: None },
-                        None => Phase::Keys { at: skeg_core::vlog::KeyCursor::START, revision: None },
+                        Some((index, _)) => Phase::Rows {
+                            index,
+                            at: 0,
+                            shape: None,
+                        },
+                        None => Phase::Keys {
+                            at: skeg_core::vlog::KeyCursor::START,
+                            revision: None,
+                        },
                     }
                 };
             }
@@ -786,10 +1030,15 @@ pub(super) async fn on_contents_window(cx: WorkerCx<'_>, cursor: Cursor, records
                 let start = w.records.len();
                 // The keys within what is left of the window, their records
                 // read in chunks of the window's bytes.
-                let window = match cx.vlog.key_window(at, records - start, bytes - held, bytes, |k| w.records.push(Record::Key(Bytes::copy_from_slice(k)))) {
-                    Ok(window) => window,
-                    Err(e) => return ShardResp::Err(e.to_string()),
-                };
+                let window =
+                    match cx
+                        .vlog
+                        .key_window(at, records - start, bytes - held, bytes, |k| {
+                            w.records.push(Record::Key(Bytes::copy_from_slice(k)))
+                        }) {
+                        Ok(window) => window,
+                        Err(e) => return ShardResp::Err(e.to_string()),
+                    };
                 if revision.is_some_and(|r| r != window.revision) {
                     return changed("its keys");
                 }
@@ -799,7 +1048,10 @@ pub(super) async fn on_contents_window(cx: WorkerCx<'_>, cursor: Cursor, records
                     }
                 }
                 emitted += w.records.len() - start;
-                held += w.records[start..].iter().map(Record::heap_bytes).sum::<usize>();
+                held += w.records[start..]
+                    .iter()
+                    .map(Record::heap_bytes)
+                    .sum::<usize>();
                 let Some(resume) = window.next else {
                     // After the last record, before the answer that ends the walk.
                     if let Some(r) = enumeration_fault(dir, emitted) {
@@ -807,11 +1059,18 @@ pub(super) async fn on_contents_window(cx: WorkerCx<'_>, cursor: Cursor, records
                     }
                     return answer(w, Next::End);
                 };
-                phase = Phase::Keys { at: resume, revision: Some(window.revision) };
+                phase = Phase::Keys {
+                    at: resume,
+                    revision: Some(window.revision),
+                };
                 if let Some(need) = window.need {
                     // Not one more key, or the read of its record, fits what
                     // is left of the window.
-                    let next = if w.records.is_empty() { Next::Oversize(need as u64) } else { Next::More(Cursor { phase, emitted }) };
+                    let next = if w.records.is_empty() {
+                        Next::Oversize(need as u64)
+                    } else {
+                        Next::More(Cursor { phase, emitted })
+                    };
                     return answer(w, next);
                 }
             }
@@ -838,16 +1097,27 @@ pub(super) async fn on_contents(cx: WorkerCx<'_>) -> ShardResp {
         vs.iter()
             .map(|(name, arc)| {
                 let g = arc.read();
-                let mut rows: Vec<(u64, u64)> =
-                    g.backend.live_ids_with_versions().into_iter().map(|(id, v)| (id, v.get())).collect();
+                let mut rows: Vec<(u64, u64)> = g
+                    .backend
+                    .live_ids_with_versions()
+                    .into_iter()
+                    .map(|(id, v)| (id, v.get()))
+                    .collect();
                 rows.sort_unstable();
                 (name.clone(), g.generation.get(), g.generation, rows)
             })
             .collect()
     };
-    let mut out = ShardContents { keys, indexes: Vec::with_capacity(indexes.len()) };
+    let mut out = ShardContents {
+        keys,
+        indexes: Vec::with_capacity(indexes.len()),
+    };
     for (name, generation_bits, generation, rows) in indexes {
-        let scope = BlobScope { tenant: unscope_key(&name).0, generation, name: &name };
+        let scope = BlobScope {
+            tenant: unscope_key(&name).0,
+            generation,
+            name: &name,
+        };
         let mut read = Vec::with_capacity(rows.len());
         for (id, version) in rows {
             match read_payload_blob(vlog, scope, id, version).await {
@@ -855,7 +1125,11 @@ pub(super) async fn on_contents(cx: WorkerCx<'_>) -> ShardResp {
                 Err(e) => return ShardResp::Err(e.to_string()),
             }
         }
-        out.indexes.push(IndexContents { name: name.clone(), generation: generation_bits, rows: read });
+        out.indexes.push(IndexContents {
+            name: name.clone(),
+            generation: generation_bits,
+            rows: read,
+        });
     }
     out.indexes.sort_by(|a, b| a.name.cmp(&b.name));
     ShardResp::Contents(Box::new(out))
@@ -881,7 +1155,10 @@ pub(crate) mod hold {
     static HELD: std::sync::Mutex<Option<HashMap<String, Arc<Held>>>> = std::sync::Mutex::new(None);
 
     fn get(name: &str) -> Option<Arc<Held>> {
-        HELD.lock().unwrap().as_ref().and_then(|m| m.get(name).cloned())
+        HELD.lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(name).cloned())
     }
 
     /// Hold every converted row write of `name` from now on.
@@ -892,8 +1169,16 @@ pub(crate) mod hold {
     /// Let the next `after` converted row writes of `name` through, then
     /// hold every one after them.
     pub(crate) fn arm_after(name: &str, after: usize) {
-        let held = Arc::new(Held { gate: tokio::sync::Semaphore::new(0), waiting: AtomicUsize::new(0), after, passed: AtomicUsize::new(0) });
-        HELD.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.to_owned(), held);
+        let held = Arc::new(Held {
+            gate: tokio::sync::Semaphore::new(0),
+            waiting: AtomicUsize::new(0),
+            after,
+            passed: AtomicUsize::new(0),
+        });
+        HELD.lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(name.to_owned(), held);
     }
 
     /// Writes of `name` let through before the hold.
@@ -915,7 +1200,12 @@ pub(crate) mod hold {
 
     pub(crate) async fn wait(name: &str) {
         if let Some(h) = get(name) {
-            if h.passed.fetch_update(Ordering::AcqRel, Ordering::Acquire, |p| (p < h.after).then_some(p + 1)).is_ok() {
+            if h.passed
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |p| {
+                    (p < h.after).then_some(p + 1)
+                })
+                .is_ok()
+            {
                 return;
             }
             h.waiting.fetch_add(1, Ordering::AcqRel);

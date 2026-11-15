@@ -858,7 +858,10 @@ fn adc_qi8<const BITS: usize>(
     q_i8: &[i8],
     dim: usize,
 ) -> i32 {
-    assert!(dim * BITS % 8 == 0, "layout: dim {dim} does not pack into {BITS}-bit codes");
+    assert!(
+        dim * BITS % 8 == 0,
+        "layout: dim {dim} does not pack into {BITS}-bit codes"
+    );
     assert_eq!(code.len(), dim * BITS / 8, "code length");
     assert_eq!(q_i8.len(), dim, "query length");
     #[cfg(target_arch = "aarch64")]
@@ -995,7 +998,10 @@ pub fn tq1_masked_sum_scalar(code: &[u8], q_rot: &[f32], dim: usize) -> f32 {
 /// Panics if `dim % 8 != 0`, `code.len() != dim / 8` or `q_i8.len() != dim`.
 #[must_use]
 pub fn tq1_masked_dot_qi8(code: &[u8], q_i8: &[i8], dim: usize) -> i32 {
-    assert!(dim % 8 == 0, "layout: dim {dim} does not pack into 1-bit codes");
+    assert!(
+        dim % 8 == 0,
+        "layout: dim {dim} does not pack into 1-bit codes"
+    );
     assert_eq!(code.len(), dim / 8, "code length");
     assert_eq!(q_i8.len(), dim, "query length");
     #[cfg(target_arch = "aarch64")]
@@ -1343,7 +1349,9 @@ mod qi8_tests {
     fn bytes(seed: u64) -> impl FnMut() -> u8 {
         let mut state = seed;
         move || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (state >> 33) as u8
         }
     }
@@ -1358,19 +1366,36 @@ mod qi8_tests {
         let tails = [64 + 16, 64 + 32, 64 + 48, 64 + 48 + 8, 128 + 56];
         let centroids: [i8; 16] = std::array::from_fn(|i| (i as i8 - 8) * 15);
         let mut next = bytes(0x13198a2e03707344);
-        for dim in named.iter().chain(&tails).copied().chain([2, 4, 8, 60, 62, 1016]) {
+        for dim in named
+            .iter()
+            .chain(&tails)
+            .copied()
+            .chain([2, 4, 8, 60, 62, 1016])
+        {
             let q: Vec<i8> = (0..dim).map(|_| next() as i8).collect();
             if dim % 4 == 0 {
                 let code: Vec<u8> = (0..dim / 4).map(|_| next()).collect();
-                assert_eq!(tq2_adc_qi8(&code, &centroids, &q, dim), tq2_adc_qi8_scalar(&code, &centroids, &q, dim), "tq2 dim {dim}");
+                assert_eq!(
+                    tq2_adc_qi8(&code, &centroids, &q, dim),
+                    tq2_adc_qi8_scalar(&code, &centroids, &q, dim),
+                    "tq2 dim {dim}"
+                );
             }
             if dim % 2 == 0 {
                 let code: Vec<u8> = (0..dim / 2).map(|_| next()).collect();
-                assert_eq!(tq4_adc_qi8(&code, &centroids, &q, dim), adc_qi8_scalar::<4>(&code, &centroids, &q, dim), "tq4 dim {dim}");
+                assert_eq!(
+                    tq4_adc_qi8(&code, &centroids, &q, dim),
+                    adc_qi8_scalar::<4>(&code, &centroids, &q, dim),
+                    "tq4 dim {dim}"
+                );
             }
             if dim % 8 == 0 {
                 let code: Vec<u8> = (0..dim / 8).map(|_| next()).collect();
-                assert_eq!(tq1_masked_dot_qi8(&code, &q, dim), tq1_masked_dot_qi8_scalar(&code, &q, dim), "tq1 dim {dim}");
+                assert_eq!(
+                    tq1_masked_dot_qi8(&code, &q, dim),
+                    tq1_masked_dot_qi8_scalar(&code, &q, dim),
+                    "tq1 dim {dim}"
+                );
             }
         }
     }
@@ -1383,7 +1408,10 @@ mod qi8_tests {
         let centroids = [0i8; 16];
         let panic_of = |f: &dyn Fn() -> i32| -> String {
             let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect_err("scored");
-            p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned())).unwrap_or_default()
+            p.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_default()
         };
         for dim in [1usize, 63, 100, 104, 1020, 2, 4, 62] {
             let q = vec![1i8; dim];
@@ -1434,8 +1462,19 @@ mod qi8_tests {
             };
             let a = time(&|| tq2_adc_qi8(std::hint::black_box(&tq2), &centroids, &q, dim));
             let b = time(&|| tq4_adc_qi8(std::hint::black_box(&tq4), &centroids, &q, dim));
-            let c = if dim % 8 == 0 { time(&|| tq1_masked_dot_qi8(std::hint::black_box(&tq1), &q, dim)) } else { f64::NAN };
-            rows.push(format!("{{\"dim\": {dim}, \"tq2_ns\": {a:.2}, \"tq4_ns\": {b:.2}, \"tq1_ns\": {}}}", if c.is_nan() { "null".to_owned() } else { format!("{c:.2}") }));
+            let c = if dim % 8 == 0 {
+                time(&|| tq1_masked_dot_qi8(std::hint::black_box(&tq1), &q, dim))
+            } else {
+                f64::NAN
+            };
+            rows.push(format!(
+                "{{\"dim\": {dim}, \"tq2_ns\": {a:.2}, \"tq4_ns\": {b:.2}, \"tq1_ns\": {}}}",
+                if c.is_nan() {
+                    "null".to_owned()
+                } else {
+                    format!("{c:.2}")
+                }
+            ));
         }
         std::fs::write(out, format!("[{}]\n", rows.join(",\n"))).unwrap();
     }

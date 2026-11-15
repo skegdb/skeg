@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use super::*;
 use crate::convert::budget::Refusal;
-use crate::counting_allocator::{ProcessWatch, Watched, process_live_bytes, process_peak_bytes, process_reset_peak};
+use crate::counting_allocator::{
+    ProcessWatch, Watched, process_live_bytes, process_peak_bytes, process_reset_peak,
+};
 use crate::failpoint::PlacementFailpoint::ConvertedRecordAcked as ACKED;
 use crate::failpoint::WriteFailpoint::ConvertedRecordWrite;
 
@@ -43,15 +45,28 @@ fn nothing_of_a_record_outlives_its_credit_on_the_writers_side() {
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
-        let seen: Vec<&str> = stdout.lines().filter_map(|l| l.split_once("KV-STREAM-WATCH ").map(|(_, m)| m)).collect();
+        assert!(
+            output.status.success(),
+            "the child failed\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let seen: Vec<&str> = stdout
+            .lines()
+            .filter_map(|l| l.split_once("KV-STREAM-WATCH ").map(|(_, m)| m))
+            .collect();
         assert_eq!(seen.len(), ENDINGS.len(), "{stdout}");
         for (line, ending) in seen.iter().zip(ENDINGS) {
             let field = |name: &str| -> u64 {
-                let v = line.split(' ').find_map(|f| f.strip_prefix(&format!("{name}="))).unwrap_or_else(|| panic!("{name}: {line}"));
+                let v = line
+                    .split(' ')
+                    .find_map(|f| f.strip_prefix(&format!("{name}=")))
+                    .unwrap_or_else(|| panic!("{name}: {line}"));
                 v.parse().unwrap_or_else(|_| panic!("{name}: {line}"))
             };
-            assert!(line.starts_with(&format!("{ending} outcome={ending} ")), "{line}");
+            assert!(
+                line.starts_with(&format!("{ending} outcome={ending} ")),
+                "{line}"
+            );
             assert_eq!(field("deficit"), 0, "{line}");
             assert!(field("heap_peak") <= field("credit_peak"), "{line}");
             assert_eq!(field("reserved"), 0, "{line}");
@@ -72,7 +87,11 @@ fn nothing_of_a_record_outlives_its_credit_on_the_writers_side() {
 /// the heap's peak and the credit's, what the budget held once the
 /// destination was closed, and how the write ended.
 fn watched(ending: &str) -> (Watched, u64, u64, u64, String) {
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     let d = tempfile::TempDir::new().unwrap();
     let data = d.path().join("data");
     let records: Vec<(Vec<u8>, Vec<u8>)> = (0..RECORDS)
@@ -88,7 +107,8 @@ fn watched(ending: &str) -> (Watched, u64, u64, u64, String) {
     let budget = Budget::new(1 << 30).unwrap();
     let governor = budget.governor();
     let s = ShardSet::open_for_conversion(dest.path(), 1, false, Arc::clone(&governor)).unwrap();
-    let failing = String::from_utf8_lossy(&skeg_core::keyspace::stored(0, &records[7].0)).into_owned();
+    let failing =
+        String::from_utf8_lossy(&skeg_core::keyspace::stored(0, &records[7].0)).into_owned();
     if ending == "failed" {
         crate::failpoint::arm_at(ConvertedRecordWrite, &failing);
     }
@@ -102,13 +122,22 @@ fn watched(ending: &str) -> (Watched, u64, u64, u64, String) {
     let landed = RECORDS as u64 - u64::from(ending == "failed");
     let index = crate::convert::budget::key_index_bytes(landed, landed * to).unwrap();
     let inbox = crate::shard::inbox_bytes(IN_FLIGHT).unwrap();
-    let floor = budget.charge("the destination's key index and inbox", index + inbox).unwrap();
+    let floor = budget
+        .charge("the destination's key index and inbox", index + inbox)
+        .unwrap();
     // Armed inside the runtime: entering it allocates its own.
     let (seen, heap_peak, outcome) = rt.block_on(async {
         let watch = ProcessWatch::arm(&governor);
         let heap_before = process_live_bytes();
         process_reset_peak();
-        let write = write_kv(&s, &locks, &budget, PrefixedKeys::Anonymous, d.path(), &stats);
+        let write = write_kv(
+            &s,
+            &locks,
+            &budget,
+            PrefixedKeys::Anonymous,
+            d.path(),
+            &stats,
+        );
         let parked = crate::failpoint::wait_entries_at(ACKED, "", RECORDS as u64);
         let outcome = if ending == "cancelled" {
             // Dropped with every record parked: the writer gives up.
@@ -134,7 +163,13 @@ fn watched(ending: &str) -> (Watched, u64, u64, u64, String) {
     drop(floor);
     crate::failpoint::disarm_at(ConvertedRecordWrite, &failing);
     rt.block_on(s.shutdown()).unwrap();
-    (seen, u64::try_from(heap_peak).unwrap(), budget.peak(), budget.reserved(), outcome)
+    (
+        seen,
+        u64::try_from(heap_peak).unwrap(),
+        budget.peak(),
+        budget.reserved(),
+        outcome,
+    )
 }
 
 const HANDOFF_CHILD: &str = "SKEG_TEST_KV_HANDOFF";
@@ -157,20 +192,45 @@ fn a_value_read_then_its_write_refused_stays_covered_and_is_not_sent() {
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
-        let line = stdout.lines().find_map(|l| l.split_once("KV-HANDOFF ").map(|(_, m)| m.to_owned())).unwrap_or_else(|| panic!("no handoff refused\n{stdout}"));
+        assert!(
+            output.status.success(),
+            "the child failed\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let line = stdout
+            .lines()
+            .find_map(|l| l.split_once("KV-HANDOFF ").map(|(_, m)| m.to_owned()))
+            .unwrap_or_else(|| panic!("no handoff refused\n{stdout}"));
         println!("KV-HANDOFF {line}");
-        let field = |name: &str| -> u64 { line.split(' ').find_map(|f| f.strip_prefix(&format!("{name}="))).unwrap().parse().unwrap() };
+        let field = |name: &str| -> u64 {
+            line.split(' ')
+                .find_map(|f| f.strip_prefix(&format!("{name}=")))
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
         assert_eq!(field("deficit"), 0, "the value outlived its credit: {line}");
-        assert_eq!(field("sent"), 0, "a write sent after its credit was refused: {line}");
+        assert_eq!(
+            field("sent"),
+            0,
+            "a write sent after its credit was refused: {line}"
+        );
         assert_eq!(field("reserved"), 0, "{line}");
         return;
     }
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     let d = tempfile::TempDir::new().unwrap();
     let data = d.path().join("data");
     let key = b"k-handoff".to_vec();
-    rt.block_on(crate::convert::test_store::put(&data, 0, &[(key.clone(), vec![7u8; HANDOFF_VALUE])]));
+    rt.block_on(crate::convert::test_store::put(
+        &data,
+        0,
+        &[(key.clone(), vec![7u8; HANDOFF_VALUE])],
+    ));
     let locks = crate::convert::lock_reopened(&data).unwrap();
     let to_len = destination_key_len(&key, PrefixedKeys::Anonymous).unwrap();
     let first = kv_write_bytes(to_len, 0).unwrap();
@@ -178,22 +238,45 @@ fn a_value_read_then_its_write_refused_stays_covered_and_is_not_sent() {
     // credit carried along.
     let growth = kv_write_bytes(to_len, HANDOFF_VALUE).unwrap() - HANDOFF_VALUE as u64 - first;
     for refuse in 0u64.. {
-        let dest = crate::convert::create_destination(&locks, &d.path().join(format!("converted-{refuse}"))).unwrap();
+        let dest = crate::convert::create_destination(
+            &locks,
+            &d.path().join(format!("converted-{refuse}")),
+        )
+        .unwrap();
         let budget = Budget::new(1 << 30).unwrap();
         let governor = budget.governor();
-        let s = ShardSet::open_for_conversion(dest.path(), 1, false, Arc::clone(&governor)).unwrap();
+        let s =
+            ShardSet::open_for_conversion(dest.path(), 1, false, Arc::clone(&governor)).unwrap();
         let stats = KvStats::default();
-        budget.asks().refuse.store(refuse, std::sync::atomic::Ordering::Release);
+        budget
+            .asks()
+            .refuse
+            .store(refuse, std::sync::atomic::Ordering::Release);
         let (seen, r) = rt.block_on(async {
             let watch = ProcessWatch::arm(&governor);
-            let r = write_kv(&s, &locks, &budget, PrefixedKeys::Anonymous, d.path(), &stats).await;
+            let r = write_kv(
+                &s,
+                &locks,
+                &budget,
+                PrefixedKeys::Anonymous,
+                d.path(),
+                &stats,
+            )
+            .await;
             (watch.finish(), r)
         });
-        budget.asks().refuse.store(u64::MAX, std::sync::atomic::Ordering::Release);
+        budget
+            .asks()
+            .refuse
+            .store(u64::MAX, std::sync::atomic::Ordering::Release);
         rt.block_on(s.shutdown()).unwrap();
         match r {
-            Ok(()) => panic!("every ask up to {refuse} refused in turn, and none was the write's growth"),
-            Err(WriteError::Refused(Refusal::Exceeds { what, requested, .. })) if what == "a converted record in flight" && requested == growth => {
+            Ok(()) => {
+                panic!("every ask up to {refuse} refused in turn, and none was the write's growth")
+            }
+            Err(WriteError::Refused(Refusal::Exceeds {
+                what, requested, ..
+            })) if what == "a converted record in flight" && requested == growth => {
                 println!(
                     "KV-HANDOFF refuse={refuse} requested={requested} deficit={} sent={} reserved={}",
                     seen.deficit,

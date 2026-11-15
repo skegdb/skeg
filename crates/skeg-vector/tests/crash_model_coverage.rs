@@ -45,7 +45,11 @@ fn a_complete_write_exploration_contains_exactly_the_declared_prefixes() {
             files: vec![("f".into(), 1, Vec::new())],
             dirs: vec![],
         };
-        let trace = [Op::Write { ino: 1, off: 0, data: vec![7; len] }];
+        let trace = [Op::Write {
+            ino: 1,
+            off: 0,
+            data: vec![7; len],
+        }];
         let mut observed = std::collections::BTreeSet::new();
         let report = explore(&initial, &trace, 1_000, &mut |point, tree| {
             if point == 1 {
@@ -73,13 +77,29 @@ fn replacing_a_name_does_not_redirect_an_old_open_handle() {
         dirs: vec![],
     };
     let trace = [
-        Op::Create { dir: 0, name: "tmp".into(), ino: 2 },
-        Op::Write { ino: 2, off: 0, data: b"new".to_vec() },
+        Op::Create {
+            dir: 0,
+            name: "tmp".into(),
+            ino: 2,
+        },
+        Op::Write {
+            ino: 2,
+            off: 0,
+            data: b"new".to_vec(),
+        },
         Op::SyncFile { ino: 2 },
-        Op::Rename { dir: 0, from: "tmp".into(), to: "f".into() },
+        Op::Rename {
+            dir: 0,
+            from: "tmp".into(),
+            to: "f".into(),
+        },
         Op::SyncDir { ino: 0 },
         // The old handle is still open after its last name disappeared.
-        Op::Write { ino: 1, off: 0, data: b"BAD".to_vec() },
+        Op::Write {
+            ino: 1,
+            off: 0,
+            data: b"BAD".to_vec(),
+        },
         Op::SyncFile { ino: 1 },
     ];
     let report = explore(&initial, &trace, 10_000, &mut |point, tree| {
@@ -94,7 +114,10 @@ fn replacing_a_name_does_not_redirect_an_old_open_handle() {
 
 #[test]
 fn zero_budget_checks_nothing_and_exact_budget_can_finish() {
-    let initial = Initial { files: vec![], dirs: vec![] };
+    let initial = Initial {
+        files: vec![],
+        dirs: vec![],
+    };
     let mut calls = 0;
     let zero = explore(&initial, &[], 0, &mut |_, _| {
         calls += 1;
@@ -111,10 +134,21 @@ fn zero_budget_checks_nothing_and_exact_budget_can_finish() {
 
 #[test]
 fn increasing_budget_preserves_observed_states_and_violations() {
-    let initial = Initial { files: vec![], dirs: vec![] };
+    let initial = Initial {
+        files: vec![],
+        dirs: vec![],
+    };
     let trace = [
-        Op::Create { dir: 0, name: "a".into(), ino: 1 },
-        Op::Create { dir: 0, name: "b".into(), ino: 2 },
+        Op::Create {
+            dir: 0,
+            name: "a".into(),
+            ino: 1,
+        },
+        Op::Create {
+            dir: 0,
+            name: "b".into(),
+            ino: 2,
+        },
     ];
     let mut previous = std::collections::HashSet::new();
     let mut previously_complete = false;
@@ -128,12 +162,17 @@ fn increasing_budget_preserves_observed_states_and_violations() {
                 Ok(())
             }
         });
-        assert!(previous.is_subset(&observed), "lost a state at budget {budget}");
+        assert!(
+            previous.is_subset(&observed),
+            "lost a state at budget {budget}"
+        );
         if previously_complete {
             assert!(report.complete);
             assert_eq!(previous, observed);
         }
-        let witness = observed.iter().any(|(_, tree)| tree.files.contains_key("a"));
+        let witness = observed
+            .iter()
+            .any(|(_, tree)| tree.files.contains_key("a"));
         assert_eq!(!report.violations.is_empty(), witness);
         assert!(report.work <= report.points * budget);
         previous = observed;

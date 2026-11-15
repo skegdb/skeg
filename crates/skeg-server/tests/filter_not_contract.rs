@@ -24,7 +24,18 @@ fn v(id: u64) -> Vec<f32> {
 }
 
 async fn served(s: &ShardSet, filter: &str) -> Vec<u64> {
-    let hits = s.vsearch("idx", v(0), 100, 0, 0, false, Some(parse_filter(filter).unwrap())).await.unwrap();
+    let hits = s
+        .vsearch(
+            "idx",
+            v(0),
+            100,
+            0,
+            0,
+            false,
+            Some(parse_filter(filter).unwrap()),
+        )
+        .await
+        .unwrap();
     let mut ids: Vec<u64> = hits.into_iter().map(|(id, _, _)| id).collect();
     ids.sort_unstable();
     ids
@@ -44,13 +55,18 @@ async fn not_matches_only_rows_with_a_readable_field() {
         (6, Some(b"g=1 h=5")),
     ];
     for (id, blob) in rows {
-        s.vset("idx", id, v(id), 0, None, blob.map(Bytes::from_static)).await.unwrap();
+        s.vset("idx", id, v(id), 0, None, blob.map(Bytes::from_static))
+            .await
+            .unwrap();
     }
     assert_eq!(served(&s, "g = 1").await, vec![1, 6]);
     // Rows 4 (no payload) and 5 (no readable field) are in no NOT.
     assert_eq!(served(&s, "NOT g = 1").await, vec![2, 3]);
     assert_eq!(served(&s, "NOT g EXISTS").await, vec![3]);
     assert_eq!(served(&s, "h = 5 AND NOT g = 1").await, vec![3]);
-    assert_eq!(served(&s, "NOT (g = 1 OR g = 2 OR h = 5)").await, Vec::<u64>::new());
+    assert_eq!(
+        served(&s, "NOT (g = 1 OR g = 2 OR h = 5)").await,
+        Vec::<u64>::new()
+    );
     s.shutdown().await.unwrap();
 }

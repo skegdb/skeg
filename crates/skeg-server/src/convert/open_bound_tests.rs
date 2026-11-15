@@ -19,13 +19,24 @@ const TIERS: [QuantKind; 4] = [
     QuantKind::TurboQuant { bits: 4 },
 ];
 const PLACEMENTS: [Placement; 3] = [
-    Placement { mmap_tier: false, mmap_graph: false },
-    Placement { mmap_tier: true, mmap_graph: false },
-    Placement { mmap_tier: false, mmap_graph: true },
+    Placement {
+        mmap_tier: false,
+        mmap_graph: false,
+    },
+    Placement {
+        mmap_tier: true,
+        mmap_graph: false,
+    },
+    Placement {
+        mmap_tier: false,
+        mmap_graph: true,
+    },
 ];
 
 fn row(id: u64, dim: usize) -> Vec<f32> {
-    (0..dim).map(|i| ((id as usize * 31 + i) % 97) as f32 / 97.0 + 0.01).collect()
+    (0..dim)
+        .map(|i| ((id as usize * 31 + i) % 97) as f32 / 97.0 + 0.01)
+        .collect()
 }
 
 fn flush(idx: &mut DiskVamanaIndex, dir: &std::path::Path, limit: usize) {
@@ -93,7 +104,11 @@ fn remove_tier_caches(dir: &std::path::Path) {
 fn open(dir: &std::path::Path, tier: QuantKind, placement: Placement, read_only: bool) -> u64 {
     let base = process_live_bytes();
     process_reset_peak();
-    let opener = if read_only { DiskVamanaIndex::open_with_tier_full_read_only } else { DiskVamanaIndex::open_with_tier_full };
+    let opener = if read_only {
+        DiskVamanaIndex::open_with_tier_full_read_only
+    } else {
+        DiskVamanaIndex::open_with_tier_full
+    };
     let idx = opener(dir, tier, placement.mmap_tier, placement.mmap_graph).unwrap();
     let cache = idx.memory_breakdown().query_cache_heap;
     let held = process_peak_bytes().saturating_sub(base) as u64;
@@ -120,10 +135,17 @@ fn an_open_at_its_known_tier_holds_no_more_than_its_bound() {
                             }
                             let bound = skeg_vector::open_heap_bound_for(d.path(), tier).unwrap();
                             let peak = open(d.path(), tier, placement, read_only);
-                            let label = format!("{tier:?} dim={dim} {what} cached={cached} {placement:?} read_only={read_only}");
-                            println!("OPEN-BOUND {label} peak={peak} bound={bound} ratio={:.2}", bound as f64 / peak.max(1) as f64);
+                            let label = format!(
+                                "{tier:?} dim={dim} {what} cached={cached} {placement:?} read_only={read_only}"
+                            );
+                            println!(
+                                "OPEN-BOUND {label} peak={peak} bound={bound} ratio={:.2}",
+                                bound as f64 / peak.max(1) as f64
+                            );
                             if peak > bound {
-                                wrong.push(format!("{label}: a peak of {peak} B over a bound of {bound} B"));
+                                wrong.push(format!(
+                                    "{label}: a peak of {peak} B over a bound of {bound} B"
+                                ));
                             }
                         }
                     }
@@ -151,7 +173,9 @@ fn an_open_whose_peak_one_term_leads_holds_no_more_than_its_bound() {
     for (what, dim, tier) in cases {
         for read_only in [true, false] {
             let d = tempfile::TempDir::new().unwrap();
-            let mut idx = DiskVamanaIndex::create_empty_placed(d.path(), dim, 64, tier, PLACEMENTS[0]).unwrap();
+            let mut idx =
+                DiskVamanaIndex::create_empty_placed(d.path(), dim, 64, tier, PLACEMENTS[0])
+                    .unwrap();
             idx.set_auto_flush(false);
             let rows: u64 = match what {
                 "eight runs" => 8 * 1024,
@@ -175,9 +199,14 @@ fn an_open_whose_peak_one_term_leads_holds_no_more_than_its_bound() {
             let bound = skeg_vector::open_heap_bound_for(d.path(), tier).unwrap();
             let peak = open(d.path(), tier, PLACEMENTS[0], read_only);
             let label = format!("{tier:?} dim={dim} {what} read_only={read_only}");
-            println!("OPEN-BOUND {label} peak={peak} bound={bound} ratio={:.2}", bound as f64 / peak.max(1) as f64);
+            println!(
+                "OPEN-BOUND {label} peak={peak} bound={bound} ratio={:.2}",
+                bound as f64 / peak.max(1) as f64
+            );
             if peak > bound {
-                wrong.push(format!("{label}: a peak of {peak} B over a bound of {bound} B"));
+                wrong.push(format!(
+                    "{label}: a peak of {peak} B over a bound of {bound} B"
+                ));
             }
         }
     }
@@ -208,7 +237,15 @@ fn an_unqualified_tier_keeps_the_files_bound() {
     let d = tempfile::TempDir::new().unwrap();
     shape(d.path(), 32, QuantKind::Int8, "runs and a WAL");
     let files = skeg_vector::open_heap_bound(d.path()).unwrap();
-    for tier in [QuantKind::Pq { m: 8, k: 16 }, QuantKind::F32, QuantKind::Binary] {
-        assert_eq!(skeg_vector::open_heap_bound_for(d.path(), tier).unwrap(), files, "{tier:?}");
+    for tier in [
+        QuantKind::Pq { m: 8, k: 16 },
+        QuantKind::F32,
+        QuantKind::Binary,
+    ] {
+        assert_eq!(
+            skeg_vector::open_heap_bound_for(d.path(), tier).unwrap(),
+            files,
+            "{tier:?}"
+        );
     }
 }

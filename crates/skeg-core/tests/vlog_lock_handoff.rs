@@ -18,7 +18,11 @@ fn digest(p: &Path) -> (u64, u64) {
     use std::hash::Hasher;
     use std::io::Read;
     let mut f = std::fs::File::open(p).unwrap();
-    let (mut h, mut len, mut buf) = (std::collections::hash_map::DefaultHasher::new(), 0u64, vec![0u8; 1 << 20]);
+    let (mut h, mut len, mut buf) = (
+        std::collections::hash_map::DefaultHasher::new(),
+        0u64,
+        vec![0u8; 1 << 20],
+    );
     loop {
         let n = f.read(&mut buf).unwrap();
         if n == 0 {
@@ -57,7 +61,10 @@ fn files(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Entry> {
             out.insert(p.clone(), Entry::File(len, hash));
         } else if kind.is_symlink() {
             let target = std::fs::read_link(&p).unwrap();
-            out.insert(p.clone(), Entry::Symlink(target.as_os_str().as_bytes().to_vec()));
+            out.insert(
+                p.clone(),
+                Entry::Symlink(target.as_os_str().as_bytes().to_vec()),
+            );
         } else {
             panic!("{} is neither a file, a directory nor a link", p.display());
         }
@@ -74,7 +81,11 @@ fn the_oracle_tells_a_file_from_a_link_and_one_target_from_another() {
     let as_file = files(d.path());
     std::fs::remove_file(&p).unwrap();
     std::os::unix::fs::symlink("target", &p).unwrap();
-    assert_ne!(files(d.path()), as_file, "a link read as the file that spells it");
+    assert_ne!(
+        files(d.path()),
+        as_file,
+        "a link read as the file that spells it"
+    );
 
     let t = |b: &[u8]| std::ffi::OsStr::from_bytes(b).to_owned();
     std::fs::remove_file(&p).unwrap();
@@ -93,7 +104,10 @@ async fn store(dir: &Path) {
 
 #[tokio::test]
 async fn a_lock_of_another_directory_opens_nothing() {
-    let (a, b) = (tempfile::TempDir::new().unwrap(), tempfile::TempDir::new().unwrap());
+    let (a, b) = (
+        tempfile::TempDir::new().unwrap(),
+        tempfile::TempDir::new().unwrap(),
+    );
     store(a.path()).await;
     store(b.path()).await;
     // B is open for writing elsewhere; A's lock must not let a second writer in.
@@ -118,8 +132,15 @@ async fn a_lock_whose_file_was_replaced_opens_nothing() {
     std::fs::write(&path, b"").unwrap();
     let before = files(d.path());
     let opened = VLog::open_with_shared_disk_locked(d.path(), new_shared_disk(), lock).await;
-    assert!(opened.is_err(), "opened under a lock of a file no longer the directory's");
-    assert_eq!(files(d.path()), before, "the refused open touched the store");
+    assert!(
+        opened.is_err(),
+        "opened under a lock of a file no longer the directory's"
+    );
+    assert_eq!(
+        files(d.path()),
+        before,
+        "the refused open touched the store"
+    );
 }
 
 #[tokio::test]
@@ -141,8 +162,16 @@ async fn a_handed_lock_is_held_without_a_gap() {
     let d = tempfile::TempDir::new().unwrap();
     store(d.path()).await;
     let lock = ExclusiveDirLock::acquire(d.path()).unwrap();
-    assert!(DirLock::acquire_exclusive(d.path()).is_err(), "held before the open");
-    let v = VLog::open_with_shared_disk_locked(d.path(), new_shared_disk(), lock).await.unwrap();
-    assert!(DirLock::acquire_exclusive(d.path()).is_err(), "held by the open store");
+    assert!(
+        DirLock::acquire_exclusive(d.path()).is_err(),
+        "held before the open"
+    );
+    let v = VLog::open_with_shared_disk_locked(d.path(), new_shared_disk(), lock)
+        .await
+        .unwrap();
+    assert!(
+        DirLock::acquire_exclusive(d.path()).is_err(),
+        "held by the open store"
+    );
     drop(v);
 }

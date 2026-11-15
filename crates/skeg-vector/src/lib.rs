@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #![deny(unsafe_code)]
-
 // Quantizer hot loops use explicit indexing because the inner kernels
 // stride multiple buffers in lockstep; rewriting with enumerate hurts
 // codegen for the NEON path.
@@ -132,27 +131,29 @@ pub use quant::{
     MAX_VECTOR_DIM, QuantKind, QuantizedVectors, QueryCode, TQ1_HYBRID_MIN_DIM, Tq1ProxyMode,
     tq1_proxy_mode_for,
 };
+pub use query_cache::{
+    Credit, DEFAULT_QUERY_CACHE_BYTES, QueryCacheGovernor, QueryCacheStats,
+    install_query_cache_budget, process_query_cache,
+};
 pub use source::{InMemoryVectorSource, MmapVectorSource, VectorSource};
 pub use tq1_control::{SHADOW_EVERY, Tq1ProxyController};
 pub use turboquant::{FastRotation, Rotation, TurboQuant1, TurboQuant2, TurboQuant4};
 pub use vamana::{
-    create_scratch_bytes, entry_cache_bytes, index_fixed_heap_bytes, install_entry_cache, open_heap_bound, open_heap_bound_for, row_cache_bound,
-};
-pub use vamana::{
     ConsolidateBuilt, ConsolidateJob, ConsolidatePace, DeletePatchBuilt, DeletePatchJob,
     DiskVamanaIndex, EntryCache, FinishOutcome, FinishResult, FlushBuilt, FlushJob, IndexMemory,
-    IvfBuilt, IvfJob, LiveSample, LiveWindow, MAX_L_BUILD, MAX_L_SEARCH, MaintenanceKind, PayloadRef, Placement,
-    MergeBlocked, PhysicalRows, RunMergeBuilt, RunMergeJob, RunsMergePlan, SearchPlan, SearchStats, SpeedAlreadySet, VamanaConfig,
-    VamanaIndex, build_phase_times_ns, delta_log_records_versions,
-    insert_record_bytes, reset_build_phase_times, run_vacuum_debt, set_speed_enabled,
+    IvfBuilt, IvfJob, LiveSample, LiveWindow, MAX_L_BUILD, MAX_L_SEARCH, MaintenanceKind,
+    MergeBlocked, PayloadRef, PhysicalRows, Placement, RunMergeBuilt, RunMergeJob, RunsMergePlan,
+    SearchPlan, SearchStats, SpeedAlreadySet, VamanaConfig, VamanaIndex, build_phase_times_ns,
+    delta_log_records_versions, insert_record_bytes, reset_build_phase_times, run_vacuum_debt,
+    set_speed_enabled,
 };
 pub use vamana::{
-    DEFAULT_SPEED_WINDOW, DEFAULT_VACUUM_GARBAGE, consolidate_threads, install_consolidate_threads, install_speed_window,
-    install_vacuum_garbage, speed_window,
+    DEFAULT_SPEED_WINDOW, DEFAULT_VACUUM_GARBAGE, consolidate_threads, install_consolidate_threads,
+    install_speed_window, install_vacuum_garbage, speed_window,
 };
-pub use query_cache::{
-    Credit, DEFAULT_QUERY_CACHE_BYTES, QueryCacheGovernor, QueryCacheStats, install_query_cache_budget,
-    process_query_cache,
+pub use vamana::{
+    create_scratch_bytes, entry_cache_bytes, index_fixed_heap_bytes, install_entry_cache,
+    open_heap_bound, open_heap_bound_for, row_cache_bound,
 };
 pub use visited::VisitedBitset;
 
@@ -298,7 +299,9 @@ pub(crate) const ALLOCATOR: &str = "system";
 pub(crate) fn allocator_identity() -> String {
     #[cfg(feature = "bench-jemalloc")]
     // SAFETY: `malloc_conf` points at a NUL-terminated C string literal.
-    let conf = unsafe { std::ffi::CStr::from_ptr(malloc_conf.expect("jemalloc tuning")) }.to_string_lossy().into_owned();
+    let conf = unsafe { std::ffi::CStr::from_ptr(malloc_conf.expect("jemalloc tuning")) }
+        .to_string_lossy()
+        .into_owned();
     #[cfg(not(feature = "bench-jemalloc"))]
     let conf = String::from("-");
     format!(
@@ -315,13 +318,20 @@ mod allocator_identity_tests {
     #[test]
     fn the_declared_allocator_is_the_linked_one() {
         let line = allocator_identity();
-        assert!(line.starts_with(&format!("allocator={ALLOCATOR} ")), "{line}");
+        assert!(
+            line.starts_with(&format!("allocator={ALLOCATOR} ")),
+            "{line}"
+        );
         // Only the counting allocator sees this allocation.
         let before = counting_allocator::live_bytes();
         let v = std::hint::black_box(vec![0u8; 4096]);
         let counted = counting_allocator::live_bytes() - before == 4096;
         drop(v);
         assert_eq!(counted, ALLOCATOR == "system/counting", "{line}");
-        assert_eq!(line.contains("malloc_conf=background_thread:true"), ALLOCATOR == "jemalloc", "{line}");
+        assert_eq!(
+            line.contains("malloc_conf=background_thread:true"),
+            ALLOCATOR == "jemalloc",
+            "{line}"
+        );
     }
 }

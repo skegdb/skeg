@@ -17,8 +17,8 @@ use ahash::{AHashMap, AHashSet};
 use crate::VectorVersion;
 
 use super::build::{build_disk_graph, disk_build_config};
-use super::sized_table::SizedTable;
 use super::reclaim::{Pending, TombstoneKeep, may_drop_folded_wal, tombstone_keep};
+use super::sized_table::SizedTable;
 
 /// When one run alone is worth rewriting without its dead rows.
 #[derive(Clone, Copy)]
@@ -35,9 +35,9 @@ use super::wal::{
 };
 use super::{
     BuildDirGuard, ConsolidateBuilt, ConsolidateJob, DeletePatchBuilt, DeletePatchJob,
-    DiskVamanaIndex, FinishOutcome, FinishResult, FlushBuilt, FlushJob, Installed, Node, PatchBase,
-    MergeBlocked, PhysicalRows, RUN_OK_FILE, RunMergeBuilt, RunMergeJob, RunsMergePlan, Segment, VACUUM_MIN_ROWS, current_slot,
-    install_base_generation, patch_fold_route, run_vacuum_debt,
+    DiskVamanaIndex, FinishOutcome, FinishResult, FlushBuilt, FlushJob, Installed, MergeBlocked,
+    Node, PatchBase, PhysicalRows, RUN_OK_FILE, RunMergeBuilt, RunMergeJob, RunsMergePlan, Segment,
+    VACUUM_MIN_ROWS, current_slot, install_base_generation, patch_fold_route, run_vacuum_debt,
 };
 
 /// Whether a tombstone for `id` still masks a layer: `base`, a served run,
@@ -73,12 +73,7 @@ impl DiskVamanaIndex {
         let seq = self.run_seq;
         let run_dir = self.dir.join(format!("run-{seq}"));
         self.run_seq += 1;
-        let rebuilt = build_disk_graph(
-            vectors,
-            ids,
-            self.dim,
-            &disk_build_config(self.l_search),
-        );
+        let rebuilt = build_disk_graph(vectors, ids, self.dim, &disk_build_config(self.l_search));
         save_segment(&rebuilt, &staging.path, &versions)?;
         self.check_incarnation()?;
         self.publish_run(&staging.path, seq)?;
@@ -106,7 +101,10 @@ impl DiskVamanaIndex {
     fn take_out_runs_upto(&mut self, upto: u64) -> Vec<Pending> {
         // `runs` and `run_dirs` are parallel, so they are split TOGETHER.
         let mut out: Vec<Pending> = Vec::new();
-        for (run, seq) in std::mem::take(&mut self.runs).into_iter().zip(std::mem::take(&mut self.run_dirs)) {
+        for (run, seq) in std::mem::take(&mut self.runs)
+            .into_iter()
+            .zip(std::mem::take(&mut self.run_dirs))
+        {
             if seq >= upto {
                 self.runs.push(run);
                 self.run_dirs.push(seq);
@@ -129,7 +127,11 @@ impl DiskVamanaIndex {
 
     /// The finish of a merge in which no row survives: the first `n` runs
     /// leave the served set and are retired, or stay pending with their ids.
-    fn take_out_dead_runs(&mut self, sources: &[(u64, (u64, u64))], vacuum_of: Option<u64>) -> FinishOutcome {
+    fn take_out_dead_runs(
+        &mut self,
+        sources: &[(u64, (u64, u64))],
+        vacuum_of: Option<u64>,
+    ) -> FinishOutcome {
         let old = self.take_sources_out(sources);
         let error = self.settle_retirements(old);
         // The runs are out of the served set whatever the retirement did: the
@@ -201,7 +203,9 @@ impl DiskVamanaIndex {
         }
         crate::fp!(
             crate::failpoint::WriteFailpoint::BaseCurrentDirSync,
-            Err(io::Error::other("failpoint: directory sync after CURRENT refused"))
+            Err(io::Error::other(
+                "failpoint: directory sync after CURRENT refused"
+            ))
         );
         File::open(&self.dir)?.sync_all()?;
         self.base_uncertified = false;
@@ -219,14 +223,19 @@ impl DiskVamanaIndex {
     fn prune_tombstones(&mut self) {
         if let Some(pending) = self.pruning_by_coverage() {
             let (base, runs) = (&self.base, &self.runs);
-            self.tombstones.retain(|id, _| covers(base, runs, &pending, *id));
+            self.tombstones
+                .retain(|id, _| covers(base, runs, &pending, *id));
         }
     }
 
     /// The pending runs' ids when tombstones may be pruned by coverage;
     /// `None` when every one must stay (see [`tombstone_keep`]).
     fn pruning_by_coverage(&self) -> Option<AHashSet<u64>> {
-        match tombstone_keep(&self.retiring, self.flush_slot.is_some(), !self.base_uncertified) {
+        match tombstone_keep(
+            &self.retiring,
+            self.flush_slot.is_some(),
+            !self.base_uncertified,
+        ) {
             TombstoneKeep::All => None,
             TombstoneKeep::Covering => Some(
                 self.retiring
@@ -238,7 +247,6 @@ impl DiskVamanaIndex {
             ),
         }
     }
-
 
     /// Fold the base, every run, the delta, and tombstones into one fresh
     /// on-disk graph, then re-open. The newest version of each id wins (delta,
@@ -401,7 +409,10 @@ impl DiskVamanaIndex {
         let lease = self.claim_heavy_slot();
         // What a flush begun while this fold builds must leave alone: the
         // fold publishes these rows, as it took them, in its base.
-        self.fold_covered = Some((std::sync::Arc::downgrade(&lease), delta_ids.iter().copied().collect()));
+        self.fold_covered = Some((
+            std::sync::Arc::downgrade(&lease),
+            delta_ids.iter().copied().collect(),
+        ));
         Ok(Some(ConsolidateJob {
             lease,
             // The fold's snapshot takes `flushing` whole: the reservation
@@ -448,7 +459,11 @@ impl DiskVamanaIndex {
         // The rows this fold took from the delta. Taken here whatever
         // follows: a finish that fails before its commit publishes none of
         // them, and they are still in the delta.
-        let taken = self.fold_covered.take().map(|(_, rows)| rows).unwrap_or_default();
+        let taken = self
+            .fold_covered
+            .take()
+            .map(|(_, rows)| rows)
+            .unwrap_or_default();
         self.check_incarnation()?;
         self.check_job_base(&built.base_file)?;
         let dir = self.dir.clone();
@@ -564,7 +579,9 @@ impl DiskVamanaIndex {
                                 inserted.insert(*id);
                                 true
                             }
-                            DeltaWalOp::Delete { id, .. } => inserted.contains(id) || covers(base, runs, &pending, *id),
+                            DeltaWalOp::Delete { id, .. } => {
+                                inserted.contains(id) || covers(base, runs, &pending, *id)
+                            }
                         })
                         .collect()
                 }
@@ -632,7 +649,10 @@ impl DiskVamanaIndex {
         let masked = self
             .tombstones
             .keys()
-            .filter(|id| base.id_to_main_row.contains_key(id) || runs.iter().any(|run| run.id_to_main_row.contains_key(id)))
+            .filter(|id| {
+                base.id_to_main_row.contains_key(id)
+                    || runs.iter().any(|run| run.id_to_main_row.contains_key(id))
+            })
             .count();
         // A flush begun after `begin` survives the fold: its rows are live
         // and `is_live` sees them, so the replay will not count them again.
@@ -833,9 +853,16 @@ impl DiskVamanaIndex {
     /// a retirement.
     #[must_use]
     pub fn physical_rows(&self) -> PhysicalRows {
-        let served = self.base.main_n as usize + self.runs.iter().map(|r| r.main_n as usize).sum::<usize>();
-        let pending = self.retiring.iter().try_fold(0usize, |acc, (_, ids)| ids.as_ref().map(|ids| acc + ids.len()));
-        PhysicalRows { served, pending, pending_runs: self.retiring.len() }
+        let served =
+            self.base.main_n as usize + self.runs.iter().map(|r| r.main_n as usize).sum::<usize>();
+        let pending = self.retiring.iter().try_fold(0usize, |acc, (_, ids)| {
+            ids.as_ref().map(|ids| acc + ids.len())
+        });
+        PhysicalRows {
+            served,
+            pending,
+            pending_runs: self.retiring.len(),
+        }
     }
 
     /// Plan a runs merge of at most `max_rows` physical rows, from the runs'
@@ -850,11 +877,21 @@ impl DiskVamanaIndex {
     /// [`MergeBlocked::PendingRetirements`] while a retirement is pending: no
     /// new copies until it is certified. [`MergeBlocked::JobInFlight`] while
     /// a heavy job holds the slot.
-    pub fn runs_merge_plan(&self, max_rows: usize, pressure: bool) -> Result<Option<RunsMergePlan>, MergeBlocked> {
+    pub fn runs_merge_plan(
+        &self,
+        max_rows: usize,
+        pressure: bool,
+    ) -> Result<Option<RunsMergePlan>, MergeBlocked> {
         if !self.retiring.is_empty() {
-            return Err(MergeBlocked::PendingRetirements { runs: self.retiring.len() });
+            return Err(MergeBlocked::PendingRetirements {
+                runs: self.retiring.len(),
+            });
         }
-        if self.heavy_slot.as_ref().is_some_and(|(_, lease)| lease.strong_count() > 0) {
+        if self
+            .heavy_slot
+            .as_ref()
+            .is_some_and(|(_, lease)| lease.strong_count() > 0)
+        {
             return Err(MergeBlocked::JobInFlight);
         }
         let mut fit: Vec<(usize, usize)> = self
@@ -882,7 +919,9 @@ impl DiskVamanaIndex {
             let due = if pressure {
                 dead > 0
             } else {
-                dead >= VACUUM_MIN_ROWS && dead as f32 / rows as f32 >= run_vacuum_debt() && self.last_vacuum_seq != self.run_seq
+                dead >= VACUUM_MIN_ROWS
+                    && dead as f32 / rows as f32 >= run_vacuum_debt()
+                    && self.last_vacuum_seq != self.run_seq
             };
             due.then_some(dead)
         };
@@ -910,7 +949,10 @@ impl DiskVamanaIndex {
         (0..run.main_n as usize)
             .filter(|&row| {
                 let id = run.ids[row];
-                self.tombstones.contains_key(&id) || self.newest_location(id).is_none_or(|(seg, _)| seg != ri + 1)
+                self.tombstones.contains_key(&id)
+                    || self
+                        .newest_location(id)
+                        .is_none_or(|(seg, _)| seg != ri + 1)
             })
             .count()
     }
@@ -921,7 +963,10 @@ impl DiskVamanaIndex {
     ///
     /// # Errors
     /// As [`Self::merge_runs_begin`].
-    pub fn merge_runs_begin_planned(&mut self, plan: &RunsMergePlan) -> io::Result<Option<RunMergeJob>> {
+    pub fn merge_runs_begin_planned(
+        &mut self,
+        plan: &RunsMergePlan,
+    ) -> io::Result<Option<RunMergeJob>> {
         if !self.retiring.is_empty() {
             return Ok(None);
         }
@@ -932,10 +977,22 @@ impl DiskVamanaIndex {
             };
             taken.push(at);
         }
-        if taken.iter().map(|&ri| self.runs[ri].main_n as usize).sum::<usize>() != plan.rows {
+        if taken
+            .iter()
+            .map(|&ri| self.runs[ri].main_n as usize)
+            .sum::<usize>()
+            != plan.rows
+        {
             return Ok(None);
         }
-        self.merge_runs_begin_taking(taken, if plan.pressure { VacuumRule::UnderPressure } else { VacuumRule::Due })
+        self.merge_runs_begin_taking(
+            taken,
+            if plan.pressure {
+                VacuumRule::UnderPressure
+            } else {
+                VacuumRule::Due
+            },
+        )
     }
 
     /// Retry the retirements still pending, after certifying the base if it
@@ -949,7 +1006,11 @@ impl DiskVamanaIndex {
     /// read returns among the runs taken: not tombstoned, and no run left out
     /// holds a newer copy of its id. Taking every run, that last test never
     /// drops anything.
-    fn merge_runs_begin_taking(&mut self, taken: Vec<usize>, vacuum: VacuumRule) -> io::Result<Option<RunMergeJob>> {
+    fn merge_runs_begin_taking(
+        &mut self,
+        taken: Vec<usize>,
+        vacuum: VacuumRule,
+    ) -> io::Result<Option<RunMergeJob>> {
         self.heavy_slot_free()?;
         // A row of a taken run is dropped when a tombstone supersedes it, and
         // that delete, like the writes before it, may be only appended. Made
@@ -960,7 +1021,10 @@ impl DiskVamanaIndex {
         if n_merged == 0 {
             return Ok(None);
         }
-        assert!(taken.windows(2).all(|w| w[0] < w[1]) && taken.iter().all(|&ri| ri < self.runs.len()), "runs taken {taken:?}");
+        assert!(
+            taken.windows(2).all(|w| w[0] < w[1]) && taken.iter().all(|&ri| ri < self.runs.len()),
+            "runs taken {taken:?}"
+        );
         let mut is_taken = vec![false; self.runs.len()];
         for &ri in &taken {
             is_taken[ri] = true;
@@ -984,7 +1048,10 @@ impl DiskVamanaIndex {
                 if self.tombstones.contains_key(&id) {
                     continue;
                 }
-                if self.newest_location(id).is_some_and(|(seg, _)| seg == 0 || !is_taken[seg - 1]) {
+                if self
+                    .newest_location(id)
+                    .is_some_and(|(seg, _)| seg == 0 || !is_taken[seg - 1])
+                {
                     continue;
                 }
                 let candidate = (pos, row, run.versions[row as usize]);
@@ -1023,7 +1090,9 @@ impl DiskVamanaIndex {
             // 1.0 on it.
             let due = match vacuum {
                 VacuumRule::Due => {
-                    garbage >= VACUUM_MIN_ROWS && garbage_ratio >= run_vacuum_debt() && self.last_vacuum_seq != self.run_seq
+                    garbage >= VACUUM_MIN_ROWS
+                        && garbage_ratio >= run_vacuum_debt()
+                        && self.last_vacuum_seq != self.run_seq
                 }
                 // Under pressure any dead row is worth the rewrite: it lowers
                 // the physical rows, so the job cannot repeat without effect.
@@ -1159,7 +1228,8 @@ impl DiskVamanaIndex {
             // Named under this index and possibly marked: recognisable at
             // recovery though never served. Its ids guard their tombstones
             // until a retry retires it.
-            self.retiring.push((built.merged_seq, Some(merged.ids.clone())));
+            self.retiring
+                .push((built.merged_seq, Some(merged.ids.clone())));
             return Err(e);
         }
         // THE COMMIT: the merged run is durable on disk and now live in
@@ -1223,7 +1293,11 @@ impl DiskVamanaIndex {
         // finish drops them. What was written after its begin - new ids, and
         // ids written again since - flushes as usual. `None` = the whole
         // delta.
-        if self.fold_covered.as_ref().is_some_and(|(lease, _)| lease.strong_count() == 0) {
+        if self
+            .fold_covered
+            .as_ref()
+            .is_some_and(|(lease, _)| lease.strong_count() == 0)
+        {
             self.fold_covered = None;
         }
         let taken = self.fold_covered.as_ref().map(|(_, taken)| taken);
@@ -1311,7 +1385,10 @@ impl DiskVamanaIndex {
         if let Err(e) = self.certify_base() {
             return self.flush_failed(e);
         }
-        if let Err(e) = self.check_incarnation().and_then(|()| self.publish_run(&built.staging.path, seq)) {
+        if let Err(e) = self
+            .check_incarnation()
+            .and_then(|()| self.publish_run(&built.staging.path, seq))
+        {
             return self.flush_failed(e);
         }
         // From here `run-{seq}` is named under this index: once marked, a
@@ -1358,7 +1435,9 @@ impl DiskVamanaIndex {
 
     /// Whether a flush job still holds the reservation.
     pub(super) fn flush_in_flight(&self) -> bool {
-        self.flush_slot.as_ref().is_some_and(|(_, lease)| lease.strong_count() > 0)
+        self.flush_slot
+            .as_ref()
+            .is_some_and(|(_, lease)| lease.strong_count() > 0)
     }
 
     /// Give a reservation's rows back to the mutable delta, without
@@ -1419,7 +1498,9 @@ impl DiskVamanaIndex {
         // the run - back.
         crate::fp!(
             crate::failpoint::WriteFailpoint::RetireDirSync,
-            Err(io::Error::other("failpoint: run directory sync after its marker was unlinked refused"))
+            Err(io::Error::other(
+                "failpoint: run directory sync after its marker was unlinked refused"
+            ))
         );
         File::open(&d)?.sync_all()?;
         Ok(())
@@ -1464,7 +1545,8 @@ impl DiskVamanaIndex {
     /// Writes and flushes after `begin` do not change the base, and stay
     /// recoverable through the WAL suffix.
     fn check_job_base(&self, job_base: &File) -> io::Result<()> {
-        if super::ivf::base_file_id(job_base)? != super::ivf::base_file_id(&self.base.vectors_file)? {
+        if super::ivf::base_file_id(job_base)? != super::ivf::base_file_id(&self.base.vectors_file)?
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "maintenance job built from a base this index has replaced",
@@ -1521,7 +1603,12 @@ impl DiskVamanaIndex {
     /// The runs a merge read must still be the first runs of this index, in
     /// order, by file identity: checked before anything is published.
     fn check_merge_sources(&self, sources: &[(u64, (u64, u64))]) -> io::Result<()> {
-        let stale = || io::Error::new(io::ErrorKind::InvalidInput, "runs-merge built from runs this index has replaced");
+        let stale = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "runs-merge built from runs this index has replaced",
+            )
+        };
         for &(want_seq, want_id) in sources {
             let Ok(at) = self.run_dirs.binary_search(&want_seq) else {
                 return Err(stale());
@@ -1538,7 +1625,12 @@ impl DiskVamanaIndex {
     fn sources_of(&self, taken: &[usize]) -> io::Result<Vec<(u64, (u64, u64))>> {
         taken
             .iter()
-            .map(|&ri| Ok((self.run_dirs[ri], super::ivf::base_file_id(&self.runs[ri].vectors_file)?)))
+            .map(|&ri| {
+                Ok((
+                    self.run_dirs[ri],
+                    super::ivf::base_file_id(&self.runs[ri].vectors_file)?,
+                ))
+            })
             .collect()
     }
 
@@ -1547,7 +1639,10 @@ impl DiskVamanaIndex {
     fn take_sources_out(&mut self, sources: &[(u64, (u64, u64))]) -> Vec<Pending> {
         let mut old = Vec::with_capacity(sources.len());
         for &(seq, _) in sources {
-            let at = self.run_dirs.binary_search(&seq).expect("a checked source is served");
+            let at = self
+                .run_dirs
+                .binary_search(&seq)
+                .expect("a checked source is served");
             let run = self.runs.remove(at);
             self.run_dirs.remove(at);
             old.push((seq, Some(run.ids.clone())));
@@ -1575,7 +1670,9 @@ impl DiskVamanaIndex {
         std::fs::write(&marker, b"ok")?;
         crate::fp!(
             crate::failpoint::WriteFailpoint::RunMarkerSync,
-            Err(io::Error::other("failpoint: run marker written, not certified"))
+            Err(io::Error::other(
+                "failpoint: run marker written, not certified"
+            ))
         );
         File::open(&marker)?.sync_all()?;
         File::open(&d)?.sync_all()?;
@@ -1618,7 +1715,11 @@ impl DiskVamanaIndex {
     /// the WAL. A flush job that was dropped gives its rows back first, as
     /// the next flush would.
     pub fn compact_wal_when_idle(&mut self) -> Option<FinishResult> {
-        if self.flush_in_flight() || self.heavy_slot_free().is_err() || !self.retiring.is_empty() || self.base_uncertified {
+        if self.flush_in_flight()
+            || self.heavy_slot_free().is_err()
+            || !self.retiring.is_empty()
+            || self.base_uncertified
+        {
             return None;
         }
         if self.flush_slot.take().is_some() {
@@ -1653,7 +1754,9 @@ impl DiskVamanaIndex {
         let new_len = new_log.metadata()?.len();
         crate::fp!(
             crate::failpoint::WriteFailpoint::WalReplaceBeforeRename,
-            Err(io::Error::other("failpoint: WAL replacement refused before its rename"))
+            Err(io::Error::other(
+                "failpoint: WAL replacement refused before its rename"
+            ))
         );
         // THE COMMIT: from here `delta.log` names the new inode.
         super::fsx::rename(&tmp, &path)?;
@@ -1815,10 +1918,22 @@ mod tests {
 
     /// A delta of rows each with a payload blob, for the flush tests below.
     fn payload_rows(vdir: &Path, rows: u64) -> DiskVamanaIndex {
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(vdir, 16, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(
+            vdir,
+            16,
+            64,
+            QuantKind::TurboQuant { bits: 2 },
+        )
+        .unwrap();
         idx.set_auto_flush(false);
         for id in 0..rows {
-            idx.insert_with_payload(id, &vec_of(id), VectorVersion::new(1), PayloadRef::Blob(1000 + id)).unwrap();
+            idx.insert_with_payload(
+                id,
+                &vec_of(id),
+                VectorVersion::new(1),
+                PayloadRef::Blob(1000 + id),
+            )
+            .unwrap();
         }
         idx
     }
@@ -1835,18 +1950,41 @@ mod tests {
         let job = idx.flush_begin().unwrap().expect("a delta to flush");
         // During the build: a new row, a flushed row written again, a
         // flushed row deleted.
-        idx.insert_with_payload(200, &vec_of(200), VectorVersion::new(1), PayloadRef::Blob(5)).unwrap();
-        idx.insert_with_payload(5, &vec_of(5), VectorVersion::new(2), PayloadRef::Blob(7)).unwrap();
+        idx.insert_with_payload(
+            200,
+            &vec_of(200),
+            VectorVersion::new(1),
+            PayloadRef::Blob(5),
+        )
+        .unwrap();
+        idx.insert_with_payload(5, &vec_of(5), VectorVersion::new(2), PayloadRef::Blob(7))
+            .unwrap();
         assert!(idx.delete_versioned(6, VectorVersion::new(2)).unwrap());
-        idx.flush_finish(job.build(&vdir).unwrap()).unwrap().expect_clean();
+        idx.flush_finish(job.build(&vdir).unwrap())
+            .unwrap()
+            .expect_clean();
         let mut kept: Vec<u64> = idx.payload_refs.keys().copied().collect();
         kept.sort_unstable();
-        assert_eq!(kept, vec![5, 200], "the references of the flushed rows outlived the flush");
-        assert_eq!((idx.payload_ref_of(5), idx.payload_ref_of(200)), (PayloadRef::Blob(7), PayloadRef::Blob(5)));
-        assert_eq!((idx.flushing.capacity(), idx.flushing_ver.capacity()), (0, 0), "the staging kept its capacity");
+        assert_eq!(
+            kept,
+            vec![5, 200],
+            "the references of the flushed rows outlived the flush"
+        );
+        assert_eq!(
+            (idx.payload_ref_of(5), idx.payload_ref_of(200)),
+            (PayloadRef::Blob(7), PayloadRef::Blob(5))
+        );
+        assert_eq!(
+            (idx.flushing.capacity(), idx.flushing_ver.capacity()),
+            (0, 0),
+            "the staging kept its capacity"
+        );
         drop(idx);
         let idx = DiskVamanaIndex::open(&vdir).unwrap();
-        assert_eq!((idx.payload_ref_of(5), idx.payload_ref_of(200)), (PayloadRef::Blob(7), PayloadRef::Blob(5)));
+        assert_eq!(
+            (idx.payload_ref_of(5), idx.payload_ref_of(200)),
+            (PayloadRef::Blob(7), PayloadRef::Blob(5))
+        );
         assert!(idx.get(6).unwrap().is_none() && idx.get(0).unwrap().is_some());
     }
 
@@ -1865,13 +2003,29 @@ mod tests {
         let failed = idx.flush_finish(built);
         failpoint::disarm_all();
         assert!(failed.is_err(), "the flush did not fail before its commit");
-        assert_eq!(idx.payload_refs.len(), 100, "a failed flush lost references of the rows it gave back");
+        assert_eq!(
+            idx.payload_refs.len(),
+            100,
+            "a failed flush lost references of the rows it gave back"
+        );
         assert_eq!(idx.payload_ref_of(9), PayloadRef::Blob(1009));
         drop(idx.flush_begin().unwrap().expect("the rows given back"));
-        let job = idx.flush_begin().unwrap().expect("the rows of the dropped job given back");
-        assert_eq!(idx.payload_refs.len(), 100, "an abandoned flush lost references");
-        idx.flush_finish(job.build(&vdir).unwrap()).unwrap().expect_clean();
-        assert!(idx.payload_refs.is_empty(), "the committed retry kept the references");
+        let job = idx
+            .flush_begin()
+            .unwrap()
+            .expect("the rows of the dropped job given back");
+        assert_eq!(
+            idx.payload_refs.len(),
+            100,
+            "an abandoned flush lost references"
+        );
+        idx.flush_finish(job.build(&vdir).unwrap())
+            .unwrap()
+            .expect_clean();
+        assert!(
+            idx.payload_refs.is_empty(),
+            "the committed retry kept the references"
+        );
     }
 
     /// Runs whose retirement failed leave the served set but keep their ids
@@ -1883,9 +2037,16 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let vdir = dir.path().join("vindex-pending-memory");
         let dim = 16;
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(&vdir, dim, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(
+            &vdir,
+            dim,
+            64,
+            QuantKind::TurboQuant { bits: 2 },
+        )
+        .unwrap();
         idx.set_auto_flush(false);
-        let vec_for = |id: u64| -> Vec<f32> { (0..dim).map(|d| (id as f32 + d as f32) / 100.0).collect() };
+        let vec_for =
+            |id: u64| -> Vec<f32> { (0..dim).map(|d| (id as f32 + d as f32) / 100.0).collect() };
         for id in 0u64..200 {
             idx.insert(id, &vec_for(id)).unwrap();
         }
@@ -1897,27 +2058,43 @@ mod tests {
                 pending_ids += 1;
             }
             let job = idx.flush_begin().unwrap().unwrap();
-            idx.flush_finish(job.build(&vdir).unwrap()).unwrap().expect_clean();
+            idx.flush_finish(job.build(&vdir).unwrap())
+                .unwrap()
+                .expect_clean();
         }
         let job = idx.merge_runs_begin().unwrap().expect("two runs to merge");
         let built = job.build(&vdir).unwrap();
         failpoint::arm(WriteFailpoint::DroppedRunRemove);
         let out = idx.merge_runs_finish(built).unwrap();
         failpoint::disarm_all();
-        assert!(out.cleanup_error().is_some(), "the fixture needs the sources left pending");
+        assert!(
+            out.cleanup_error().is_some(),
+            "the fixture needs the sources left pending"
+        );
         assert_eq!(idx.retiring.len(), 2);
-        let (resident, ids_heap) = (idx.resident_bytes(), idx.memory_breakdown().ids_versions_maps_heap);
-        let patch_set = idx.maintenance_working_set_bytes(crate::vamana::MaintenanceKind::DeletePatch);
-        assert!(idx.settle_retirements(Vec::new()).is_none(), "the retry did not certify the retirements");
+        let (resident, ids_heap) = (
+            idx.resident_bytes(),
+            idx.memory_breakdown().ids_versions_maps_heap,
+        );
+        let patch_set =
+            idx.maintenance_working_set_bytes(crate::vamana::MaintenanceKind::DeletePatch);
+        assert!(
+            idx.settle_retirements(Vec::new()).is_none(),
+            "the retry did not certify the retirements"
+        );
         assert!(idx.retiring.is_empty());
         let held = pending_ids * std::mem::size_of::<u64>();
-        assert!(resident - idx.resident_bytes() >= held, "resident bytes did not count the pending ids");
+        assert!(
+            resident - idx.resident_bytes() >= held,
+            "resident bytes did not count the pending ids"
+        );
         assert!(
             ids_heap - idx.memory_breakdown().ids_versions_maps_heap >= held as u64,
             "the memory breakdown did not count the pending ids"
         );
         assert!(
-            patch_set > idx.maintenance_working_set_bytes(crate::vamana::MaintenanceKind::DeletePatch),
+            patch_set
+                > idx.maintenance_working_set_bytes(crate::vamana::MaintenanceKind::DeletePatch),
             "the delete patch estimate did not cover the set its pruning builds from the pending ids"
         );
     }
@@ -1941,13 +2118,18 @@ mod tests {
     /// included. Rows 0..100 are in the base, 100..300 in two runs; `unsynced`
     /// are `(id, write)` in order, `Some(seed)` an insert, `None` a delete.
     /// Each id's state is `None` (absent) or the seed of its vector.
-    fn lose_the_unsynced_tail(unsynced: &[(u64, Option<u64>)], between: Between) -> (Vec<Vec<Option<u64>>>, Vec<Option<u64>>) {
+    fn lose_the_unsynced_tail(
+        unsynced: &[(u64, Option<u64>)],
+        between: Between,
+    ) -> (Vec<Vec<Option<u64>>>, Vec<Option<u64>>) {
         let dir = tempfile::TempDir::new().unwrap();
         let vdir = dir.path().join("vindex-durability");
         let (dim, tier) = (16, QuantKind::TurboQuant { bits: 2 });
         let mut idx = DiskVamanaIndex::create_empty_with_tier(&vdir, dim, 64, tier).unwrap();
         idx.set_auto_flush(false);
-        let vec_for = |seed: u64| -> Vec<f32> { (0..dim).map(|d| (seed as f32 + d as f32) / 100.0).collect() };
+        let vec_for = |seed: u64| -> Vec<f32> {
+            (0..dim).map(|d| (seed as f32 + d as f32) / 100.0).collect()
+        };
         for id in 0..100u64 {
             idx.insert(id, &vec_for(id)).unwrap();
         }
@@ -1957,13 +2139,19 @@ mod tests {
                 idx.insert(id, &vec_for(id)).unwrap();
             }
             let job = idx.flush_begin().unwrap().unwrap();
-            idx.flush_finish(job.build(&vdir).unwrap()).unwrap().expect_clean();
+            idx.flush_finish(job.build(&vdir).unwrap())
+                .unwrap()
+                .expect_clean();
         }
         idx.sync_wal().unwrap();
         let ids: Vec<u64> = unsynced.iter().map(|&(id, _)| id).collect();
-        let mut state: std::collections::BTreeMap<u64, Option<u64>> =
-            ids.iter().map(|&id| (id, (id < 300).then_some(id))).collect();
-        let snapshot = |state: &std::collections::BTreeMap<u64, Option<u64>>| ids.iter().map(|id| state[id]).collect::<Vec<_>>();
+        let mut state: std::collections::BTreeMap<u64, Option<u64>> = ids
+            .iter()
+            .map(|&id| (id, (id < 300).then_some(id)))
+            .collect();
+        let snapshot = |state: &std::collections::BTreeMap<u64, Option<u64>>| {
+            ids.iter().map(|id| state[id]).collect::<Vec<_>>()
+        };
         let mut allowed = vec![snapshot(&state)];
         for &(id, write) in unsynced {
             match write {
@@ -1977,29 +2165,51 @@ mod tests {
             Between::Nothing => {}
             Between::RunsMerge => {
                 let job = idx.merge_runs_begin().unwrap().expect("two runs to merge");
-                idx.merge_runs_finish(job.build(&vdir).unwrap()).unwrap().expect_clean();
+                idx.merge_runs_finish(job.build(&vdir).unwrap())
+                    .unwrap()
+                    .expect_clean();
             }
             Between::DeletePatch => {
-                let job = idx.delete_patch_begin().unwrap().expect("a base row to patch out");
-                idx.delete_patch_finish(job.build(&vdir).unwrap()).unwrap().expect_clean();
+                let job = idx
+                    .delete_patch_begin()
+                    .unwrap()
+                    .expect("a base row to patch out");
+                idx.delete_patch_finish(job.build(&vdir).unwrap())
+                    .unwrap()
+                    .expect_clean();
             }
         }
         drop(idx);
         let synced = super::super::WAL_SYNCED_LEN.get().expect("a sync");
-        let log = std::fs::OpenOptions::new().write(true).open(vdir.join(DELTA_LOG_FILE)).unwrap();
-        assert!(log.metadata().unwrap().len() >= synced, "the log is shorter than its last sync");
+        let log = std::fs::OpenOptions::new()
+            .write(true)
+            .open(vdir.join(DELTA_LOG_FILE))
+            .unwrap();
+        assert!(
+            log.metadata().unwrap().len() >= synced,
+            "the log is shorter than its last sync"
+        );
         log.set_len(synced).unwrap();
         let re = DiskVamanaIndex::open_with_tier(&vdir, tier).unwrap();
         let got = ids
             .iter()
-            .map(|&id| re.get(id).unwrap().map(|v| (0..=1000u64).find(|&s| vec_for(s) == v).expect("a vector this test wrote")))
+            .map(|&id| {
+                re.get(id).unwrap().map(|v| {
+                    (0..=1000u64)
+                        .find(|&s| vec_for(s) == v)
+                        .expect("a vector this test wrote")
+                })
+            })
             .collect();
         (allowed, got)
     }
 
     fn assert_a_prefix_state(unsynced: &[(u64, Option<u64>)], between: Between) {
         let (allowed, got) = lose_the_unsynced_tail(unsynced, between);
-        assert!(allowed.contains(&got), "{between:?}: {got:?} is no prefix's state of {allowed:?}");
+        assert!(
+            allowed.contains(&got),
+            "{between:?}: {got:?} is no prefix's state of {allowed:?}"
+        );
     }
 
     /// A delete past the sync: whether it persists or not, a prefix's state.
@@ -2045,37 +2255,71 @@ mod tests {
             }
             if id == 199 || id == 299 {
                 let job = idx.flush_begin().unwrap().unwrap();
-                idx.flush_finish(job.build(dir.path()).unwrap()).unwrap().expect_clean();
+                idx.flush_finish(job.build(dir.path()).unwrap())
+                    .unwrap()
+                    .expect_clean();
             }
         }
         assert!(idx.delete(5).unwrap() && idx.delete(150).unwrap());
-        let before = (idx.run_dirs.clone(), idx.main_len(), idx.wal_records(), idx.len());
+        let before = (
+            idx.run_dirs.clone(),
+            idx.main_len(),
+            idx.wal_records(),
+            idx.len(),
+        );
         failpoint::arm(WriteFailpoint::DeltaWalSync);
-        assert!(idx.merge_runs_begin().is_err(), "a runs merge began over a refused sync");
-        assert!(idx.delete_patch_begin().is_err(), "a delete patch began over a refused sync");
+        assert!(
+            idx.merge_runs_begin().is_err(),
+            "a runs merge began over a refused sync"
+        );
+        assert!(
+            idx.delete_patch_begin().is_err(),
+            "a delete patch began over a refused sync"
+        );
         failpoint::disarm_all();
         assert!(failpoint::fired(WriteFailpoint::DeltaWalSync));
-        assert_eq!((idx.run_dirs.clone(), idx.main_len(), idx.wal_records(), idx.len()), before);
-        let job = idx.merge_runs_begin().unwrap().expect("the merge once the sync is made");
-        idx.merge_runs_finish(job.build(dir.path()).unwrap()).unwrap().expect_clean();
+        assert_eq!(
+            (
+                idx.run_dirs.clone(),
+                idx.main_len(),
+                idx.wal_records(),
+                idx.len()
+            ),
+            before
+        );
+        let job = idx
+            .merge_runs_begin()
+            .unwrap()
+            .expect("the merge once the sync is made");
+        idx.merge_runs_finish(job.build(dir.path()).unwrap())
+            .unwrap()
+            .expect_clean();
     }
 
     /// An index of `runs` runs of `rows` rows each (ids `r * 1000 + i`), no
     /// base, nothing in the delta.
     fn runs_of(dir: &Path, runs: u64, rows: u64) -> DiskVamanaIndex {
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(dir, 16, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
+        let mut idx =
+            DiskVamanaIndex::create_empty_with_tier(dir, 16, 64, QuantKind::TurboQuant { bits: 2 })
+                .unwrap();
         idx.set_auto_flush(false);
         for r in 0..runs {
             for i in 0..rows {
-                idx.insert(r * 1000 + i, &random_vectors(1, 16, r * 1000 + i)).unwrap();
+                idx.insert(r * 1000 + i, &random_vectors(1, 16, r * 1000 + i))
+                    .unwrap();
             }
             let job = idx.flush_begin().unwrap().unwrap();
-            idx.flush_finish(job.build(dir).unwrap()).unwrap().expect_clean();
+            idx.flush_finish(job.build(dir).unwrap())
+                .unwrap()
+                .expect_clean();
         }
         idx
     }
 
-    fn rows_read(idx: &DiskVamanaIndex, ids: impl Iterator<Item = u64>) -> Vec<(u64, Option<Vec<f32>>)> {
+    fn rows_read(
+        idx: &DiskVamanaIndex,
+        ids: impl Iterator<Item = u64>,
+    ) -> Vec<(u64, Option<Vec<f32>>)> {
         ids.map(|id| (id, idx.get(id).unwrap())).collect()
     }
 
@@ -2090,17 +2334,45 @@ mod tests {
             assert!(idx.delete(id).unwrap());
         }
         let cap = idx.physical_rows().served;
-        let before = rows_read(&idx, (0..4).flat_map(|r| (0..300).map(move |i| r * 1000 + i)));
-        let plan = idx.runs_merge_plan(600, false).unwrap().expect("two runs fit 600 rows");
-        assert_eq!((plan.runs(), plan.rows(), plan.is_vacuum()), (2, 600, false));
-        let job = idx.merge_runs_begin_planned(&plan).unwrap().expect("the plan holds");
-        assert!(idx.physical_rows().served <= cap, "past the cap after the begin");
+        let before = rows_read(
+            &idx,
+            (0..4).flat_map(|r| (0..300).map(move |i| r * 1000 + i)),
+        );
+        let plan = idx
+            .runs_merge_plan(600, false)
+            .unwrap()
+            .expect("two runs fit 600 rows");
+        assert_eq!(
+            (plan.runs(), plan.rows(), plan.is_vacuum()),
+            (2, 600, false)
+        );
+        let job = idx
+            .merge_runs_begin_planned(&plan)
+            .unwrap()
+            .expect("the plan holds");
+        assert!(
+            idx.physical_rows().served <= cap,
+            "past the cap after the begin"
+        );
         let built = job.build(dir.path()).unwrap();
-        assert!(idx.physical_rows().served <= cap, "past the cap during the build");
+        assert!(
+            idx.physical_rows().served <= cap,
+            "past the cap during the build"
+        );
         idx.merge_runs_finish(built).unwrap().expect_clean();
         let after = idx.physical_rows();
-        assert_eq!((after.served, after.pending, after.pending_runs), (cap - 3, Some(0), 0), "the dead rows of the runs taken left");
-        assert_eq!(rows_read(&idx, (0..4).flat_map(|r| (0..300).map(move |i| r * 1000 + i))), before);
+        assert_eq!(
+            (after.served, after.pending, after.pending_runs),
+            (cap - 3, Some(0), 0),
+            "the dead rows of the runs taken left"
+        );
+        assert_eq!(
+            rows_read(
+                &idx,
+                (0..4).flat_map(|r| (0..300).map(move |i| r * 1000 + i))
+            ),
+            before
+        );
         assert_eq!(idx.run_count(), 3);
     }
 
@@ -2117,19 +2389,44 @@ mod tests {
         failpoint::arm(WriteFailpoint::DroppedRunRemove);
         let out = idx.merge_runs_finish(built).unwrap();
         failpoint::disarm_all();
-        assert!(out.cleanup_error().is_some(), "the fixture needs the cleanup to fail");
+        assert!(
+            out.cleanup_error().is_some(),
+            "the fixture needs the cleanup to fail"
+        );
         let pending = idx.physical_rows();
         assert_eq!((pending.pending, pending.pending_runs), (Some(600), 2));
-        assert_eq!(idx.runs_merge_plan(600, true), Err(MergeBlocked::PendingRetirements { runs: 2 }));
+        assert_eq!(
+            idx.runs_merge_plan(600, true),
+            Err(MergeBlocked::PendingRetirements { runs: 2 })
+        );
         let runs = (idx.run_count(), idx.run_dirs.clone());
         let again = idx.runs_merge_plan(10_000, false);
         assert!(again.is_err(), "planned over a pending retirement");
-        let stale = RunsMergePlan { seqs: idx.run_dirs.clone(), rows: idx.physical_rows().served, vacuum: false, pressure: false, bytes: 0 };
-        assert!(idx.merge_runs_begin_planned(&stale).unwrap().is_none(), "began over a pending retirement");
-        assert_eq!((idx.run_count(), idx.run_dirs.clone()), runs, "a new copy over a pending retirement");
-        assert!(idx.retry_retirements().is_none(), "the retry did not certify them");
+        let stale = RunsMergePlan {
+            seqs: idx.run_dirs.clone(),
+            rows: idx.physical_rows().served,
+            vacuum: false,
+            pressure: false,
+            bytes: 0,
+        };
+        assert!(
+            idx.merge_runs_begin_planned(&stale).unwrap().is_none(),
+            "began over a pending retirement"
+        );
+        assert_eq!(
+            (idx.run_count(), idx.run_dirs.clone()),
+            runs,
+            "a new copy over a pending retirement"
+        );
+        assert!(
+            idx.retry_retirements().is_none(),
+            "the retry did not certify them"
+        );
         assert_eq!(idx.physical_rows().pending_runs, 0);
-        assert!(idx.runs_merge_plan(600, false).unwrap().is_some(), "planning did not resume");
+        assert!(
+            idx.runs_merge_plan(600, false).unwrap().is_some(),
+            "planning did not resume"
+        );
     }
 
     /// Dead rows below the vacuum's minimum: no job is due, so none is
@@ -2142,15 +2439,43 @@ mod tests {
         for id in 0..10u64 {
             assert!(idx.delete(id).unwrap());
         }
-        assert_eq!(idx.runs_merge_plan(10_000, false), Ok(None), "a vacuum below the minimum was planned");
-        let plan = idx.runs_merge_plan(10_000, true).unwrap().expect("a vacuum under pressure");
+        assert_eq!(
+            idx.runs_merge_plan(10_000, false),
+            Ok(None),
+            "a vacuum below the minimum was planned"
+        );
+        let plan = idx
+            .runs_merge_plan(10_000, true)
+            .unwrap()
+            .expect("a vacuum under pressure");
         assert!(plan.is_vacuum() && plan.rows() == 300);
-        let job = idx.merge_runs_begin_planned(&plan).unwrap().expect("the plan holds");
-        idx.merge_runs_finish(job.build(dir.path()).unwrap()).unwrap().expect_clean();
+        let job = idx
+            .merge_runs_begin_planned(&plan)
+            .unwrap()
+            .expect("the plan holds");
+        idx.merge_runs_finish(job.build(dir.path()).unwrap())
+            .unwrap()
+            .expect_clean();
         assert_eq!(idx.physical_rows().served, 290);
-        assert_eq!(rows_read(&idx, 0..10).into_iter().filter(|(_, v)| v.is_some()).count(), 0);
-        assert_eq!(rows_read(&idx, 10..300).into_iter().filter(|(_, v)| v.is_none()).count(), 0);
-        assert_eq!(idx.runs_merge_plan(10_000, true), Ok(None), "a rewrite with nothing to drop");
+        assert_eq!(
+            rows_read(&idx, 0..10)
+                .into_iter()
+                .filter(|(_, v)| v.is_some())
+                .count(),
+            0
+        );
+        assert_eq!(
+            rows_read(&idx, 10..300)
+                .into_iter()
+                .filter(|(_, v)| v.is_none())
+                .count(),
+            0
+        );
+        assert_eq!(
+            idx.runs_merge_plan(10_000, true),
+            Ok(None),
+            "a rewrite with nothing to drop"
+        );
     }
 
     /// Runs past the plan's bound are never taken. Two runs apart, the oldest
@@ -2169,7 +2494,9 @@ mod tests {
             idx.insert(id, &random_vectors(1, 16, 77_000 + i)).unwrap();
         }
         let job = idx.flush_begin().unwrap().unwrap();
-        idx.flush_finish(job.build(dir.path()).unwrap()).unwrap().expect_clean();
+        idx.flush_finish(job.build(dir.path()).unwrap())
+            .unwrap()
+            .expect_clean();
         // The newest run: new rows, and newer copies of ids of the second run,
         // older and left out of the plan.
         for i in 0..100u64 {
@@ -2177,19 +2504,47 @@ mod tests {
             idx.insert(id, &random_vectors(1, 16, 88_000 + i)).unwrap();
         }
         let job = idx.flush_begin().unwrap().unwrap();
-        idx.flush_finish(job.build(dir.path()).unwrap()).unwrap().expect_clean();
-        let ids: Vec<u64> = (0..300).chain(1000..1300).chain(5050..5400).chain(9010..9100).collect();
+        idx.flush_finish(job.build(dir.path()).unwrap())
+            .unwrap()
+            .expect_clean();
+        let ids: Vec<u64> = (0..300)
+            .chain(1000..1300)
+            .chain(5050..5400)
+            .chain(9010..9100)
+            .collect();
         let before = rows_read(&idx, ids.iter().copied());
-        assert_eq!(idx.runs_merge_plan(250, false), Ok(None), "a run past the bound was taken");
-        let plan = idx.runs_merge_plan(400, false).unwrap().expect("runs of 100 and 300 rows fit 400");
-        assert_eq!((plan.runs(), plan.rows()), (2, 400), "the two smallest that fit");
+        assert_eq!(
+            idx.runs_merge_plan(250, false),
+            Ok(None),
+            "a run past the bound was taken"
+        );
+        let plan = idx
+            .runs_merge_plan(400, false)
+            .unwrap()
+            .expect("runs of 100 and 300 rows fit 400");
+        assert_eq!(
+            (plan.runs(), plan.rows()),
+            (2, 400),
+            "the two smallest that fit"
+        );
         let job = idx.merge_runs_begin_planned(&plan).unwrap().unwrap();
-        idx.merge_runs_finish(job.build(dir.path()).unwrap()).unwrap().expect_clean();
+        idx.merge_runs_finish(job.build(dir.path()).unwrap())
+            .unwrap()
+            .expect_clean();
         assert_eq!(rows_read(&idx, ids.iter().copied()), before);
-        assert_eq!(idx.physical_rows().served, 300 + 300 + 400 + 100 - 50, "the superseded copies left");
+        assert_eq!(
+            idx.physical_rows().served,
+            300 + 300 + 400 + 100 - 50,
+            "the superseded copies left"
+        );
         drop(idx);
-        let re = DiskVamanaIndex::open_with_tier(dir.path(), QuantKind::TurboQuant { bits: 2 }).unwrap();
-        assert_eq!(rows_read(&re, ids.iter().copied()), before, "a reopen orders the merged run by its sequence");
+        let re =
+            DiskVamanaIndex::open_with_tier(dir.path(), QuantKind::TurboQuant { bits: 2 }).unwrap();
+        assert_eq!(
+            rows_read(&re, ids.iter().copied()),
+            before,
+            "a reopen orders the merged run by its sequence"
+        );
     }
 
     /// What an index of dimension 384, made as Knot makes its own
@@ -2228,12 +2583,15 @@ mod tests {
                 idx.insert(id, &random_vectors(1, dim, id)).unwrap();
                 if idx.delta_len() == DiskVamanaIndex::FLUSH {
                     let job = idx.flush_begin().unwrap().unwrap();
-                    idx.flush_finish(job.build(dir.path()).unwrap()).unwrap().expect_clean();
+                    idx.flush_finish(job.build(dir.path()).unwrap())
+                        .unwrap()
+                        .expect_clean();
                 }
             }
             line("runs", rows, &idx);
             for id in 0..4096u64 {
-                idx.insert(1_000_000 + id, &random_vectors(1, dim, 1_000_000 + id)).unwrap();
+                idx.insert(1_000_000 + id, &random_vectors(1, dim, 1_000_000 + id))
+                    .unwrap();
             }
             line("plus 4096 delta rows", rows, &idx);
             for id in 0..4096u64 {
@@ -2254,7 +2612,8 @@ mod tests {
         let (dim, tier) = (16, QuantKind::TurboQuant { bits: 2 });
         let mut idx = DiskVamanaIndex::create_empty_with_tier(&vdir, dim, 64, tier).unwrap();
         idx.set_auto_flush(false);
-        let vec_for = |id: u64| -> Vec<f32> { (0..dim).map(|d| (id as f32 + d as f32) / 100.0).collect() };
+        let vec_for =
+            |id: u64| -> Vec<f32> { (0..dim).map(|d| (id as f32 + d as f32) / 100.0).collect() };
         for id in 0u64..200 {
             idx.insert(id, &vec_for(id)).unwrap();
         }
@@ -2264,24 +2623,38 @@ mod tests {
                 idx.insert(1000 + batch * 1000 + id, &vec_for(id)).unwrap();
             }
             let job = idx.flush_begin().unwrap().unwrap();
-            idx.flush_finish(job.build(&vdir).unwrap()).unwrap().expect_clean();
+            idx.flush_finish(job.build(&vdir).unwrap())
+                .unwrap()
+                .expect_clean();
         }
         let job = idx.merge_runs_begin().unwrap().expect("two runs to merge");
         let built = job.build(&vdir).unwrap();
         failpoint::arm(WriteFailpoint::DroppedRunRemove);
         let out = idx.merge_runs_finish(built).unwrap();
         failpoint::disarm_all();
-        assert!(out.cleanup_error().is_some(), "the fixture needs the sources left pending");
+        assert!(
+            out.cleanup_error().is_some(),
+            "the fixture needs the sources left pending"
+        );
         assert!(!idx.retiring.is_empty());
         for id in 9000..9100u64 {
             idx.insert(id, &vec_for(id)).unwrap();
             assert!(idx.delete(id).unwrap());
         }
         let records = idx.wal_records();
-        assert!(idx.compact_wal_when_idle().is_none(), "compacted with a retirement pending");
+        assert!(
+            idx.compact_wal_when_idle().is_none(),
+            "compacted with a retirement pending"
+        );
         assert_eq!(idx.wal_records(), records);
-        assert!(idx.settle_retirements(Vec::new()).is_none(), "the retry did not certify the retirements");
-        idx.compact_wal_when_idle().expect("idle once retired").unwrap().expect_clean();
+        assert!(
+            idx.settle_retirements(Vec::new()).is_none(),
+            "the retry did not certify the retirements"
+        );
+        idx.compact_wal_when_idle()
+            .expect("idle once retired")
+            .unwrap()
+            .expect_clean();
         assert!(idx.wal_records() < records, "nothing compacted");
         drop(idx);
         let re = DiskVamanaIndex::open_with_tier(&vdir, tier).unwrap();
@@ -2307,7 +2680,10 @@ mod tests {
         failpoint::arm(WriteFailpoint::BaseCurrentDirSync);
         let out = idx.consolidate().unwrap();
         failpoint::disarm_all();
-        assert!(failpoint::fired(WriteFailpoint::BaseCurrentDirSync), "window never entered");
+        assert!(
+            failpoint::fired(WriteFailpoint::BaseCurrentDirSync),
+            "window never entered"
+        );
         assert!(out.cleanup_error().is_some());
         assert!(idx.base_uncertified);
         for id in 9000..9100u64 {
@@ -2315,11 +2691,20 @@ mod tests {
             assert!(idx.delete(id).unwrap());
         }
         let records = idx.wal_records();
-        assert!(idx.compact_wal_when_idle().is_none(), "compacted on an uncertified base");
+        assert!(
+            idx.compact_wal_when_idle().is_none(),
+            "compacted on an uncertified base"
+        );
         assert_eq!(idx.wal_records(), records);
-        assert!(idx.settle_retirements(Vec::new()).is_none(), "the base was not certified");
+        assert!(
+            idx.settle_retirements(Vec::new()).is_none(),
+            "the base was not certified"
+        );
         assert!(!idx.base_uncertified);
-        idx.compact_wal_when_idle().expect("idle once certified").unwrap().expect_clean();
+        idx.compact_wal_when_idle()
+            .expect("idle once certified")
+            .unwrap()
+            .expect_clean();
         assert!(idx.wal_records() < records, "nothing compacted");
         drop(idx);
         let re = DiskVamanaIndex::open(tmp.path()).unwrap();
@@ -2649,7 +3034,11 @@ mod tests {
         }
         assert_eq!(idx.base_dead_count(), n / 2, "half the base rewritten");
         idx.delete(0).unwrap();
-        assert_eq!(idx.base_dead_count(), n / 2, "a rewritten row deleted is still one");
+        assert_eq!(
+            idx.base_dead_count(),
+            n / 2,
+            "a rewritten row deleted is still one"
+        );
         idx.delete(n as u64 - 1).unwrap();
         assert_eq!(idx.base_dead_count(), n / 2 + 1, "a base row deleted");
         drop(idx);

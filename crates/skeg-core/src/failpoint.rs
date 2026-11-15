@@ -463,20 +463,29 @@ pub mod batch_buffer {
     /// The file cannot be made, an append or the flush fails, or 20 rounds
     /// do not reach the bound.
     pub async fn fill_to_bound(dir: &std::path::Path) -> std::io::Result<Box<dyn Send>> {
-        let file = std::sync::Arc::new(skeg_platform::PlatformFile::create(&dir.join("batch-warm.bin"))?);
-        let entry = crate::shared_committer::SharedCommitter::global().attach_held(file, 0, None, None).await;
+        let file = std::sync::Arc::new(skeg_platform::PlatformFile::create(
+            &dir.join("batch-warm.bin"),
+        )?);
+        let entry = crate::shared_committer::SharedCommitter::global()
+            .attach_held(file, 0, None, None)
+            .await;
         for _ in 0..20 {
             if most() >= bound() {
                 break;
             }
-            let appends = (0..2 * bound()).map(|_| entry.append(vec![0; 16], crate::Durability::Relaxed, None));
+            let appends = (0..2 * bound())
+                .map(|_| entry.append(vec![0; 16], crate::Durability::Relaxed, None));
             for r in futures_util::future::join_all(appends).await {
                 r?;
             }
         }
         entry.flush().await?;
         if most() < bound() {
-            return Err(std::io::Error::other(format!("the batch buffer reached {} of {} entries", most(), bound())));
+            return Err(std::io::Error::other(format!(
+                "the batch buffer reached {} of {} entries",
+                most(),
+                bound()
+            )));
         }
         Ok(Box::new(entry))
     }
@@ -520,7 +529,9 @@ pub mod snapshot_gate {
     static OPENED: Condvar = Condvar::new();
 
     fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
-        let mut g = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut g = STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         f(g.get_or_insert_with(State::default))
     }
 
@@ -545,16 +556,28 @@ pub mod snapshot_gate {
     /// How many snapshot writes of the store in `dir` have reached `point`.
     #[must_use]
     pub fn entered(dir: &Path, point: Point) -> u64 {
-        with(|s| s.entered.get(&(dir.to_path_buf(), point)).copied().unwrap_or(0))
+        with(|s| {
+            s.entered
+                .get(&(dir.to_path_buf(), point))
+                .copied()
+                .unwrap_or(0)
+        })
     }
 
     /// Called by the snapshot write, on a blocking thread.
     pub(crate) fn pass(dir: &Path, point: Point) {
         let key = (dir.to_path_buf(), point);
-        let mut g = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *g.get_or_insert_with(State::default).entered.entry(key.clone()).or_insert(0) += 1;
+        let mut g = STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *g.get_or_insert_with(State::default)
+            .entered
+            .entry(key.clone())
+            .or_insert(0) += 1;
         while g.as_ref().is_some_and(|s| s.closed.contains(&key)) {
-            g = OPENED.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
+            g = OPENED
+                .wait(g)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 }
@@ -671,7 +694,8 @@ pub(crate) fn injected(what: &'static str) -> std::io::Error {
 /// allocate and retain nothing for the probe: memory-accounting tests run
 /// with failpoints enabled too.
 #[cfg(any(test, feature = "failpoints"))]
-static DATA_REACHED: std::sync::Mutex<Vec<(usize, std::path::PathBuf, usize)>> = std::sync::Mutex::new(Vec::new());
+static DATA_REACHED: std::sync::Mutex<Vec<(usize, std::path::PathBuf, usize)>> =
+    std::sync::Mutex::new(Vec::new());
 #[cfg(any(test, feature = "failpoints"))]
 static DATA_WATCH_IDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -683,7 +707,9 @@ pub struct DataReachedWatch(usize);
 #[cfg(any(test, feature = "failpoints"))]
 impl Drop for DataReachedWatch {
     fn drop(&mut self) {
-        DATA_REACHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        DATA_REACHED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(id, _, _)| *id != self.0);
     }
 }
@@ -693,7 +719,9 @@ impl Drop for DataReachedWatch {
 #[must_use]
 pub fn watch_data_reached(dir: &std::path::Path) -> DataReachedWatch {
     let id = DATA_WATCH_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    DATA_REACHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    DATA_REACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push((id, dir.to_path_buf(), 0));
     DataReachedWatch(id)
 }
@@ -702,7 +730,11 @@ pub fn watch_data_reached(dir: &std::path::Path) -> DataReachedWatch {
 #[inline]
 pub fn note_data_reached(dir: &std::path::Path) {
     #[cfg(any(test, feature = "failpoints"))]
-    for (_, path, reached) in DATA_REACHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter_mut() {
+    for (_, path, reached) in DATA_REACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter_mut()
+    {
         if path == dir {
             *reached = reached.saturating_add(1);
         }
@@ -716,6 +748,10 @@ pub fn note_data_reached(dir: &std::path::Path) {
 #[cfg(any(test, feature = "failpoints"))]
 #[must_use]
 pub fn data_reached(dir: &std::path::Path) -> usize {
-    DATA_REACHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter().find(|(_, path, _)| path == dir).map_or(0, |(_, _, n)| *n)
+    DATA_REACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(_, path, _)| path == dir)
+        .map_or(0, |(_, _, n)| *n)
 }

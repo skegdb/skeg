@@ -122,7 +122,10 @@ const _: fn() = || {
 pub(crate) fn start() -> Collecting {
     CURRENT.with(|c| {
         let mut c = c.borrow_mut();
-        assert!(c.is_none(), "a trace is already being collected on this thread");
+        assert!(
+            c.is_none(),
+            "a trace is already being collected on this thread"
+        );
         *c = Some(Trace::default());
     });
     Collecting(std::marker::PhantomData)
@@ -130,7 +133,9 @@ pub(crate) fn start() -> Collecting {
 
 impl Collecting {
     pub(crate) fn finish(self) -> Trace {
-        CURRENT.with(|c| c.borrow_mut().take()).expect("the trace being collected")
+        CURRENT
+            .with(|c| c.borrow_mut().take())
+            .expect("the trace being collected")
     }
 }
 
@@ -229,7 +234,10 @@ pub(crate) struct Verdict {
 impl Verdict {
     /// No correctness error and a trusted attribution.
     pub(crate) fn clean(&self) -> bool {
-        self.invalid.is_empty() && self.copy_errors.is_empty() && self.output_errors.is_empty() && self.score_errors.is_empty()
+        self.invalid.is_empty()
+            && self.copy_errors.is_empty()
+            && self.output_errors.is_empty()
+            && self.score_errors.is_empty()
     }
 }
 
@@ -267,21 +275,40 @@ pub(crate) fn classify(
 
     // --- Inputs.
     if !tolerance.is_finite() || tolerance < 0.0 {
-        inv.push(format!("tolerance {tolerance} is not a finite non-negative number"));
+        inv.push(format!(
+            "tolerance {tolerance} is not a finite non-negative number"
+        ));
     }
     if !duplicates(matches.iter().copied()).is_empty() {
         inv.push("duplicate matches".into());
     }
     if trace.matches != matches.len() {
-        inv.push(format!("trace saw {} matches, reference has {}", trace.matches, matches.len()));
+        inv.push(format!(
+            "trace saw {} matches, reference has {}",
+            trace.matches,
+            matches.len()
+        ));
     }
     let match_set: HashSet<u64> = matches.iter().copied().collect();
 
     // --- Events: each once, in the order of the plan.
     let order: Vec<Event> = match trace.plan {
-        Some(Plan::Routed) => vec![Event::Plan, Event::Shortlist, Event::Resolve, Event::KeepBest, Event::Finalists, Event::Output],
+        Some(Plan::Routed) => vec![
+            Event::Plan,
+            Event::Shortlist,
+            Event::Resolve,
+            Event::KeepBest,
+            Event::Finalists,
+            Event::Output,
+        ],
         Some(Plan::Exact | Plan::RoutedFallbackOutsideBase) => {
-            vec![Event::Plan, Event::Resolve, Event::KeepBest, Event::Finalists, Event::Output]
+            vec![
+                Event::Plan,
+                Event::Resolve,
+                Event::KeepBest,
+                Event::Finalists,
+                Event::Output,
+            ]
         }
         None => {
             inv.push("no plan recorded".into());
@@ -289,7 +316,10 @@ pub(crate) fn classify(
         }
     };
     if trace.plan.is_some() && trace.events != order {
-        inv.push(format!("events {:?}, the plan requires {order:?}", trace.events));
+        inv.push(format!(
+            "events {:?}, the plan requires {order:?}",
+            trace.events
+        ));
     }
 
     // --- The ids admitted to scoring, and their resolution.
@@ -319,14 +349,23 @@ pub(crate) fn classify(
         inv.push(format!("ids resolved more than once: {dup:?}"));
     }
     let resolved: HashMap<u64, &CopySeen> = trace.resolved.iter().map(|c| (c.id, c)).collect();
-    same_set(&resolved.keys().copied().collect(), &admitted, "resolved vs admitted", inv);
+    same_set(
+        &resolved.keys().copied().collect(),
+        &admitted,
+        "resolved vs admitted",
+        inv,
+    );
 
     // --- Conservation between stages.
     let before: HashSet<u64> = trace.disk_before.iter().copied().collect();
     let after: HashSet<u64> = trace.disk_after.iter().copied().collect();
     let mem: HashSet<u64> = trace.mem_finalists.iter().copied().collect();
     let finalists: HashSet<u64> = trace.f32_scored.iter().map(|&(id, _)| id).collect();
-    for (what, list) in [("disk candidates", &trace.disk_before), ("kept candidates", &trace.disk_after), ("memory finalists", &trace.mem_finalists)] {
+    for (what, list) in [
+        ("disk candidates", &trace.disk_before),
+        ("kept candidates", &trace.disk_after),
+        ("memory finalists", &trace.mem_finalists),
+    ] {
         let d = duplicates(list.iter().copied());
         if !d.is_empty() {
             inv.push(format!("duplicate {what}: {d:?}"));
@@ -336,8 +375,18 @@ pub(crate) fn classify(
     if !d.is_empty() {
         inv.push(format!("duplicate f32 finalists: {d:?}"));
     }
-    let disk_copies: HashSet<u64> = trace.resolved.iter().filter(|c| c.on_disk()).map(|c| c.id).collect();
-    let mem_copies: HashSet<u64> = trace.resolved.iter().filter(|c| c.in_memory()).map(|c| c.id).collect();
+    let disk_copies: HashSet<u64> = trace
+        .resolved
+        .iter()
+        .filter(|c| c.on_disk())
+        .map(|c| c.id)
+        .collect();
+    let mem_copies: HashSet<u64> = trace
+        .resolved
+        .iter()
+        .filter(|c| c.in_memory())
+        .map(|c| c.id)
+        .collect();
     same_set(&before, &disk_copies, "disk candidates vs disk copies", inv);
     same_set(&mem, &mem_copies, "memory finalists vs memory copies", inv);
     if !after.is_subset(&before) {
@@ -346,14 +395,29 @@ pub(crate) fn classify(
     if trace.keep == 0 {
         inv.push("no proxy budget recorded".into());
     } else if trace.disk_after.len() != trace.disk_before.len().min(trace.keep) {
-        inv.push(format!("proxy kept {} of {} with a budget of {}", trace.disk_after.len(), trace.disk_before.len(), trace.keep));
+        inv.push(format!(
+            "proxy kept {} of {} with a budget of {}",
+            trace.disk_after.len(),
+            trace.disk_before.len(),
+            trace.keep
+        ));
     }
-    same_set(&finalists, &after.union(&mem).copied().collect(), "f32 finalists vs kept candidates and memory finalists", inv);
+    same_set(
+        &finalists,
+        &after.union(&mem).copied().collect(),
+        "f32 finalists vs kept candidates and memory finalists",
+        inv,
+    );
 
     // --- Truth, from the reference only.
     let mut scored: Vec<(f32, u64)> = matches
         .iter()
-        .filter_map(|id| reference.live.get(id).map(|(_, vec)| (cosine_f32(query, vec), *id)))
+        .filter_map(|id| {
+            reference
+                .live
+                .get(id)
+                .map(|(_, vec)| (cosine_f32(query, vec), *id))
+        })
         .collect();
     if scored.iter().any(|(s, _)| !s.is_finite()) {
         v.invalid.push("non-finite truth score".into());
@@ -363,23 +427,34 @@ pub(crate) fn classify(
 
     // --- Correctness: copies.
     let current = |c: &CopySeen| match reference.live.get(&c.id) {
-        Some((ver, vec)) => c.layer != "none" && c.version == *ver && c.fingerprint == fingerprint(vec),
+        Some((ver, vec)) => {
+            c.layer != "none" && c.version == *ver && c.fingerprint == fingerprint(vec)
+        }
         None => c.layer == "none",
     };
     for c in &trace.resolved {
         if !current(c) {
-            let want = reference.live.get(&c.id).map_or("deleted".to_string(), |(ver, _)| format!("v{ver}"));
-            v.copy_errors.push(format!("{}: consumed {} v{}, current is {want}", c.id, c.layer, c.version));
+            let want = reference
+                .live
+                .get(&c.id)
+                .map_or("deleted".to_string(), |(ver, _)| format!("v{ver}"));
+            v.copy_errors.push(format!(
+                "{}: consumed {} v{}, current is {want}",
+                c.id, c.layer, c.version
+            ));
         }
     }
     // --- Correctness: every f32 score, finalists included.
     for &(id, s) in &trace.f32_scored {
         if !s.is_finite() {
-            v.score_errors.push(format!("{id}: non-finite finalist score {s}"));
+            v.score_errors
+                .push(format!("{id}: non-finite finalist score {s}"));
         } else if let (Some(c), Some((_, vec))) = (resolved.get(&id), reference.live.get(&id)) {
             let want = cosine_f32(query, vec);
             if current(c) && (s - want).abs() > tolerance {
-                v.score_errors.push(format!("{id}: finalist scored {s}, current vector gives {want}"));
+                v.score_errors.push(format!(
+                    "{id}: finalist scored {s}, current vector gives {want}"
+                ));
             }
         }
     }
@@ -389,23 +464,37 @@ pub(crate) fn classify(
         v.output_errors.push(format!("duplicate output ids: {d:?}"));
     }
     if trace.output.len() != k.min(trace.f32_scored.len()) {
-        v.output_errors.push(format!("{} results, want {}", trace.output.len(), k.min(trace.f32_scored.len())));
+        v.output_errors.push(format!(
+            "{} results, want {}",
+            trace.output.len(),
+            k.min(trace.f32_scored.len())
+        ));
     }
     let f32_score: HashMap<u64, f32> = trace.f32_scored.iter().copied().collect();
     for &(id, s) in &trace.output {
         if !s.is_finite() {
-            v.score_errors.push(format!("{id}: non-finite output score {s}"));
+            v.score_errors
+                .push(format!("{id}: non-finite output score {s}"));
         }
         if !match_set.contains(&id) || !reference.live.contains_key(&id) {
-            v.output_errors.push(format!("{id}: returned but not a live match"));
+            v.output_errors
+                .push(format!("{id}: returned but not a live match"));
         }
         if f32_score.get(&id).map(|f| f.to_bits()) != Some(s.to_bits()) {
-            v.output_errors.push(format!("{id}: output score {s} is not its finalist score {:?}", f32_score.get(&id)));
+            v.output_errors.push(format!(
+                "{id}: output score {s} is not its finalist score {:?}",
+                f32_score.get(&id)
+            ));
         }
     }
     let ordered = |a: &(u64, f32), b: &(u64, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
-    if trace.output.windows(2).any(|w| ordered(&w[0], &w[1]) == std::cmp::Ordering::Greater) {
-        v.output_errors.push("output not ordered by score then id".into());
+    if trace
+        .output
+        .windows(2)
+        .any(|w| ordered(&w[0], &w[1]) == std::cmp::Ordering::Greater)
+    {
+        v.output_errors
+            .push("output not ordered by score then id".into());
     }
     let mut top = trace.f32_scored.clone();
     top.sort_by(ordered);
@@ -413,7 +502,9 @@ pub(crate) fn classify(
     let top_ids: Vec<u64> = top.iter().map(|&(id, _)| id).collect();
     let out_ids: Vec<u64> = trace.output.iter().map(|&(id, _)| id).collect();
     if top_ids != out_ids {
-        v.output_errors.push(format!("output {out_ids:?} is not the top-{k} of the finalists {top_ids:?}"));
+        v.output_errors.push(format!(
+            "output {out_ids:?} is not the top-{k} of the finalists {top_ids:?}"
+        ));
     }
 
     // --- Attribution, only for a trace that passed.
@@ -450,18 +541,29 @@ mod tests {
     use super::*;
 
     fn vecs() -> HashMap<u64, Vec<f32>> {
-        (0..6_u64).map(|i| (i, vec![1.0, i as f32 * 0.1, 0.0, 0.0])).collect()
+        (0..6_u64)
+            .map(|i| (i, vec![1.0, i as f32 * 0.1, 0.0, 0.0]))
+            .collect()
     }
 
     fn reference() -> Reference {
-        Reference { live: vecs().into_iter().map(|(id, v)| (id, (1, v))).collect() }
+        Reference {
+            live: vecs().into_iter().map(|(id, v)| (id, (1, v))).collect(),
+        }
     }
 
     /// The copy of `id` as the reference holds it; an id it does not hold
     /// gets a fingerprint of nothing.
     fn seen(id: u64, layer: &'static str) -> CopySeen {
         let fp = vecs().get(&id).map_or(0, |v| fingerprint(v));
-        CopySeen { id, layer, segment: 0, row: id as u32, version: 1, fingerprint: fp }
+        CopySeen {
+            id,
+            layer,
+            segment: 0,
+            row: id as u32,
+            version: 1,
+            fingerprint: fp,
+        }
     }
 
     fn q() -> Vec<f32> {
@@ -478,7 +580,13 @@ mod tests {
         let mut s: Vec<(u64, f32)> = (0..6).map(|id| (id, score(id))).collect();
         s.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         Trace {
-            events: vec![Event::Plan, Event::Resolve, Event::KeepBest, Event::Finalists, Event::Output],
+            events: vec![
+                Event::Plan,
+                Event::Resolve,
+                Event::KeepBest,
+                Event::Finalists,
+                Event::Output,
+            ],
             plan: Some(Plan::Exact),
             matches: 6,
             shortlist: None,
@@ -507,7 +615,15 @@ mod tests {
     }
 
     fn run_with(t: &Trace, tolerance: f32, superseded: &HashSet<u64>) -> Verdict {
-        classify(t, &reference(), &(0..6).collect::<Vec<_>>(), &q(), 2, tolerance, superseded)
+        classify(
+            t,
+            &reference(),
+            &(0..6).collect::<Vec<_>>(),
+            &q(),
+            2,
+            tolerance,
+            superseded,
+        )
     }
 
     fn run(t: &Trace) -> Verdict {
@@ -543,13 +659,19 @@ mod tests {
                 t.resolved.retain(|c| c.id != 5);
             }),
             ("an id resolved twice", |t| t.resolved.push(seen(3, "base"))),
-            ("a resolved id never admitted", |t| t.resolved.push(seen(9, "base"))),
+            ("a resolved id never admitted", |t| {
+                t.resolved.push(seen(9, "base"))
+            }),
             ("event twice", |t| t.events.push(Event::Output)),
             ("events out of order", |t| t.events.swap(1, 2)),
             ("no plan", |t| t.plan = None),
-            ("a shortlist without a route", |t| t.shortlist = Some(vec![1])),
+            ("a shortlist without a route", |t| {
+                t.shortlist = Some(vec![1])
+            }),
             ("wrong match count", |t| t.matches = 5),
-            ("disk candidate without a disk copy", |t| t.disk_before.push(9)),
+            ("disk candidate without a disk copy", |t| {
+                t.disk_before.push(9)
+            }),
             ("disk copy never a candidate", |t| {
                 t.disk_before.retain(|&id| id != 5);
                 t.disk_after.retain(|&id| id != 5);
@@ -560,18 +682,26 @@ mod tests {
                 t.disk_after.pop();
             }),
             ("no proxy budget", |t| t.keep = 0),
-            ("memory finalist without a memory copy", |t| t.mem_finalists.push(3)),
+            ("memory finalist without a memory copy", |t| {
+                t.mem_finalists.push(3)
+            }),
             ("finalist never kept", |t| t.f32_scored.push((9, 0.1))),
             ("kept candidate never scored", |t| {
                 t.f32_scored.retain(|&(id, _)| id != 5);
             }),
             ("duplicate finalist", |t| t.f32_scored.push(t.f32_scored[4])),
-            ("infinite finalist score", |t| t.f32_scored[4].1 = f32::INFINITY),
-            ("output score differs from its finalist", |t| t.output[1].1 -= 1e-3),
+            ("infinite finalist score", |t| {
+                t.f32_scored[4].1 = f32::INFINITY
+            }),
+            ("output score differs from its finalist", |t| {
+                t.output[1].1 -= 1e-3
+            }),
             ("output shorter than k", |t| {
                 t.output.pop();
             }),
-            ("output is not the top of the finalists", |t| t.output[1] = t.f32_scored[3]),
+            ("output is not the top of the finalists", |t| {
+                t.output[1] = t.f32_scored[3]
+            }),
             ("returned id not a match", |t| t.output[1].0 = 99),
             ("stale copy consumed", |t| t.resolved[2].fingerprint ^= 1),
             ("a deleted id resolved to a copy", |_| {}),
@@ -582,7 +712,15 @@ mod tests {
             let v = if *name == "a deleted id resolved to a copy" {
                 let mut r = reference();
                 r.live.remove(&4);
-                classify(&t, &r, &(0..6).collect::<Vec<_>>(), &q(), 2, 1e-5, &HashSet::new())
+                classify(
+                    &t,
+                    &r,
+                    &(0..6).collect::<Vec<_>>(),
+                    &q(),
+                    2,
+                    1e-5,
+                    &HashSet::new(),
+                )
             } else {
                 run(&t)
             };
@@ -593,7 +731,10 @@ mod tests {
     #[test]
     fn a_tolerance_that_is_not_a_finite_non_negative_number_is_refused() {
         for tol in [f32::NAN, -1e-5, f32::INFINITY] {
-            assert!(!run_with(&exact(), tol, &HashSet::new()).invalid.is_empty(), "{tol}");
+            assert!(
+                !run_with(&exact(), tol, &HashSet::new()).invalid.is_empty(),
+                "{tol}"
+            );
         }
     }
 
@@ -647,7 +788,10 @@ mod tests {
         }
         assert!(!active(), "a dropped guard left its trace");
         let g = start();
-        assert!(std::panic::catch_unwind(start).is_err(), "a nested trace was accepted");
+        assert!(
+            std::panic::catch_unwind(start).is_err(),
+            "a nested trace was accepted"
+        );
         assert_eq!(g.finish().matches, 0);
     }
 }
@@ -677,7 +821,9 @@ mod fixtures {
     fn build(dir: &Path, rows: &[(u64, Vec<f32>)]) -> DiskVamanaIndex {
         let ids: Vec<u64> = rows.iter().map(|(id, _)| *id).collect();
         let vectors: Vec<f32> = rows.iter().flat_map(|(_, v)| v.iter().copied()).collect();
-        VamanaIndex::build(vectors, ids, DIM, &VamanaConfig::default()).save(dir).unwrap();
+        VamanaIndex::build(vectors, ids, DIM, &VamanaConfig::default())
+            .save(dir)
+            .unwrap();
         let mut idx = DiskVamanaIndex::open(dir).unwrap();
         idx.set_auto_flush(false);
         idx
@@ -685,7 +831,13 @@ mod fixtures {
 
     /// One traced search, and the same search untraced: the probe must not
     /// change what it returns.
-    fn traced(idx: &DiskVamanaIndex, q: &[f32], s: &[u64], k: usize, rerank: usize) -> (Vec<(u64, f32)>, Trace) {
+    fn traced(
+        idx: &DiskVamanaIndex,
+        q: &[f32],
+        s: &[u64],
+        k: usize,
+        rerank: usize,
+    ) -> (Vec<(u64, f32)>, Trace) {
         let plain = idx.search_filtered_hybrid_stats(q, s, k, rerank).unwrap().0;
         let guard = start();
         let hits = idx.search_filtered_hybrid_stats(q, s, k, rerank).unwrap().0;
@@ -699,7 +851,9 @@ mod fixtures {
     }
 
     fn small() -> Vec<(u64, Vec<f32>)> {
-        (0..64_u64).map(|id| (id, at_angle(id as f32 * 0.09, id))).collect()
+        (0..64_u64)
+            .map(|id| (id, at_angle(id as f32 * 0.09, id)))
+            .collect()
     }
 
     /// Fixtures 1 and 6: a row only in a flush in flight, a stale base copy,
@@ -726,14 +880,25 @@ mod fixtures {
         usable(&v, "flush parked");
         assert!(v.lost.is_empty(), "flush parked: {:?}", v.lost);
         let layers: HashMap<u64, &str> = parked.resolved.iter().map(|c| (c.id, c.layer)).collect();
-        assert_eq!((layers[&9000], layers[&3], layers[&4], layers[&28]), ("flushing", "flushing", "delta", "none"), "fixture: the physical state");
-        idx.flush_finish(job.build(&tmp.path().join("v")).unwrap()).unwrap().expect_clean();
+        assert_eq!(
+            (layers[&9000], layers[&3], layers[&4], layers[&28]),
+            ("flushing", "flushing", "delta", "none"),
+            "fixture: the physical state"
+        );
+        idx.flush_finish(job.build(&tmp.path().join("v")).unwrap())
+            .unwrap()
+            .expect_clean();
         let (_, finished) = traced(&idx, &q, &s, 10, 64);
         assert_eq!(m.reference().digest(&s), digest, "the logical state moved");
         let v = classify(&finished, &m.reference(), &s, &q, 10, 1e-4, &m.superseded);
         usable(&v, "flush finished");
-        let layers: HashMap<u64, &str> = finished.resolved.iter().map(|c| (c.id, c.layer)).collect();
-        assert_eq!((layers[&9000], layers[&3]), ("run", "run"), "fixture: the physical state after the finish");
+        let layers: HashMap<u64, &str> =
+            finished.resolved.iter().map(|c| (c.id, c.layer)).collect();
+        assert_eq!(
+            (layers[&9000], layers[&3]),
+            ("run", "run"),
+            "fixture: the physical state after the finish"
+        );
     }
 
     /// Fixture 3: a disk candidate cut by the proxy is a proxy loss; a copy
@@ -745,8 +910,14 @@ mod fixtures {
         let mut found = false;
         for seed in 0..40_u64 {
             let tmp = tempfile::TempDir::new().unwrap();
-            let rows: Vec<(u64, Vec<f32>)> =
-                (0..64_u64).map(|id| (id, at_angle(0.3 + (id + seed * 64) as f32 * 1e-4, id + seed * 1000))).collect();
+            let rows: Vec<(u64, Vec<f32>)> = (0..64_u64)
+                .map(|id| {
+                    (
+                        id,
+                        at_angle(0.3 + (id + seed * 64) as f32 * 1e-4, id + seed * 1000),
+                    )
+                })
+                .collect();
             let mut idx = build(&tmp.path().join("v"), &rows);
             let mut m = Model::new(rows.iter().cloned());
             m.insert(&mut idx, 5000, &at_angle(0.9, 5000), 1);
@@ -755,15 +926,24 @@ mod fixtures {
             let (_, t) = traced(&idx, &q, &s, 1, 1);
             let v = classify(&t, &m.reference(), &s, &q, 1, 1e-4, &m.superseded);
             usable(&v, "proxy fixture");
-            assert!(t.mem_finalists.contains(&5000) && t.f32_scored.iter().any(|&(id, _)| id == 5000),
-                "a memory copy was cut with the disk candidates");
+            assert!(
+                t.mem_finalists.contains(&5000) && t.f32_scored.iter().any(|&(id, _)| id == 5000),
+                "a memory copy was cut with the disk candidates"
+            );
             if v.lost.iter().any(|&(_, st)| st == Stage::Proxy) {
-                assert!(v.lost.iter().all(|&(_, st)| st == Stage::Proxy), "{:?}", v.lost);
+                assert!(
+                    v.lost.iter().all(|&(_, st)| st == Stage::Proxy),
+                    "{:?}",
+                    v.lost
+                );
                 found = true;
                 break;
             }
         }
-        assert!(found, "fixture: no seed where the proxy dropped the true best");
+        assert!(
+            found,
+            "fixture: no seed where the proxy dropped the true best"
+        );
     }
 
     /// Fixture 4: with every finalist scored in f32, the output is their
@@ -779,7 +959,11 @@ mod fixtures {
         let (_, t) = traced(&idx, &q, &s, 5, 64);
         let v = classify(&t, &m.reference(), &s, &q, 5, 1e-4, &m.superseded);
         usable(&v, "finalists");
-        assert!(v.lost.iter().all(|&(_, st)| st != Stage::Finalist), "{:?}", v.lost);
+        assert!(
+            v.lost.iter().all(|&(_, st)| st != Stage::Finalist),
+            "{:?}",
+            v.lost
+        );
         let mut top = t.f32_scored.clone();
         top.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         top.truncate(5);
@@ -799,7 +983,10 @@ mod fixtures {
         for q in [at_angle(2.0, 1), at_angle(0.5, 2)] {
             let (_, t) = traced(&idx, &q, &s, 10, 64);
             assert_eq!(t.plan, Some(Plan::Exact));
-            usable(&classify(&t, &m.reference(), &s, &q, 10, 1e-4, &m.superseded), "folded");
+            usable(
+                &classify(&t, &m.reference(), &s, &q, 10, 1e-4, &m.superseded),
+                "folded",
+            );
         }
     }
 
@@ -810,7 +997,10 @@ mod fixtures {
         let mut rows: Vec<(u64, Vec<f32>)> = Vec::new();
         for i in 0..6_600_u64 {
             rows.push((i, at_angle(-0.3 + 0.6 * i as f32 / 6_600.0, i)));
-            rows.push((10_000 + i, at_angle(0.7 + 0.6 * i as f32 / 6_600.0, 10_000 + i)));
+            rows.push((
+                10_000 + i,
+                at_angle(0.7 + 0.6 * i as f32 / 6_600.0, 10_000 + i),
+            ));
         }
         rows.push((99_999, at_angle(0.52, 99_999)));
         let mut idx = build(dir, &rows);
@@ -826,15 +1016,29 @@ mod fixtures {
     fn routing_losses_and_the_outside_base_fallback_are_told_apart() {
         let tmp = tempfile::TempDir::new().unwrap();
         let (mut idx, mut m, q) = routed_fixture(&tmp.path().join("v"));
-        let s: Vec<u64> = { let mut s: Vec<u64> = m.live.keys().copied().collect(); s.sort_unstable(); s };
+        let s: Vec<u64> = {
+            let mut s: Vec<u64> = m.live.keys().copied().collect();
+            s.sort_unstable();
+            s
+        };
         let (_, t) = traced(&idx, &q, &s, 10, 64);
         assert_eq!(t.plan, Some(Plan::Routed), "fixture: the route must run");
-        assert!(!t.shortlist.as_ref().unwrap().contains(&99_999), "fixture: p must be outside the probed cells");
+        assert!(
+            !t.shortlist.as_ref().unwrap().contains(&99_999),
+            "fixture: p must be outside the probed cells"
+        );
         let v = classify(&t, &m.reference(), &s, &q, 10, 1e-4, &m.superseded);
         usable(&v, "routed");
         assert!(v.lost.contains(&(99_999, Stage::Routing)), "{:?}", v.lost);
-        assert!(v.lost.iter().all(|&(_, st)| st == Stage::Routing), "a routing loss was blamed elsewhere: {:?}", v.lost);
-        assert!(v.stale_routing_suspects.is_empty(), "p was never overwritten");
+        assert!(
+            v.lost.iter().all(|&(_, st)| st == Stage::Routing),
+            "a routing loss was blamed elsewhere: {:?}",
+            v.lost
+        );
+        assert!(
+            v.stale_routing_suspects.is_empty(),
+            "p was never overwritten"
+        );
 
         m.insert(&mut idx, 777_777, &at_angle(0.46, 777_777), 1);
         let mut s2 = s.clone();
@@ -844,6 +1048,11 @@ mod fixtures {
         assert!(t.shortlist.is_none());
         let v = classify(&t, &m.reference(), &s2, &q, 10, 1e-4, &m.superseded);
         usable(&v, "fallback");
-        assert!(v.lost.iter().all(|&(_, st)| st != Stage::Routing) && v.stale_routing_suspects.is_empty(), "{:?}", v.lost);
+        assert!(
+            v.lost.iter().all(|&(_, st)| st != Stage::Routing)
+                && v.stale_routing_suspects.is_empty(),
+            "{:?}",
+            v.lost
+        );
     }
 }

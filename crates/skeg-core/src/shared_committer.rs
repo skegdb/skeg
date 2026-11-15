@@ -155,7 +155,10 @@ impl SharedCommitter {
                 rt.block_on(committer_loop(rx));
             })
             .expect("shared committer thread spawn");
-        Self { tx, files: Arc::new(Semaphore::new(MAX_ATTACHED_FILES)) }
+        Self {
+            tx,
+            files: Arc::new(Semaphore::new(MAX_ATTACHED_FILES)),
+        }
     }
 
     /// Register `file` with the committer; appends through the returned
@@ -267,7 +270,9 @@ impl SharedCommitterEntry {
 impl Drop for EntryInner {
     fn drop(&mut self) {
         if let Some(slot) = self.detach.take() {
-            let _ = slot.send(Msg::Detach { file_id: self.file_id });
+            let _ = slot.send(Msg::Detach {
+                file_id: self.file_id,
+            });
         }
     }
 }
@@ -1671,15 +1676,31 @@ mod tests {
 
     /// A committer on `tx`'s loop, at most `files` attached at once.
     fn committer_on(tx: &mpsc::Sender<Msg>, files: usize) -> SharedCommitter {
-        SharedCommitter { tx: tx.clone(), files: Arc::new(Semaphore::new(files)) }
+        SharedCommitter {
+            tx: tx.clone(),
+            files: Arc::new(Semaphore::new(files)),
+        }
     }
 
     /// A shared committer on its own loop, a file to attach, and an attached
     /// one for [`park`] to detach.
-    async fn unparked_committer(dir: &TempDir) -> (mpsc::Sender<Msg>, SharedCommitter, Arc<PlatformFile>, SharedCommitterEntry, tokio::task::JoinHandle<()>) {
+    async fn unparked_committer(
+        dir: &TempDir,
+    ) -> (
+        mpsc::Sender<Msg>,
+        SharedCommitter,
+        Arc<PlatformFile>,
+        SharedCommitterEntry,
+        tokio::task::JoinHandle<()>,
+    ) {
         let (tx, task) = queued_loop();
         let sc = committer_on(&tx, 8);
-        let first = sc.attach(Arc::new(PlatformFile::create(&dir.path().join("first.bin")).unwrap()), 0).await;
+        let first = sc
+            .attach(
+                Arc::new(PlatformFile::create(&dir.path().join("first.bin")).unwrap()),
+                0,
+            )
+            .await;
         let file = Arc::new(PlatformFile::create(&dir.path().join("second.bin")).unwrap());
         (tx, sc, file, first, task)
     }
@@ -1703,8 +1724,16 @@ mod tests {
 
     /// Nothing of the file left: its hold gone, the table empty and freed.
     fn assert_removed(token: &Arc<()>, path: &str) {
-        assert_eq!(Arc::strong_count(token), 1, "{path}: the file's state and its credit stayed");
-        assert_eq!(failpoint::detach_gate::table(), (0, 0), "{path}: the table after the last detach");
+        assert_eq!(
+            Arc::strong_count(token),
+            1,
+            "{path}: the file's state and its credit stayed"
+        );
+        assert_eq!(
+            failpoint::detach_gate::table(),
+            (0, 0),
+            "{path}: the table after the last detach"
+        );
     }
 
     /// A file's last handle going while the inbox is full still detaches it.
@@ -1713,7 +1742,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (tx, sc, file, first, _task) = unparked_committer(&dir).await;
         let token = Arc::new(());
-        let entry = sc.attach_held(file, 0, Some(Box::new(Arc::clone(&token))), None).await;
+        let entry = sc
+            .attach_held(file, 0, Some(Box::new(Arc::clone(&token))), None)
+            .await;
         let gate = park(first);
         let mut queued = Vec::new();
         loop {
@@ -1724,7 +1755,10 @@ mod tests {
                 Err(e) => panic!("{e}"),
             }
         }
-        assert!(!queued.is_empty(), "the inbox was full before the fixture filled it");
+        assert!(
+            !queued.is_empty(),
+            "the inbox was full before the fixture filled it"
+        );
         drop(entry);
         drop(gate);
         for done in queued {
@@ -1744,14 +1778,19 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (tx, sc, file, first, _task) = unparked_committer(&dir).await;
         let token = Arc::new(());
-        let entry = sc.attach_held(file, 0, Some(Box::new(Arc::clone(&token))), None).await;
+        let entry = sc
+            .attach_held(file, 0, Some(Box::new(Arc::clone(&token))), None)
+            .await;
         let gate = park(first);
         let (append, answer) = append_msg(entry.file_id(), vec![5u8; 16], Durability::Kernel);
         tx.send(append).await.unwrap();
         drop(entry);
         drop(gate);
         let landed = answer.await.unwrap();
-        assert!(landed.is_ok(), "the write queued before the detach did not land: {landed:?}");
+        assert!(
+            landed.is_ok(),
+            "the write queued before the detach did not land: {landed:?}"
+        );
         barrier(&tx).await;
         assert_removed(&token, "detach during a batch");
     }
@@ -1768,19 +1807,23 @@ mod tests {
         let token = Arc::new(());
         let gate = park(first);
         {
-            let mut attaching = Box::pin(sc.attach_held(file, 0, Some(Box::new(Arc::clone(&token))), None));
+            let mut attaching =
+                Box::pin(sc.attach_held(file, 0, Some(Box::new(Arc::clone(&token))), None));
             tokio::select! {
                 biased;
                 _ = &mut attaching => panic!("the attach ended with its loop parked"),
                 () = std::future::ready(()) => {}
             }
         }
-        assert_eq!(Arc::strong_count(&token), 2, "the attach was not queued when it was abandoned");
+        assert_eq!(
+            Arc::strong_count(&token),
+            2,
+            "the attach was not queued when it was abandoned"
+        );
         drop(gate);
         barrier(&tx).await;
         assert_removed(&token, "attach abandoned");
     }
-
 
     /// At the file limit the next attach waits outside the inbox. With it at
     /// the door and the inbox empty, the files admitted still write, flush and
@@ -1794,7 +1837,10 @@ mod tests {
         let _task = tokio::spawn(committer_loop(rx));
         let sc = committer_on(&tx, 2);
         let file = |name: &str| Arc::new(PlatformFile::create(&dir.path().join(name)).unwrap());
-        let (a, b) = (sc.attach(file("a.bin"), 0).await, sc.attach(file("b.bin"), 0).await);
+        let (a, b) = (
+            sc.attach(file("a.bin"), 0).await,
+            sc.attach(file("b.bin"), 0).await,
+        );
         let mut next = Box::pin(sc.attach(file("c.bin"), 0));
         tokio::select! {
             biased;
@@ -1803,18 +1849,35 @@ mod tests {
         }
         // Immediate, and no queue to wait for: both attaches have been answered.
         let (flush, done) = flush_msg();
-        tx.try_send(flush).unwrap_or_else(|e| panic!("with the next file waiting, the empty inbox refuses a flush: {e}"));
+        tx.try_send(flush).unwrap_or_else(|e| {
+            panic!("with the next file waiting, the empty inbox refuses a flush: {e}")
+        });
         done.await.unwrap().unwrap();
         // The bound only ends a failure: nothing here waits for it to pass.
         let bound = Duration::from_secs(60);
-        tokio::time::timeout(bound, a.append(vec![1u8; 16], Durability::Kernel, None)).await.expect("an admitted file's write hung at the limit").unwrap();
-        tokio::time::timeout(bound, a.flush()).await.expect("an admitted file's flush hung at the limit").unwrap();
+        tokio::time::timeout(bound, a.append(vec![1u8; 16], Durability::Kernel, None))
+            .await
+            .expect("an admitted file's write hung at the limit")
+            .unwrap();
+        tokio::time::timeout(bound, a.flush())
+            .await
+            .expect("an admitted file's flush hung at the limit")
+            .unwrap();
         drop(b);
-        let c = tokio::time::timeout(bound, &mut next).await.expect("the next file stayed out after a detach");
-        tokio::time::timeout(bound, c.append(vec![2u8; 16], Durability::Kernel, None)).await.expect("the file let in could not write").unwrap();
+        let c = tokio::time::timeout(bound, &mut next)
+            .await
+            .expect("the next file stayed out after a detach");
+        tokio::time::timeout(bound, c.append(vec![2u8; 16], Durability::Kernel, None))
+            .await
+            .expect("the file let in could not write")
+            .unwrap();
         drop((a, c));
         barrier(&tx).await;
-        assert_eq!(failpoint::detach_gate::table(), (0, 0), "the table after the last detach");
+        assert_eq!(
+            failpoint::detach_gate::table(),
+            (0, 0),
+            "the table after the last detach"
+        );
     }
 
     /// A detach that flushes its file's batch keeps what each write asked for:
@@ -1833,8 +1896,10 @@ mod tests {
         drop(entry);
         drop(gate);
         answer.await.unwrap().unwrap();
-        assert!(file.sync_count() >= 1, "a write at Power answered before its sync");
+        assert!(
+            file.sync_count() >= 1,
+            "a write at Power answered before its sync"
+        );
         barrier(&tx).await;
     }
-
 }

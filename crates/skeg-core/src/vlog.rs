@@ -214,7 +214,14 @@ async fn confirm_read_to_end(file: &Arc<PlatformFile>, seg_id: u16, offset: u64)
     })
     .await
     .map_err(|why| Error::Io(std::io::Error::other(why)))??;
-    if clean { Ok(()) } else { Err(Error::SegmentUnreadable { segment: seg_id, offset }) }
+    if clean {
+        Ok(())
+    } else {
+        Err(Error::SegmentUnreadable {
+            segment: seg_id,
+            offset,
+        })
+    }
 }
 
 /// `segs` is kept sorted ascending by id at every call site, so a lookup by
@@ -296,7 +303,11 @@ struct DiskHold<'a> {
 impl<'a> DiskHold<'a> {
     /// Add `added` to `disk`'s counters; the caller holds `disk`'s lock. A
     /// table that cannot grow for them adds none of them.
-    fn take(disk: &'a Mutex<TenantDisk>, held: &mut TenantDisk, added: AHashMap<u128, u64>) -> std::io::Result<Self> {
+    fn take(
+        disk: &'a Mutex<TenantDisk>,
+        held: &mut TenantDisk,
+        added: AHashMap<u128, u64>,
+    ) -> std::io::Result<Self> {
         held.room_for_tenants(added.keys())?;
         for (t, bytes) in &added {
             held.add(*t, *bytes)?;
@@ -512,8 +523,13 @@ fn recovery_cache_slots(records: u64, ceiling: usize) -> usize {
     if records == 0 || ceiling == 0 {
         return 0;
     }
-    let wanted = usize::try_from(records).unwrap_or(usize::MAX).max(RECOVERY_META_MIN_SLOTS);
-    wanted.checked_next_power_of_two().unwrap_or(usize::MAX).min(ceiling)
+    let wanted = usize::try_from(records)
+        .unwrap_or(usize::MAX)
+        .max(RECOVERY_META_MIN_SLOTS);
+    wanted
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX)
+        .min(ceiling)
 }
 
 /// Where a record lives, as one number: the key of the metadata cache.
@@ -795,7 +811,11 @@ impl Root<'_> {
     /// exact capacity, `hold` asked for it - the total with `held` - before
     /// it is allocated. A directory that grew between the two passes is an
     /// error.
-    pub(crate) fn segments_held(self, held: u64, hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>) -> std::io::Result<Vec<u16>> {
+    pub(crate) fn segments_held(
+        self,
+        held: u64,
+        hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>,
+    ) -> std::io::Result<Vec<u16>> {
         let mut n = 0usize;
         self.each_segment(&mut |_| {
             n += 1;
@@ -803,12 +823,18 @@ impl Root<'_> {
         })?;
         let total = held.saturating_add(2 * n as u64);
         if hold(total).is_break() {
-            return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, format!("holding {total} bytes was refused")));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                format!("holding {total} bytes was refused"),
+            ));
         }
         let mut ids = Vec::with_capacity(n);
         self.each_segment(&mut |id| {
             if ids.len() == n {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "segments appeared while they were listed"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "segments appeared while they were listed",
+                ));
             }
             ids.push(id);
             Ok(())
@@ -820,7 +846,9 @@ impl Root<'_> {
     pub(crate) fn open_segment(self, id: u16) -> std::io::Result<PlatformFile> {
         match self {
             Root::Path(p) => PlatformFile::open_read_only(&segment_path(p, id)),
-            Root::Dir(d) => PlatformFile::from_read_only(d.open_beneath(Path::new(&crate::segment::segment_file_name(id)))?),
+            Root::Dir(d) => PlatformFile::from_read_only(
+                d.open_beneath(Path::new(&crate::segment::segment_file_name(id)))?,
+            ),
         }
     }
 
@@ -866,7 +894,11 @@ pub struct KeyCursor {
 
 impl KeyCursor {
     /// The walk's start.
-    pub const START: Self = Self { segment: 0, offset: 0, taken: 0 };
+    pub const START: Self = Self {
+        segment: 0,
+        offset: 0,
+        taken: 0,
+    };
 }
 
 /// Where a [`VLog::key_window`] stopped in the walk.
@@ -920,7 +952,13 @@ pub(crate) const OPEN_PER_SEGMENT: u64 = 4 << 10;
 /// key, scans nothing, and keeps its own structures.
 #[must_use]
 pub fn empty_open_bound() -> OpenBound {
-    OpenBound { keys: 0, key_bytes: 0, scratch: 0, resident: OPEN_FIXED, from_snapshot: false }
+    OpenBound {
+        keys: 0,
+        key_bytes: 0,
+        scratch: 0,
+        resident: OPEN_FIXED,
+        from_snapshot: false,
+    }
 }
 
 /// [`OpenBound`] of the store in `dir`.
@@ -957,7 +995,10 @@ pub fn open_bound_in(root: Root<'_>) -> std::io::Result<OpenBound> {
 /// # Errors
 ///
 /// As [`open_bound_in`]; the window refused.
-pub fn open_bound_within(root: Root<'_>, hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>) -> std::io::Result<OpenBound> {
+pub fn open_bound_within(
+    root: Root<'_>,
+    hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>,
+) -> std::io::Result<OpenBound> {
     measure(root, hold, None).map(|(bound, _, _)| bound)
 }
 
@@ -969,10 +1010,18 @@ pub fn open_bound_within(root: Root<'_>, hold: &mut dyn FnMut(u64) -> std::ops::
 /// # Errors
 ///
 /// As [`open_bound_within`].
-pub fn open_bound_partitioned(root: Root<'_>, hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>) -> std::io::Result<PartitionedBound> {
+pub fn open_bound_partitioned(
+    root: Root<'_>,
+    hold: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>,
+) -> std::io::Result<PartitionedBound> {
     let mut counts = Box::new(([(0u64, 0u64); KEY_BUCKETS], [(0u64, 0u64); KEY_BUCKETS]));
     let (whole, windows, read_bytes) = measure(root, hold, Some((&mut counts.0, &mut counts.1)))?;
-    Ok(PartitionedBound { whole, counts, windows, read_bytes })
+    Ok(PartitionedBound {
+        whole,
+        counts,
+        windows,
+        read_bytes,
+    })
 }
 
 /// What a [`PartitionedBound`] holds.
@@ -1004,7 +1053,8 @@ impl PartitionedBound {
     pub fn of(&self, part: KeyPartition) -> OpenBound {
         let (records, record_bytes) = part.sum(&self.counts.1);
         if !self.whole.from_snapshot {
-            let winners = (recovery_cache_slots(records, RECOVERY_META_SLOTS) * std::mem::size_of::<(u64, u64, RecordKind)>()) as u64;
+            let winners = (recovery_cache_slots(records, RECOVERY_META_SLOTS)
+                * std::mem::size_of::<(u64, u64, RecordKind)>()) as u64;
             return OpenBound {
                 keys: records,
                 key_bytes: record_bytes,
@@ -1015,9 +1065,13 @@ impl PartitionedBound {
         }
         let (entries, entry_bytes) = part.sum(&self.counts.0);
         let decoded = snapshot::READ_PART_WORKING
-            .saturating_add(entries.saturating_mul(std::mem::size_of::<(Vec<u8>, IndexEntry)>() as u64))
+            .saturating_add(
+                entries.saturating_mul(std::mem::size_of::<(Vec<u8>, IndexEntry)>() as u64),
+            )
             .saturating_add(entry_bytes);
-        let summary = record_bytes.saturating_mul(2).saturating_add(records.saturating_mul(TAIL_SUMMARY_OVERHEAD as u64));
+        let summary = record_bytes
+            .saturating_mul(2)
+            .saturating_add(records.saturating_mul(TAIL_SUMMARY_OVERHEAD as u64));
         OpenBound {
             keys: entries.saturating_add(records),
             key_bytes: entry_bytes.saturating_add(record_bytes),
@@ -1053,7 +1107,10 @@ fn measure(
         Root::Path(p) => snapshot::stats_held(p, kept, hold, snapshot_buckets)?,
         Root::Dir(d) => snapshot::stats_beneath_held(d, kept, hold, snapshot_buckets)?,
     };
-    kept = kept.saturating_add(snap.as_ref().map_or(0, |st| 2 * st.segments.capacity() as u64));
+    kept = kept.saturating_add(
+        snap.as_ref()
+            .map_or(0, |st| 2 * st.segments.capacity() as u64),
+    );
     let resident = OPEN_FIXED.saturating_add(OPEN_PER_SEGMENT.saturating_mul(ids.len() as u64));
     // Records and key bytes from `start` of segment `id` to where its records end.
     let largest = std::cell::Cell::new(0u64);
@@ -1087,16 +1144,36 @@ fn measure(
                 records += 1;
                 keys += rec.key.len() as u64;
                 if let Some(b) = record_buckets.borrow_mut().as_deref_mut() {
-                    crate::partition::count(b, xxhash_rust::xxh3::xxh3_64(rec.key), rec.key.len() as u64);
+                    crate::partition::count(
+                        b,
+                        xxhash_rust::xxh3::xxh3_64(rec.key),
+                        rec.key.len() as u64,
+                    );
                 }
-                largest.set(largest.get().max(padded_record_size(rec.key.len(), rec.value.len()) as u64));
-                scanned.set(scanned.get().saturating_add(padded_record_size(rec.key.len(), rec.value.len()) as u64));
-                batch.set(batch.get().max(gate.feed(rec.kind, rec.key.len(), rec.value)));
+                largest.set(
+                    largest
+                        .get()
+                        .max(padded_record_size(rec.key.len(), rec.value.len()) as u64),
+                );
+                scanned.set(
+                    scanned
+                        .get()
+                        .saturating_add(padded_record_size(rec.key.len(), rec.value.len()) as u64),
+                );
+                batch.set(
+                    batch
+                        .get()
+                        .max(gate.feed(rec.kind, rec.key.len(), rec.value)),
+                );
                 std::ops::ControlFlow::Continue(())
             },
         )?;
         if stop != crate::segment::ScanStop::EndOfFile {
-            zero_widest.set(zero_widest.get().max(crate::verify::zero_check_bytes(end, pf.size()?) as u64));
+            zero_widest.set(
+                zero_widest
+                    .get()
+                    .max(crate::verify::zero_check_bytes(end, pf.size()?) as u64),
+            );
         }
         if let crate::segment::ScanStop::WindowRefused { window } = stop {
             return Err(std::io::Error::new(
@@ -1110,14 +1187,21 @@ fn measure(
     // the records: its window - the widest the measure's scan asked for, over
     // the same records - with `beside` alongside, or the tail check after it,
     // whichever is more.
-    let windows = |beside: u64| batch.get().saturating_add(widest.get().saturating_add(beside).max(zero_widest.get()));
+    let windows = |beside: u64| {
+        batch
+            .get()
+            .saturating_add(widest.get().saturating_add(beside).max(zero_widest.get()))
+    };
     // Read whole and decoded, whether or not recovery then uses it. A file
     // that does not decode is refused before anything is allocated for it.
     let decoded = match &snap {
         None => root.snapshot_len()?,
         Some(st) => st
             .file_bytes
-            .saturating_add(st.entries.saturating_mul(std::mem::size_of::<(Vec<u8>, IndexEntry)>() as u64))
+            .saturating_add(
+                st.entries
+                    .saturating_mul(std::mem::size_of::<(Vec<u8>, IndexEntry)>() as u64),
+            )
             .saturating_add(st.key_bytes),
     };
     let scan = |scratch: u64| -> std::io::Result<(OpenBound, u64, u64)> {
@@ -1134,26 +1218,44 @@ fn measure(
         }
         // A full scan decides winners with a cache of a slot per key - every
         // record read counted as one, at most - and rereads a record at a time, the largest at most, inside its scan.
-        let winners = (recovery_cache_slots(keys, RECOVERY_META_SLOTS) * std::mem::size_of::<(u64, u64, RecordKind)>()) as u64;
+        let winners = (recovery_cache_slots(keys, RECOVERY_META_SLOTS)
+            * std::mem::size_of::<(u64, u64, RecordKind)>()) as u64;
         let held = windows(largest.get());
         let scratch = scratch.saturating_add(held).saturating_add(winners);
-        Ok((OpenBound { keys, key_bytes, scratch, resident, from_snapshot: false }, held, scanned.get()))
+        Ok((
+            OpenBound {
+                keys,
+                key_bytes,
+                scratch,
+                resident,
+                from_snapshot: false,
+            },
+            held,
+            scanned.get(),
+        ))
     };
-    let Some(st) = snap.filter(|st| st.segments.iter().all(|id| ids.binary_search(id).is_ok())) else {
+    let Some(st) = snap.filter(|st| st.segments.iter().all(|id| ids.binary_search(id).is_ok()))
+    else {
         return scan(decoded);
     };
     let (mut tail_keys, mut tail_key_bytes) = (0u64, 0u64);
     for &id in ids.iter().filter(|id| **id >= st.hwm) {
         let pf = root.open_segment(id)?;
         let len = pf.size()?;
-        let start = if id == st.hwm && st.hwm_offset <= len { st.hwm_offset } else { 0 };
+        let start = if id == st.hwm && st.hwm_offset <= len {
+            st.hwm_offset
+        } else {
+            0
+        };
         let (r, k) = read(&pf, start)?;
         tail_keys = tail_keys.saturating_add(r);
         tail_key_bytes = tail_key_bytes.saturating_add(k);
     }
     // The tail's summary, as recovery charges it: past its ceiling recovery
     // abandons it for the full scan.
-    let summary = tail_key_bytes.saturating_mul(2).saturating_add(tail_keys.saturating_mul(TAIL_SUMMARY_OVERHEAD as u64));
+    let summary = tail_key_bytes
+        .saturating_mul(2)
+        .saturating_add(tail_keys.saturating_mul(TAIL_SUMMARY_OVERHEAD as u64));
     if summary > MAX_TRACKED_TAIL_BYTES as u64 {
         return scan(decoded.saturating_add(MAX_TRACKED_TAIL_BYTES as u64));
     }
@@ -1189,8 +1291,14 @@ impl GateHeld {
         if kind == RecordKind::BatchBegin {
             // Copied while the members of a batch it cuts short are still
             // held: the gate lets them go only once it has the header.
-            let held = self.member_bytes.saturating_add(pending_slot_bytes(self.most_members)).saturating_add(owned);
-            self.expect = value.get(..4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes) as usize;
+            let held = self
+                .member_bytes
+                .saturating_add(pending_slot_bytes(self.most_members))
+                .saturating_add(owned);
+            self.expect = value
+                .get(..4)
+                .and_then(|b| b.try_into().ok())
+                .map_or(0, u32::from_le_bytes) as usize;
             (self.members, self.member_bytes) = (0, 0);
             return held;
         }
@@ -1198,7 +1306,9 @@ impl GateHeld {
             self.members += 1;
             self.member_bytes += owned;
             self.most_members = self.most_members.max(self.members);
-            let held = self.member_bytes.saturating_add(pending_slot_bytes(self.most_members));
+            let held = self
+                .member_bytes
+                .saturating_add(pending_slot_bytes(self.most_members));
             if self.members == self.expect {
                 (self.expect, self.members, self.member_bytes) = (0, 0, 0);
             }
@@ -1278,7 +1388,10 @@ impl TenantDisk {
     }
 
     /// Make room for the entries of `tenants` not yet in the table.
-    fn room_for_tenants<'a>(&mut self, tenants: impl Iterator<Item = &'a u128>) -> std::io::Result<()> {
+    fn room_for_tenants<'a>(
+        &mut self,
+        tenants: impl Iterator<Item = &'a u128>,
+    ) -> std::io::Result<()> {
         let new = tenants.filter(|t| !self.counts.contains_key(*t)).count();
         self.room_for(new)
     }
@@ -1302,7 +1415,13 @@ impl TenantDisk {
         let past_what_is_left = self.counts.capacity() - self.counts.len() + 1;
         self.counts.reserve(past_what_is_left);
         // Seven eighths of its slots are usable, all but one below eight.
-        self.slots = self.slots.max(self.counts.capacity().saturating_mul(8).div_ceil(7).next_power_of_two());
+        self.slots = self.slots.max(
+            self.counts
+                .capacity()
+                .saturating_mul(8)
+                .div_ceil(7)
+                .next_power_of_two(),
+        );
         self.ask(bytes(self.slots))
     }
 
@@ -1346,7 +1465,10 @@ pub fn new_shared_disk() -> SharedTenantDisk {
 /// entry on: made before any open fills it.
 #[must_use]
 pub fn new_shared_disk_held(hold: TableHold) -> SharedTenantDisk {
-    Arc::new(Mutex::new(TenantDisk { hold: Some(hold), ..TenantDisk::default() }))
+    Arc::new(Mutex::new(TenantDisk {
+        hold: Some(hold),
+        ..TenantDisk::default()
+    }))
 }
 
 /// What one store-wide reclaim did.
@@ -1894,10 +2016,7 @@ impl VLog {
     /// # Errors
     ///
     /// Returns an error on IO failure.
-    pub async fn open_with_shared_disk(
-        dir: &Path,
-        tenant_disk: SharedTenantDisk,
-    ) -> Result<Self> {
+    pub async fn open_with_shared_disk(dir: &Path, tenant_disk: SharedTenantDisk) -> Result<Self> {
         Self::open_shared_mode(dir, MAX_SEGMENT_SIZE, tenant_disk, false, None).await
     }
 
@@ -1944,14 +2063,7 @@ impl VLog {
     ///
     /// Returns an error on IO failure.
     pub async fn open_with_max_segment(dir: &Path, max_seg_size: u64) -> Result<Self> {
-        Self::open_shared_mode(
-            dir,
-            max_seg_size,
-            new_shared_disk(),
-            false,
-            None,
-        )
-        .await
+        Self::open_shared_mode(dir, max_seg_size, new_shared_disk(), false, None).await
     }
 
     /// Open the store READ-ONLY: a shared advisory lock (many readers coexist,
@@ -1993,7 +2105,11 @@ impl VLog {
     ///
     /// As [`Self::open_read_only_held`]; a file beneath `dir` that is not a
     /// regular file.
-    pub async fn open_read_only_beneath(dir: &skeg_platform::Dir, path: &Path, lock: skeg_platform::DirLock) -> Result<Self> {
+    pub async fn open_read_only_beneath(
+        dir: &skeg_platform::Dir,
+        path: &Path,
+        lock: skeg_platform::DirLock,
+    ) -> Result<Self> {
         Self::open_read_only_beneath_on(dir, path, lock, new_shared_disk()).await
     }
 
@@ -2002,8 +2118,22 @@ impl VLog {
     /// # Errors
     ///
     /// As [`Self::open_read_only_beneath`]; a refusal of the counter's hold.
-    pub async fn open_read_only_beneath_on(dir: &skeg_platform::Dir, path: &Path, lock: skeg_platform::DirLock, tenant_disk: SharedTenantDisk) -> Result<Self> {
-        Self::open_rooted(path, Some(dir), MAX_SEGMENT_SIZE, tenant_disk, true, Some(lock), None).await
+    pub async fn open_read_only_beneath_on(
+        dir: &skeg_platform::Dir,
+        path: &Path,
+        lock: skeg_platform::DirLock,
+        tenant_disk: SharedTenantDisk,
+    ) -> Result<Self> {
+        Self::open_rooted(
+            path,
+            Some(dir),
+            MAX_SEGMENT_SIZE,
+            tenant_disk,
+            true,
+            Some(lock),
+            None,
+        )
+        .await
     }
 
     /// [`Self::open_read_only_beneath_on`], its index holding only the keys
@@ -2037,7 +2167,16 @@ impl VLog {
         } else {
             None
         };
-        Self::open_rooted(path, Some(dir), MAX_SEGMENT_SIZE, tenant_disk, true, Some(lock), Some((part, expected))).await
+        Self::open_rooted(
+            path,
+            Some(dir),
+            MAX_SEGMENT_SIZE,
+            tenant_disk,
+            true,
+            Some(lock),
+            Some((part, expected)),
+        )
+        .await
     }
 
     /// Open read-only while sharing recovered tenant disk accounting across a
@@ -2101,8 +2240,14 @@ impl VLog {
         held: Option<skeg_platform::DirLock>,
         part: Option<(KeyPartition, Option<usize>)>,
     ) -> Result<Self> {
-        debug_assert!(anchor.is_none() || (read_only && held.is_some()), "an anchored open reads, under a lock held");
-        debug_assert!(part.is_none() || read_only, "a partial index is read, never written through");
+        debug_assert!(
+            anchor.is_none() || (read_only && held.is_some()),
+            "an anchored open reads, under a lock held"
+        );
+        debug_assert!(
+            part.is_none() || read_only,
+            "a partial index is read, never written through"
+        );
         let keep = part.map_or(KeyPartition::WHOLE, |(p, _)| p);
         let root = anchor.map_or(Root::Path(dir), Root::Dir);
         if !read_only {
@@ -2130,20 +2275,22 @@ impl VLog {
         const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(2);
         let store_lock = Arc::new(match held {
             Some(lock) => lock,
-            None => crate::dir_lock_retry::acquire_before(
-                || {
-                    if read_only {
-                        skeg_platform::DirLock::acquire_shared(dir)
-                    } else {
-                        skeg_platform::DirLock::acquire_exclusive(dir)
-                    }
-                },
-                tokio::time::sleep,
-                std::time::Instant::now,
-                LOCK_WAIT,
-                LOCK_POLL,
-            )
-            .await?,
+            None => {
+                crate::dir_lock_retry::acquire_before(
+                    || {
+                        if read_only {
+                            skeg_platform::DirLock::acquire_shared(dir)
+                        } else {
+                            skeg_platform::DirLock::acquire_exclusive(dir)
+                        }
+                    },
+                    tokio::time::sleep,
+                    std::time::Instant::now,
+                    LOCK_WAIT,
+                    LOCK_POLL,
+                )
+                .await?
+            }
         });
         crate::failpoint::note_data_reached(dir);
         let seg_ids = root.segments()?;
@@ -2156,7 +2303,13 @@ impl VLog {
         let last_id = seg_ids.last().copied();
 
         // Open every segment file.
-        let open_segment = |id: u16| if read_only { root.open_segment(id) } else { PlatformFile::open(&segment_path(dir, id)) };
+        let open_segment = |id: u16| {
+            if read_only {
+                root.open_segment(id)
+            } else {
+                PlatformFile::open(&segment_path(dir, id))
+            }
+        };
         let mut read_segments: Vec<ReadSegment> = seg_ids
             .iter()
             .map(|&id| {
@@ -2185,7 +2338,9 @@ impl VLog {
             }),
             Some((_, None)) => None,
             Some((p, Some(expected))) => match root.snapshot_file()? {
-                Some(f) => snapshot::read_part(&f, p, expected, &|id| seg_ids.binary_search(&id).is_ok())?,
+                Some(f) => {
+                    snapshot::read_part(&f, p, expected, &|id| seg_ids.binary_search(&id).is_ok())?
+                }
                 None => None,
             },
         };
@@ -2312,7 +2467,8 @@ impl VLog {
                 // out. A scan that stopped on an unreadable record with data
                 // after it established a prefix; the last segment of a
                 // writable open is cut to what was read just below.
-                seg.verified.set(read_to_end || (Some(id) == last_id && !read_only));
+                seg.verified
+                    .set(read_to_end || (Some(id) == last_id && !read_only));
                 if Some(id) == last_id {
                     // The end of the last COMPLETE batch, which is where the
                     // log is safe to resume: truncating to the last valid
@@ -2404,7 +2560,9 @@ impl VLog {
                 retired: Cell::new(0),
                 snapshot_io: tokio::sync::Mutex::new(()),
                 pins: Arc::new(Mutex::new(crate::backup::Pins::new(max_seg_size))),
-                key_stripes: (0..KEY_STRIPES).map(|_| tokio::sync::RwLock::new(())).collect(),
+                key_stripes: (0..KEY_STRIPES)
+                    .map(|_| tokio::sync::RwLock::new(()))
+                    .collect(),
                 #[cfg(test)]
                 stripe_waits: Cell::new(0),
                 clock: Cell::new(max_ts + 1),
@@ -2580,7 +2738,11 @@ impl VLog {
     /// before its value is copied out. `None` when the key is absent.
     #[must_use]
     pub fn record_bytes(&self, key: &[u8]) -> Option<u64> {
-        self.inner.index.borrow().get(key).map(|e| u64::from(e.size))
+        self.inner
+            .index
+            .borrow()
+            .get(key)
+            .map(|e| u64::from(e.size))
     }
 
     /// [`get_uncached`](Self::get_uncached) carrying `hold` until the read
@@ -2592,7 +2754,11 @@ impl VLog {
     /// # Errors
     ///
     /// Returns an error on IO failure, CRC mismatch, or corrupt record.
-    pub async fn get_uncached_holding(&self, key: &[u8], hold: Box<dyn Send>) -> Result<Option<Bytes>> {
+    pub async fn get_uncached_holding(
+        &self,
+        key: &[u8],
+        hold: Box<dyn Send>,
+    ) -> Result<Option<Bytes>> {
         self.get_scoped_full(key, 0, false, Some(hold)).await
     }
 
@@ -2692,7 +2858,8 @@ impl VLog {
         disk_limit: Option<u64>,
     ) -> Result<()> {
         let _key = self.share_stripe(key_stripe(key)).await;
-        self.set_held(key, value, durability, tenant, disk_limit).await
+        self.set_held(key, value, durability, tenant, disk_limit)
+            .await
     }
 
     /// The authority over `key`'s value (`VLogInner::key_stripes`), alone,
@@ -2702,7 +2869,10 @@ impl VLog {
         #[cfg(test)]
         match stripe.try_write() {
             Ok(held) => return held,
-            Err(_) => self.inner.stripe_waits.set(self.inner.stripe_waits.get() + 1),
+            Err(_) => self
+                .inner
+                .stripe_waits
+                .set(self.inner.stripe_waits.get() + 1),
         }
         stripe.write().await
     }
@@ -2714,7 +2884,10 @@ impl VLog {
         #[cfg(test)]
         match stripe.try_read() {
             Ok(held) => return held,
-            Err(_) => self.inner.stripe_waits.set(self.inner.stripe_waits.get() + 1),
+            Err(_) => self
+                .inner
+                .stripe_waits
+                .set(self.inner.stripe_waits.get() + 1),
         }
         stripe.read().await
     }
@@ -2769,7 +2942,11 @@ impl VLog {
             {
                 return Err(Error::DiskQuota);
             }
-            DiskHold::take(&self.inner.tenant_disk, &mut disk, [(dtenant, new_disk)].into_iter().collect())?
+            DiskHold::take(
+                &self.inner.tenant_disk,
+                &mut disk,
+                [(dtenant, new_disk)].into_iter().collect(),
+            )?
         };
 
         let ts = self.next_ts();
@@ -2865,7 +3042,12 @@ impl VLog {
     /// # Errors
     ///
     /// IO failure, or the disk quota.
-    pub async fn incr_by(&self, key: &[u8], delta: i64, durability: Durability) -> Result<std::result::Result<i64, crate::counter::Refused>> {
+    pub async fn incr_by(
+        &self,
+        key: &[u8],
+        delta: i64,
+        durability: Durability,
+    ) -> Result<std::result::Result<i64, crate::counter::Refused>> {
         self.incr_scoped(key, delta, durability, 0, None).await
     }
 
@@ -2889,8 +3071,14 @@ impl VLog {
         let Some(new) = counter_add(current, delta) else {
             return Ok(Err(Refused::Overflow));
         };
-        self.set_held(key, new.to_string().as_bytes(), durability, tenant, disk_limit)
-            .await?;
+        self.set_held(
+            key,
+            new.to_string().as_bytes(),
+            durability,
+            tenant,
+            disk_limit,
+        )
+        .await?;
         Ok(Ok(new))
     }
 
@@ -3081,7 +3269,12 @@ impl VLog {
         // `set_scoped` releases its own: a concurrent write of one of these
         // keys may have replaced its copy while the batch committed.
         for key in last_new.keys() {
-            let replaced = self.inner.index.borrow().get(key).map(|e| u64::from(e.size));
+            let replaced = self
+                .inner
+                .index
+                .borrow()
+                .get(key)
+                .map(|e| u64::from(e.size));
             if let Some(bytes) = replaced {
                 self.release_disk(tenant_from_key(key), bytes);
             }
@@ -3195,7 +3388,10 @@ impl VLog {
         let sealed: Vec<GroupCommitter> = self.inner.sealing.borrow().iter().cloned().collect();
         for committer in &sealed {
             committer.flush().await?;
-            self.inner.sealing.borrow_mut().retain(|c| !c.same(committer));
+            self.inner
+                .sealing
+                .borrow_mut()
+                .retain(|c| !c.same(committer));
         }
         active.flush().await?;
         Ok(())
@@ -3422,13 +3618,24 @@ impl VLog {
     ///
     /// # Errors
     /// A read of a segment failed.
-    pub fn key_window(&self, from: KeyCursor, max_keys: usize, max_bytes: usize, read: usize, mut f: impl FnMut(&[u8])) -> std::io::Result<KeyWindow> {
+    pub fn key_window(
+        &self,
+        from: KeyCursor,
+        max_keys: usize,
+        max_bytes: usize,
+        read: usize,
+        mut f: impl FnMut(&[u8]),
+    ) -> std::io::Result<KeyWindow> {
         let index = self.inner.index.borrow();
         let segs = self.inner.read_segments.borrow();
         let revision = index.revision();
         let (mut taken, mut bytes, mut scanned) = (0usize, 0usize, 0u64);
         for seg in segs.iter().filter(|s| s.id >= from.segment) {
-            let start = if seg.id == from.segment { from.offset } else { 0 };
+            let start = if seg.id == from.segment {
+                from.offset
+            } else {
+                0
+            };
             let mut wide = None;
             // The scan's window, read through again by the check below.
             let mut buf = Vec::new();
@@ -3437,7 +3644,13 @@ impl VLog {
                 &seg.file,
                 start,
                 read,
-                |want| if want <= read { std::ops::ControlFlow::Continue(()) } else { std::ops::ControlFlow::Break(()) },
+                |want| {
+                    if want <= read {
+                        std::ops::ControlFlow::Continue(())
+                    } else {
+                        std::ops::ControlFlow::Break(())
+                    }
+                },
                 |off, rec| {
                     if !index_points_at(&index, rec.key, seg.id, off) {
                         scanned += 1;
@@ -3455,13 +3668,27 @@ impl VLog {
                     }
                 },
             )?;
-            let here = Some(KeyCursor { segment: seg.id, offset, taken: from.taken + taken as u64 });
+            let here = Some(KeyCursor {
+                segment: seg.id,
+                offset,
+                taken: from.taken + taken as u64,
+            });
             match stop {
                 crate::segment::ScanStop::Caller => {
-                    return Ok(KeyWindow { revision, next: here, need: wide.filter(|_| taken == 0), scanned });
+                    return Ok(KeyWindow {
+                        revision,
+                        next: here,
+                        need: wide.filter(|_| taken == 0),
+                        scanned,
+                    });
                 }
                 crate::segment::ScanStop::WindowRefused { window } => {
-                    return Ok(KeyWindow { revision, next: here, need: (taken == 0).then_some(window), scanned });
+                    return Ok(KeyWindow {
+                        revision,
+                        next: here,
+                        need: (taken == 0).then_some(window),
+                        scanned,
+                    });
                 }
                 // The end of what the segment holds - its end, or a zero
                 // header past its last record, the preallocation - goes on to
@@ -3475,7 +3702,10 @@ impl VLog {
                     if !crate::verify::zeros_in(&seg.file, offset, header, &mut buf, read)? {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
-                            format!("segment {} at {offset}: a record the key walk cannot read ({stop:?})", seg.id),
+                            format!(
+                                "segment {} at {offset}: a record the key walk cannot read ({stop:?})",
+                                seg.id
+                            ),
                         ));
                     }
                 }
@@ -3487,10 +3717,18 @@ impl VLog {
         if walked != index.len() as u64 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("the walk of the live keys ended after {walked} of the {} the index holds", index.len()),
+                format!(
+                    "the walk of the live keys ended after {walked} of the {} the index holds",
+                    index.len()
+                ),
             ));
         }
-        Ok(KeyWindow { revision, next: None, need: None, scanned })
+        Ok(KeyWindow {
+            revision,
+            next: None,
+            need: None,
+            scanned,
+        })
     }
 
     /// The segments a reclaim would consider, in the order it would reach
@@ -3542,7 +3780,10 @@ impl VLog {
     pub fn active_file_key(&self) -> u64 {
         let id = self.inner.active.borrow().id;
         let segments = self.inner.read_segments.borrow();
-        let segment = segments.iter().find(|s| s.id == id).expect("the active segment is readable");
+        let segment = segments
+            .iter()
+            .find(|s| s.id == id)
+            .expect("the active segment is readable");
         crate::failpoint::file_key(&segment.file)
     }
 
@@ -3592,7 +3833,10 @@ impl VLog {
     /// room, by its state; the task cells, by the runtime ([`Keeper::Runtime`]).
     /// An error from any fails the rotation, and the append that needed it,
     /// with that error.
-    pub fn hold_growth(&self, hold: impl FnMut(u64, Keeper) -> std::io::Result<Box<dyn Send>> + 'static) {
+    pub fn hold_growth(
+        &self,
+        hold: impl FnMut(u64, Keeper) -> std::io::Result<Box<dyn Send>> + 'static,
+    ) {
         *self.inner.list_growth.borrow_mut() = (self.inner.read_segments.borrow().capacity(), None);
         *self.inner.growth.borrow_mut() = Some(Box::new(hold));
     }
@@ -3925,18 +4169,29 @@ impl VLog {
     /// or no deadline; `Busy` and `RetentionExceeded` past a limit;
     /// `Deadline` once `begin_deadline` has passed, with nothing kept; an IO
     /// error if a segment's file cannot be stat'ed.
-    pub async fn begin_backup(&self, options: crate::backup::BackupOptions) -> std::result::Result<crate::backup::BackupLease, crate::backup::BackupError> {
-        if options.max_chunk_bytes == 0 || options.ttl.is_zero() || std::time::Instant::now().checked_add(options.ttl).is_none() {
-            return Err(crate::backup::BackupError::InvalidRequest(format!("{options:?} admits no read or no deadline")));
+    pub async fn begin_backup(
+        &self,
+        options: crate::backup::BackupOptions,
+    ) -> std::result::Result<crate::backup::BackupLease, crate::backup::BackupError> {
+        if options.max_chunk_bytes == 0
+            || options.ttl.is_zero()
+            || std::time::Instant::now().checked_add(options.ttl).is_none()
+        {
+            return Err(crate::backup::BackupError::InvalidRequest(format!(
+                "{options:?} admits no read or no deadline"
+            )));
         }
         if self.inner.pins.lock().lineage_failed() {
             return Err(crate::backup::BackupError::LineageFailed);
         }
         let producer = crate::backup::incarnation()?;
         let capture = match options.begin_deadline {
-            Some(at) => tokio::time::timeout_at(tokio::time::Instant::from_std(at), self.inner.publication.write())
-                .await
-                .map_err(|_| crate::backup::BackupError::Deadline)?,
+            Some(at) => tokio::time::timeout_at(
+                tokio::time::Instant::from_std(at),
+                self.inner.publication.write(),
+            )
+            .await
+            .map_err(|_| crate::backup::BackupError::Deadline)?,
             None => self.inner.publication.write().await,
         };
         let lease = self.cut(&options, producer)?;
@@ -3955,7 +4210,10 @@ impl VLog {
         // The barrier is let finish, then the deadline judged: a lease given
         // past it would be one the caller has given up on. Dropping it gives
         // back the cut's pins, its lease slot and its retention.
-        if options.begin_deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+        if options
+            .begin_deadline
+            .is_some_and(|at| std::time::Instant::now() >= at)
+        {
             drop(lease);
             return Err(crate::backup::BackupError::Deadline);
         }
@@ -3968,7 +4226,11 @@ impl VLog {
     }
 
     /// The cut itself, synchronous: inventory, admission and pins in one step.
-    fn cut(&self, options: &crate::backup::BackupOptions, producer: [u8; 16]) -> std::result::Result<crate::backup::BackupLease, crate::backup::BackupError> {
+    fn cut(
+        &self,
+        options: &crate::backup::BackupOptions,
+        producer: [u8; 16],
+    ) -> std::result::Result<crate::backup::BackupLease, crate::backup::BackupError> {
         let segs = self.inner.read_segments.borrow();
         let mut pins = self.inner.pins.lock();
         // A sync that failed anywhere in the store's history ends the lineage,
@@ -3992,15 +4254,34 @@ impl VLog {
         let session = pins.begin(held, options, std::time::Instant::now())?;
         let inventory = inventory
             .into_iter()
-            .map(|(segment, dev, ino, path, prefix_len, _)| crate::backup::InventoryEntry {
-                object: crate::backup::ObjectId { opening, session, segment, dev, ino },
-                path,
-                prefix_len,
-            })
+            .map(
+                |(segment, dev, ino, path, prefix_len, _)| crate::backup::InventoryEntry {
+                    object: crate::backup::ObjectId {
+                        opening,
+                        session,
+                        segment,
+                        dev,
+                        ino,
+                    },
+                    path,
+                    prefix_len,
+                },
+            )
             .collect();
         drop(pins);
-        let context = crate::backup::manifest::Context { producer, opening, session, durability: crate::backup::effective_class() };
-        Ok(crate::backup::BackupLease::new(context, inventory, files, options.max_chunk_bytes, self.inner.pins.clone()))
+        let context = crate::backup::manifest::Context {
+            producer,
+            opening,
+            session,
+            durability: crate::backup::effective_class(),
+        };
+        Ok(crate::backup::BackupLease::new(
+            context,
+            inventory,
+            files,
+            options.max_chunk_bytes,
+            self.inner.pins.clone(),
+        ))
     }
 
     /// Compact `seg_id`: relocate its still-live records into the active
@@ -4397,7 +4678,9 @@ impl VLog {
         tokio::task::spawn_blocking(move || {
             snapshot::remove(&dir)?;
             if removal_sync {
-                return Err(std::io::Error::other("reclaim failpoint: removal sync refused"));
+                return Err(std::io::Error::other(
+                    "reclaim failpoint: removal sync refused",
+                ));
             }
             skeg_platform::sync_dir(&dir)
         })
@@ -4800,11 +5083,18 @@ impl VLog {
         // before anything is created.
         let oldest = {
             let sealing = self.inner.sealing.borrow();
-            if sealing.len() >= MAX_SEALING { sealing.front().cloned() } else { None }
+            if sealing.len() >= MAX_SEALING {
+                sealing.front().cloned()
+            } else {
+                None
+            }
         };
         if let Some(committer) = oldest {
             committer.flush().await?;
-            self.inner.sealing.borrow_mut().retain(|c| !c.same(&committer));
+            self.inner
+                .sealing
+                .borrow_mut()
+                .retain(|c| !c.same(&committer));
         }
 
         let old_id = self.inner.active.borrow().id;
@@ -4818,17 +5108,26 @@ impl VLog {
         // committer's, and its room in a shared committer's table.
         let slots = {
             let segs = self.inner.read_segments.borrow();
-            if segs.len() < segs.capacity() { 0 } else { (segs.capacity() * 2).max(4) - segs.capacity() }
+            if segs.len() < segs.capacity() {
+                0
+            } else {
+                (segs.capacity() * 2).max(4) - segs.capacity()
+            }
         };
         // In a block: the guard ends before the first await.
         let (list, committer_credit, room, job) = {
             let mut growth = self.inner.growth.borrow_mut();
             let (list, segment, committer_credit, room) = match growth.as_mut() {
                 Some(hold) => {
-                    let list = if slots == 0 { None } else {
+                    let list = if slots == 0 {
+                        None
+                    } else {
                         let base = self.inner.list_growth.borrow().0;
                         let grown = self.inner.read_segments.borrow().capacity() + slots - base;
-                        Some(hold((grown * std::mem::size_of::<ReadSegment>()) as u64, Keeper::Store)?)
+                        Some(hold(
+                            (grown * std::mem::size_of::<ReadSegment>()) as u64,
+                            Keeper::Store,
+                        )?)
                     };
                     let segment = hold(SEGMENT_STORE, Keeper::Store)?;
                     let committer = hold(SEGMENT_COMMITTER, Keeper::Store)?;
@@ -4869,7 +5168,10 @@ impl VLog {
             // The cells of the preparation's task and the committer's, which
             // the runtime keeps: last, so a refusal leaves nothing made.
             if let Some(hold) = growth.as_mut() {
-                hold(task_cell(&job) + GroupCommitter::task_cell(), Keeper::Runtime)?;
+                hold(
+                    task_cell(&job) + GroupCommitter::task_cell(),
+                    Keeper::Runtime,
+                )?;
             }
             (list, committer_credit, room, job)
         };
@@ -4908,7 +5210,11 @@ impl VLog {
         // left behind: its committer stays where the store's barriers reach it.
         let sealed = std::mem::replace(
             &mut *self.inner.active.borrow_mut(),
-            ActiveState { id: new_id, reserved: Arc::new(AtomicU64::new(0)), committer },
+            ActiveState {
+                id: new_id,
+                reserved: Arc::new(AtomicU64::new(0)),
+                committer,
+            },
         );
         self.inner.sealing.borrow_mut().push_back(sealed.committer);
         self.inner
@@ -5033,7 +5339,12 @@ impl TenantView<'_> {
     /// # Errors
     ///
     /// IO failure, or the disk quota.
-    pub async fn incr_by(&self, key: &[u8], delta: i64, durability: Durability) -> Result<std::result::Result<i64, crate::counter::Refused>> {
+    pub async fn incr_by(
+        &self,
+        key: &[u8],
+        delta: i64,
+        durability: Durability,
+    ) -> Result<std::result::Result<i64, crate::counter::Refused>> {
         self.vlog
             .incr_scoped(key, delta, durability, self.tenant, self.disk_limit)
             .await
@@ -5150,23 +5461,23 @@ mod read_tests;
 mod partition_tests;
 
 #[cfg(test)]
+#[path = "vlog_backup_tests.rs"]
+mod backup_tests;
+#[cfg(test)]
+#[path = "vlog_counter_tests.rs"]
+mod counter_tests;
+#[cfg(test)]
 #[path = "vlog_crash_tests.rs"]
 mod crash_tests;
 #[cfg(test)]
 #[path = "vlog_lock_handoff_tests.rs"]
 mod lock_handoff_tests;
 #[cfg(test)]
-#[path = "vlog_reclaim_damage_tests.rs"]
-mod reclaim_damage_tests;
-#[cfg(test)]
 #[path = "vlog_race_tests.rs"]
 mod race_tests;
 #[cfg(test)]
-#[path = "vlog_counter_tests.rs"]
-mod counter_tests;
-#[cfg(test)]
-#[path = "vlog_backup_tests.rs"]
-mod backup_tests;
+#[path = "vlog_reclaim_damage_tests.rs"]
+mod reclaim_damage_tests;
 #[cfg(test)]
 #[path = "vlog_restore_cases.rs"]
 mod restore_cases;
@@ -6570,7 +6881,6 @@ mod tests {
             surveyed + 2 * removed,
             "survey {surveyed} plus two passes over {removed}: {stats:?}"
         );
-
     }
 
     /// The credit is the whole point: a compaction that allocated first and
@@ -8142,42 +8452,101 @@ mod tests {
         use std::collections::BTreeSet;
         let dir = TempDir::new().unwrap();
         let v = VLog::open_with_max_segment(dir.path(), 4096).await.unwrap();
-        let empty = v.key_window(KeyCursor::START, 4, 1 << 10, 1 << 10, |_| panic!("no keys")).unwrap();
+        let empty = v
+            .key_window(KeyCursor::START, 4, 1 << 10, 1 << 10, |_| panic!("no keys"))
+            .unwrap();
         assert_eq!((empty.next, empty.need), (None, None));
         for i in 0u32..37 {
-            v.set(format!("key-{i:03}").as_bytes(), b"v", Durability::Kernel).await.unwrap();
+            v.set(format!("key-{i:03}").as_bytes(), b"v", Durability::Kernel)
+                .await
+                .unwrap();
         }
         for i in (0u32..37).step_by(5) {
-            v.set(format!("key-{i:03}").as_bytes(), b"again", Durability::Kernel).await.unwrap();
+            v.set(
+                format!("key-{i:03}").as_bytes(),
+                b"again",
+                Durability::Kernel,
+            )
+            .await
+            .unwrap();
         }
         v.del(b"key-001", Durability::Kernel).await.unwrap();
-        assert!(v.inner.read_segments.borrow().len() > 1, "the walk crosses segments");
+        assert!(
+            v.inner.read_segments.borrow().len() > 1,
+            "the walk crosses segments"
+        );
         let live: BTreeSet<Vec<u8>> = v.keys().into_iter().collect();
-        for (records, bytes, read) in [(1, 1 << 10, 1 << 10), (4, 1 << 10, 128), (36, 1 << 10, 1 << 20), (100, 1 << 10, 4096), (100, 7, 1 << 10), (100, 16, 200), (3, 15, 128)] {
+        for (records, bytes, read) in [
+            (1, 1 << 10, 1 << 10),
+            (4, 1 << 10, 128),
+            (36, 1 << 10, 1 << 20),
+            (100, 1 << 10, 4096),
+            (100, 7, 1 << 10),
+            (100, 16, 200),
+            (3, 15, 128),
+        ] {
             let (mut at, mut seen, mut revision) = (KeyCursor::START, Vec::new(), None);
             loop {
-                let w = v.key_window(at, records, bytes, read, |k| seen.push(k.to_vec())).unwrap();
-                assert!(revision.is_none_or(|r| r == w.revision), "one revision for one walk");
+                let w = v
+                    .key_window(at, records, bytes, read, |k| seen.push(k.to_vec()))
+                    .unwrap();
+                assert!(
+                    revision.is_none_or(|r| r == w.revision),
+                    "one revision for one walk"
+                );
                 revision = Some(w.revision);
                 let Some(next) = w.next else { break };
-                assert!(next >= at, "({records}, {bytes}, {read}): back from {at:?} to {next:?}");
-                assert!(w.need.is_none() && next > at, "({records}, {bytes}, {read}): no progress short of the end: {w:?}");
+                assert!(
+                    next >= at,
+                    "({records}, {bytes}, {read}): back from {at:?} to {next:?}"
+                );
+                assert!(
+                    w.need.is_none() && next > at,
+                    "({records}, {bytes}, {read}): no progress short of the end: {w:?}"
+                );
                 at = next;
             }
-            assert_eq!(seen.len(), live.len(), "({records}, {bytes}, {read}): each key once");
-            assert_eq!(seen.into_iter().collect::<BTreeSet<_>>(), live, "({records}, {bytes}, {read})");
+            assert_eq!(
+                seen.len(),
+                live.len(),
+                "({records}, {bytes}, {read}): each key once"
+            );
+            assert_eq!(
+                seen.into_iter().collect::<BTreeSet<_>>(),
+                live,
+                "({records}, {bytes}, {read})"
+            );
         }
         // A key wider than the window's bytes, a record wider than the read:
         // nothing taken short of the end, and what it needs. Records no key
         // points to before it are passed.
-        let w = v.key_window(KeyCursor::START, 10, 3, 1 << 10, |_| panic!("a key over the window's bytes")).unwrap();
+        let w = v
+            .key_window(KeyCursor::START, 10, 3, 1 << 10, |_| {
+                panic!("a key over the window's bytes")
+            })
+            .unwrap();
         assert!(w.next.is_some() && w.need == Some(7), "{w:?}");
-        let w = v.key_window(KeyCursor::START, 10, 1 << 10, 20, |_| panic!("a record over the read")).unwrap();
-        assert!(w.next == Some(KeyCursor::START) && w.need.is_some_and(|n| n > 20), "{w:?}");
+        let w = v
+            .key_window(KeyCursor::START, 10, 1 << 10, 20, |_| {
+                panic!("a record over the read")
+            })
+            .unwrap();
+        assert!(
+            w.next == Some(KeyCursor::START) && w.need.is_some_and(|n| n > 20),
+            "{w:?}"
+        );
         // A write moves the revision: the walk it began is not continued.
-        let before = v.key_window(KeyCursor::START, 1, 1 << 10, 1 << 10, |_| {}).unwrap().revision;
+        let before = v
+            .key_window(KeyCursor::START, 1, 1 << 10, 1 << 10, |_| {})
+            .unwrap()
+            .revision;
         v.set(b"another", b"v", Durability::Kernel).await.unwrap();
-        assert_ne!(v.key_window(KeyCursor::START, 1, 1 << 10, 1 << 10, |_| {}).unwrap().revision, before);
+        assert_ne!(
+            v.key_window(KeyCursor::START, 1, 1 << 10, 1 << 10, |_| {})
+                .unwrap()
+                .revision,
+            before
+        );
     }
 
     /// A record the walk cannot read - a checksum, a kind, a length, a file
@@ -8194,18 +8563,49 @@ mod tests {
             let v = VLog::open(dir).await.unwrap();
             v.set(b"before", b"v", Durability::Kernel).await.unwrap();
             v.set(b"dead", b"first", Durability::Kernel).await.unwrap();
-            let dead = v.inner.index.borrow().get(b"dead").map(|e| (e.segment_id, u64::from(e.offset))).unwrap();
+            let dead = v
+                .inner
+                .index
+                .borrow()
+                .get(b"dead")
+                .map(|e| (e.segment_id, u64::from(e.offset)))
+                .unwrap();
             v.set(b"dead", b"second", Durability::Kernel).await.unwrap();
             for i in 0..5 {
-                v.set(format!("after-{i}").as_bytes(), b"v", Durability::Kernel).await.unwrap();
+                v.set(format!("after-{i}").as_bytes(), b"v", Durability::Kernel)
+                    .await
+                    .unwrap();
             }
-            let last = v.inner.index.borrow().get(b"after-4").map(|e| u64::from(e.offset)).unwrap();
+            let last = v
+                .inner
+                .index
+                .borrow()
+                .get(b"after-4")
+                .map(|e| u64::from(e.offset))
+                .unwrap();
             v.set(b"gone", b"v", Durability::Kernel).await.unwrap();
-            let gone = v.inner.index.borrow().get(b"gone").map(|e| u64::from(e.offset)).unwrap();
+            let gone = v
+                .inner
+                .index
+                .borrow()
+                .get(b"gone")
+                .map(|e| u64::from(e.offset))
+                .unwrap();
             v.del(b"gone", Durability::Kernel).await.unwrap();
             v.flush().await.unwrap();
-            assert!(v.inner.read_segments.borrow().iter().all(|s| s.id == dead.0), "one segment");
-            (v, crate::segment::segment_path(dir, dead.0), [dead.1, last, gone])
+            assert!(
+                v.inner
+                    .read_segments
+                    .borrow()
+                    .iter()
+                    .all(|s| s.id == dead.0),
+                "one segment"
+            );
+            (
+                v,
+                crate::segment::segment_path(dir, dead.0),
+                [dead.1, last, gone],
+            )
         }
         fn walk(v: &VLog) -> std::io::Result<Vec<Vec<u8>>> {
             let (mut at, mut seen) = (KeyCursor::START, Vec::new());
@@ -8217,24 +8617,49 @@ mod tests {
         }
         type Fault = fn(&std::fs::File, [u64; 3]);
         let faults: [(&str, Fault); 6] = [
-            ("crc", |f, [dead, ..]| f.write_all_at(b"X", dead + crate::record::HEADER_SIZE as u64 + 4).unwrap()),
+            ("crc", |f, [dead, ..]| {
+                f.write_all_at(b"X", dead + crate::record::HEADER_SIZE as u64 + 4)
+                    .unwrap()
+            }),
             // Zeroed whole, it reads as the preallocation: the keys after it
             // are what the walk is short of.
-            ("zeroed", |f, [dead, ..]| f.write_all_at(&[0; 128], dead).unwrap()),
-            ("kind", |f, [dead, ..]| f.write_all_at(&[0xee], dead + 20).unwrap()),
-            ("length", |f, [dead, ..]| f.write_all_at(&u32::MAX.to_le_bytes(), dead + 12).unwrap()),
-            ("cut", |f, [_, last, _]| f.set_len(last + crate::record::HEADER_SIZE as u64 + 2).unwrap()),
+            ("zeroed", |f, [dead, ..]| {
+                f.write_all_at(&[0; 128], dead).unwrap()
+            }),
+            ("kind", |f, [dead, ..]| {
+                f.write_all_at(&[0xee], dead + 20).unwrap()
+            }),
+            ("length", |f, [dead, ..]| {
+                f.write_all_at(&u32::MAX.to_le_bytes(), dead + 12).unwrap()
+            }),
+            ("cut", |f, [_, last, _]| {
+                f.set_len(last + crate::record::HEADER_SIZE as u64 + 2)
+                    .unwrap()
+            }),
             // No live key after it: nothing is short, the record is unreadable.
-            ("crc-after-the-last-key", |f, [.., gone]| f.write_all_at(b"X", gone + crate::record::HEADER_SIZE as u64 + 4).unwrap()),
+            ("crc-after-the-last-key", |f, [.., gone]| {
+                f.write_all_at(b"X", gone + crate::record::HEADER_SIZE as u64 + 4)
+                    .unwrap()
+            }),
         ];
         for (what, fault) in faults {
             let dir = TempDir::new().unwrap();
             let (v, path, at) = store(dir.path()).await;
-            assert_eq!(walk(&v).unwrap().len(), 7, "{what}: the walk before the fault");
-            fault(&std::fs::OpenOptions::new().write(true).open(&path).unwrap(), at);
+            assert_eq!(
+                walk(&v).unwrap().len(),
+                7,
+                "{what}: the walk before the fault"
+            );
+            fault(
+                &std::fs::OpenOptions::new().write(true).open(&path).unwrap(),
+                at,
+            );
             match walk(&v) {
                 Err(_) => {}
-                Ok(seen) => panic!("{what}: a walk ended clean past a record it could not read, {} keys: {seen:?}", seen.len()),
+                Ok(seen) => panic!(
+                    "{what}: a walk ended clean past a record it could not read, {} keys: {seen:?}",
+                    seen.len()
+                ),
             }
         }
         // Zeros past the last record end the walk, however many.
@@ -8255,19 +8680,26 @@ mod tests {
             let dir = TempDir::new().unwrap();
             let v = VLog::open(dir.path()).await.unwrap();
             for i in 0..keys {
-                v.set(format!("key-{i:08}").as_bytes(), b"v", Durability::Kernel).await.unwrap();
+                v.set(format!("key-{i:08}").as_bytes(), b"v", Durability::Kernel)
+                    .await
+                    .unwrap();
             }
             let records = v.inner.index.borrow().len() as u64;
             let (mut at, mut windows, mut scanned, mut seen) = (KeyCursor::START, 0u64, 0u64, 0u64);
             let started = std::time::Instant::now();
             loop {
-                let w = v.key_window(at, 256, 1 << 20, 256 << 10, |_| seen += 1).unwrap();
+                let w = v
+                    .key_window(at, 256, 1 << 20, 256 << 10, |_| seen += 1)
+                    .unwrap();
                 windows += 1;
                 scanned += w.scanned;
                 let Some(next) = w.next else { break };
                 at = next;
             }
-            println!("KEY-WINDOW-COST keys={keys} windows={windows} visits={scanned} records={records} elapsed_ms={}", started.elapsed().as_millis());
+            println!(
+                "KEY-WINDOW-COST keys={keys} windows={windows} visits={scanned} records={records} elapsed_ms={}",
+                started.elapsed().as_millis()
+            );
             assert_eq!(seen, u64::from(keys));
             runs.push(scanned);
         }
@@ -8279,8 +8711,16 @@ mod tests {
         assert_eq!(window_take(0, 0, 5, 1, 5), Some(5));
         assert_eq!(window_take(1, 5, 1, 1, 100), None, "records full");
         assert_eq!(window_take(0, 0, 6, 1, 5), None, "bytes over");
-        assert_eq!(window_take(2, 10, 0, 3, 10), Some(10), "an empty key at the edge");
-        assert_eq!(window_take(0, usize::MAX, 1, 3, usize::MAX), None, "overflow");
+        assert_eq!(
+            window_take(2, 10, 0, 3, 10),
+            Some(10),
+            "an empty key at the edge"
+        );
+        assert_eq!(
+            window_take(0, usize::MAX, 1, 3, usize::MAX),
+            None,
+            "overflow"
+        );
     }
 
     #[tokio::test]
@@ -8849,7 +9289,9 @@ mod tests {
         if how == Recovery::FromSnapshot {
             v.write_snapshot().await.unwrap();
         }
-        let v = if how == Recovery::Live { v } else {
+        let v = if how == Recovery::Live {
+            v
+        } else {
             drop(v);
             VLog::open_with_max_segment(dir, 256).await.unwrap()
         };
@@ -10098,7 +10540,11 @@ mod tests {
         let (v, targets) = segments_with_live_and_dead(dir.path()).await;
         let source = targets[0];
         assert!(
-            v.inner.index.borrow().iter().any(|(_, e)| e.segment_id == source),
+            v.inner
+                .index
+                .borrow()
+                .iter()
+                .any(|(_, e)| e.segment_id == source),
             "the capture must name the source"
         );
         use crate::failpoint::snapshot_gate::{Point, close, entered};
@@ -10121,7 +10567,10 @@ mod tests {
             .filter(|(_, e)| !ids.contains(&e.segment_id))
             .map(|(k, e)| (String::from_utf8_lossy(k).into_owned(), e.segment_id))
             .collect();
-        assert!(stale.is_empty(), "the snapshot names removed segments: {stale:?}");
+        assert!(
+            stale.is_empty(),
+            "the snapshot names removed segments: {stale:?}"
+        );
     }
 
     #[tokio::test]
@@ -10163,7 +10612,10 @@ mod tests {
                 .filter(|(_, e)| !ids.contains(&e.segment_id))
                 .map(|(_, e)| e.segment_id)
                 .collect();
-            assert!(stale.is_empty(), "the snapshot names removed segments: {stale:?}");
+            assert!(
+                stale.is_empty(),
+                "the snapshot names removed segments: {stale:?}"
+            );
         }
     }
 

@@ -408,7 +408,8 @@ impl MemoryGovernor {
 
     /// Start a window: the peak follows what is promised from now.
     pub fn reset_peak(&self) {
-        self.peak.store(self.outstanding.load(Ordering::Acquire), Ordering::Release);
+        self.peak
+            .store(self.outstanding.load(Ordering::Acquire), Ordering::Release);
     }
 
     /// Reserve `bytes`, or say why not.
@@ -465,7 +466,10 @@ impl MemoryGovernor {
     #[inline]
     fn watched(&self, bytes: u64, sign: i64) {
         #[cfg(test)]
-        crate::counting_allocator::credit_moved(self, sign * i64::try_from(bytes).unwrap_or(i64::MAX));
+        crate::counting_allocator::credit_moved(
+            self,
+            sign * i64::try_from(bytes).unwrap_or(i64::MAX),
+        );
         #[cfg(not(test))]
         let _ = (bytes, sign);
     }
@@ -1019,7 +1023,11 @@ mod tests {
         assert_eq!(g.reserved_bytes(), 0);
         assert_eq!(g.peak_reserved_bytes(), 900, "a release lowered the peak");
         let c = g.try_reserve(400).unwrap();
-        assert_eq!(g.peak_reserved_bytes(), 900, "a smaller later total raised or replaced it");
+        assert_eq!(
+            g.peak_reserved_bytes(),
+            900,
+            "a smaller later total raised or replaced it"
+        );
         assert!(g.try_reserve(700).is_err());
         assert_eq!(g.peak_reserved_bytes(), 900, "a refused request counted");
         drop(c);

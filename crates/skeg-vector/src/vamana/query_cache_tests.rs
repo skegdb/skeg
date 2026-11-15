@@ -69,7 +69,11 @@ fn a_full_budget_skips_caching_and_changes_no_answer() {
 
     let roomy = QueryCacheGovernor::new(u64::MAX);
     set_caches(&mut idx, Some(&roomy));
-    assert_eq!(answers(&idx), uncached, "an unlimited cache changed an answer");
+    assert_eq!(
+        answers(&idx),
+        uncached,
+        "an unlimited cache changed an answer"
+    );
     let roomy_used = roomy.stats().used;
 
     let limit = 8 * row_cache_admission::per_row(DIM) as u64;
@@ -80,7 +84,10 @@ fn a_full_budget_skips_caching_and_changes_no_answer() {
     let stats = full.stats();
     assert!(stats.skipped_rows > 0, "the budget never filled: {stats:?}");
     assert!(stats.used <= limit, "{stats:?}");
-    assert!(roomy_used > limit, "the unlimited run cached too little to compare: {roomy_used}");
+    assert!(
+        roomy_used > limit,
+        "the unlimited run cached too little to compare: {roomy_used}"
+    );
 }
 
 /// A row replaced in its slot while a reader holds it keeps its credit until
@@ -93,7 +100,15 @@ fn an_overwritten_row_keeps_its_credit_until_its_last_reader() {
     let idx = index(tmp.path(), Some(&governor));
     let row = row_cache_admission::row_bytes(DIM) as u64;
     let tables = governor.stats().used;
-    let slots = idx.base.row_cache.as_ref().unwrap().lock().unwrap().slots.len() as u32;
+    let slots = idx
+        .base
+        .row_cache
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .slots
+        .len() as u32;
     // A base smaller than its table would never collide.
     assert!(u64::from(slots) < ROWS);
 
@@ -101,7 +116,11 @@ fn an_overwritten_row_keeps_its_credit_until_its_last_reader() {
     assert_eq!(governor.stats().used, tables + row);
     let _other = idx.read_vector(&idx.base, slots).unwrap();
     assert_eq!(governor.stats().overwrites, 1);
-    assert_eq!(governor.stats().used, tables + 2 * row, "the overwritten row lost its credit while read");
+    assert_eq!(
+        governor.stats().used,
+        tables + 2 * row,
+        "the overwritten row lost its credit while read"
+    );
     drop(held);
     assert_eq!(governor.stats().used, tables + row);
 }
@@ -129,7 +148,11 @@ fn a_base_swap_returns_the_old_segments_after_their_last_reader() {
     });
     // The new base's cache draws from the process budget, not this one.
     idx.consolidate().unwrap().expect_clean();
-    assert_eq!(governor.stats().used, row, "only the held row is still charged");
+    assert_eq!(
+        governor.stats().used,
+        row,
+        "only the held row is still charged"
+    );
     go.send(()).unwrap();
     finished.recv().unwrap();
     reader.join().unwrap();
@@ -139,5 +162,9 @@ fn a_base_swap_returns_the_old_segments_after_their_last_reader() {
     let _ = answers(&idx);
     assert!(governor.stats().used > 0);
     drop(idx);
-    assert_eq!(governor.stats().used, 0, "a dropped index left credit behind");
+    assert_eq!(
+        governor.stats().used,
+        0,
+        "a dropped index left credit behind"
+    );
 }

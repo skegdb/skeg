@@ -53,7 +53,8 @@ impl Defects {
         let freed = growth.push(&mut self.list, d);
         if freed != 0 {
             let held = self.held.as_mut().expect("just grown");
-            held.resize(held.bytes() - freed).expect("a shrink is never refused");
+            held.resize(held.bytes() - freed)
+                .expect("a shrink is never refused");
         }
         Ok(())
     }
@@ -65,9 +66,17 @@ impl Defects {
     pub(crate) fn grow(&mut self, budget: &Budget, bytes: Option<u64>) -> Result<(), StreamError> {
         const WHAT: &str = "a replay's defects";
         match &mut self.held {
-            None => self.held = Some(budget.charge_size(WHAT, bytes).map_err(StreamError::Refused)?),
+            None => {
+                self.held = Some(
+                    budget
+                        .charge_size(WHAT, bytes)
+                        .map_err(StreamError::Refused)?,
+                )
+            }
             Some(held) => {
-                let want = bytes.and_then(|b| held.bytes().checked_add(b)).ok_or_else(|| StreamError::Refused(Refusal::Overflow { what: WHAT.into() }))?;
+                let want = bytes
+                    .and_then(|b| held.bytes().checked_add(b))
+                    .ok_or_else(|| StreamError::Refused(Refusal::Overflow { what: WHAT.into() }))?;
                 held.resize(want).map_err(StreamError::Refused)?;
             }
         }
@@ -104,10 +113,21 @@ impl DefectGrowth {
         const SLOT: usize = std::mem::size_of::<Defect>();
         let cap = list.capacity();
         let more = if list.len() == cap { cap.max(4) } else { 0 };
-        let slots = if more == 0 { Some(0) } else { cap.checked_add(more).and_then(|c| c.checked_mul(SLOT)) };
+        let slots = if more == 0 {
+            Some(0)
+        } else {
+            cap.checked_add(more).and_then(|c| c.checked_mul(SLOT))
+        };
         let strings = d.file.capacity().checked_add(d.detail.capacity());
-        let adds = slots.zip(strings).and_then(|(a, b)| a.checked_add(b)).map(|b| b as u64);
-        Self { adds, more, old: if more == 0 { 0 } else { (cap * SLOT) as u64 } }
+        let adds = slots
+            .zip(strings)
+            .and_then(|(a, b)| a.checked_add(b))
+            .map(|b| b as u64);
+        Self {
+            adds,
+            more,
+            old: if more == 0 { 0 } else { (cap * SLOT) as u64 },
+        }
     }
 
     /// Push `d`, the vector grown as charged: the bytes of the buffer let go.
@@ -158,13 +178,25 @@ pub(crate) fn read_prefix(mut f: impl Read, buf: &mut [u8]) -> io::Result<usize>
 }
 
 fn changed(file: &Path) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("{} changed while it was read", file.display()))
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{} changed while it was read", file.display()),
+    )
 }
 
-fn header(file: &Path, f: &mut impl Read, magic: u32) -> io::Result<Result<(usize, usize), Defect>> {
+fn header(
+    file: &Path,
+    f: &mut impl Read,
+    magic: u32,
+) -> io::Result<Result<(usize, usize), Defect>> {
     let mut h = [0u8; HEADER_LEN];
     if read_full(f, &mut h)? < HEADER_LEN {
-        return Ok(Err(defect(file, Some(0), DefectKind::BadHeader, "not a version-1 header of this file")));
+        return Ok(Err(defect(
+            file,
+            Some(0),
+            DefectKind::BadHeader,
+            "not a version-1 header of this file",
+        )));
     }
     Ok(base_header(file, &h, magic))
 }
@@ -192,11 +224,27 @@ pub(crate) fn segment_facts(
         Err(e) => Err(e),
     };
     let Some(mut graph) = open(&gp)? else {
-        defects.push(budget, defect(&gp, None, DefectKind::MissingFile, "a segment always has it"))?;
+        defects.push(
+            budget,
+            defect(
+                &gp,
+                None,
+                DefectKind::MissingFile,
+                "a segment always has it",
+            ),
+        )?;
         return Ok(None);
     };
     let Some(mut vectors) = open(&vp)? else {
-        defects.push(budget, defect(&vp, None, DefectKind::MissingFile, "a segment always has it"))?;
+        defects.push(
+            budget,
+            defect(
+                &vp,
+                None,
+                DefectKind::MissingFile,
+                "a segment always has it",
+            ),
+        )?;
         return Ok(None);
     };
     let versions = open(&sp)?;
@@ -216,33 +264,75 @@ pub(crate) fn segment_facts(
         }
     };
     if vdim != dim {
-        defects.push(budget, defect(&vp, Some(12), DefectKind::DimMismatch, format!("dim {vdim}, the graph's {dim}")))?;
+        defects.push(
+            budget,
+            defect(
+                &vp,
+                Some(12),
+                DefectKind::DimMismatch,
+                format!("dim {vdim}, the graph's {dim}"),
+            ),
+        )?;
         return Ok(None);
     }
     if vn != n {
-        defects.push(budget, defect(&vp, Some(8), DefectKind::CountMismatch, format!("{vn} rows, the graph's {n}")))?;
+        defects.push(
+            budget,
+            defect(
+                &vp,
+                Some(8),
+                DefectKind::CountMismatch,
+                format!("{vn} rows, the graph's {n}"),
+            ),
+        )?;
         return Ok(None);
     }
     for (file, len, want) in [
         (&gp, glen, exact_len(&[(n, 8), (n, NODE_LEN)])),
-        (&vp, vlen, dim.checked_mul(4).and_then(|row| exact_len(&[(n, row)]))),
+        (
+            &vp,
+            vlen,
+            dim.checked_mul(4).and_then(|row| exact_len(&[(n, row)])),
+        ),
     ] {
         if want.map(|w| w as u64) != Some(len) {
-            defects.push(budget, defect(file, None, DefectKind::SizeMismatch, format!("{len} bytes, its header implies {want:?}")))?;
+            defects.push(
+                budget,
+                defect(
+                    file,
+                    None,
+                    DefectKind::SizeMismatch,
+                    format!("{len} bytes, its header implies {want:?}"),
+                ),
+            )?;
             return Ok(None);
         }
     }
-    let shape = SegmentShape { rows: n as u64, dim: dim as u32 };
+    let shape = SegmentShape {
+        rows: n as u64,
+        dim: dim as u32,
+    };
     if let Some(f) = &versions {
         let len = f.metadata()?.len();
         if Some(len) != shape.rows.checked_mul(8) {
-            defects.push(budget, defect(&sp, None, DefectKind::VersionsMismatch, format!("{len} bytes for {} rows", shape.rows)))?;
+            defects.push(
+                budget,
+                defect(
+                    &sp,
+                    None,
+                    DefectKind::VersionsMismatch,
+                    format!("{len} bytes for {} rows", shape.rows),
+                ),
+            )?;
             return Ok(None);
         }
     }
     let windows = if versions.is_some() { 2 } else { 1 };
     let _charge = budget
-        .charge_size("a segment's read windows", (window as u64).checked_mul(windows))
+        .charge_size(
+            "a segment's read windows",
+            (window as u64).checked_mul(windows),
+        )
         .map_err(StreamError::Refused)?;
     let mut versions = versions.map(|f| BufReader::with_capacity(window, f));
     // The ids follow the graph's header, the versions start their file.
@@ -270,7 +360,9 @@ pub(crate) fn segment_facts(
 /// The largest record a log of `dim` holds, with its checksum.
 #[must_use]
 pub(crate) fn wal_record_max(dim: u32) -> Option<usize> {
-    (dim as usize).checked_mul(4)?.checked_add(1 + 8 + 8 + 9 + CRC_LEN)
+    (dim as usize)
+        .checked_mul(4)?
+        .checked_add(1 + 8 + 8 + 9 + CRC_LEN)
 }
 
 /// What a streamed log was.
@@ -299,7 +391,9 @@ impl RecordBuf {
             self.bytes = Vec::new();
             self.charge
                 .resize(self.window.checked_add(len as u64).ok_or_else(|| {
-                    StreamError::Refused(Refusal::Overflow { what: "a log record's buffer".into() })
+                    StreamError::Refused(Refusal::Overflow {
+                        what: "a log record's buffer".into(),
+                    })
                 })?)
                 .map_err(StreamError::Refused)?;
             self.bytes = vec![0; len];
@@ -325,10 +419,21 @@ pub(crate) fn log_facts<R: Read>(
     mut emit: impl FnMut(u64, u64, Fact) -> Result<(), StreamError>,
 ) -> Result<Result<LogShape, Defect>, StreamError> {
     if wal_record_max(dim).is_none() {
-        return Ok(Err(defect(file, Some(0), DefectKind::BadHeader, "dim too large")));
+        return Ok(Err(defect(
+            file,
+            Some(0),
+            DefectKind::BadHeader,
+            "dim too large",
+        )));
     }
-    let charge = budget.charge("a log's read window", window as u64).map_err(StreamError::Refused)?;
-    let mut rec = RecordBuf { bytes: Vec::new(), charge, window: window as u64 };
+    let charge = budget
+        .charge("a log's read window", window as u64)
+        .map_err(StreamError::Refused)?;
+    let mut rec = RecordBuf {
+        bytes: Vec::new(),
+        charge,
+        window: window as u64,
+    };
     let mut r = BufReader::with_capacity(window, f);
     // The header, or the first bytes of a headerless log's first record.
     let mut start = [0u8; 5];
@@ -337,15 +442,21 @@ pub(crate) fn log_facts<R: Read>(
         return Err(changed(file).into());
     }
     let start = &start[..got];
-    let (format, mut pos, mut carried): (WalFormat, u64, &[u8]) = if start.starts_with(WAL_V3_HEADER) {
-        (WalFormat::V3, WAL_V3_HEADER.len() as u64, &[])
-    } else if start.starts_with(WAL_V2_HEADER) {
-        (WalFormat::V2, WAL_V2_HEADER.len() as u64, &[])
-    } else if start.starts_with(b"SKWL") || start.first().is_some_and(|b| *b > WAL_DELETE) {
-        return Ok(Err(defect(file, Some(0), DefectKind::WalBadHeader, "neither a framed log nor a headerless one")));
-    } else {
-        (WalFormat::V1, 0, start)
-    };
+    let (format, mut pos, mut carried): (WalFormat, u64, &[u8]) =
+        if start.starts_with(WAL_V3_HEADER) {
+            (WalFormat::V3, WAL_V3_HEADER.len() as u64, &[])
+        } else if start.starts_with(WAL_V2_HEADER) {
+            (WalFormat::V2, WAL_V2_HEADER.len() as u64, &[])
+        } else if start.starts_with(b"SKWL") || start.first().is_some_and(|b| *b > WAL_DELETE) {
+            return Ok(Err(defect(
+                file,
+                Some(0),
+                DefectKind::WalBadHeader,
+                "neither a framed log nor a headerless one",
+            )));
+        } else {
+            (WalFormat::V1, 0, start)
+        };
     let v3 = format == WalFormat::V3;
     let lead = if v3 { 1 + 8 + 8 } else { 1 + 8 };
     let crc = if format == WalFormat::V1 { 0 } else { CRC_LEN };
@@ -373,30 +484,55 @@ pub(crate) fn log_facts<R: Read>(
                 let reference = if !v3 {
                     0
                 } else if left as usize <= lead {
-                    return Ok(Ok(LogShape { format, records, torn_tail: Some((pos, left)) }));
+                    return Ok(Ok(LogShape {
+                        format,
+                        records,
+                        torn_tail: Some((pos, left)),
+                    }));
                 } else {
                     match probe[lead] {
                         WAL_REF_UNCHANGED | WAL_REF_CLEARED => 1,
                         WAL_REF_BLOB => 9,
                         tag => {
-                            return Ok(Err(defect(file, Some(pos as usize + lead), DefectKind::WalUnknownRef, format!("tag {tag}"))));
+                            return Ok(Err(defect(
+                                file,
+                                Some(pos as usize + lead),
+                                DefectKind::WalUnknownRef,
+                                format!("tag {tag}"),
+                            )));
                         }
                     }
                 };
                 dim as usize * 4 + lead + reference
             }
             WAL_DELETE => lead,
-            op => return Ok(Err(defect(file, Some(pos as usize), DefectKind::WalUnknownOp, format!("op {op}")))),
+            op => {
+                return Ok(Err(defect(
+                    file,
+                    Some(pos as usize),
+                    DefectKind::WalUnknownOp,
+                    format!("op {op}"),
+                )));
+            }
         };
         let len = body + crc;
         if left < len as u64 {
-            return Ok(Ok(LogShape { format, records, torn_tail: Some((pos, left)) }));
+            return Ok(Ok(LogShape {
+                format,
+                records,
+                torn_tail: Some((pos, left)),
+            }));
         }
         let buf = rec.fit(len)?;
         buf[..probed].copy_from_slice(&probe[..probed]);
         take(&mut r, &mut buf[probed..len])?;
         if crc > 0 && crc32c::crc32c(&buf[..body]) != u32_at(buf, body) {
-            return Ok(Err(defect(file, Some(pos as usize), DefectKind::WalChecksum, "checksum mismatch")));
+            return Ok(Err(defect(
+                file,
+                Some(pos as usize),
+                DefectKind::WalChecksum,
+                "checksum mismatch",
+            )));
         }
         let id = u64_at(buf, 1);
         let version = if v3 { u64_at(buf, 9) } else { 0 };
@@ -406,7 +542,11 @@ pub(crate) fn log_facts<R: Read>(
                 WAL_REF_CLEARED => PayloadRef::Cleared,
                 _ => PayloadRef::Blob(u64_at(buf, lead + 1)),
             });
-            Fact::Insert { offset: pos, version, payload }
+            Fact::Insert {
+                offset: pos,
+                version,
+                payload,
+            }
         } else {
             Fact::Delete { version }
         };
@@ -414,7 +554,11 @@ pub(crate) fn log_facts<R: Read>(
         records += 1;
         pos += len as u64;
     }
-    Ok(Ok(LogShape { format, records, torn_tail: None }))
+    Ok(Ok(LogShape {
+        format,
+        records,
+        torn_tail: None,
+    }))
 }
 
 #[cfg(test)]

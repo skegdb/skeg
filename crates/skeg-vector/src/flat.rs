@@ -489,7 +489,12 @@ impl FlatIndex {
     /// most, dead ones included: the disk index's window contract over one
     /// layer, so windows resumed at their `next` take each live id once
     /// while the index is unchanged.
-    pub fn live_window(&self, from: usize, max: usize, out: &mut Vec<(usize, u64, VectorVersion)>) -> crate::LiveWindow {
+    pub fn live_window(
+        &self,
+        from: usize,
+        max: usize,
+        out: &mut Vec<(usize, u64, VectorVersion)>,
+    ) -> crate::LiveWindow {
         let len = self.ids.len();
         let end = from.saturating_add(max).min(len);
         for row in from.min(len)..end {
@@ -497,7 +502,11 @@ impl FlatIndex {
                 out.push((row, self.ids[row], VectorVersion::new(self.versions[row])));
             }
         }
-        crate::LiveWindow { len, next: end.max(from.min(len)), shape: crate::vamana::layer_shape([len, self.live.count_ones(..)]) }
+        crate::LiveWindow {
+            len,
+            next: end.max(from.min(len)),
+            shape: crate::vamana::layer_shape([len, self.live.count_ones(..)]),
+        }
     }
 
     /// Up to `limit` live ids with their versions, after at most `limit`
@@ -932,7 +941,12 @@ impl FlatIndex {
     }
 
     /// The `k` live rows with the greatest `key`, returned best-first.
-    fn select_top_k<K, F>(&self, k: usize, exclude: Option<crate::Exclude<'_>>, mut key: F) -> Vec<(K, usize)>
+    fn select_top_k<K, F>(
+        &self,
+        k: usize,
+        exclude: Option<crate::Exclude<'_>>,
+        mut key: F,
+    ) -> Vec<(K, usize)>
     where
         K: Ord,
         F: FnMut(usize) -> K,

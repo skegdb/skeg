@@ -14,8 +14,8 @@ use tracing::error;
 
 use super::Persistence;
 use super::{
-    DropCredit, IndexGeneration, ShardError, ShardReq, ShardResp, ShardSet, VindexInfoAnswer, VindexInfoRow,
-    VindexPresence, VindexRow, mint_generation, reject_scope_separator, unscope_key,
+    DropCredit, IndexGeneration, ShardError, ShardReq, ShardResp, ShardSet, VindexInfoAnswer,
+    VindexInfoRow, VindexPresence, VindexRow, mint_generation, reject_scope_separator, unscope_key,
     validate_vindex_name,
 };
 
@@ -146,7 +146,8 @@ impl ShardSet {
         persistence: Persistence,
         l_search: Option<u32>,
     ) -> Result<(), ShardError> {
-        self.vindex_create_of(name, dim, kind, backend, persistence, l_search, None).await
+        self.vindex_create_of(name, dim, kind, backend, persistence, l_search, None)
+            .await
     }
 
     /// The create, minting the index's generation or - for a conversion
@@ -207,10 +208,9 @@ impl ShardSet {
         // paths, promised before the file is measured through one, then the
         // intent recorded and cleared, and the name in every shard's request.
         let reserve = |bytes| {
-            self.inner
-                .memory
-                .try_reserve(bytes)
-                .map_err(|e| ShardError::Admission(crate::admission::AdmissionError::MemoryAtWrite(e)))
+            self.inner.memory.try_reserve(bytes).map_err(|e| {
+                ShardError::Admission(crate::admission::AdmissionError::MemoryAtWrite(e))
+            })
         };
         let _paths = reserve(crate::catalog_intent::path_bytes(&self.inner.root))?;
         let _making = reserve(
@@ -254,14 +254,17 @@ impl ShardSet {
                 "vindex '{name}' has an unfinished catalogue operation; reopen                  the store to resolve it"
             )));
         }
-        writable.record_intent(crate::catalog_intent::Op::Create, &name)
+        writable
+            .record_intent(crate::catalog_intent::Op::Create, &name)
             .map_err(intent)?;
 
         // ONE generation for the whole fan-out. Every shard records the same
         // incarnation, so a blob key means the same thing wherever the row
         // ends up - including after a reshard moves it.
         #[cfg(test)]
-        let generation = given.or_else(|| super::provenance::take_forced(&name)).unwrap_or_else(mint_generation);
+        let generation = given
+            .or_else(|| super::provenance::take_forced(&name))
+            .unwrap_or_else(mint_generation);
         #[cfg(not(test))]
         let generation = given.unwrap_or_else(mint_generation);
         match self
@@ -373,7 +376,8 @@ impl ShardSet {
         };
         // A drop cannot be undone - by the time one shard refuses, the others
         // have already deleted their data - so it is recorded to be FINISHED.
-        writable.record_intent(crate::catalog_intent::Op::Drop, &name)
+        writable
+            .record_intent(crate::catalog_intent::Op::Drop, &name)
             .map_err(intent)?;
         let outcome = self
             .broadcast_drop(&name, || ShardReq::VindexDrop {
@@ -415,7 +419,8 @@ impl ShardSet {
                 // follows. Leaving it would let a recreated name inherit
                 // centroids and an owner map for data nobody has.
                 let n = self.inner.n;
-                let whole = super::shards_listing(writable.path(), n, &name).map_or(true, |listed| listed == n);
+                let whole = super::shards_listing(writable.path(), n, &name)
+                    .map_or(true, |listed| listed == n);
                 if !whole && let Err(sidecar) = self.drop_router_state(&name).await {
                     error!("router state of partly dropped '{name}' not removed: {sidecar}");
                 }
@@ -428,7 +433,10 @@ impl ShardSet {
         // describes: without this, recreating the same name inherits stale
         // centroids and an owner map for gone data. Drop the
         // sidecar and the in-RAM state, propagating a sidecar-removal error.
-        crate::gate_at!(crate::failpoint::PlacementFailpoint::DropBeforeRouterState, &name);
+        crate::gate_at!(
+            crate::failpoint::PlacementFailpoint::DropBeforeRouterState,
+            &name
+        );
         self.drop_router_state(&name).await?;
         Ok(())
     }
@@ -782,14 +790,32 @@ mod tests {
             (QuantKind::Pq { m: 1, k: 2 }, false),
             (QuantKind::Pq { m: 1, k: 2 }, true),
         ] {
-            let response = shards.call(0, ShardReq::VindexCreate {
-                name: "internal-unsupported".to_owned(), dim: 8, kind, disk,
-                persistence: Persistence::Durable, l_search: 32,
-                generation: mint_generation(),
-            }).await.unwrap();
-            assert!(matches!(response, ShardResp::Err(ref message) if message.contains("not supported by the disk backend")),
-                "worker did not refuse unsupported kind before building");
-            assert!(shards.vindex_info_scoped("internal-unsupported").await.unwrap().is_none());
+            let response = shards
+                .call(
+                    0,
+                    ShardReq::VindexCreate {
+                        name: "internal-unsupported".to_owned(),
+                        dim: 8,
+                        kind,
+                        disk,
+                        persistence: Persistence::Durable,
+                        l_search: 32,
+                        generation: mint_generation(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(response, ShardResp::Err(ref message) if message.contains("not supported by the disk backend")),
+                "worker did not refuse unsupported kind before building"
+            );
+            assert!(
+                shards
+                    .vindex_info_scoped("internal-unsupported")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         }
         shards.shutdown().await.unwrap();
     }

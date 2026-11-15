@@ -8,26 +8,29 @@
 
 pub mod affinity;
 pub mod aligned;
+pub mod beneath;
 mod cgroup;
 pub mod durability;
 pub mod file;
-pub mod beneath;
 pub mod lock;
 mod process;
-pub use process::{accept_error_is_transient, cpu_seconds, fd_limit, open_fd_count, raise_fd_limit, rss_bytes, thread_cpu_ns};
+pub use process::{
+    accept_error_is_transient, cpu_seconds, fd_limit, open_fd_count, raise_fd_limit, rss_bytes,
+    thread_cpu_ns,
+};
 pub mod uring;
 
 pub use affinity::{QosClass, current_thread_qos, pin_current_thread_to_performance_core};
 pub use aligned::AlignedBytes;
-pub use durability::{DURABILITY_MODEL, DurabilityModel, resolve_durability_model};
-pub use file::{
-    BUFFER_ALIGNMENT, MappedFile, PlatformFile, advise_sequential_file, next_data, open_regular_nofollow,
-    read_bounded,
-    read_small_bytes, read_small_file, release_page_cache, sync_dir, sync_reads_on_this_thread,
-};
-pub use beneath::{Dir, Kind, Stat, sync_file};
 #[cfg(any(test, feature = "testing"))]
 pub use beneath::sync_log;
+pub use beneath::{Dir, Kind, Stat, sync_file};
+pub use durability::{DURABILITY_MODEL, DurabilityModel, resolve_durability_model};
+pub use file::{
+    BUFFER_ALIGNMENT, MappedFile, PlatformFile, advise_sequential_file, next_data,
+    open_regular_nofollow, read_bounded, read_small_bytes, read_small_file, release_page_cache,
+    sync_dir, sync_reads_on_this_thread,
+};
 pub use lock::{DirLock, ExclusiveDirLock, LOCK_FILE};
 #[cfg(all(target_os = "linux", feature = "uring"))]
 pub use uring::UringBatchReader;
@@ -125,8 +128,7 @@ pub fn num_performance_cores() -> usize {
 }
 
 fn fallback_parallelism() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
+    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
 }
 
 #[cfg(target_os = "macos")]

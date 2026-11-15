@@ -274,10 +274,12 @@ fn put_moves_and_a_hit_shares_the_row_whose_reader_survives_eviction() {
 fn caches_are_segment_local_and_their_storage_adds_up() {
     let governor = unlimited();
     let before = live_bytes();
-    let mut first = RowSlotCache::new(1024 * 1024, DIM, &governor).expect("a budget that fits rows");
+    let mut first =
+        RowSlotCache::new(1024 * 1024, DIM, &governor).expect("a budget that fits rows");
     first.put(0, cached(vec![1.0; DIM]));
     let one = live_bytes() - before;
-    let mut second = RowSlotCache::new(1024 * 1024, DIM, &governor).expect("a budget that fits rows");
+    let mut second =
+        RowSlotCache::new(1024 * 1024, DIM, &governor).expect("a budget that fits rows");
     second.put(0, cached(vec![2.0; DIM]));
     assert_eq!(live_bytes() - before, 2 * one);
     assert_eq!(first.get(0).unwrap()[0], 1.0);
@@ -293,10 +295,7 @@ fn populated_default_cache_fits_at_dim_1024_and_drops_all_storage() {
     let before = live_bytes();
     let mut cache = RowSlotCache::new(budget, DIM, &governor).expect("a budget that fits rows");
     for row in 0..cache.slots.len() {
-        cache.put(
-            u32::try_from(row).unwrap(),
-            cached(vec![1.0; DIM]),
-        );
+        cache.put(u32::try_from(row).unwrap(), cached(vec![1.0; DIM]));
     }
     let owned = live_bytes() - before;
     assert!(owned <= isize::try_from(budget).unwrap());

@@ -54,12 +54,12 @@
 
 mod build;
 mod format;
-mod ivf;
 mod fsx;
+mod ivf;
 mod lsm;
+mod open_bound;
 mod sized_table;
 mod walk;
-mod open_bound;
 pub use open_bound::{open_heap_bound, open_heap_bound_for};
 #[cfg(test)]
 mod base_protocol_trace;
@@ -80,12 +80,13 @@ use build::{
 };
 
 use format::{
-    BASE_ID_FILE, FORMAT_VERSION, GRAPH_FILE, GRAPH_MAGIC, HEADER_LEN, TIER_CACHE_FILE, TIER_CACHE_HEADER,
-    TIER_CHUNK_ROWS, TIER_FILE, VEC_MAGIC, VECTOR_WRITE_BUFFER_BYTES, VECTORS_FILE,
-    read_f32_rows_sequential, read_tier, read_tier_cache, read_versions, save_segment, write_tier,
-    write_tier_cache,
+    BASE_ID_FILE, FORMAT_VERSION, GRAPH_FILE, GRAPH_MAGIC, HEADER_LEN, TIER_CACHE_FILE,
+    TIER_CACHE_HEADER, TIER_CHUNK_ROWS, TIER_FILE, VEC_MAGIC, VECTOR_WRITE_BUFFER_BYTES,
+    VECTORS_FILE, read_f32_rows_sequential, read_tier, read_tier_cache, read_versions,
+    save_segment, write_tier, write_tier_cache,
 };
 
+use sized_table::SizedTable;
 pub use stats::{EntryCache, SearchPlan, SearchStats};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -94,11 +95,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
-use sized_table::SizedTable;
-pub use wal::{PayloadRef, delta_log_records_versions, insert_record_bytes};
 use wal::{
     DELTA_LOG_FILE, DeltaWalFormat, DeltaWalOp, decode_wal, encode_wal_record, write_framed_wal,
 };
+pub use wal::{PayloadRef, delta_log_records_versions, insert_record_bytes};
 
 use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
@@ -108,16 +108,15 @@ use skeg_simd::{cosine_f32, dot_int8};
 use smallvec::SmallVec;
 
 use crate::VectorVersion;
-use crate::query_cache::{Credit, QueryCacheGovernor};
 use crate::ivf_router::IvfRouter;
 use crate::quant::{MAX_VECTOR_DIM, QuantKind, QuantizedVectors, Tq1ProxyMode};
+use crate::query_cache::{Credit, QueryCacheGovernor};
 use crate::source::{InMemoryVectorSource, VectorSource};
 use crate::tq1_control::Tq1ProxyController;
 use crate::visited::VisitedBitset;
 
 /// Internal dense vector id (0..n).
 pub type VecId = u32;
-
 
 /// Maximum out-degree the `Node` can physically hold.
 const MAX_R: usize = 64;
@@ -584,12 +583,7 @@ impl VamanaIndex {
     /// [`VamanaConfig`] bound is invalid ([`try_build`](Self::try_build)
     /// returns the bounded configuration errors instead).
     #[must_use]
-    pub fn build(
-        vectors: Vec<f32>,
-        ids: Vec<u64>,
-        dim: usize,
-        config: &VamanaConfig,
-    ) -> Self {
+    pub fn build(vectors: Vec<f32>, ids: Vec<u64>, dim: usize, config: &VamanaConfig) -> Self {
         Self::try_build(vectors, ids, dim, config).unwrap_or_else(|e| panic!("{e}"))
     }
 
@@ -1148,7 +1142,11 @@ pub fn install_entry_cache(on: bool) -> Result<(), bool> {
 /// opened, for a holder to promise first.
 #[must_use]
 pub fn entry_cache_bytes() -> usize {
-    if entry_cache_enabled() { EntrySlotCache::BYTES } else { 0 }
+    if entry_cache_enabled() {
+        EntrySlotCache::BYTES
+    } else {
+        0
+    }
 }
 
 /// What making an empty index allocates and frees again: the writer of its
@@ -1362,7 +1360,11 @@ fn set_current_slot(dir: &Path, slot: Slot) -> io::Result<()> {
 
 /// `fsx::sync_dir(dir)`, refused with `refused` when `fp` is armed.
 #[cfg_attr(not(any(test, feature = "failpoints")), allow(unused_variables))]
-pub(super) fn sync_dir_behind(fp: crate::failpoint::WriteFailpoint, dir: &Path, refused: &'static str) -> io::Result<()> {
+pub(super) fn sync_dir_behind(
+    fp: crate::failpoint::WriteFailpoint,
+    dir: &Path,
+    refused: &'static str,
+) -> io::Result<()> {
     crate::fp!(fp, Err(io::Error::other(refused)));
     fsx::sync_dir(dir)
 }
@@ -1460,7 +1462,14 @@ fn install_base_generation(dir: &Path, built_tmp: &Path) -> io::Result<Installed
     // Flat base files are dead once there is a CURRENT. Checked on every
     // install, not only the first: an install that could not certify its
     // CURRENT leaves them in place.
-    for f in [GRAPH_FILE, VECTORS_FILE, TIER_CACHE_FILE, BASE_ID_FILE, format::ATTR_FILE, format::ATTR_TMP_FILE] {
+    for f in [
+        GRAPH_FILE,
+        VECTORS_FILE,
+        TIER_CACHE_FILE,
+        BASE_ID_FILE,
+        format::ATTR_FILE,
+        format::ATTR_TMP_FILE,
+    ] {
         note(gone(fsx::remove_file(&dir.join(f))));
     }
     // A router sidecar at the index level is dead once there is a CURRENT:
@@ -1529,12 +1538,16 @@ fn injected<T>(fp: crate::failpoint::WriteFailpoint, r: io::Result<T>) -> io::Re
 /// may already be gone from the WAL.
 fn reopen_runs(dir: &Path, read_only: bool) -> io::Result<Vec<u64>> {
     use crate::failpoint::WriteFailpoint::{ReopenRunEntry, ReopenRunListing};
-    let listing = |e: io::Error| io::Error::new(e.kind(), format!("listing runs of {}: {e}", dir.display()));
+    let listing =
+        |e: io::Error| io::Error::new(e.kind(), format!("listing runs of {}: {e}", dir.display()));
     let mut seqs = Vec::new();
     for entry in injected(ReopenRunListing, std::fs::read_dir(dir)).map_err(listing)? {
         let entry = injected(ReopenRunEntry, entry).map_err(listing)?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(seq) = name.strip_prefix("run-").and_then(|s| s.parse::<u64>().ok()) else {
+        let Some(seq) = name
+            .strip_prefix("run-")
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
             continue;
         };
         let marker = entry.path().join(RUN_OK_FILE);
@@ -1570,7 +1583,11 @@ fn hash_table_bytes(rows: u64, slot: usize) -> u64 {
         0 => 0,
         1..=3 => 4,
         4..=7 => 8,
-        r => r.saturating_mul(8).div_ceil(7).checked_next_power_of_two().unwrap_or(u64::MAX),
+        r => r
+            .saturating_mul(8)
+            .div_ceil(7)
+            .checked_next_power_of_two()
+            .unwrap_or(u64::MAX),
     };
     sized_table::table_bytes(usize::try_from(buckets).unwrap_or(usize::MAX), slot) as u64
 }
@@ -1592,7 +1609,12 @@ fn tier_open_bytes(n: u64, dim: usize, tier: QuantKind, workers: u64) -> u64 {
             let sub = d / m.max(1);
             mul(2, mul(sample, mul(4, d)))
                 .saturating_add(mul(4, mul(k, d)))
-                .saturating_add(mul(workers, mul(8, mul(k, sub)).saturating_add(mul(4, sample)).saturating_add(mul(4, k))))
+                .saturating_add(mul(
+                    workers,
+                    mul(8, mul(k, sub))
+                        .saturating_add(mul(4, sample))
+                        .saturating_add(mul(4, k)),
+                ))
                 .saturating_add(mul(n, m))
                 .saturating_add(chunk)
         }
@@ -1604,12 +1626,19 @@ fn tier_open_bytes(n: u64, dim: usize, tier: QuantKind, workers: u64) -> u64 {
             let mut t = mul(8192, mul(4, d))
                 .saturating_add(mul(rows, code.saturating_add(32)))
                 .saturating_add(mul(3, mul(n, code.saturating_add(4))).saturating_add(88))
-                .saturating_add(mul(workers, mul(4, d).saturating_add(mul(8, padded)).saturating_add(code)))
+                .saturating_add(mul(
+                    workers,
+                    mul(4, d)
+                        .saturating_add(mul(8, padded))
+                        .saturating_add(code),
+                ))
                 .saturating_add(chunk);
             // The 1-bit calibration opt-ins: a sample and a buffer of rows,
             // and a full f32 copy.
             if bits == 1 {
-                t = t.saturating_add(mul(2, mul(rows, mul(4, d)))).saturating_add(mul(n, mul(4, d)));
+                t = t
+                    .saturating_add(mul(2, mul(rows, mul(4, d))))
+                    .saturating_add(mul(n, mul(4, d)));
             }
             t
         }
@@ -1639,10 +1668,18 @@ fn segment_kept_bytes(n: u64, dim: usize, tier: QuantKind) -> u64 {
     let mul = |a: u64, b: u64| a.saturating_mul(b);
     let codes = match tier {
         QuantKind::Pq { m, .. } => mul(n, m as u64),
-        QuantKind::TurboQuant { bits } => mul(n, (mul(crate::quant::tq_code_dim(dim, bits) as u64, u64::from(bits)) / 8).saturating_add(4)),
+        QuantKind::TurboQuant { bits } => mul(
+            n,
+            (mul(crate::quant::tq_code_dim(dim, bits) as u64, u64::from(bits)) / 8)
+                .saturating_add(4),
+        ),
         QuantKind::Int8 | QuantKind::F32 | QuantKind::Binary => mul(n, dim as u64),
     };
-    mul(n, 8).saturating_add(mul(n, node)).saturating_add(codes).saturating_add(hash_table_bytes(n, 16)).saturating_add(mul(n, 8))
+    mul(n, 8)
+        .saturating_add(mul(n, node))
+        .saturating_add(codes)
+        .saturating_add(hash_table_bytes(n, 16))
+        .saturating_add(mul(n, 8))
 }
 
 fn open_segment(
@@ -1954,7 +1991,14 @@ fn open_segment(
     #[cfg(any(test, feature = "failpoints"))]
     if let Some(cache) = &row_cache {
         let cache = cache.lock().expect("row cache poisoned");
-        crate::query_cache::probe::label(&cache.table, format!("table dir={} dim={dim} rows={n} slots={}", bdir.display(), cache.slots.len()));
+        crate::query_cache::probe::label(
+            &cache.table,
+            format!(
+                "table dir={} dim={dim} rows={n} slots={}",
+                bdir.display(),
+                cache.slots.len()
+            ),
+        );
     }
     Ok((
         Segment {
@@ -2040,7 +2084,9 @@ impl RowSlotCache {
         if n == 0 {
             return None;
         }
-        let Some(table) = row_cache_admission::table_bytes(n).and_then(|b| QueryCacheGovernor::try_reserve(governor, b as u64)) else {
+        let Some(table) = row_cache_admission::table_bytes(n)
+            .and_then(|b| QueryCacheGovernor::try_reserve(governor, b as u64))
+        else {
             governor.skipped_table();
             return None;
         };
@@ -2093,9 +2139,9 @@ impl RowSlotCache {
 #[cfg(test)]
 mod cache_bench;
 #[cfg(test)]
-mod row_cache_tests;
-#[cfg(test)]
 mod query_cache_tests;
+#[cfg(test)]
+mod row_cache_tests;
 
 #[cfg(test)]
 mod phase_audit;
@@ -2164,13 +2210,16 @@ impl BuildDirGuard {
         if self.path.parent() != Some(index_dir) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("job staged in {} built for {}", self.path.display(), index_dir.display()),
+                format!(
+                    "job staged in {} built for {}",
+                    self.path.display(),
+                    index_dir.display()
+                ),
             ));
         }
         crate::build_stage!(crate::failpoint::BuildStage::StagingPrepared, &self.path);
         Ok(&self.path)
     }
-
 }
 
 impl Drop for BuildDirGuard {
@@ -2432,7 +2481,8 @@ impl ConsolidateJob {
         // returned segment stays valid after the file moves into place. The
         // segment only: opening the staging as a whole index would start a WAL
         // in it, and the install would publish that file with the base.
-        let (base, _, _) = open_segment(&tmp, tier, placement.mmap_tier, placement.mmap_graph, true)?;
+        let (base, _, _) =
+            open_segment(&tmp, tier, placement.mmap_tier, placement.mmap_graph, true)?;
         // Where a fold's seconds actually go. Without this the only lever anyone
         // can reason about is the graph build, which may not be the biggest part.
         tracing::info!(
@@ -2490,15 +2540,16 @@ pub fn install_consolidate_threads(threads: Option<usize>) -> Result<(), Option<
 pub fn consolidate_threads() -> Option<usize> {
     match CONSOLIDATE_THREADS.get() {
         Some(installed) => *installed,
-        None => std::env::var("SKEG_CONSOLIDATE_THREADS").ok().and_then(|s| s.parse::<usize>().ok()),
+        None => std::env::var("SKEG_CONSOLIDATE_THREADS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok()),
     }
 }
 
 /// Rayon thread cap for a rebuild, or `None` to use every core. An idle one
 /// takes every core; a serving one [`consolidate_threads`].
 fn consolidate_thread_cap(pace: ConsolidatePace) -> Option<usize> {
-    let avail = std::thread::available_parallelism()
-        .map_or(4, std::num::NonZeroUsize::get);
+    let avail = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
     match pace {
         ConsolidatePace::Idle => None,
         ConsolidatePace::Serving => serving_thread_cap(consolidate_threads(), avail),
@@ -2678,7 +2729,14 @@ impl RunMergeJob {
         } = self;
         let dir = staging.start(index_dir)?.to_path_buf();
         if survivors.is_empty() {
-            return Ok(RunMergeBuilt { lease, vacuum_of, sources, staging, merged: None, merged_seq });
+            return Ok(RunMergeBuilt {
+                lease,
+                vacuum_of,
+                sources,
+                staging,
+                merged: None,
+                merged_seq,
+            });
         }
         // Read survivor vectors OFF-THREAD from the duped run fds.
         let mut vectors: Vec<f32> = Vec::with_capacity(survivors.len() * dim);
@@ -2794,7 +2852,9 @@ static NEXT_JOB_LEASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 
 impl JobLease {
     fn new() -> Arc<Self> {
-        Arc::new(Self { id: NEXT_JOB_LEASE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) })
+        Arc::new(Self {
+            id: NEXT_JOB_LEASE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        })
     }
 }
 
@@ -2913,7 +2973,12 @@ impl FlushJob {
         };
         save_segment(&rebuilt, &dir, &versions)?;
         let run = DiskVamanaIndex::open_placed(&dir, tier, placement)?.base;
-        Ok(FlushBuilt { lease, run, seq, staging })
+        Ok(FlushBuilt {
+            lease,
+            run,
+            seq,
+            staging,
+        })
     }
 }
 
@@ -3008,8 +3073,14 @@ impl DeletePatchJob {
         // Open the patched base HERE (off-thread): the O(live) tier rebuild
         // happens off the shard thread, not in finish. The segment only, as
         // the consolidate build does: no WAL in the staging.
-        let (base, _, _) = open_segment(&tmp, tier, placement.mmap_tier, placement.mmap_graph, true)?;
-        Ok(DeletePatchBuilt { lease, base, staging, base_file })
+        let (base, _, _) =
+            open_segment(&tmp, tier, placement.mmap_tier, placement.mmap_graph, true)?;
+        Ok(DeletePatchBuilt {
+            lease,
+            base,
+            staging,
+            base_file,
+        })
     }
 }
 
@@ -3027,7 +3098,9 @@ pub struct LiveWindow {
 
 /// The sizes of a walk's layers, folded into one value.
 pub(crate) fn layer_shape(sizes: impl IntoIterator<Item = usize>) -> u64 {
-    sizes.into_iter().fold(0xcbf2_9ce4_8422_2325u64, |h, n| (h ^ n as u64).wrapping_mul(0x0100_0000_01b3))
+    sizes.into_iter().fold(0xcbf2_9ce4_8422_2325u64, |h, n| {
+        (h ^ n as u64).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// What [`DiskVamanaIndex::sample_live_ids_with_versions`] returns: the ids
@@ -3360,8 +3433,8 @@ impl DiskVamanaIndex {
             .saturating_mul(12)
             .saturating_add(node.saturating_mul(4))
             .saturating_add(META_PER_ROW);
-        let worker_count = std::thread::available_parallelism()
-            .map_or(4, std::num::NonZeroUsize::get) as u64;
+        let worker_count =
+            std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get) as u64;
         // Two bitsets per build worker, rounded conservatively to a byte
         // per row each. Real storage is one bit per row.
         let scratch = (rows as u64).saturating_mul(2).saturating_mul(worker_count);
@@ -3397,7 +3470,9 @@ impl DiskVamanaIndex {
             MaintenanceKind::RunsMerge => rewrite(self.run_rows()),
             // Both prune tombstones at their finish, against a set of the
             // pending runs' ids built for it: ~32 bytes per id of hash table.
-            MaintenanceKind::DeletePatch => rewrite(self.main_len()).saturating_add(self.pending_prune_bytes()),
+            MaintenanceKind::DeletePatch => {
+                rewrite(self.main_len()).saturating_add(self.pending_prune_bytes())
+            }
             MaintenanceKind::Consolidate => rewrite(
                 self.main_len()
                     .saturating_add(self.run_rows())
@@ -3479,22 +3554,32 @@ impl DiskVamanaIndex {
 
         let mut held = mul(n, mul(4, d).saturating_add(16));
         if total > limit || self.fold_covered.is_some() {
-            let tables = table(n, std::mem::size_of::<(u64, Vec<f32>)>()).saturating_add(table(n, 16));
-            held = held.saturating_add(mul(n, 8)).saturating_add(tables.saturating_add(tables / 2));
+            let tables =
+                table(n, std::mem::size_of::<(u64, Vec<f32>)>()).saturating_add(table(n, 16));
+            held = held
+                .saturating_add(mul(n, 8))
+                .saturating_add(tables.saturating_add(tables / 2));
         }
 
         let build = mul(n, node.saturating_add(locked).saturating_add(4))
             .saturating_add(mul(n, d.saturating_add(4)))
             .saturating_add(mul(n, 4))
             .saturating_add(mul(n, 22))
-            .saturating_add(mul(workers, (n / 2).saturating_add(mul(8, n.saturating_add(MAX_R as u64 + 1))).saturating_add(64)));
+            .saturating_add(mul(
+                workers,
+                (n / 2)
+                    .saturating_add(mul(8, n.saturating_add(MAX_R as u64 + 1)))
+                    .saturating_add(64),
+            ));
 
         // The reopen, with the built graph still alive: a segment's open,
         // its graph file at the size the save writes, and the live-id set
         // and the entry-slot cache an index's open adds.
         let graph_file = mul(n, node.saturating_add(8)).saturating_add(HEADER_LEN as u64);
         let reopen = mul(n, node)
-            .saturating_add(segment_open_bytes(n, self.dim, self.tier, graph_file, workers))
+            .saturating_add(segment_open_bytes(
+                n, self.dim, self.tier, graph_file, workers,
+            ))
             .saturating_add(table(n, 8))
             .saturating_add(entry_cache_bytes() as u64);
 
@@ -3505,22 +3590,29 @@ impl DiskVamanaIndex {
         let record = wal::insert_record_bytes(self.dim).map_or(u64::MAX, |r| r as u64);
         let empty = wal::insert_record_bytes(0).map_or(u64::MAX, |r| r as u64);
         let finish = mul(left, op.saturating_add(mul(4, d)).saturating_add(record))
-            .saturating_add(mul(self.tombstones.len().saturating_add(past) as u64, op.saturating_add(empty)))
+            .saturating_add(mul(
+                self.tombstones.len().saturating_add(past) as u64,
+                op.saturating_add(empty),
+            ))
             .saturating_add(record)
-            .saturating_add(
-                (self.payload_refs.heap_bytes() as u64)
-                    .max(table(self.payload_refs.len().saturating_add(past) as u64, std::mem::size_of::<(u64, PayloadRef)>())),
-            )
+            .saturating_add((self.payload_refs.heap_bytes() as u64).max(table(
+                self.payload_refs.len().saturating_add(past) as u64,
+                std::mem::size_of::<(u64, PayloadRef)>(),
+            )))
             .saturating_add(mul(n, 8));
         // The graph file's and the rows file's writers, and the version
         // column's bytes.
-        let save = mul(n, locked).saturating_add((8u64 << 10) + (1 << 20)).saturating_add(mul(n, 8));
+        let save = mul(n, locked)
+            .saturating_add((8u64 << 10) + (1 << 20))
+            .saturating_add(mul(n, 8));
 
         // What the run keeps past its reopen.
         let kept = segment_kept_bytes(n, self.dim, self.tier);
         let pool = mul(workers, POOL_THREAD);
 
-        held.saturating_add(build.max(save).max(reopen)).max(kept.saturating_add(finish)).saturating_add(pool)
+        held.saturating_add(build.max(save).max(reopen))
+            .max(kept.saturating_add(finish))
+            .saturating_add(pool)
     }
 
     /// Open an index previously written by [`VamanaIndex::save`]. The graph is
@@ -3574,11 +3666,7 @@ impl DiskVamanaIndex {
     /// # Panics
     ///
     /// Panics if the two files disagree on `n` or `dim`.
-    pub fn open_with_tier_mmap(
-        dir: &Path,
-        tier: QuantKind,
-        mmap_tier: bool,
-    ) -> io::Result<Self> {
+    pub fn open_with_tier_mmap(dir: &Path, tier: QuantKind, mmap_tier: bool) -> io::Result<Self> {
         Self::open_with_tier_full(dir, tier, mmap_tier, false)
     }
 
@@ -3624,7 +3712,11 @@ impl DiskVamanaIndex {
 
     /// A writable open under `placement`: what every rebuild and reopen of
     /// an index uses, so the index keeps its placement through them.
-    pub(crate) fn open_placed(dir: &Path, tier: QuantKind, placement: Placement) -> io::Result<Self> {
+    pub(crate) fn open_placed(
+        dir: &Path,
+        tier: QuantKind,
+        placement: Placement,
+    ) -> io::Result<Self> {
         Self::open_with_tier_full_mode(dir, tier, placement.mmap_tier, placement.mmap_graph, false)
     }
 
@@ -3635,7 +3727,10 @@ impl DiskVamanaIndex {
     pub fn take_code_fallbacks(&self) -> usize {
         std::iter::once(&self.base)
             .chain(self.runs.iter())
-            .filter(|seg| seg.codes_fallback.swap(false, std::sync::atomic::Ordering::Relaxed))
+            .filter(|seg| {
+                seg.codes_fallback
+                    .swap(false, std::sync::atomic::Ordering::Relaxed)
+            })
             .count()
     }
 
@@ -3727,7 +3822,10 @@ impl DiskVamanaIndex {
                 Err(io::Error::other("failpoint: delta WAL tail cut refused"))
             );
             delta_log.set_len(wal_end as u64)?;
-            Self::wal_barrier(&delta_log, crate::failpoint::WriteFailpoint::DeltaWalRepairSync)?;
+            Self::wal_barrier(
+                &delta_log,
+                crate::failpoint::WriteFailpoint::DeltaWalRepairSync,
+            )?;
         }
         #[cfg(any(test, feature = "failpoints"))]
         crate::failpoint::checkpoint(crate::failpoint::AtCheckpoint {
@@ -3747,7 +3845,10 @@ impl DiskVamanaIndex {
             runs,
             run_dirs: run_seqs,
             tier,
-            placement: Placement { mmap_tier, mmap_graph },
+            placement: Placement {
+                mmap_tier,
+                mmap_graph,
+            },
             run_seq: run_seq_next,
             last_vacuum_seq: u64::MAX,
             dir: dir.to_path_buf(),
@@ -4072,9 +4173,23 @@ impl DiskVamanaIndex {
     #[must_use]
     #[allow(clippy::type_complexity)]
     pub fn layers_for_tests(&self) -> (Vec<(u64, u64)>, Vec<Vec<(u64, u64)>>, Vec<(u64, u64)>) {
-        let rows = |s: &Segment| s.ids.iter().copied().zip(s.versions.iter().copied()).collect::<Vec<_>>();
-        let delta = self.delta.keys().map(|&id| (id, self.delta_ver.get(&id).copied().unwrap_or(0))).collect();
-        (rows(&self.base), self.runs.iter().map(rows).collect(), delta)
+        let rows = |s: &Segment| {
+            s.ids
+                .iter()
+                .copied()
+                .zip(s.versions.iter().copied())
+                .collect::<Vec<_>>()
+        };
+        let delta = self
+            .delta
+            .keys()
+            .map(|&id| (id, self.delta_ver.get(&id).copied().unwrap_or(0)))
+            .collect();
+        (
+            rows(&self.base),
+            self.runs.iter().map(rows).collect(),
+            delta,
+        )
     }
 
     /// Number of mutation records in the recoverable delta WAL.
@@ -4161,14 +4276,30 @@ impl DiskVamanaIndex {
     pub fn base_dead_count(&self) -> usize {
         let in_base = |id: &u64| self.base.id_to_main_row.contains_key(id);
         let tombstoned = |id: &u64| self.tombstones.contains_key(id);
-        let in_runs = |id: &u64, before: usize| self.runs[..before].iter().any(|r| r.id_to_main_row.contains_key(id));
+        let in_runs = |id: &u64, before: usize| {
+            self.runs[..before]
+                .iter()
+                .any(|r| r.id_to_main_row.contains_key(id))
+        };
         let mut dead = self.tombstones.keys().filter(|id| in_base(id)).count();
         for (k, run) in self.runs.iter().enumerate() {
-            dead += run.ids.iter().filter(|id| in_base(id) && !tombstoned(id) && !in_runs(id, k)).count();
+            dead += run
+                .ids
+                .iter()
+                .filter(|id| in_base(id) && !tombstoned(id) && !in_runs(id, k))
+                .count();
         }
         let earlier = |id: &u64| tombstoned(id) || in_runs(id, self.runs.len());
-        dead += self.delta.keys().filter(|id| in_base(id) && !earlier(id)).count();
-        dead += self.flushing.keys().filter(|id| in_base(id) && !earlier(id) && !self.delta.contains_key(id)).count();
+        dead += self
+            .delta
+            .keys()
+            .filter(|id| in_base(id) && !earlier(id))
+            .count();
+        dead += self
+            .flushing
+            .keys()
+            .filter(|id| in_base(id) && !earlier(id) && !self.delta.contains_key(id))
+            .count();
         dead
     }
 
@@ -4210,13 +4341,18 @@ impl DiskVamanaIndex {
         // Heap only, by capacity: a mapped graph or tier is not this
         // process's heap, and a table holds its buckets whatever its length.
         // Every term is O(1) per structure, O(segments) in all.
-        let seg_bytes = |s: &Segment| s.nodes.heap_mapped_bytes().0 as usize + s.quant.heap_mapped_bytes().0 as usize;
+        let seg_bytes = |s: &Segment| {
+            s.nodes.heap_mapped_bytes().0 as usize + s.quant.heap_mapped_bytes().0 as usize
+        };
         seg_bytes(&self.base)
             + self.runs.iter().map(seg_bytes).sum::<usize>()
             + self.mutable_heap()
             + self.maps_heap()
             + self.ivf.as_ref().map_or(0, |r| r.heap_bytes())
-            + self.entry_cache.as_ref().map_or(0, |_| EntrySlotCache::BYTES)
+            + self
+                .entry_cache
+                .as_ref()
+                .map_or(0, |_| EntrySlotCache::BYTES)
             + self.own_heap()
     }
 
@@ -4228,7 +4364,10 @@ impl DiskVamanaIndex {
             + self.run_dirs.capacity() * std::mem::size_of::<u64>()
             + self.dir.capacity()
             + self.fold_covered.as_ref().map_or(0, |(_, ids)| {
-                sized_table::table_bytes(sized_table::buckets_for(ids.capacity()), std::mem::size_of::<u64>())
+                sized_table::table_bytes(
+                    sized_table::buckets_for(ids.capacity()),
+                    std::mem::size_of::<u64>(),
+                )
             })
     }
 
@@ -4236,7 +4375,8 @@ impl DiskVamanaIndex {
     /// their tables, versions and payload references at the buckets each
     /// holds, deleted slots included.
     fn mutable_heap(&self) -> usize {
-        let vectors = (self.delta.len() + self.flushing.len()) * self.dim * std::mem::size_of::<f32>();
+        let vectors =
+            (self.delta.len() + self.flushing.len()) * self.dim * std::mem::size_of::<f32>();
         vectors
             + self.delta.heap_bytes()
             + self.flushing.heap_bytes()
@@ -4274,20 +4414,40 @@ impl DiskVamanaIndex {
     #[doc(hidden)]
     pub fn census(&self) -> Vec<(&'static str, usize, usize)> {
         let mut v = vec![
-            ("payload_refs", self.payload_refs.len(), self.payload_refs.capacity()),
+            (
+                "payload_refs",
+                self.payload_refs.len(),
+                self.payload_refs.capacity(),
+            ),
             ("delta", self.delta.len(), self.delta.capacity()),
             ("delta_ver", self.delta_ver.len(), self.delta_ver.capacity()),
             ("flushing", self.flushing.len(), self.flushing.capacity()),
-            ("flushing_ver", self.flushing_ver.len(), self.flushing_ver.capacity()),
-            ("tombstones", self.tombstones.len(), self.tombstones.capacity()),
+            (
+                "flushing_ver",
+                self.flushing_ver.len(),
+                self.flushing_ver.capacity(),
+            ),
+            (
+                "tombstones",
+                self.tombstones.len(),
+                self.tombstones.capacity(),
+            ),
             ("runs", self.runs.len(), self.runs.capacity()),
         ];
         let (mut ids, mut versions, mut map, mut row_cache) = ((0, 0), (0, 0), (0, 0), 0);
-        let entry_cache = self.entry_cache.as_ref().map_or(0, |c| c.lock().expect("entry cache poisoned").heap_bytes() as usize);
+        let entry_cache = self.entry_cache.as_ref().map_or(0, |c| {
+            c.lock().expect("entry cache poisoned").heap_bytes() as usize
+        });
         for seg in std::iter::once(&self.base).chain(self.runs.iter()) {
             ids = (ids.0 + seg.ids.len(), ids.1 + seg.ids.capacity());
-            versions = (versions.0 + seg.versions.len(), versions.1 + seg.versions.capacity());
-            map = (map.0 + seg.id_to_main_row.len(), map.1 + seg.id_to_main_row.capacity());
+            versions = (
+                versions.0 + seg.versions.len(),
+                versions.1 + seg.versions.capacity(),
+            );
+            map = (
+                map.0 + seg.id_to_main_row.len(),
+                map.1 + seg.id_to_main_row.capacity(),
+            );
             if let Some(c) = &seg.row_cache {
                 row_cache += c.lock().expect("row cache poisoned").heap_bytes() as usize;
             }
@@ -4333,10 +4493,7 @@ impl DiskVamanaIndex {
             mem.codes_heap += c_heap;
             mem.codes_mapped += c_mapped;
             if let Some(cache) = &seg.row_cache {
-                mem.query_cache_heap += cache
-                    .lock()
-                    .expect("row cache poisoned")
-                    .heap_bytes();
+                mem.query_cache_heap += cache.lock().expect("row cache poisoned").heap_bytes();
             }
         }
         if let Some(cache) = &self.entry_cache {
@@ -4348,7 +4505,11 @@ impl DiskVamanaIndex {
     /// The temporary set a pruning builds from the pending runs' ids.
     fn pending_prune_bytes(&self) -> u64 {
         const PER_ID: u64 = 32;
-        let ids: usize = self.retiring.iter().map(|(_, ids)| ids.as_ref().map_or(0, Vec::len)).sum();
+        let ids: usize = self
+            .retiring
+            .iter()
+            .map(|(_, ids)| ids.as_ref().map_or(0, Vec::len))
+            .sum();
         (ids as u64).saturating_mul(PER_ID)
     }
 
@@ -4361,7 +4522,10 @@ impl DiskVamanaIndex {
             + self
                 .retiring
                 .iter()
-                .map(|(_, ids)| ids.as_ref().map_or(0, |v| v.capacity() * std::mem::size_of::<u64>()))
+                .map(|(_, ids)| {
+                    ids.as_ref()
+                        .map_or(0, |v| v.capacity() * std::mem::size_of::<u64>())
+                })
                 .sum::<usize>()
     }
 
@@ -4475,7 +4639,10 @@ impl DiskVamanaIndex {
                 let seen = self.trace_row(0, row)?;
                 filtered_trace::record(|t| t.resolved.push(seen));
             }
-            let ids: Vec<u64> = cand.iter().map(|&(_, row)| self.base.ids[row as usize]).collect();
+            let ids: Vec<u64> = cand
+                .iter()
+                .map(|&(_, row)| self.base.ids[row as usize])
+                .collect();
             filtered_trace::record(|t| {
                 t.events.push(filtered_trace::Event::Resolve);
                 t.disk_before = ids;
@@ -4489,7 +4656,10 @@ impl DiskVamanaIndex {
         filtered_trace::record(|t| {
             t.events.push(filtered_trace::Event::KeepBest);
             t.keep = rerank.max(k);
-            t.disk_after = cand.iter().map(|&(_, row)| self.base.ids[row as usize]).collect();
+            t.disk_after = cand
+                .iter()
+                .map(|&(_, row)| self.base.ids[row as usize])
+                .collect();
         });
         let mut scored: Vec<(f32, u64)> = Vec::with_capacity(cand.len());
         for (_p, row) in cand {
@@ -4579,7 +4749,14 @@ impl DiskVamanaIndex {
                 if filtered_trace::active() {
                     let seen = match self.base.id_to_main_row.get(&id) {
                         Some(&row) => self.trace_row(0, row)?,
-                        None => filtered_trace::CopySeen { id, layer: "none", segment: 0, row: 0, version: 0, fingerprint: 0 },
+                        None => filtered_trace::CopySeen {
+                            id,
+                            layer: "none",
+                            segment: 0,
+                            row: 0,
+                            version: 0,
+                            fingerprint: 0,
+                        },
                     };
                     filtered_trace::record(|t| t.resolved.push(seen));
                 }
@@ -4606,12 +4783,17 @@ impl DiskVamanaIndex {
                         stats.resolved_mem += 1;
                     }
                     Some(Current::Row(0, row)) => {
-                        cand.push((self.base.quant.proxy_rescore(row as usize, &base_code), (0, row)));
+                        cand.push((
+                            self.base.quant.proxy_rescore(row as usize, &base_code),
+                            (0, row),
+                        ));
                         stats.resolved_base += 1;
                         stats.run_lookups += runs;
                     }
                     Some(Current::Row(seg, row)) => {
-                        let p = self.runs[seg - 1].quant.proxy_rescore(row as usize, &run_codes[seg - 1]);
+                        let p = self.runs[seg - 1]
+                            .quant
+                            .proxy_rescore(row as usize, &run_codes[seg - 1]);
                         cand.push((p, (seg, row)));
                         stats.resolved_run += 1;
                         stats.run_lookups += runs - seg as u64 + 1;
@@ -4630,7 +4812,10 @@ impl DiskVamanaIndex {
         #[cfg(all(test, not(feature = "bench-jemalloc")))]
         filtered_trace::record(|t| {
             t.events.push(filtered_trace::Event::Resolve);
-            t.disk_before = cand.iter().map(|&(_, (seg, row))| self.segment(seg).ids[row as usize]).collect();
+            t.disk_before = cand
+                .iter()
+                .map(|&(_, (seg, row))| self.segment(seg).ids[row as usize])
+                .collect();
             t.mem_finalists = scored.iter().map(|&(_, id)| id).collect();
         });
         // Rows actually scored: on the proxy (base and runs) or exactly
@@ -4646,7 +4831,10 @@ impl DiskVamanaIndex {
         filtered_trace::record(|t| {
             t.events.push(filtered_trace::Event::KeepBest);
             t.keep = rerank.max(k);
-            t.disk_after = cand.iter().map(|&(_, (seg, row))| self.segment(seg).ids[row as usize]).collect();
+            t.disk_after = cand
+                .iter()
+                .map(|&(_, (seg, row))| self.segment(seg).ids[row as usize])
+                .collect();
         });
         for (_p, (seg_idx, row)) in cand {
             let seg = if seg_idx == 0 {
@@ -4762,7 +4950,10 @@ impl DiskVamanaIndex {
             && self.delta.len() >= Self::FLUSH
             && let Err(e) = self.flush()
         {
-            tracing::warn!("inline flush of {} failed, suspended: {e}", self.dir.display());
+            tracing::warn!(
+                "inline flush of {} failed, suspended: {e}",
+                self.dir.display()
+            );
             self.flush_fault = Some(e);
         }
         Ok(())
@@ -4899,13 +5090,19 @@ impl DiskVamanaIndex {
             Err(io::Error::other("failpoint: delta WAL rollback refused"))
         );
         self.delta_log.set_len(self.wal_len)?;
-        Self::wal_barrier(&self.delta_log, crate::failpoint::WriteFailpoint::DeltaWalRollbackSync)
+        Self::wal_barrier(
+            &self.delta_log,
+            crate::failpoint::WriteFailpoint::DeltaWalRollbackSync,
+        )
     }
 
     /// Sync the delta WAL at the barrier `fp` names: a cut that must be
     /// durable before the next append is admitted.
     fn wal_barrier(file: &File, fp: crate::failpoint::WriteFailpoint) -> io::Result<()> {
-        crate::fp!(fp, Err(io::Error::other(format!("failpoint: {fp:?} refused"))));
+        crate::fp!(
+            fp,
+            Err(io::Error::other(format!("failpoint: {fp:?} refused")))
+        );
         file.sync_all()?;
         #[cfg(any(test, feature = "failpoints"))]
         crate::failpoint::pass(fp);
@@ -5070,7 +5267,12 @@ impl DiskVamanaIndex {
     /// [`version_of`](Self::version_of) gives, while the index is unchanged.
     /// Holds nothing beside `out`: the base's and runs' positions are
     /// indexes, the delta's and flushing's a skip over their tables.
-    pub fn live_window(&self, from: usize, max: usize, out: &mut Vec<(usize, u64, VectorVersion)>) -> LiveWindow {
+    pub fn live_window(
+        &self,
+        from: usize,
+        max: usize,
+        out: &mut Vec<(usize, u64, VectorVersion)>,
+    ) -> LiveWindow {
         let (delta_at, flushing_at) = (1 + self.runs.len(), 2 + self.runs.len());
         let sizes = std::iter::once(self.base.ids.len())
             .chain(self.runs.iter().map(|r| r.ids.len()))
@@ -5082,7 +5284,11 @@ impl DiskVamanaIndex {
             // In an earlier layer: taken there.
             let earlier = layer > 0
                 && (self.base.id_to_main_row.contains_key(&id)
-                    || self.runs.iter().take(layer - 1).any(|r| r.id_to_main_row.contains_key(&id))
+                    || self
+                        .runs
+                        .iter()
+                        .take(layer - 1)
+                        .any(|r| r.id_to_main_row.contains_key(&id))
                     || (layer == flushing_at && self.delta.contains_key(&id)));
             if !earlier && !self.tombstones.contains_key(&id) {
                 out.push((at, id, self.version_of(id)));
@@ -5093,17 +5299,36 @@ impl DiskVamanaIndex {
             if let Some((a, b)) = walk::span(from, end, start, size) {
                 let lo = start + a;
                 if layer == 0 {
-                    self.base.ids[a..b].iter().enumerate().for_each(|(i, &id)| take(0, lo + i, id));
+                    self.base.ids[a..b]
+                        .iter()
+                        .enumerate()
+                        .for_each(|(i, &id)| take(0, lo + i, id));
                 } else if layer < delta_at {
-                    self.runs[layer - 1].ids[a..b].iter().enumerate().for_each(|(i, &id)| take(layer, lo + i, id));
+                    self.runs[layer - 1].ids[a..b]
+                        .iter()
+                        .enumerate()
+                        .for_each(|(i, &id)| take(layer, lo + i, id));
                 } else {
-                    let table = if layer == delta_at { &self.delta } else { &self.flushing };
-                    table.keys().skip(a).take(b - a).enumerate().for_each(|(i, &id)| take(layer, lo + i, id));
+                    let table = if layer == delta_at {
+                        &self.delta
+                    } else {
+                        &self.flushing
+                    };
+                    table
+                        .keys()
+                        .skip(a)
+                        .take(b - a)
+                        .enumerate()
+                        .for_each(|(i, &id)| take(layer, lo + i, id));
                 }
             }
             start += size;
         }
-        LiveWindow { len, next: end.max(from.min(len)), shape }
+        LiveWindow {
+            len,
+            next: end.max(from.min(len)),
+            shape,
+        }
     }
 
     /// Turn the inline auto-flush on (default) or off. With it off, the delta
@@ -5195,7 +5420,9 @@ impl DiskVamanaIndex {
             // it: a row no cache kept is held by nobody else, and `owned`
             // takes it instead of duplicating it.
             Some(Current::Row(0, row)) => Ok(Some(owned(self.read_vector(&self.base, row)?))),
-            Some(Current::Row(seg, row)) => Ok(Some(owned(self.read_vector(&self.runs[seg - 1], row)?))),
+            Some(Current::Row(seg, row)) => {
+                Ok(Some(owned(self.read_vector(&self.runs[seg - 1], row)?)))
+            }
         }
     }
 
@@ -5221,14 +5448,20 @@ impl DiskVamanaIndex {
         )?;
         Some(match copy {
             precedence::Copy::Delta(v) | precedence::Copy::Flushing(v) => Current::Mem(v),
-            precedence::Copy::Run((seg, row)) | precedence::Copy::Base((seg, row)) => Current::Row(seg, row),
+            precedence::Copy::Run((seg, row)) | precedence::Copy::Base((seg, row)) => {
+                Current::Row(seg, row)
+            }
         })
     }
 
     /// The segment behind an index of [`Current::Row`]: 0 = base, 1.. = runs.
     #[cfg(all(test, not(feature = "bench-jemalloc")))]
     fn segment(&self, seg: usize) -> &Segment {
-        if seg == 0 { &self.base } else { &self.runs[seg - 1] }
+        if seg == 0 {
+            &self.base
+        } else {
+            &self.runs[seg - 1]
+        }
     }
 
     /// What a traced search records for a segment row: its id, version and
@@ -5250,16 +5483,34 @@ impl DiskVamanaIndex {
     /// The copy a scorer consumed for `id`, as a traced search records it:
     /// the same resolution the scorer used, not a second one.
     #[cfg(all(test, not(feature = "bench-jemalloc")))]
-    fn trace_copy(&self, id: u64, copy: Option<&Current<'_>>) -> io::Result<filtered_trace::CopySeen> {
+    fn trace_copy(
+        &self,
+        id: u64,
+        copy: Option<&Current<'_>>,
+    ) -> io::Result<filtered_trace::CopySeen> {
         Ok(match copy {
-            None => filtered_trace::CopySeen { id, layer: "none", segment: 0, row: 0, version: 0, fingerprint: 0 },
+            None => filtered_trace::CopySeen {
+                id,
+                layer: "none",
+                segment: 0,
+                row: 0,
+                version: 0,
+                fingerprint: 0,
+            },
             Some(Current::Mem(v)) => {
                 let (layer, version) = if self.delta.contains_key(&id) {
                     ("delta", self.delta_ver.get(&id).copied().unwrap_or(0))
                 } else {
                     ("flushing", self.flushing_ver.get(&id).copied().unwrap_or(0))
                 };
-                filtered_trace::CopySeen { id, layer, segment: 0, row: 0, version, fingerprint: filtered_trace::fingerprint(v) }
+                filtered_trace::CopySeen {
+                    id,
+                    layer,
+                    segment: 0,
+                    row: 0,
+                    version,
+                    fingerprint: filtered_trace::fingerprint(v),
+                }
             }
             Some(&Current::Row(seg, row)) => self.trace_row(seg, row)?,
         })
@@ -5269,7 +5520,10 @@ impl DiskVamanaIndex {
     /// no rows in an in-flight flush, no run. Only here may a read go
     /// straight to a base row without asking [`Self::current`].
     fn folded(&self) -> bool {
-        self.tombstones.is_empty() && self.delta.is_empty() && self.flushing.is_empty() && self.runs.is_empty()
+        self.tombstones.is_empty()
+            && self.delta.is_empty()
+            && self.flushing.is_empty()
+            && self.runs.is_empty()
     }
 
     /// Where the NEWEST copy of `id` lives: `(segment index, row)` with 0 =
@@ -5317,7 +5571,8 @@ impl DiskVamanaIndex {
             }
         }
         let credit = governor.as_ref().and_then(|g| {
-            let credit = QueryCacheGovernor::try_reserve(g, row_cache_admission::row_bytes(self.dim) as u64);
+            let credit =
+                QueryCacheGovernor::try_reserve(g, row_cache_admission::row_bytes(self.dim) as u64);
             if credit.is_none() {
                 g.skipped_row();
             }
@@ -5325,14 +5580,22 @@ impl DiskVamanaIndex {
         });
         #[cfg(any(test, feature = "failpoints"))]
         if let Some(c) = &credit {
-            let table = seg.row_cache.as_ref().map(|m| crate::query_cache::probe::id(&m.lock().expect("row cache poisoned").table));
-            crate::query_cache::probe::label(c, format!("row table={} dim={} id={id}", table.unwrap_or(0), self.dim));
+            let table = seg.row_cache.as_ref().map(|m| {
+                crate::query_cache::probe::id(&m.lock().expect("row cache poisoned").table)
+            });
+            crate::query_cache::probe::label(
+                c,
+                format!("row table={} dim={} id={id}", table.unwrap_or(0), self.dim),
+            );
         }
         let offset = HEADER_LEN as u64 + u64::from(id) * self.dim as u64 * 4;
         let mut buf = vec![0u8; self.dim * 4];
         seg.vectors_file.read_exact_at(&mut buf, offset)?;
         let mut v = Vec::with_capacity(self.dim);
-        v.extend(buf.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+        v.extend(
+            buf.chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+        );
         // The credit paid for exactly `dim` floats; a larger buffer is not cached.
         let credit = credit.filter(|_| v.capacity() == self.dim);
         let cached = credit.is_some();
@@ -5443,17 +5706,32 @@ mod tests {
         let mut grown = Vec::new();
         for rows in [1_000u64, 5_000] {
             let tmp = tempfile::TempDir::new().unwrap();
-            let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                tmp.path(),
+                dim,
+                64,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
             idx.set_auto_flush(false);
             let (live0, res0) = (live_bytes(), idx.resident_bytes() as isize);
             for id in 0..rows {
-                idx.insert_with_payload(id, &vec![id as f32; dim], VectorVersion::new(1), PayloadRef::Blob(id)).unwrap();
+                idx.insert_with_payload(
+                    id,
+                    &vec![id as f32; dim],
+                    VectorVersion::new(1),
+                    PayloadRef::Blob(id),
+                )
+                .unwrap();
             }
             grown.push((live_bytes() - live0, idx.resident_bytes() as isize - res0));
         }
         let (heap, resident) = (grown[1].0 - grown[0].0, grown[1].1 - grown[0].1);
         assert!(heap > 0, "nothing grew: the test proves nothing");
-        assert!(resident >= heap, "over 4 000 written rows resident grew {resident}, the heap {heap}");
+        assert!(
+            resident >= heap,
+            "over 4 000 written rows resident grew {resident}, the heap {heap}"
+        );
     }
 
     /// Every flushed segment's versions are in the index's count. A `Vec`'s
@@ -5468,20 +5746,34 @@ mod tests {
         use super::*;
         let tmp = tempfile::TempDir::new().unwrap();
         let dim = 16;
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(
+            tmp.path(),
+            dim,
+            64,
+            QuantKind::TurboQuant { bits: 2 },
+        )
+        .unwrap();
         idx.set_auto_flush(false);
         for id in 0..2_000u64 {
             idx.insert(id, &vec![id as f32; dim]).unwrap();
         }
         let job = idx.flush_begin().unwrap().expect("a delta to flush");
-        idx.flush_finish(job.build(tmp.path()).unwrap()).unwrap().expect_clean();
-        assert!(idx.tombstones.is_empty() && idx.retiring.is_empty() && idx.attr.is_none(), "the fixture must leave only the columns");
+        idx.flush_finish(job.build(tmp.path()).unwrap())
+            .unwrap()
+            .expect_clean();
+        assert!(
+            idx.tombstones.is_empty() && idx.retiring.is_empty() && idx.attr.is_none(),
+            "the fixture must leave only the columns"
+        );
         let segments = || std::iter::once(&idx.base).chain(idx.runs.iter());
         let versions: usize = segments().map(|s| s.versions.capacity() * 8).sum();
         let others: usize = segments()
             .map(|s| {
                 s.ids.capacity() * 8
-                    + sized_table::table_bytes(sized_table::buckets_for(s.id_to_main_row.capacity()), std::mem::size_of::<(u64, VecId)>())
+                    + sized_table::table_bytes(
+                        sized_table::buckets_for(s.id_to_main_row.capacity()),
+                        std::mem::size_of::<(u64, VecId)>(),
+                    )
             })
             .sum();
         assert!(versions >= 2_000 * 8, "no versions to count: {versions}");
@@ -5500,18 +5792,31 @@ mod tests {
     fn making_an_index_stays_within_what_is_promised_for_it() {
         use super::*;
         use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
-        let tiers = [QuantKind::TurboQuant { bits: 1 }, QuantKind::TurboQuant { bits: 2 }, QuantKind::TurboQuant { bits: 4 }, QuantKind::Int8];
+        let tiers = [
+            QuantKind::TurboQuant { bits: 1 },
+            QuantKind::TurboQuant { bits: 2 },
+            QuantKind::TurboQuant { bits: 4 },
+            QuantKind::Int8,
+        ];
         for tier in tiers {
             for dim in [8usize, 64, 384, 1536, 3072] {
                 let tmp = tempfile::TempDir::new().unwrap();
                 let before = live_bytes();
                 reset_peak();
-                let idx = DiskVamanaIndex::create_empty_with_tier(&tmp.path().join("v"), dim, 64, tier).unwrap();
+                let idx =
+                    DiskVamanaIndex::create_empty_with_tier(&tmp.path().join("v"), dim, 64, tier)
+                        .unwrap();
                 let (kept, peak) = (live_bytes() - before, peak_bytes() - before);
                 let promised = (entry_cache_bytes() + create_scratch_bytes()) as isize;
-                assert!(peak <= promised, "{tier:?} dim {dim}: making it took {peak}, {promised} promised");
+                assert!(
+                    peak <= promised,
+                    "{tier:?} dim {dim}: making it took {peak}, {promised} promised"
+                );
                 let promised = (idx.resident_bytes() + index_fixed_heap_bytes()) as isize;
-                assert!(kept <= promised, "{tier:?} dim {dim}: it kept {kept}, {promised} promised");
+                assert!(
+                    kept <= promised,
+                    "{tier:?} dim {dim}: it kept {kept}, {promised} promised"
+                );
             }
         }
     }
@@ -5527,17 +5832,33 @@ mod tests {
         }
         let tmp = tempfile::TempDir::new().unwrap();
         let dim = 16;
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), dim, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(
+            tmp.path(),
+            dim,
+            64,
+            QuantKind::TurboQuant { bits: 2 },
+        )
+        .unwrap();
         idx.set_auto_flush(false);
         let bytes = 4096 * std::mem::size_of::<Option<(u16, SmallVec<[VecId; 8]>)>>();
-        assert!(idx.resident_bytes() >= bytes, "an empty index's resident bytes leave its entry cache out");
+        assert!(
+            idx.resident_bytes() >= bytes,
+            "an empty index's resident bytes leave its entry cache out"
+        );
         for id in 0..300u64 {
             idx.insert(id, &vec![id as f32; dim]).unwrap();
         }
         let job = idx.flush_begin().unwrap().expect("a delta to flush");
-        idx.flush_finish(job.build(tmp.path()).unwrap()).unwrap().expect_clean();
+        idx.flush_finish(job.build(tmp.path()).unwrap())
+            .unwrap()
+            .expect_clean();
         assert_eq!(idx.runs.len(), 1);
-        let held: usize = idx.census().iter().filter(|(n, _, _)| *n == "entry_cache_heap").map(|(_, l, _)| *l).sum();
+        let held: usize = idx
+            .census()
+            .iter()
+            .filter(|(n, _, _)| *n == "entry_cache_heap")
+            .map(|(_, l, _)| *l)
+            .sum();
         assert_eq!(held, bytes, "a run holds an entry cache of its own");
     }
 
@@ -5631,13 +5952,18 @@ mod tests {
     fn row_cache_heap_is_its_table_and_its_rows_and_the_governor_agrees() {
         let dim = 32;
         let governor = QueryCacheGovernor::new(8 << 20);
-        let mut cache = RowSlotCache::new(8 << 20, dim, &governor).expect("8 MiB fits rows at dim 32");
+        let mut cache =
+            RowSlotCache::new(8 << 20, dim, &governor).expect("8 MiB fits rows at dim 32");
         let table = row_cache_admission::table_bytes(cache.slots.len()).unwrap() as u64;
         assert_eq!(cache.heap_bytes(), table);
         assert_eq!(cache.occupied_bytes(), 0);
         let row = |g: &Arc<QueryCacheGovernor>| {
-            let credit = QueryCacheGovernor::try_reserve(g, row_cache_admission::row_bytes(dim) as u64);
-            Arc::new(CachedRow { v: vec![0.0; dim], credit })
+            let credit =
+                QueryCacheGovernor::try_reserve(g, row_cache_admission::row_bytes(dim) as u64);
+            Arc::new(CachedRow {
+                v: vec![0.0; dim],
+                credit,
+            })
         };
         let per_row = row_cache_admission::row_bytes(dim) as u64;
         let n = cache.slots.len() as VecId;
@@ -5665,10 +5991,23 @@ mod tests {
             let bound = row_cache_bound(rows, dim).expect("fits");
             let governor = QueryCacheGovernor::new(u64::MAX);
             let mut cache = RowSlotCache::new(bound as usize, dim, &governor).expect("a cache");
-            assert_eq!(cache.slots.len() as u64, rows, "dim {dim}: one slot per row");
+            assert_eq!(
+                cache.slots.len() as u64,
+                rows,
+                "dim {dim}: one slot per row"
+            );
             for id in 0..rows as VecId {
-                let credit = QueryCacheGovernor::try_reserve(&governor, row_cache_admission::row_bytes(dim) as u64);
-                cache.put(id, Arc::new(CachedRow { v: vec![0.0; dim], credit }));
+                let credit = QueryCacheGovernor::try_reserve(
+                    &governor,
+                    row_cache_admission::row_bytes(dim) as u64,
+                );
+                cache.put(
+                    id,
+                    Arc::new(CachedRow {
+                        v: vec![0.0; dim],
+                        credit,
+                    }),
+                );
             }
             assert_eq!(governor.stats().used, bound, "dim {dim} rows {rows}");
         }
@@ -5682,13 +6021,20 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let a = BuildDirGuard::create(tmp.path(), "consolidating").unwrap();
         let b = BuildDirGuard::create(tmp.path(), "consolidating").unwrap();
-        assert_ne!(a.path, b.path, "two jobs of one kind share a staging directory");
+        assert_ne!(
+            a.path, b.path,
+            "two jobs of one kind share a staging directory"
+        );
         std::fs::write(a.path.join("partial"), b"a").unwrap();
         std::fs::write(b.path.join("partial"), b"b").unwrap();
         let (pa, pb) = (a.path.clone(), b.path.clone());
         drop(a);
         assert!(!pa.exists(), "a job's staging outlived its guard");
-        assert_eq!(std::fs::read(pb.join("partial")).unwrap(), b"b", "another job's staging was touched");
+        assert_eq!(
+            std::fs::read(pb.join("partial")).unwrap(),
+            b"b",
+            "another job's staging was touched"
+        );
         // A staging that is already gone is not an error to clean up.
         std::fs::remove_dir_all(&pb).unwrap();
         drop(b);
@@ -5700,8 +6046,8 @@ mod tests {
     use super::*;
     // Only the tests still reach for the V3 magic; importing it at module
     // level would be an unused import in a non-test build.
-    use wal::DELTA_WAL_V3_MAGIC;
     use ordered_float::OrderedFloat;
+    use wal::DELTA_WAL_V3_MAGIC;
 
     /// The route decision, pinned at its measured boundaries. The dead-fraction
     /// guard exists because its absence cost 407-475s per shard in production:
@@ -5790,7 +6136,12 @@ mod tests {
         let (n, dim, k, rerank) = (64usize, 16usize, 3usize, 5usize);
         let one = random_vectors(1, dim, 3);
         let vectors: Vec<f32> = one.iter().copied().cycle().take(n * dim).collect();
-        let index = VamanaIndex::build(vectors, (0..n as u64).collect(), dim, &VamanaConfig::default());
+        let index = VamanaIndex::build(
+            vectors,
+            (0..n as u64).collect(),
+            dim,
+            &VamanaConfig::default(),
+        );
         let tmp = tempfile::TempDir::new().unwrap();
         index.save(tmp.path()).unwrap();
         drop(index);
@@ -5802,8 +6153,12 @@ mod tests {
         let want: Vec<u64> = (0..k as u64).collect();
         for _ in 0..50 {
             ids.shuffle(&mut rng);
-            let mut got: Vec<u64> =
-                disk.score_ids_quantized(&one, &ids, k, rerank).unwrap().into_iter().map(|h| h.0).collect();
+            let mut got: Vec<u64> = disk
+                .score_ids_quantized(&one, &ids, k, rerank)
+                .unwrap()
+                .into_iter()
+                .map(|h| h.0)
+                .collect();
             got.sort_unstable();
             assert_eq!(got, want, "id path");
             rows.shuffle(&mut rng);
@@ -6360,7 +6715,10 @@ mod tests {
         std::fs::create_dir_all(&built).unwrap();
         std::fs::write(built.join("new.marker"), b"new").unwrap();
 
-        assert!(matches!(install_base_generation(tmp.path(), &built).unwrap(), Installed::Certified { cleanup: None }));
+        assert!(matches!(
+            install_base_generation(tmp.path(), &built).unwrap(),
+            Installed::Certified { cleanup: None }
+        ));
 
         assert_eq!(current_slot(tmp.path()).unwrap(), Some(Slot::G1));
         assert!(tmp.path().join(Slot::G1.dir_name()).exists());
@@ -6998,14 +7356,19 @@ mod current_copy {
             idx.insert(id, &[id as f32 + 1.0, 1.0, 0.0, 0.0]).unwrap();
         }
         let job = idx.flush_begin().unwrap().unwrap();
-        idx.flush_finish(job.build(&vdir).unwrap()).unwrap().expect_clean();
+        idx.flush_finish(job.build(&vdir).unwrap())
+            .unwrap()
+            .expect_clean();
         idx.insert(10, &[1.0; 4]).unwrap();
         let job = idx.flush_begin().unwrap().unwrap();
         idx.insert(11, &[2.0; 4]).unwrap();
         idx.delete(2).unwrap();
         run_probes::take();
         for (id, runs_asked) in [(11_u64, 0), (10, 0), (2, 0), (1, 1), (99, 1)] {
-            assert!(idx.current(id).is_some() != (id == 2 || id == 99), "id {id}: fixture");
+            assert!(
+                idx.current(id).is_some() != (id == 2 || id == 99),
+                "id {id}: fixture"
+            );
             assert_eq!(run_probes::take(), runs_asked, "id {id}: runs asked");
         }
         drop(job);

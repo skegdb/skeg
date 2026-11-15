@@ -73,7 +73,8 @@ type Probe = (PathBuf, Stage, Box<dyn FnOnce() -> io::Result<()> + Send>);
 #[cfg(test)]
 pub(crate) static PROBES: parking_lot::Mutex<Vec<Probe>> = parking_lot::Mutex::new(Vec::new());
 #[cfg(test)]
-pub(crate) static EVENTS: parking_lot::Mutex<Vec<(PathBuf, DestEvent)>> = parking_lot::Mutex::new(Vec::new());
+pub(crate) static EVENTS: parking_lot::Mutex<Vec<(PathBuf, DestEvent)>> =
+    parking_lot::Mutex::new(Vec::new());
 
 #[cfg(test)]
 fn at(dst: &Path, stage: Stage) -> io::Result<()> {
@@ -92,7 +93,8 @@ fn event(dst: &Path, e: DestEvent) {
 
 /// Syncs a test can make fail, by destination and step.
 #[cfg(test)]
-pub(crate) static FAIL_SYNC: parking_lot::Mutex<Vec<(PathBuf, DestEvent)>> = parking_lot::Mutex::new(Vec::new());
+pub(crate) static FAIL_SYNC: parking_lot::Mutex<Vec<(PathBuf, DestEvent)>> =
+    parking_lot::Mutex::new(Vec::new());
 
 /// Make `step` durable with `sync`. Tests can fail a step, and read which
 /// resource each sync hit from `skeg_platform::sync_log`.
@@ -173,7 +175,11 @@ impl std::fmt::Display for DestinationError {
                 "{}; the hidden directory {} was left behind{}",
                 self.error,
                 path.display(),
-                if *marked { ", marked CONVERTING" } else { ", NOT known to be marked CONVERTING" }
+                if *marked {
+                    ", marked CONVERTING"
+                } else {
+                    ", NOT known to be marked CONVERTING"
+                }
             ),
             Reached::PublishedUncertified(p) => write!(
                 f,
@@ -197,7 +203,10 @@ fn nothing(error: io::Error) -> DestinationError {
 }
 
 fn refused(dst: &Path, why: impl std::fmt::Display) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, format!("{} cannot be the destination: {why}", dst.display()))
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{} cannot be the destination: {why}", dst.display()),
+    )
 }
 
 /// Create the destination `dst` for converting `source`.
@@ -206,7 +215,10 @@ fn refused(dst: &Path, why: impl std::fmt::Display) -> io::Error {
 /// No plain final name or parent, parent cannot be opened, inside the
 /// source, already exists (now or at publish), or an error creating, writing
 /// or syncing. Each says how far the creation got.
-pub fn create_destination(source: &SourceLocks, dst: &Path) -> Result<Destination, DestinationError> {
+pub fn create_destination(
+    source: &SourceLocks,
+    dst: &Path,
+) -> Result<Destination, DestinationError> {
     let (parent, parent_path, name, temp) = prepare(source, dst).map_err(nothing)?;
     publish(dst, &parent, parent_path, name, &temp)
 }
@@ -222,7 +234,10 @@ pub fn check_destination(source: &SourceLocks, dst: &Path) -> io::Result<()> {
 }
 
 /// The checks and the hidden directory: nothing of this is at the final path.
-fn prepare<'a>(source: &SourceLocks, dst: &'a Path) -> io::Result<(Dir, &'a Path, &'a OsStr, OsString)> {
+fn prepare<'a>(
+    source: &SourceLocks,
+    dst: &'a Path,
+) -> io::Result<(Dir, &'a Path, &'a OsStr, OsString)> {
     let (parent, parent_path, name) = checked(source, dst)?;
     #[cfg(test)]
     at(dst, Stage::Checked)?;
@@ -233,7 +248,9 @@ fn prepare<'a>(source: &SourceLocks, dst: &'a Path) -> io::Result<(Dir, &'a Path
 }
 
 fn checked<'a>(source: &SourceLocks, dst: &'a Path) -> io::Result<(Dir, &'a Path, &'a OsStr)> {
-    let name = dst.file_name().ok_or_else(|| refused(dst, "it has no final name"))?;
+    let name = dst
+        .file_name()
+        .ok_or_else(|| refused(dst, "it has no final name"))?;
     if dst.components().next_back() != Some(std::path::Component::Normal(name)) {
         return Err(refused(dst, "its last component is not a plain name"));
     }
@@ -261,10 +278,15 @@ fn checked<'a>(source: &SourceLocks, dst: &'a Path) -> io::Result<(Dir, &'a Path
     match parent.stat_at(name) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
-        Ok(_) => return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} exists: a conversion writes into a new directory only", dst.display()),
-        )),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "{} exists: a conversion writes into a new directory only",
+                    dst.display()
+                ),
+            ));
+        }
     }
     Ok((parent, parent_path, name))
 }
@@ -319,8 +341,14 @@ fn publish(
             return Err(match left {
                 None => nothing(e),
                 Some((c, marked)) => DestinationError {
-                    error: io::Error::new(e.kind(), format!("{e} (removing the hidden directory: {c})")),
-                    reached: Reached::HiddenLeft { path: parent_path.join(temp), marked },
+                    error: io::Error::new(
+                        e.kind(),
+                        format!("{e} (removing the hidden directory: {c})"),
+                    ),
+                    reached: Reached::HiddenLeft {
+                        path: parent_path.join(temp),
+                        marked,
+                    },
                 },
             });
         }

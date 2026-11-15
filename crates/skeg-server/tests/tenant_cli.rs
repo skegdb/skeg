@@ -124,7 +124,9 @@ fn write_auth_store(dir: &std::path::Path) -> std::path::PathBuf {
     let auth_path = dir.join("auth.kdb");
     let mut store = AuthStore::open(&auth_path).expect("open auth store");
     let hash = hash_password_with(b"pw", Argon2Params::default()).expect("hash password");
-    store.upsert("u", TenantId::from_name("acme"), hash).unwrap();
+    store
+        .upsert("u", TenantId::from_name("acme"), hash)
+        .unwrap();
     store.save().expect("save auth store");
     eprintln!("phase: write_auth_store saved");
     auth_path
@@ -350,7 +352,9 @@ fn one_binary_serves_two_isolated_tenants_and_refuses_the_anonymous() {
         eprintln!("phase: hash {user} start");
         let hash = hash_password_with(user.as_bytes(), Argon2Params::default()).expect("hash");
         eprintln!("phase: hash {user} complete");
-        store.upsert(user, TenantId::from_name(tenant), hash).unwrap();
+        store
+            .upsert(user, TenantId::from_name(tenant), hash)
+            .unwrap();
     }
     store.save().expect("save auth store");
     eprintln!("phase: Alice/Bob store saved");

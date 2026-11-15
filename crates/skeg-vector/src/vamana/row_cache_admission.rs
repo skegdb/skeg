@@ -44,7 +44,9 @@ pub(super) fn row_bytes(dim: usize) -> usize {
 /// a `u64`. Readers retaining evicted rows are outside it.
 #[must_use]
 pub fn row_cache_bound(rows: u64, dim: usize) -> Option<u64> {
-    let fixed = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<CachedRow>() + std::mem::size_of::<RowCacheSlot>();
+    let fixed = 2 * std::mem::size_of::<usize>()
+        + std::mem::size_of::<CachedRow>()
+        + std::mem::size_of::<RowCacheSlot>();
     let per_row = dim.checked_mul(4)?.checked_add(fixed)?;
     rows.checked_mul(u64::try_from(per_row).ok()?)
 }

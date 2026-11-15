@@ -19,9 +19,13 @@ const STALE: VectorVersion = VectorVersion::new(7);
 const WINNER: u64 = 5;
 
 fn rng(seed: u64) -> impl FnMut() -> f32 {
-    let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let mut s = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
     move || {
-        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
     }
 }
@@ -46,7 +50,9 @@ fn cos(a: &[f32], b: &[f32]) -> f32 {
 /// Ids from 1000 on, `count` of them, each a near copy of `q` closer to it
 /// than the winner is.
 fn stale_rows(q: &[f32], count: usize) -> Vec<(u64, Vec<f32>)> {
-    (0..count as u64).map(|i| (1000 + i, near(q, 0.002, 100 + i))).collect()
+    (0..count as u64)
+        .map(|i| (1000 + i, near(q, 0.002, 100 + i)))
+        .collect()
 }
 
 fn winner(q: &[f32]) -> Vec<f32> {
@@ -82,7 +88,10 @@ fn flat(kind: QuantKind, dim: usize, stale: usize) -> (FlatIndex, Vec<f32>) {
     for (id, v) in stale_rows(&q, stale) {
         idx.insert_versioned(id, &v, STALE);
     }
-    assert!(cos(&q, &winner(&q)) < cos(&q, &stale_rows(&q, 1)[0].1), "the stale rows outscore the winner");
+    assert!(
+        cos(&q, &winner(&q)) < cos(&q, &stale_rows(&q, 1)[0].1),
+        "the stale rows outscore the winner"
+    );
     (idx, q)
 }
 
@@ -90,7 +99,11 @@ fn flat(kind: QuantKind, dim: usize, stale: usize) -> (FlatIndex, Vec<f32>) {
 fn flat_exact_answers_past_an_excluded_row() {
     let (mut idx, q) = flat(QuantKind::F32, 32, 4);
     let (hits, _) = idx.search_stats_excluding(&q, 1, Some(&excluded));
-    assert_eq!(ids(&hits), vec![WINNER], "flat exact: an excluded row answered");
+    assert_eq!(
+        ids(&hits),
+        vec![WINNER],
+        "flat exact: an excluded row answered"
+    );
 }
 
 #[test]
@@ -113,7 +126,10 @@ fn flat_block_reads_no_excluded_row() {
     let live = idx.len() as u64;
     let (hits, stats) = idx.search_stats_excluding(&q, 1, Some(&excluded));
     let stats = stats.expect("a search ran");
-    assert!(idx.search_block_tq4(&q, 1).is_some(), "the block path serves this index");
+    assert!(
+        idx.search_block_tq4(&q, 1).is_some(),
+        "the block path serves this index"
+    );
     assert_eq!(
         (ids(&hits), stats.rerank_reads),
         (vec![WINNER], live - 4),
@@ -154,7 +170,9 @@ fn vamana_base_spends_no_rerank_read_on_an_excluded_row() {
     // not whether a walk finds a row.
     let (all, _) = idx.search_with_l_stats(&q, 181, 512).unwrap();
     assert!(ids(&all).contains(&WINNER), "the walk reaches the winner");
-    let (hits, stats) = idx.search_with_l_stats_excluding(&q, 1, 512, Some(&excluded)).unwrap();
+    let (hits, stats) = idx
+        .search_with_l_stats_excluding(&q, 1, 512, Some(&excluded))
+        .unwrap();
     let stats = stats.expect("a search ran");
     assert_eq!(stats.plan, SearchPlan::Walk);
     assert_eq!(
@@ -180,10 +198,19 @@ fn vamana_debt_scan_keeps_no_excluded_row_in_its_shortlist() {
     let fill = others(dim, DiskVamanaIndex::FLUSH as u64 + 200);
     put(&mut idx, &fill, VectorVersion::new(1));
     assert!(idx.run_count() > 0, "the first rows went to a run");
-    let (hits, stats) = idx.search_with_l_stats_excluding(&q, 1, 0, Some(&excluded)).unwrap();
+    let (hits, stats) = idx
+        .search_with_l_stats_excluding(&q, 1, 0, Some(&excluded))
+        .unwrap();
     let stats = stats.expect("a search ran");
-    assert!(stats.run_scan_fallbacks > 0, "the run was scanned under debt");
-    assert_eq!(ids(&hits), vec![WINNER], "vamana debt scan: an excluded row answered or took the winner's place");
+    assert!(
+        stats.run_scan_fallbacks > 0,
+        "the run was scanned under debt"
+    );
+    assert_eq!(
+        ids(&hits),
+        vec![WINNER],
+        "vamana debt scan: an excluded row answered or took the winner's place"
+    );
 }
 
 #[test]
@@ -195,8 +222,14 @@ fn vamana_delta_answers_past_an_excluded_row() {
     put(&mut idx, &others(dim, 20), VectorVersion::new(1));
     put(&mut idx, &[(WINNER, winner(&q))], VectorVersion::new(1));
     put(&mut idx, &stale_rows(&q, 3), STALE);
-    let (hits, _) = idx.search_with_l_stats_excluding(&q, 1, 0, Some(&excluded)).unwrap();
-    assert_eq!(ids(&hits), vec![WINNER], "vamana delta: an excluded row answered");
+    let (hits, _) = idx
+        .search_with_l_stats_excluding(&q, 1, 0, Some(&excluded))
+        .unwrap();
+    assert_eq!(
+        ids(&hits),
+        vec![WINNER],
+        "vamana delta: an excluded row answered"
+    );
 }
 
 #[test]
@@ -208,9 +241,18 @@ fn vamana_flush_staging_answers_past_an_excluded_row() {
     put(&mut idx, &others(dim, 20), VectorVersion::new(1));
     put(&mut idx, &[(WINNER, winner(&q))], VectorVersion::new(1));
     put(&mut idx, &stale_rows(&q, 3), STALE);
-    let _job = idx.flush_begin().unwrap().expect("the delta moves to the staging");
-    let (hits, _) = idx.search_with_l_stats_excluding(&q, 1, 0, Some(&excluded)).unwrap();
-    assert_eq!(ids(&hits), vec![WINNER], "vamana flush staging: an excluded row answered");
+    let _job = idx
+        .flush_begin()
+        .unwrap()
+        .expect("the delta moves to the staging");
+    let (hits, _) = idx
+        .search_with_l_stats_excluding(&q, 1, 0, Some(&excluded))
+        .unwrap();
+    assert_eq!(
+        ids(&hits),
+        vec![WINNER],
+        "vamana flush staging: an excluded row answered"
+    );
 }
 
 /// The rows the predicate does not rule out answer as they did without it.

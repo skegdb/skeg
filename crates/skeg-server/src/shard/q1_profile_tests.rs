@@ -96,8 +96,17 @@ impl Profile {
             let (s, b) = (p_max / (r / 2 + 1) + 1, r.div_ceil(F));
             let k = s + b;
             let resident = resident_bound(p_max, t_max, k);
-            if resident <= RESIDENT_CAP && resident + idx.rewrite_working_set_bytes(F) + idx.rewrite_working_set_bytes(r) <= left {
-                return Self { r, p_max, t_max, k, left };
+            if resident <= RESIDENT_CAP
+                && resident + idx.rewrite_working_set_bytes(F) + idx.rewrite_working_set_bytes(r)
+                    <= left
+            {
+                return Self {
+                    r,
+                    p_max,
+                    t_max,
+                    k,
+                    left,
+                };
             }
         }
         panic!("no R fits the budget at P_max {p_max}");
@@ -128,7 +137,11 @@ fn max_rss() -> i64 {
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut u) };
     // Bytes on macOS, KiB on Linux.
-    if cfg!(target_os = "macos") { u.ru_maxrss } else { u.ru_maxrss * 1024 }
+    if cfg!(target_os = "macos") {
+        u.ru_maxrss
+    } else {
+        u.ru_maxrss * 1024
+    }
 }
 
 #[derive(Default, Debug)]
@@ -196,7 +209,10 @@ impl Driver<'_> {
     /// Open a measuring window at what is live now, first folding the peak of
     /// the window it closes into the process's peak since the start.
     fn window(&mut self) -> isize {
-        self.s.max_heap = self.s.max_heap.max((process_peak_bytes() - self.base) as i64);
+        self.s.max_heap = self
+            .s
+            .max_heap
+            .max((process_peak_bytes() - self.base) as i64);
         process_reset_peak();
         process_live_bytes()
     }
@@ -235,7 +251,9 @@ impl Driver<'_> {
         };
         let (served, runs) = (self.idx.physical_rows().served, self.idx.run_count());
         let before = self.window();
-        if self.heap() as u64 + self.idx.rewrite_working_set_bytes(F) + plan.bytes() > self.prof.left {
+        if self.heap() as u64 + self.idx.rewrite_working_set_bytes(F) + plan.bytes()
+            > self.prof.left
+        {
             self.s.reservations_over += 1;
         }
         let Some(job) = self.idx.merge_runs_begin_planned(&plan).unwrap() else {
@@ -253,11 +271,23 @@ impl Driver<'_> {
         let peak = (process_peak_bytes() - before) as i64;
         if out.cleanup_error().is_some() {
             self.s.cleanup_failures += 1;
-            self.s.max_pending_rows = self.s.max_pending_rows.max(self.idx.physical_rows().pending.unwrap_or(usize::MAX));
+            self.s.max_pending_rows = self
+                .s
+                .max_pending_rows
+                .max(self.idx.physical_rows().pending.unwrap_or(usize::MAX));
         }
-        assert_eq!(fail, out.cleanup_error().is_some(), "job {}: the cleanup failed only where made to", self.jobs);
+        assert_eq!(
+            fail,
+            out.cleanup_error().is_some(),
+            "job {}: the cleanup failed only where made to",
+            self.jobs
+        );
         // A vacuum that leaves no row drops its run.
-        let expected = if plan.is_vacuum() { [runs, runs - 1] } else { [runs + 1 - plan.runs(); 2] };
+        let expected = if plan.is_vacuum() {
+            [runs, runs - 1]
+        } else {
+            [runs + 1 - plan.runs(); 2]
+        };
         if !expected.contains(&self.idx.run_count()) || self.idx.physical_rows().served > served {
             self.s.publish_errors += 1;
         }
@@ -265,7 +295,9 @@ impl Driver<'_> {
         if peak > plan.bytes() as i64 {
             self.s.jobs_over_plan += 1;
         }
-        if plan.rows() > self.s.largest_job.0 || (plan.rows() == self.s.largest_job.0 && peak > self.s.largest_job.2) {
+        if plan.rows() > self.s.largest_job.0
+            || (plan.rows() == self.s.largest_job.0 && peak > self.s.largest_job.2)
+        {
             self.s.largest_job = (plan.rows(), plan.bytes(), peak, plan.is_vacuum(), pressure);
         }
         if plan.is_vacuum() {
@@ -294,7 +326,9 @@ impl Driver<'_> {
             let got = self.idx.get(id).unwrap();
             let same = match (&got, seed.map(unit)) {
                 (None, None) => true,
-                (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= 1e-6),
+                (Some(a), Some(b)) => {
+                    a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= 1e-6)
+                }
                 _ => false,
             };
             if !same {
@@ -321,7 +355,11 @@ impl Driver<'_> {
     fn admit(&mut self, delete: bool) -> bool {
         loop {
             let p = self.idx.physical_rows().served + self.idx.delta_len();
-            let full = if delete { self.idx.tombstone_count() + 1 > self.prof.t_max } else { p + 1 > self.prof.p_max };
+            let full = if delete {
+                self.idx.tombstone_count() + 1 > self.prof.t_max
+            } else {
+                p + 1 > self.prof.p_max
+            };
             if !full {
                 return true;
             }
@@ -331,7 +369,11 @@ impl Driver<'_> {
                 self.s.pressure_p += 1;
             }
             if !self.maintain_once(true) {
-                return self.refuse(if delete { "T_max, no dead copy in a run within R" } else { "P_max, every copy live" });
+                return self.refuse(if delete {
+                    "T_max, no dead copy in a run within R"
+                } else {
+                    "P_max, every copy live"
+                });
             }
         }
     }
@@ -421,7 +463,11 @@ impl Driver<'_> {
             self.idx.wal_records(),
             self.heap(),
             self.idx.resident_bytes(),
-            resident_bound(pr.served + self.idx.delta_len(), self.idx.tombstone_count(), self.idx.run_count()),
+            resident_bound(
+                pr.served + self.idx.delta_len(),
+                self.idx.tombstone_count(),
+                self.idx.run_count()
+            ),
             max_rss(),
             s.flushes,
             s.flushed_rows,
@@ -477,7 +523,11 @@ fn q1_profile() {
     let mut idx = DiskVamanaIndex::create_empty(dir.path(), DIM, 64).unwrap();
     idx.set_auto_flush(false);
     let prof = Profile::choose(&idx, p_max, t_max, r_at_most);
-    let (h, rw_f, rw_r) = (prof.r / 2, idx.rewrite_working_set_bytes(F), idx.rewrite_working_set_bytes(prof.r));
+    let (h, rw_f, rw_r) = (
+        prof.r / 2,
+        idx.rewrite_working_set_bytes(F),
+        idx.rewrite_working_set_bytes(prof.r),
+    );
     let at_cap = resident_bound(p_max, t_max, prof.k);
     println!(
         "PROFILE {{\"phase\":\"profile\",\"dim\":{DIM},\"live\":{rows},\"F\":{F},\"R\":{},\"H\":{h},\"P_max\":{},\"T_max\":{},\"S\":{},\"B\":{},\"K\":{},\"left\":{},\"resident_cap\":{RESIDENT_CAP},\"resident_bound_at_cap\":{at_cap},\"rw_F\":{rw_f},\"rw_R\":{rw_r},\"invariant\":{},\"row\":{ROW},\"tombstone\":{TOMBSTONE},\"delta_row\":{DELTA_ROW},\"run\":{RUN},\"query_cache\":{DEFAULT_QUERY_CACHE_BYTES},\"rows\":{rows},\"churn\":{churn}}}",
@@ -518,7 +568,9 @@ fn q1_profile() {
     let t = Instant::now();
     let mut x = 0x5EED_u64;
     for i in 0..churn as u64 {
-        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
         let id = (x >> 33) % rows as u64;
         if i % 6 == 5 {
             d.delete(id);
@@ -551,23 +603,50 @@ fn q1_profile() {
         s.pressure_jobs,
         s.refusals
     );
-    assert_eq!(s.publish_errors, 0, "a read not as the model has it after a finish");
+    assert_eq!(
+        s.publish_errors, 0,
+        "a read not as the model has it after a finish"
+    );
     assert_eq!(s.reservations_over, 0, "a job begun past the budget left");
-    assert_eq!(d.idx.physical_rows().pending_runs, 0, "a retirement left pending");
+    assert_eq!(
+        d.idx.physical_rows().pending_runs,
+        0,
+        "a retirement left pending"
+    );
     if fail_cleanup_at.is_some() {
-        assert_eq!((s.cleanup_failures, s.blocked_plans, s.retries), (1, 1, 1), "the failed cleanup, the plan it blocked, its retry");
+        assert_eq!(
+            (s.cleanup_failures, s.blocked_plans, s.retries),
+            (1, 1, 1),
+            "the failed cleanup, the plan it blocked, its retry"
+        );
     }
     match expect_pressure.as_deref() {
         None => {}
-        Some("p") => assert!(s.pressure_p > 0 && s.pressure_jobs > 0, "the smoke reached no pressure on P"),
-        Some("t") => assert!(s.pressure_t > 0 && s.pressure_jobs > 0, "the smoke reached no pressure on T"),
+        Some("p") => assert!(
+            s.pressure_p > 0 && s.pressure_jobs > 0,
+            "the smoke reached no pressure on P"
+        ),
+        Some("t") => assert!(
+            s.pressure_t > 0 && s.pressure_jobs > 0,
+            "the smoke reached no pressure on T"
+        ),
         Some(other) => panic!("SKEG_Q1_EXPECT_PRESSURE is p or t, not {other:?}"),
     }
     assert_eq!(s.jobs_over_plan, 0, "a job past its plan");
     assert_eq!(s.flushes_over_bound, 0, "a flush past its bound");
     assert_eq!(s.heap_over_bound, 0, "the heap past the conservative count");
-    assert!(s.max_heap as u64 <= prof.left, "heap peak {} past the budget left {}", s.max_heap, prof.left);
-    assert!(s.max_runs <= prof.k, "runs {} past K {}", s.max_runs, prof.k);
+    assert!(
+        s.max_heap as u64 <= prof.left,
+        "heap peak {} past the budget left {}",
+        s.max_heap,
+        prof.left
+    );
+    assert!(
+        s.max_runs <= prof.k,
+        "runs {} past K {}",
+        s.max_runs,
+        prof.k
+    );
 }
 
 /// The heap a run holds beside its rows, fresh and after a reopen (Knot
@@ -587,15 +666,24 @@ fn per_run_heap() {
         idx.insert(id, &unit(id)).unwrap();
         if idx.delta_len() == F {
             let job = idx.flush_begin().unwrap().unwrap();
-            idx.flush_finish(job.build(dir.path()).unwrap()).unwrap().expect_clean();
+            idx.flush_finish(job.build(dir.path()).unwrap())
+                .unwrap()
+                .expect_clean();
         }
     }
     let line = |what: &str, idx: &DiskVamanaIndex| -> (i64, i64) {
         let heap = (process_live_bytes() - base) as i64;
         let census = idx.census();
-        let caches: i64 = census.iter().filter(|(n, _, _)| n.ends_with("cache_heap")).map(|&(_, b, _)| b as i64).sum();
+        let caches: i64 = census
+            .iter()
+            .filter(|(n, _, _)| n.ends_with("cache_heap"))
+            .map(|&(_, b, _)| b as i64)
+            .sum();
         let m = idx.memory_breakdown();
-        let census: Vec<String> = census.iter().map(|(n, l, c)| format!("\"{n}\":[{l},{c}]")).collect();
+        let census: Vec<String> = census
+            .iter()
+            .map(|(n, l, c)| format!("\"{n}\":[{l},{c}]"))
+            .collect();
         println!(
             "PER-RUN {{\"state\":\"{what}\",\"runs\":{},\"delta\":{},\"heap\":{heap},\"caches\":{caches},\"resident\":{},\"graph_heap\":{},\"quant_heap\":{},\"ids_versions_maps_heap\":{},\"mutable_heap\":{},\"census\":{{{}}}}}",
             idx.run_count(),
@@ -622,7 +710,9 @@ fn per_run_heap() {
     let plan = idx.runs_merge_plan(16 * F, false).unwrap().unwrap();
     assert_eq!(plan.runs(), 16);
     let job = idx.merge_runs_begin_planned(&plan).unwrap().unwrap();
-    idx.merge_runs_finish(job.build(dir.path()).unwrap()).unwrap().expect_clean();
+    idx.merge_runs_finish(job.build(dir.path()).unwrap())
+        .unwrap()
+        .expect_clean();
     let one = line("1 run", &idx);
     let idx = reopen(idx);
     let one_reopened = line("1 run, reopened", &idx);
@@ -632,5 +722,8 @@ fn per_run_heap() {
         "PER-RUN {{\"fresh\":{{\"heap_less_caches\":{},\"resident\":{}}},\"reopened\":{{\"heap_less_caches\":{},\"resident\":{}}},\"bound\":{RUN}}}",
         fresh.0, fresh.1, reopened.0, reopened.1
     );
-    assert!(fresh.0.max(reopened.0) <= RUN as i64, "a run holds {fresh:?} / {reopened:?} past the bound {RUN}");
+    assert!(
+        fresh.0.max(reopened.0) <= RUN as i64,
+        "a run holds {fresh:?} / {reopened:?} past the bound {RUN}"
+    );
 }

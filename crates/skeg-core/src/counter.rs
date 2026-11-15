@@ -41,7 +41,14 @@ mod tests {
     fn a_counter_reads_as_str_parse_and_sums_without_wrapping() {
         assert_eq!(parse_counter(b"+7"), Some(7));
         assert_eq!(parse_counter(b"-0042"), Some(-42));
-        for bad in [b" 1".as_slice(), b"1_0", b"", b"-", b"\xff", b"9223372036854775808"] {
+        for bad in [
+            b" 1".as_slice(),
+            b"1_0",
+            b"",
+            b"-",
+            b"\xff",
+            b"9223372036854775808",
+        ] {
             assert_eq!(parse_counter(bad), None, "{bad:?}");
         }
         assert_eq!(counter_add(i64::MAX - 1, 1), Some(i64::MAX));

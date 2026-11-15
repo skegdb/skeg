@@ -4,8 +4,8 @@
 //! Password verification must not occupy an async worker or escape memory admission.
 use crate::password_queue::{Admit, Caps, Entry, Queue};
 use crate::{TenantBackend, TenantId, memory::MemoryGovernor};
-use std::net::IpAddr;
 use skeg_telemetry::{Counter, Gauge};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -57,7 +57,10 @@ pub(crate) struct Passwords {
 pub(crate) fn passwords(settings: PasswordSettings) -> Result<Passwords, String> {
     let caps = |s: &PasswordSettings| (s.waiters, s.per_source);
     let mut authority = AUTHORITY.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((current, queue)) = authority.as_ref().and_then(|(c, w)| Some((*c, w.upgrade()?))) {
+    if let Some((current, queue)) = authority
+        .as_ref()
+        .and_then(|(c, w)| Some((*c, w.upgrade()?)))
+    {
         if caps(&current) != caps(&settings) {
             return Err(format!(
                 "the process's password queue is in use with {} waiters, {} per source, still serving a listener, \
@@ -65,11 +68,21 @@ pub(crate) fn passwords(settings: PasswordSettings) -> Result<Passwords, String>
                 current.waiters, current.per_source, settings.waiters, settings.per_source
             ));
         }
-        return Ok(Passwords { queue, wait: settings.wait });
+        return Ok(Passwords {
+            queue,
+            wait: settings.wait,
+        });
     }
-    let queue = Arc::new(Queue::new(Caps { slots: PASSWORD_SLOTS, waiters: settings.waiters, per_source: settings.per_source }));
+    let queue = Arc::new(Queue::new(Caps {
+        slots: PASSWORD_SLOTS,
+        waiters: settings.waiters,
+        per_source: settings.per_source,
+    }));
     *authority = Some((settings, Arc::downgrade(&queue)));
-    Ok(Passwords { queue, wait: settings.wait })
+    Ok(Passwords {
+        queue,
+        wait: settings.wait,
+    })
 }
 
 /// A gauge raised for as long as this lives.
@@ -115,9 +128,16 @@ pub(crate) struct PreAuth {
 }
 
 impl PreAuth {
-    pub(crate) fn new(deadline: tokio::time::Instant, place: crate::preauth_gate::Place<IpAddr>) -> Arc<Self> {
+    pub(crate) fn new(
+        deadline: tokio::time::Instant,
+        place: crate::preauth_gate::Place<IpAddr>,
+    ) -> Arc<Self> {
         skeg_telemetry::incr_gauge(Gauge::PreAuthConnections);
-        Arc::new(Self { deadline, signed_in: std::sync::atomic::AtomicBool::new(false), place: crate::preauth_gate::Held::new(place) })
+        Arc::new(Self {
+            deadline,
+            signed_in: std::sync::atomic::AtomicBool::new(false),
+            place: crate::preauth_gate::Held::new(place),
+        })
     }
 
     pub(crate) fn deadline(&self) -> tokio::time::Instant {
@@ -131,7 +151,8 @@ impl PreAuth {
     }
 
     pub(crate) fn sign_in(&self) {
-        self.signed_in.store(true, std::sync::atomic::Ordering::Release);
+        self.signed_in
+            .store(true, std::sync::atomic::Ordering::Release);
         if self.place.sign_in() {
             skeg_telemetry::decr_gauge(Gauge::PreAuthConnections);
         }
@@ -165,7 +186,10 @@ tokio::task_local! {
 
 /// `conn` run with `pre_auth` as its connection's deadline, which the login
 /// path reads through [`current_pre_auth`].
-pub(crate) async fn under_pre_auth<F: std::future::Future>(pre_auth: Arc<PreAuth>, conn: F) -> F::Output {
+pub(crate) async fn under_pre_auth<F: std::future::Future>(
+    pre_auth: Arc<PreAuth>,
+    conn: F,
+) -> F::Output {
     PRE_AUTH.scope(pre_auth, conn).await
 }
 
@@ -178,7 +202,11 @@ pub(crate) fn current_pre_auth() -> Option<Arc<PreAuth>> {
 /// the signal turns true, or its sender is gone, this connection's logins
 /// admit nothing new and its waiting login gives up its place. The queue is
 /// the process's and stays open.
-pub(crate) async fn under_server<F: std::future::Future>(closing: tokio::sync::watch::Receiver<bool>, passwords: Option<Passwords>, conn: F) -> F::Output {
+pub(crate) async fn under_server<F: std::future::Future>(
+    closing: tokio::sync::watch::Receiver<bool>,
+    passwords: Option<Passwords>,
+    conn: F,
+) -> F::Output {
     SERVER.scope(ServerSide { closing, passwords }, conn).await
 }
 
@@ -210,16 +238,30 @@ pub(crate) async fn verify(
     source: Option<IpAddr>,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<(Option<TenantId>, tokio::time::Instant), &'static str> {
-    let (closing, given) = SERVER.try_with(|s| (Some(s.closing.clone()), s.passwords.clone())).unwrap_or((None, None));
+    let (closing, given) = SERVER
+        .try_with(|s| (Some(s.closing.clone()), s.passwords.clone()))
+        .unwrap_or((None, None));
     // Outside a listener (the library's own callers): the default queue.
     let passwords = match given {
         Some(p) => p,
-        None => passwords(PasswordSettings::default()).map_err(|_| "ERR authentication workers unavailable")?,
+        None => passwords(PasswordSettings::default())
+            .map_err(|_| "ERR authentication workers unavailable")?,
     };
     let wait = tokio::time::Instant::now() + passwords.wait;
     let wait_until = deadline.map_or(wait, |d| d.min(wait));
     let source = source.map(|ip| ip.to_canonical());
-    queued(passwords.queue, backend, memory, user, password, source, wait_until, deadline, closing).await
+    queued(
+        passwords.queue,
+        backend,
+        memory,
+        user,
+        password,
+        source,
+        wait_until,
+        deadline,
+        closing,
+    )
+    .await
 }
 
 pub(crate) fn closed(closing: Option<&tokio::sync::watch::Receiver<bool>>) -> bool {
@@ -257,7 +299,9 @@ async fn queued(
     // The waiter's own bytes before it is queued; they stay held into its
     // job. The Argon2 cost is taken only at its turn, so waiting logins never
     // hold more than their credentials and nodes.
-    let waiting = memory.try_reserve(waiter_bytes(&user, &password)).map_err(refused)?;
+    let waiting = memory
+        .try_reserve(waiter_bytes(&user, &password))
+        .map_err(refused)?;
     let slot = match Queue::admit(&queue, source, tokio::time::Instant::now() < wait_until) {
         Admit::Run(slot) => slot,
         // Dropping the wait, by any of these exits, cancels it: a slot
@@ -266,7 +310,11 @@ async fn queued(
             let _waiting = Raised::new(Gauge::PasswordWaiters);
             let expired = || {
                 skeg_telemetry::tick_counter(Counter::PasswordWaitExpired);
-                if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) { PRE_AUTH_EXPIRED } else { BUSY }
+                if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                    PRE_AUTH_EXPIRED
+                } else {
+                    BUSY
+                }
             };
             let mut closing = closing.clone();
             let shutdown = async {
@@ -321,7 +369,10 @@ async fn queued(
 
 /// Whether password work may still start now: before the deadline, on a
 /// server that is not stopping.
-fn may_start(deadline: Option<tokio::time::Instant>, closing: Option<&tokio::sync::watch::Receiver<bool>>) -> Result<(), &'static str> {
+fn may_start(
+    deadline: Option<tokio::time::Instant>,
+    closing: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> Result<(), &'static str> {
     if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
         return Err(PRE_AUTH_EXPIRED);
     }
@@ -346,9 +397,19 @@ mod tests {
         user: String,
         password: Vec<u8>,
     ) -> Result<Option<TenantId>, &'static str> {
-        queued(room(2, 4, 4), backend, memory, user, password, None, tokio::time::Instant::now() + Duration::from_secs(5), None, None)
-            .await
-            .map(|(tenant, _)| tenant)
+        queued(
+            room(2, 4, 4),
+            backend,
+            memory,
+            user,
+            password,
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            None,
+            None,
+        )
+        .await
+        .map(|(tenant, _)| tenant)
     }
 
     #[derive(Debug)]
@@ -451,7 +512,12 @@ mod tests {
         assert!(!backend.entered.load(Ordering::Acquire));
         assert_eq!(governor.reserved_bytes(), 0);
         drop((one, two));
-        assert!(login(&r, backend, &governor, ip(1), Duration::ZERO, None).await.unwrap().is_some());
+        assert!(
+            login(&r, backend, &governor, ip(1), Duration::ZERO, None)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
     #[tokio::test]
     async fn password_work_does_not_stall_the_async_worker() {
@@ -524,9 +590,21 @@ mod tests {
         }
         let r = room(1, 4, 4);
         let governor = memory(256 << 20);
-        let result = login(&r, Arc::new(Failing), &governor, ip(1), Duration::from_secs(1), None).await;
+        let result = login(
+            &r,
+            Arc::new(Failing),
+            &governor,
+            ip(1),
+            Duration::from_secs(1),
+            None,
+        )
+        .await;
         assert_eq!(result, Err("ERR authentication worker failed"));
-        assert_eq!(governor.reserved_bytes(), 0, "the failed worker kept its memory");
+        assert_eq!(
+            governor.reserved_bytes(),
+            0,
+            "the failed worker kept its memory"
+        );
         assert_eq!(r.counts().free, 1, "the failed worker kept its slot");
     }
 
@@ -552,9 +630,17 @@ mod tests {
         let _ = job.await;
         // A second login let in would wait on the parked one's work: bounded,
         // so a released slot fails here instead of hanging.
-        let second = tokio::time::timeout(Duration::from_secs(2), login(&r, backend.clone(), &governor, ip(2), Duration::ZERO, None)).await;
+        let second = tokio::time::timeout(
+            Duration::from_secs(2),
+            login(&r, backend.clone(), &governor, ip(2), Duration::ZERO, None),
+        )
+        .await;
         backend.released.store(true, Ordering::Release);
-        assert_eq!(second, Ok(Err("BACKPRESSURE authentication workers busy")), "a second login took the running job's slot");
+        assert_eq!(
+            second,
+            Ok(Err("BACKPRESSURE authentication workers busy")),
+            "a second login took the running job's slot"
+        );
         tokio::time::timeout(Duration::from_secs(2), async {
             while r.counts().free != 1 {
                 tokio::task::yield_now().await;
@@ -572,21 +658,54 @@ mod tests {
     type Room = Arc<Queue<Option<IpAddr>>>;
 
     fn room(slots: usize, waiters: usize, per_source: usize) -> Room {
-        Arc::new(Queue::new(Caps { slots, waiters, per_source }))
+        Arc::new(Queue::new(Caps {
+            slots,
+            waiters,
+            per_source,
+        }))
     }
 
     fn ip(last: u8) -> Option<IpAddr> {
         Some(IpAddr::from([10, 0, 0, last]))
     }
 
-    async fn login(room: &Room, backend: Arc<dyn TenantBackend>, governor: &Arc<MemoryGovernor>, source: Option<IpAddr>, wait: Duration, deadline: Option<tokio::time::Instant>) -> Result<Option<TenantId>, &'static str> {
+    async fn login(
+        room: &Room,
+        backend: Arc<dyn TenantBackend>,
+        governor: &Arc<MemoryGovernor>,
+        source: Option<IpAddr>,
+        wait: Duration,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Option<TenantId>, &'static str> {
         login_closing(room, backend, governor, source, wait, deadline, None).await
     }
 
-    async fn login_closing(room: &Room, backend: Arc<dyn TenantBackend>, governor: &Arc<MemoryGovernor>, source: Option<IpAddr>, wait: Duration, deadline: Option<tokio::time::Instant>, closing: Option<tokio::sync::watch::Receiver<bool>>) -> Result<Option<TenantId>, &'static str> {
-        let wait_until = deadline.map_or(tokio::time::Instant::now() + wait, |d| d.min(tokio::time::Instant::now() + wait));
+    async fn login_closing(
+        room: &Room,
+        backend: Arc<dyn TenantBackend>,
+        governor: &Arc<MemoryGovernor>,
+        source: Option<IpAddr>,
+        wait: Duration,
+        deadline: Option<tokio::time::Instant>,
+        closing: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<Option<TenantId>, &'static str> {
+        let wait_until = deadline.map_or(tokio::time::Instant::now() + wait, |d| {
+            d.min(tokio::time::Instant::now() + wait)
+        });
         let user = source.map_or_else(|| "none".to_owned(), |s| s.to_string());
-        queued(Arc::clone(room), backend, Arc::clone(governor), user, vec![], source, wait_until, deadline, closing).await.map(|(t, _)| t)
+        queued(
+            Arc::clone(room),
+            backend,
+            Arc::clone(governor),
+            user,
+            vec![],
+            source,
+            wait_until,
+            deadline,
+            closing,
+        )
+        .await
+        .map(|(t, _)| t)
     }
 
     /// A slot taken directly: a check already running.
@@ -617,14 +736,21 @@ mod tests {
             let (r, b, g) = (r.clone(), backend.clone(), governor.clone());
             async move { login(&r, b, &g, ip(1), Duration::from_secs(5), None).await }
         });
-        until("the first job runs", || backend.entered.load(Ordering::Acquire)).await;
+        until("the first job runs", || {
+            backend.entered.load(Ordering::Acquire)
+        })
+        .await;
         let one = governor.reserved_bytes();
         let second = tokio::spawn({
             let (r, b, g) = (r.clone(), backend.clone(), governor.clone());
             async move { login(&r, b, &g, ip(2), Duration::from_secs(5), None).await }
         });
         until("the second waits", || r.counts().waiters == 1).await;
-        assert_eq!(governor.reserved_bytes(), one + waiter_bytes("10.0.0.2", &[]), "a waiter's charge is not its own bytes");
+        assert_eq!(
+            governor.reserved_bytes(),
+            one + waiter_bytes("10.0.0.2", &[]),
+            "a waiter's charge is not its own bytes"
+        );
         backend.released.store(true, Ordering::Release);
         assert!(first.await.unwrap().unwrap().is_some());
         assert!(second.await.unwrap().unwrap().is_some());
@@ -636,7 +762,15 @@ mod tests {
     async fn memory_refused_queues_nothing() {
         let (r, backend) = (room(1, 4, 4), slow());
         backend.released.store(true, Ordering::Release);
-        let result = login(&r, backend.clone(), &memory(1), ip(1), Duration::from_secs(1), None).await;
+        let result = login(
+            &r,
+            backend.clone(),
+            &memory(1),
+            ip(1),
+            Duration::from_secs(1),
+            None,
+        )
+        .await;
         assert_eq!(result, Err("BACKPRESSURE authentication memory busy"));
         let c = r.counts();
         assert_eq!((c.waiters, c.free), (0, 1));
@@ -648,7 +782,15 @@ mod tests {
     async fn a_wait_past_its_limit_is_busy_and_leaves_nothing() {
         let (r, backend, governor) = (room(1, 4, 4), slow(), memory(256 << 20));
         let held = running(&r);
-        let result = login(&r, backend.clone(), &governor, ip(1), Duration::from_millis(100), None).await;
+        let result = login(
+            &r,
+            backend.clone(),
+            &governor,
+            ip(1),
+            Duration::from_millis(100),
+            None,
+        )
+        .await;
         assert_eq!(result, Err("BACKPRESSURE authentication workers busy"));
         assert_eq!((r.counts().waiters, governor.reserved_bytes()), (0, 0));
         assert!(!backend.entered.load(Ordering::Acquire));
@@ -674,7 +816,10 @@ mod tests {
         drop(held);
         let result = waiting.await.unwrap();
         assert_eq!(result, Err(PRE_AUTH_EXPIRED));
-        assert!(!backend.entered.load(Ordering::Acquire), "password work started after the deadline");
+        assert!(
+            !backend.entered.load(Ordering::Acquire),
+            "password work started after the deadline"
+        );
         assert_eq!((r.counts().free, governor.reserved_bytes()), (1, 0));
     }
 
@@ -687,8 +832,20 @@ mod tests {
         backend.released.store(true, Ordering::Release);
         let governor = memory(waiter_bytes("10.0.0.1", &[]) + 1024);
         let deadline = tokio::time::Instant::now();
-        let result = login(&r, backend.clone(), &governor, ip(1), Duration::from_secs(5), Some(deadline)).await;
-        assert_eq!(result, Err(PRE_AUTH_EXPIRED), "a slot past the deadline asked for its Argon2 memory");
+        let result = login(
+            &r,
+            backend.clone(),
+            &governor,
+            ip(1),
+            Duration::from_secs(5),
+            Some(deadline),
+        )
+        .await;
+        assert_eq!(
+            result,
+            Err(PRE_AUTH_EXPIRED),
+            "a slot past the deadline asked for its Argon2 memory"
+        );
         assert!(!backend.entered.load(Ordering::Acquire));
         assert_eq!((r.counts().free, governor.reserved_bytes()), (1, 0));
     }
@@ -700,8 +857,23 @@ mod tests {
         let held = running(&r);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
         // A wait of its own of 5 s: ending within 2 s means the deadline ended it.
-        let result = tokio::time::timeout(Duration::from_secs(2), login(&r, backend.clone(), &governor, ip(1), Duration::from_secs(5), Some(deadline))).await;
-        assert_eq!(result, Ok(Err(PRE_AUTH_EXPIRED)), "the wait outlived the pre-auth deadline");
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            login(
+                &r,
+                backend.clone(),
+                &governor,
+                ip(1),
+                Duration::from_secs(5),
+                Some(deadline),
+            ),
+        )
+        .await;
+        assert_eq!(
+            result,
+            Ok(Err(PRE_AUTH_EXPIRED)),
+            "the wait outlived the pre-auth deadline"
+        );
         assert_eq!((r.counts().waiters, governor.reserved_bytes()), (0, 0));
         drop(held);
     }
@@ -732,7 +904,15 @@ mod tests {
             crate::password_queue::Admit::Wait(w) => w,
             _ => panic!("setup"),
         };
-        let result = login(&r, backend.clone(), &governor, ip(1), Duration::from_secs(5), None).await;
+        let result = login(
+            &r,
+            backend.clone(),
+            &governor,
+            ip(1),
+            Duration::from_secs(5),
+            None,
+        )
+        .await;
         assert_eq!(result, Err("BACKPRESSURE authentication workers busy"));
         assert_eq!(governor.reserved_bytes(), 0);
         drop((parked, held));
@@ -756,11 +936,16 @@ mod tests {
         let mut jobs = Vec::new();
         for _ in 0..4 {
             let (r2, b, g) = (r.clone(), backend.clone(), governor.clone());
-            jobs.push(tokio::spawn(async move { login(&r2, b, &g, ip(1), Duration::from_secs(5), None).await }));
+            jobs.push(tokio::spawn(async move {
+                login(&r2, b, &g, ip(1), Duration::from_secs(5), None).await
+            }));
         }
         until("A fills the slot and queues", || r.counts().waiters == 3).await;
         let (r2, b, g) = (r.clone(), backend.clone(), governor.clone());
-        let other = tokio::spawn(async move { login(&r2, b, &g, ip(2), Duration::from_secs(5), None).await });
+        let other =
+            tokio::spawn(
+                async move { login(&r2, b, &g, ip(2), Duration::from_secs(5), None).await },
+            );
         until("B queues", || r.counts().sources == 2).await;
         backend.released.store(true, Ordering::Release);
         assert!(other.await.unwrap().unwrap().is_some());
@@ -769,7 +954,11 @@ mod tests {
         }
         // A's first ran at once; then turns alternate: A, B, A, A.
         let (a, b) = ("10.0.0.1".to_owned(), "10.0.0.2".to_owned());
-        assert_eq!(*backend.order.lock().unwrap(), vec![a.clone(), a.clone(), b, a.clone(), a], "B waited behind A's whole line");
+        assert_eq!(
+            *backend.order.lock().unwrap(),
+            vec![a.clone(), a.clone(), b, a.clone(), a],
+            "B waited behind A's whole line"
+        );
     }
 
     /// Shutdown: a waiter is refused, a running job ends on its own.
@@ -813,9 +1002,19 @@ mod tests {
         assert_eq!(r.counts().granted, 1);
         std::thread::sleep(Duration::from_millis(80));
         assert_eq!(late.await.unwrap(), Err(PRE_AUTH_EXPIRED));
-        assert!(next.await.unwrap().unwrap().is_some(), "the slot did not pass on");
-        assert_eq!(*backend.order.lock().unwrap(), vec!["10.0.0.2".to_owned()], "Argon2 ran for the late login");
-        until("all back", || r.counts().free == 1 && governor.reserved_bytes() == 0).await;
+        assert!(
+            next.await.unwrap().unwrap().is_some(),
+            "the slot did not pass on"
+        );
+        assert_eq!(
+            *backend.order.lock().unwrap(),
+            vec!["10.0.0.2".to_owned()],
+            "Argon2 ran for the late login"
+        );
+        until("all back", || {
+            r.counts().free == 1 && governor.reserved_bytes() == 0
+        })
+        .await;
     }
 
     /// Granted before its wait limit, seen after it, well before the pre-auth
@@ -842,10 +1041,24 @@ mod tests {
         drop(held);
         assert_eq!(r.counts().granted, 1);
         std::thread::sleep(Duration::from_millis(80));
-        assert_eq!(late.await.unwrap(), Err(BUSY), "a turn seen after the wait limit was taken");
-        assert!(next.await.unwrap().unwrap().is_some(), "the slot did not pass on");
-        assert_eq!(*backend.order.lock().unwrap(), vec!["10.0.0.2".to_owned()], "Argon2 ran for the late turn");
-        until("all back", || r.counts().free == 1 && governor.reserved_bytes() == 0).await;
+        assert_eq!(
+            late.await.unwrap(),
+            Err(BUSY),
+            "a turn seen after the wait limit was taken"
+        );
+        assert!(
+            next.await.unwrap().unwrap().is_some(),
+            "the slot did not pass on"
+        );
+        assert_eq!(
+            *backend.order.lock().unwrap(),
+            vec!["10.0.0.2".to_owned()],
+            "Argon2 ran for the late turn"
+        );
+        until("all back", || {
+            r.counts().free == 1 && governor.reserved_bytes() == 0
+        })
+        .await;
     }
 
     /// A job queued behind a full blocking pool that starts past its deadline,
@@ -854,7 +1067,11 @@ mod tests {
     #[test]
     fn a_job_that_starts_late_in_the_blocking_pool_runs_nothing() {
         for how in ["deadline", "shutdown"] {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
             let (r, backend, governor) = (room(1, 4, 4), slow(), memory(256 << 20));
             backend.released.store(true, Ordering::Release);
             let (tx, rx) = tokio::sync::watch::channel(false);
@@ -870,10 +1087,14 @@ mod tests {
                         }
                     }
                 });
-                let deadline = (how == "deadline").then(|| tokio::time::Instant::now() + Duration::from_millis(50));
+                let deadline = (how == "deadline")
+                    .then(|| tokio::time::Instant::now() + Duration::from_millis(50));
                 let job = tokio::spawn({
                     let (r, b, g, c) = (r.clone(), backend.clone(), governor.clone(), rx.clone());
-                    async move { login_closing(&r, b, &g, ip(1), Duration::from_secs(5), deadline, Some(c)).await }
+                    async move {
+                        login_closing(&r, b, &g, ip(1), Duration::from_secs(5), deadline, Some(c))
+                            .await
+                    }
                 });
                 // The slot is taken in the same poll that queues the job.
                 until("its job is queued", || r.counts().running == 1).await;
@@ -885,9 +1106,24 @@ mod tests {
                 pool_free.store(true, Ordering::Release);
                 let result = job.await.unwrap();
                 occupier.await.unwrap();
-                assert_eq!(result, Err(if how == "deadline" { PRE_AUTH_EXPIRED } else { SHUTTING_DOWN }), "{how}");
-                assert!(!backend.entered.load(Ordering::Acquire), "{how}: Argon2 started late");
-                assert_eq!((r.counts().free, governor.reserved_bytes()), (1, 0), "{how}: the late job kept its slot or memory");
+                assert_eq!(
+                    result,
+                    Err(if how == "deadline" {
+                        PRE_AUTH_EXPIRED
+                    } else {
+                        SHUTTING_DOWN
+                    }),
+                    "{how}"
+                );
+                assert!(
+                    !backend.entered.load(Ordering::Acquire),
+                    "{how}: Argon2 started late"
+                );
+                assert_eq!(
+                    (r.counts().free, governor.reserved_bytes()),
+                    (1, 0),
+                    "{how}: the late job kept its slot or memory"
+                );
             });
         }
     }
@@ -910,13 +1146,26 @@ mod tests {
             } else {
                 let watched = tokio::spawn(tokio::time::timeout(Duration::from_millis(100), fut));
                 until("the job runs", || backend.entered.load(Ordering::Acquire)).await;
-                assert!(watched.await.unwrap().is_err(), "{how}: the timeout did not fire");
+                assert!(
+                    watched.await.unwrap().is_err(),
+                    "{how}: the timeout did not fire"
+                );
             }
             let c = r.counts();
-            assert_eq!((c.running, c.free), (1, 0), "{how}: the slot left before Argon2 ended");
-            assert!(governor.reserved_bytes() > 0, "{how}: the memory left before Argon2 ended");
+            assert_eq!(
+                (c.running, c.free),
+                (1, 0),
+                "{how}: the slot left before Argon2 ended"
+            );
+            assert!(
+                governor.reserved_bytes() > 0,
+                "{how}: the memory left before Argon2 ended"
+            );
             backend.released.store(true, Ordering::Release);
-            until("all back", || r.counts().free == 1 && governor.reserved_bytes() == 0).await;
+            until("all back", || {
+                r.counts().free == 1 && governor.reserved_bytes() == 0
+            })
+            .await;
         }
     }
 
@@ -932,10 +1181,18 @@ mod tests {
         });
         until("it waits", || r.counts().waiters == 1).await;
         let waiting = governor.reserved_bytes();
-        assert_eq!(waiting, waiter_bytes("10.0.0.1", &[]), "the waiter holds other than its own bytes");
+        assert_eq!(
+            waiting,
+            waiter_bytes("10.0.0.1", &[]),
+            "the waiter holds other than its own bytes"
+        );
         drop(held);
         until("its job runs", || backend.entered.load(Ordering::Acquire)).await;
-        assert_eq!(governor.reserved_bytes(), waiting + backend.login_memory_bytes("10.0.0.1"), "the job holds other than the waiter's bytes and its cost");
+        assert_eq!(
+            governor.reserved_bytes(),
+            waiting + backend.login_memory_bytes("10.0.0.1"),
+            "the job holds other than the waiter's bytes and its cost"
+        );
         backend.released.store(true, Ordering::Release);
         assert!(job.await.unwrap().unwrap().is_some());
         until("all back", || governor.reserved_bytes() == 0).await;
@@ -952,7 +1209,10 @@ mod tests {
             let (r, b, g) = (r.clone(), backend.clone(), governor.clone());
             async move { login(&r, b, &g, ip(1), Duration::from_secs(5), None).await }
         });
-        until("the first job runs", || backend.entered.load(Ordering::Acquire)).await;
+        until("the first job runs", || {
+            backend.entered.load(Ordering::Acquire)
+        })
+        .await;
         let second = tokio::spawn({
             let (r, b, g) = (r.clone(), backend.clone(), governor.clone());
             async move { login(&r, b, &g, ip(2), Duration::from_secs(5), None).await }
@@ -960,8 +1220,14 @@ mod tests {
         until("the second waits", || r.counts().waiters == 1).await;
         backend.released.store(true, Ordering::Release);
         assert!(first.await.unwrap().unwrap().is_some());
-        assert!(second.await.unwrap().unwrap().is_some(), "the second found no room for its job");
-        until("all back", || r.counts().free == 1 && governor.reserved_bytes() == 0).await;
+        assert!(
+            second.await.unwrap().unwrap().is_some(),
+            "the second found no room for its job"
+        );
+        until("all back", || {
+            r.counts().free == 1 && governor.reserved_bytes() == 0
+        })
+        .await;
     }
 
     /// A turn whose Argon2 cost does not fit is memory busy: the slot passes
@@ -979,8 +1245,14 @@ mod tests {
         until("it waits", || r.counts().waiters == 1).await;
         let hog = governor.try_reserve(cost).unwrap();
         drop(held);
-        assert_eq!(waiting.await.unwrap(), Err("BACKPRESSURE authentication memory busy"));
-        assert!(!backend.entered.load(Ordering::Acquire), "password work started without its memory");
+        assert_eq!(
+            waiting.await.unwrap(),
+            Err("BACKPRESSURE authentication memory busy")
+        );
+        assert!(
+            !backend.entered.load(Ordering::Acquire),
+            "password work started without its memory"
+        );
         assert_eq!((r.counts().free, governor.reserved_bytes()), (1, cost));
         drop(hog);
     }
@@ -993,11 +1265,45 @@ mod tests {
         backend.released.store(true, Ordering::Release);
         let user = "u".repeat(MAX_CREDENTIAL_BYTES);
         let wait_until = tokio::time::Instant::now() + Duration::from_secs(1);
-        let result = queued(r.clone(), backend.clone(), governor.clone(), user, vec![b'p'], ip(1), wait_until, None, None).await;
+        let result = queued(
+            r.clone(),
+            backend.clone(),
+            governor.clone(),
+            user,
+            vec![b'p'],
+            ip(1),
+            wait_until,
+            None,
+            None,
+        )
+        .await;
         assert_eq!(result.map(|(t, _)| t), Err("ERR credentials too long"));
-        assert_eq!((r.counts().waiters, r.counts().free, governor.reserved_bytes()), (0, 1, 0));
+        assert_eq!(
+            (
+                r.counts().waiters,
+                r.counts().free,
+                governor.reserved_bytes()
+            ),
+            (0, 1, 0)
+        );
         let at_bound = "u".repeat(MAX_CREDENTIAL_BYTES - 1);
-        assert!(queued(r.clone(), backend, governor, at_bound, vec![b'p'], ip(1), wait_until, None, None).await.unwrap().0.is_some());
+        assert!(
+            queued(
+                r.clone(),
+                backend,
+                governor,
+                at_bound,
+                vec![b'p'],
+                ip(1),
+                wait_until,
+                None,
+                None
+            )
+            .await
+            .unwrap()
+            .0
+            .is_some()
+        );
     }
 
     /// A server's shutdown: its waiting login gives up its place, nothing new
@@ -1010,7 +1316,10 @@ mod tests {
             let (r, b, g, c) = (r.clone(), backend.clone(), governor.clone(), rx.clone());
             async move { login_closing(&r, b, &g, ip(1), Duration::from_secs(5), None, Some(c)).await }
         });
-        until("the first job runs", || backend.entered.load(Ordering::Acquire)).await;
+        until("the first job runs", || {
+            backend.entered.load(Ordering::Acquire)
+        })
+        .await;
         let one = governor.reserved_bytes();
         let waiting = tokio::spawn({
             let (r, b, g, c) = (r.clone(), backend.clone(), governor.clone(), rx.clone());
@@ -1019,14 +1328,33 @@ mod tests {
         until("the second waits", || r.counts().waiters == 1).await;
         tx.send(true).unwrap();
         assert_eq!(waiting.await.unwrap(), Err(SHUTTING_DOWN));
-        let fresh = login_closing(&r, backend.clone(), &governor, ip(3), Duration::from_secs(5), None, Some(rx.clone())).await;
+        let fresh = login_closing(
+            &r,
+            backend.clone(),
+            &governor,
+            ip(3),
+            Duration::from_secs(5),
+            None,
+            Some(rx.clone()),
+        )
+        .await;
         assert_eq!(fresh, Err(SHUTTING_DOWN));
         let c = r.counts();
         assert_eq!((c.waiters, c.running), (0, 1));
-        assert_eq!(governor.reserved_bytes(), one, "the running job lost its memory, or a refused login kept some");
+        assert_eq!(
+            governor.reserved_bytes(),
+            one,
+            "the running job lost its memory, or a refused login kept some"
+        );
         backend.released.store(true, Ordering::Release);
-        assert!(started.await.unwrap().unwrap().is_some(), "the running job did not finish");
-        until("all back", || r.counts().free == 1 && governor.reserved_bytes() == 0).await;
+        assert!(
+            started.await.unwrap().unwrap().is_some(),
+            "the running job did not finish"
+        );
+        until("all back", || {
+            r.counts().free == 1 && governor.reserved_bytes() == 0
+        })
+        .await;
     }
 
     /// The listener's entry point runs through the process's queue, and reads
@@ -1034,15 +1362,30 @@ mod tests {
     #[tokio::test]
     async fn the_listener_s_login_runs_through_the_process_queue() {
         let (backend, governor) = (slow(), memory(256 << 20));
-        let job = tokio::spawn(super::verify(backend.clone(), governor.clone(), "u".into(), vec![], ip(1), None));
+        let job = tokio::spawn(super::verify(
+            backend.clone(),
+            governor.clone(),
+            "u".into(),
+            vec![],
+            ip(1),
+            None,
+        ));
         until("the job runs", || backend.entered.load(Ordering::Acquire)).await;
         // Other tests' logins can only add to these, never hide this one.
         let process = passwords(PasswordSettings::default()).unwrap().queue;
-        assert!(process.counts().running >= 1, "the login did not take a slot of the process queue");
+        assert!(
+            process.counts().running >= 1,
+            "the login did not take a slot of the process queue"
+        );
         backend.released.store(true, Ordering::Release);
         assert!(job.await.unwrap().unwrap().0.is_some());
         let (_tx, closed) = tokio::sync::watch::channel(true);
-        let refused = under_server(closed, None, super::verify(slow(), governor.clone(), "u".into(), vec![], ip(1), None)).await;
+        let refused = under_server(
+            closed,
+            None,
+            super::verify(slow(), governor.clone(), "u".into(), vec![], ip(1), None),
+        )
+        .await;
         assert_eq!(refused.map(|(t, _)| t), Err(SHUTTING_DOWN));
     }
 
@@ -1055,12 +1398,7 @@ mod tests {
             release.released.store(true, Ordering::Release);
         });
         let governor = memory(256 << 20);
-        let job = tokio::spawn(check(
-            backend.clone(),
-            governor.clone(),
-            "u".into(),
-            vec![],
-        ));
+        let job = tokio::spawn(check(backend.clone(), governor.clone(), "u".into(), vec![]));
         tokio::time::timeout(Duration::from_secs(2), async {
             while !backend.entered.load(Ordering::Acquire) {
                 tokio::task::yield_now().await;

@@ -19,7 +19,11 @@ fn skeg() -> Command {
             command.env_remove(var);
         }
     }
-    command.env("SKEG_SHARDS", "1").env("RUST_LOG", "info").stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .env("SKEG_SHARDS", "1")
+        .env("RUST_LOG", "info")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     command
 }
 
@@ -27,7 +31,9 @@ fn skeg() -> Command {
 fn auto(dir: &Path, settings: &str) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     let path = dir.join("skeg.auto.json");
-    let text = format!(r#"{{"_note":"managed by skeg; change with SKEG.CONFIG.SET/RESET","format":"skeg-auto","meta":{{}},"revision":3,"settings":{settings},"version":1}}"#);
+    let text = format!(
+        r#"{{"_note":"managed by skeg; change with SKEG.CONFIG.SET/RESET","format":"skeg-auto","meta":{{}},"revision":3,"settings":{settings},"version":1}}"#
+    );
     std::fs::write(&path, text).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     path
@@ -65,7 +71,10 @@ fn started(mut command: Command) -> Vec<String> {
     let mut err = String::new();
     let _ = child.stderr.take().unwrap().read_to_string(&mut err);
     let _ = child.wait();
-    assert!(log.iter().any(|l| l.contains("listening on")), "never listened: {log:?} {err}");
+    assert!(
+        log.iter().any(|l| l.contains("listening on")),
+        "never listened: {log:?} {err}"
+    );
     log
 }
 
@@ -85,7 +94,12 @@ fn refused(mut command: Command) -> String {
         std::thread::sleep(Duration::from_millis(20));
     };
     let mut err = String::new();
-    child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
     assert_eq!(status.code(), Some(2), "{err}");
     err
 }
@@ -104,19 +118,42 @@ fn data_dir_is_resolved_alone_and_only_its_auto_file_is_read() {
     auto(&a, r#"{"server.data_dir":"/elsewhere"}"#);
     auto(&b, r#"{"storage.tier_mmap":true}"#);
     auto(&c, r#"{"server.data_dir":"/elsewhere"}"#);
-    let config = user_file(d.path(), &format!("version: 1\nserver:\n  data_dir: \"{}\"\n", a.display()));
+    let config = user_file(
+        d.path(),
+        &format!("version: 1\nserver:\n  data_dir: \"{}\"\n", a.display()),
+    );
     let mut command = skeg();
-    command.arg("--config").arg(&config).arg("--data-dir").arg(&b).env("SKEG_SERVER__DATA_DIR", &c);
+    command
+        .arg("--config")
+        .arg(&config)
+        .arg("--data-dir")
+        .arg(&b)
+        .env("SKEG_SERVER__DATA_DIR", &c);
     let log = started(command);
     assert!(tier_mmap(&log), "b's auto file was not read: {log:?}");
-    assert!(log.iter().any(|l| l.contains(&format!("data_dir {} (flag)", b.display())) && l.contains(&format!("shadows {:?} (env)", c.display().to_string()))), "{log:?}");
+    assert!(
+        log.iter()
+            .any(|l| l.contains(&format!("data_dir {} (flag)", b.display()))
+                && l.contains(&format!("shadows {:?} (env)", c.display().to_string()))),
+        "{log:?}"
+    );
     let mut command = skeg();
-    command.arg("--config").arg(&config).env("SKEG_SERVER__DATA_DIR", &b);
-    assert!(tier_mmap(&started(command)), "the environment's data_dir did not lead to its auto file");
+    command
+        .arg("--config")
+        .arg(&config)
+        .env("SKEG_SERVER__DATA_DIR", &b);
+    assert!(
+        tier_mmap(&started(command)),
+        "the environment's data_dir did not lead to its auto file"
+    );
     let mut command = skeg();
     command.arg("--config").arg(&config);
     let err = refused(command);
-    assert!(err.contains("server.data_dir") && err.contains(&a.join("skeg.auto.json").display().to_string()), "{err}");
+    assert!(
+        err.contains("server.data_dir")
+            && err.contains(&a.join("skeg.auto.json").display().to_string()),
+        "{err}"
+    );
 }
 
 /// The auto layer is above the user file and below the environment.
@@ -127,11 +164,26 @@ fn the_auto_file_sits_between_the_user_file_and_the_environment() {
     auto(&data, r#"{"storage.tier_mmap":true}"#);
     let config = user_file(d.path(), "version: 1\nstorage:\n  tier_mmap: false\n");
     let mut command = skeg();
-    command.arg("--config").arg(&config).arg("--data-dir").arg(&data);
-    assert!(tier_mmap(&started(command)), "the user file's false won over the auto file");
+    command
+        .arg("--config")
+        .arg(&config)
+        .arg("--data-dir")
+        .arg(&data);
+    assert!(
+        tier_mmap(&started(command)),
+        "the user file's false won over the auto file"
+    );
     let mut command = skeg();
-    command.arg("--config").arg(&config).arg("--data-dir").arg(&data).env("SKEG_STORAGE__TIER_MMAP", "false");
-    assert!(!tier_mmap(&started(command)), "the auto file won over the environment");
+    command
+        .arg("--config")
+        .arg(&config)
+        .arg("--data-dir")
+        .arg(&data)
+        .env("SKEG_STORAGE__TIER_MMAP", "false");
+    assert!(
+        !tier_mmap(&started(command)),
+        "the auto file won over the environment"
+    );
 }
 
 /// No data dir yet, or one with no auto file, or only a leftover temporary:
@@ -160,7 +212,11 @@ fn a_relative_data_dir_is_logged_absolute() {
     command.current_dir(d.path()).arg("--data-dir").arg("rel");
     let log = started(command);
     let abs = d.path().canonicalize().unwrap().join("rel");
-    assert!(log.iter().any(|l| l.contains(&format!("data_dir {} (flag)", abs.display()))), "{log:?}");
+    assert!(
+        log.iter()
+            .any(|l| l.contains(&format!("data_dir {} (flag)", abs.display()))),
+        "{log:?}"
+    );
 }
 
 /// Every auto file the server may not take is refused, exit 2, naming the
@@ -168,7 +224,8 @@ fn a_relative_data_dir_is_logged_absolute() {
 #[test]
 fn an_auto_file_the_server_may_not_take_is_refused_before_the_store_opens() {
     let d = tempfile::TempDir::new().unwrap();
-    let base = r#"{"_note":"n","format":"skeg-auto","meta":{},"revision":1,"settings":{},"version":1}"#;
+    let base =
+        r#"{"_note":"n","format":"skeg-auto","meta":{},"revision":1,"settings":{},"version":1}"#;
     let cases: Vec<(&str, String, &str)> = vec![
         ("data_dir", r#"{"_note":"n","format":"skeg-auto","meta":{},"revision":1,"settings":{"server.data_dir":"/x"},"version":1}"#.into(), "server.data_dir is a security setting"),
         ("addr", base.replace(r#""settings":{}"#, r#""settings":{"server.addr":"127.0.0.1:1"}"#), "server.addr is a security setting"),
@@ -194,8 +251,14 @@ fn an_auto_file_the_server_may_not_take_is_refused_before_the_store_opens() {
         let mut command = skeg();
         command.arg("--data-dir").arg(&data);
         let err = refused(command);
-        assert!(err.contains(names) && err.contains(&path.display().to_string()), "{what}: {err}");
-        assert!(!data.join("shard-0").exists(), "{what}: the store was opened");
+        assert!(
+            err.contains(names) && err.contains(&path.display().to_string()),
+            "{what}: {err}"
+        );
+        assert!(
+            !data.join("shard-0").exists(),
+            "{what}: the store was opened"
+        );
     }
 }
 
@@ -235,7 +298,11 @@ fn a_user_file_writable_by_everyone_is_refused() {
     std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o666)).unwrap();
     let data = d.path().join("data");
     let mut command = skeg();
-    command.arg("--config").arg(&config).arg("--data-dir").arg(&data);
+    command
+        .arg("--config")
+        .arg(&config)
+        .arg("--data-dir")
+        .arg(&data);
     let err = refused(command);
     assert!(err.contains("writable by every user"), "{err}");
     assert!(!data.exists());
@@ -250,13 +317,21 @@ fn a_linked_user_file_is_read_and_a_fifo_refused() {
     let link = d.path().join("link.yaml");
     std::os::unix::fs::symlink(&real, &link).unwrap();
     let mut command = skeg();
-    command.arg("--config").arg(&link).arg("--data-dir").arg(d.path().join("a"));
+    command
+        .arg("--config")
+        .arg(&link)
+        .arg("--data-dir")
+        .arg(d.path().join("a"));
     started(command);
     let fifo = d.path().join("fifo.yaml");
     let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
     assert!(made.success());
     let mut command = skeg();
-    command.arg("--config").arg(&fifo).arg("--data-dir").arg(d.path().join("b"));
+    command
+        .arg("--config")
+        .arg(&fifo)
+        .arg("--data-dir")
+        .arg(d.path().join("b"));
     let err = refused(command);
     assert!(err.contains("regular file"), "{err}");
 }
@@ -266,8 +341,16 @@ fn a_linked_user_file_is_read_and_a_fifo_refused() {
 fn an_auto_file_past_the_loaders_limits_is_refused() {
     let d = tempfile::TempDir::new().unwrap();
     for (what, meta, names) in [
-        ("deep", format!("{}{}", "[".repeat(40), "]".repeat(40)), "deeper"),
-        ("wide", format!("[{}]", vec!["0"; 5000].join(",")), "entries"),
+        (
+            "deep",
+            format!("{}{}", "[".repeat(40), "]".repeat(40)),
+            "deeper",
+        ),
+        (
+            "wide",
+            format!("[{}]", vec!["0"; 5000].join(",")),
+            "entries",
+        ),
     ] {
         let data = d.path().join(what);
         std::fs::create_dir(&data).unwrap();
@@ -323,7 +406,10 @@ fn a_data_dir_flag_is_not_refused_for_an_environment_it_replaces() {
     let cases: Vec<Vec<(&str, std::ffi::OsString)>> = vec![
         vec![("SKEG_DATA_DIR", non_utf8())],
         vec![("SKEG_DATA_DIR", "".into())],
-        vec![("SKEG_SERVER__DATA_DIR", "/x".into()), ("SKEG_DATA_DIR", "/y".into())],
+        vec![
+            ("SKEG_SERVER__DATA_DIR", "/x".into()),
+            ("SKEG_DATA_DIR", "/y".into()),
+        ],
     ];
     for envs in cases {
         let mut command = skeg();
@@ -332,7 +418,11 @@ fn a_data_dir_flag_is_not_refused_for_an_environment_it_replaces() {
             command.env(k, v);
         }
         let log = started(command);
-        assert!(log.iter().any(|l| l.contains(&format!("data_dir {} (flag)", data.display()))), "{envs:?}: {log:?}");
+        assert!(
+            log.iter()
+                .any(|l| l.contains(&format!("data_dir {} (flag)", data.display()))),
+            "{envs:?}: {log:?}"
+        );
     }
 }
 
@@ -342,8 +432,17 @@ fn without_the_flag_the_environments_data_dir_is_checked() {
     let d = tempfile::TempDir::new().unwrap();
     for (envs, says) in [
         (vec![("SKEG_DATA_DIR", non_utf8())], "UTF-8"),
-        (vec![("SKEG_DATA_DIR", std::ffi::OsString::from(""))], "data_dir"),
-        (vec![("SKEG_SERVER__DATA_DIR", "/x".into()), ("SKEG_DATA_DIR", "/y".into())], "disagree"),
+        (
+            vec![("SKEG_DATA_DIR", std::ffi::OsString::from(""))],
+            "data_dir",
+        ),
+        (
+            vec![
+                ("SKEG_SERVER__DATA_DIR", "/x".into()),
+                ("SKEG_DATA_DIR", "/y".into()),
+            ],
+            "disagree",
+        ),
     ] {
         let mut command = skeg();
         command.current_dir(d.path());
@@ -358,7 +457,11 @@ fn without_the_flag_the_environments_data_dir_is_checked() {
 
 #[cfg(target_os = "macos")]
 fn grant_everyone_write(path: &Path) {
-    let ok = Command::new("chmod").args(["+a", "everyone allow write"]).arg(path).status().unwrap();
+    let ok = Command::new("chmod")
+        .args(["+a", "everyone allow write"])
+        .arg(path)
+        .status()
+        .unwrap();
     assert!(ok.success(), "chmod +a");
 }
 
@@ -373,12 +476,23 @@ fn a_write_grant_in_an_acl_is_refused_on_either_file() {
     let data = d.path().join("data");
     let path = auto(&data, r#"{"storage.tier_mmap":true}"#);
     let mut command = skeg();
-    command.arg("--config").arg(&config).arg("--data-dir").arg(&data);
-    assert!(tier_mmap(&started(command)), "the control: no ACL, both accepted");
+    command
+        .arg("--config")
+        .arg(&config)
+        .arg("--data-dir")
+        .arg(&data);
+    assert!(
+        tier_mmap(&started(command)),
+        "the control: no ACL, both accepted"
+    );
 
     grant_everyone_write(&config);
     let mut command = skeg();
-    command.arg("--config").arg(&config).arg("--data-dir").arg(d.path().join("other"));
+    command
+        .arg("--config")
+        .arg(&config)
+        .arg("--data-dir")
+        .arg(d.path().join("other"));
     let err = refused(command);
     assert!(err.contains("extended ACL"), "user file: {err}");
 
@@ -386,7 +500,14 @@ fn a_write_grant_in_an_acl_is_refused_on_either_file() {
     let clean = user_file(&d.path().join("clean"), "version: 1\n");
     grant_everyone_write(&path);
     let mut command = skeg();
-    command.arg("--config").arg(&clean).arg("--data-dir").arg(&data);
+    command
+        .arg("--config")
+        .arg(&clean)
+        .arg("--data-dir")
+        .arg(&data);
     let err = refused(command);
-    assert!(err.contains("extended ACL") && err.contains("skeg.auto.json"), "auto file: {err}");
+    assert!(
+        err.contains("extended ACL") && err.contains("skeg.auto.json"),
+        "auto file: {err}"
+    );
 }

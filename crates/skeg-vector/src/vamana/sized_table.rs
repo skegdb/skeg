@@ -24,7 +24,10 @@ pub(super) struct SizedTable<K, V> {
 
 impl<K, V> Default for SizedTable<K, V> {
     fn default() -> Self {
-        Self { map: AHashMap::default(), buckets: 0 }
+        Self {
+            map: AHashMap::default(),
+            buckets: 0,
+        }
     }
 }
 
@@ -78,7 +81,10 @@ impl<K: Eq + Hash, V> SizedTable<K, V> {
 
 impl<K: Eq + Hash, V> FromIterator<(K, V)> for SizedTable<K, V> {
     fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
-        let mut t = Self { map: iter.into_iter().collect(), buckets: 0 };
+        let mut t = Self {
+            map: iter.into_iter().collect(),
+            buckets: 0,
+        };
         t.note();
         t
     }
@@ -123,7 +129,11 @@ pub(super) fn table_bytes(buckets: usize, slot: usize) -> usize {
     if buckets == 0 {
         return 0;
     }
-    buckets.saturating_mul(slot).saturating_add(15).saturating_add(buckets).saturating_add(16)
+    buckets
+        .saturating_mul(slot)
+        .saturating_add(15)
+        .saturating_add(buckets)
+        .saturating_add(16)
 }
 
 #[cfg(test)]
@@ -152,8 +162,14 @@ mod tests {
                 }
             }
             let held = live_bytes() - before;
-            assert_eq!(held, full, "the buckets went with the entries: nothing to show");
-            let from_capacity = table_bytes(buckets_for(plain.capacity()), std::mem::size_of::<(u64, u64)>());
+            assert_eq!(
+                held, full,
+                "the buckets went with the entries: nothing to show"
+            );
+            let from_capacity = table_bytes(
+                buckets_for(plain.capacity()),
+                std::mem::size_of::<(u64, u64)>(),
+            );
             assert!(
                 (from_capacity as isize) < held,
                 "retain={retain}: counted from capacity {from_capacity}, the heap {held}: the counterexample is gone"
@@ -173,10 +189,18 @@ mod tests {
                 }
             }
             let held = live_bytes() - before;
-            assert!(sized.heap_bytes() as isize >= held, "retain={retain}: counted {}, the heap {held}", sized.heap_bytes());
+            assert!(
+                sized.heap_bytes() as isize >= held,
+                "retain={retain}: counted {}, the heap {held}",
+                sized.heap_bytes()
+            );
             sized.shrink_to_fit();
             let held = live_bytes() - before;
-            assert!(sized.heap_bytes() as isize >= held, "shrunk: counted {}, the heap {held}", sized.heap_bytes());
+            assert!(
+                sized.heap_bytes() as isize >= held,
+                "shrunk: counted {}, the heap {held}",
+                sized.heap_bytes()
+            );
         }
     }
 
@@ -189,7 +213,11 @@ mod tests {
         for i in 0..50_000u64 {
             sized.insert(i, [i; 3]);
             let held = live_bytes() - before;
-            assert!(sized.heap_bytes() as isize >= held, "at {i}: counted {}, the heap {held}", sized.heap_bytes());
+            assert!(
+                sized.heap_bytes() as isize >= held,
+                "at {i}: counted {}, the heap {held}",
+                sized.heap_bytes()
+            );
         }
     }
 }

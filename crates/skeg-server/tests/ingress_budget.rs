@@ -304,7 +304,9 @@ async fn n_native_connections_mid_payload_pin_at_most_the_budget() {
     let (addr, fx) = native_server(&ingress, 64).await;
     let fp_key = key(addr);
     let per_connection = ingress.per_connection_max();
-    let declared = u32::try_from(skeg_server::ingress::chargeable(per_connection) / PARSE_FACTOR - 4096).expect("fits");
+    let declared =
+        u32::try_from(skeg_server::ingress::chargeable(per_connection) / PARSE_FACTOR - 4096)
+            .expect("fits");
 
     let peak = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let sampler = {
@@ -326,9 +328,11 @@ async fn n_native_connections_mid_payload_pin_at_most_the_budget() {
     for _ in 0..CONNECTIONS {
         held.push(TcpStream::connect(addr).await.expect("connect"));
     }
-    until("every connection to be accepted on its floor", Duration::from_secs(10), || {
-        ingress.held_bytes() == CONNECTIONS as u64 * FLOOR_BYTES
-    })
+    until(
+        "every connection to be accepted on its floor",
+        Duration::from_secs(10),
+        || ingress.held_bytes() == CONNECTIONS as u64 * FLOOR_BYTES,
+    )
     .await;
     for (i, s) in held.iter_mut().enumerate() {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -348,7 +352,11 @@ async fn n_native_connections_mid_payload_pin_at_most_the_budget() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(ingress.held_bytes(), settled, "{holders} holders and their floors, then nothing else");
+    assert_eq!(
+        ingress.held_bytes(),
+        settled,
+        "{holders} holders and their floors, then nothing else"
+    );
 
     // All sixteen at once: open, mid-frame, unanswered.
     for (i, s) in held.iter().enumerate() {
@@ -362,14 +370,30 @@ async fn n_native_connections_mid_payload_pin_at_most_the_budget() {
     }
     sampler.abort();
     let peak = peak.load(std::sync::atomic::Ordering::Acquire);
-    assert!(peak <= cap, "{CONNECTIONS} native connections pinned {peak} bytes against a class cap of {cap}");
+    assert!(
+        peak <= cap,
+        "{CONNECTIONS} native connections pinned {peak} bytes against a class cap of {cap}"
+    );
     let (fed, grew, uncovered) = skeg_server::failpoint::native_feeds(&fp_key);
-    assert!(grew > 0, "no payload grew, so nothing was proved: {fed} feeds");
-    assert_eq!(uncovered, 0, "{uncovered} of {fed} feeds held past their connection's charge");
+    assert!(
+        grew > 0,
+        "no payload grew, so nothing was proved: {fed} feeds"
+    );
+    assert_eq!(
+        uncovered, 0,
+        "{uncovered} of {fed} feeds held past their connection's charge"
+    );
 
     drop(held);
-    until("the budget to come back", Duration::from_secs(10), || ingress.held_bytes() == 0).await;
-    assert_eq!(ingress.governor().reserved_bytes(), 0, "the governor's total did not come back with the class share");
+    until("the budget to come back", Duration::from_secs(10), || {
+        ingress.held_bytes() == 0
+    })
+    .await;
+    assert_eq!(
+        ingress.governor().reserved_bytes(),
+        0,
+        "the governor's total did not come back with the class share"
+    );
     fx.stop().await;
 }
 
@@ -583,7 +607,10 @@ async fn a_native_payload_mid_frame_is_charged_while_the_parser_holds_it() {
     // The largest payload the connection may take (half its allowance, less
     // the room a read needs), well past the one chunk a read buffer alone is
     // charged.
-    let declared = u32::try_from(skeg_server::ingress::chargeable(ingress.per_connection_max()) / PARSE_FACTOR - 4096).expect("fits");
+    let declared = u32::try_from(
+        skeg_server::ingress::chargeable(ingress.per_connection_max()) / PARSE_FACTOR - 4096,
+    )
+    .expect("fits");
     let mut s = TcpStream::connect(addr).await.expect("connect");
     let mut header = [0u8; 24];
     header[0..2].copy_from_slice(&0x564Bu16.to_le_bytes());
@@ -607,9 +634,17 @@ async fn a_native_payload_mid_frame_is_charged_while_the_parser_holds_it() {
         seen = now;
     }
     assert_eq!(steady, 30, "the charge never settled: {seen}");
-    assert!(seen >= sent as u64, "{sent} payload bytes held by the parser, {seen} charged");
+    assert!(
+        seen >= sent as u64,
+        "{sent} payload bytes held by the parser, {seen} charged"
+    );
     drop(s);
-    until("the connection's charge to go", Duration::from_secs(5), || ingress.held_bytes() == 0).await;
+    until(
+        "the connection's charge to go",
+        Duration::from_secs(5),
+        || ingress.held_bytes() == 0,
+    )
+    .await;
     fx.stop().await;
 }
 
@@ -631,13 +666,25 @@ async fn a_native_payload_s_regrowth_is_held_within_the_connection_s_charge() {
     header[16..20].copy_from_slice(&declared.to_le_bytes());
     s.write_all(&header).await.expect("header");
     s.write_all(&[1u8; 2048]).await.expect("first block");
-    until("the first block to be held", Duration::from_secs(5), || skeg_server::failpoint::native_feeds(&fp_key).0 >= 1).await;
+    until("the first block to be held", Duration::from_secs(5), || {
+        skeg_server::failpoint::native_feeds(&fp_key).0 >= 1
+    })
+    .await;
     s.write_all(&[2u8; 2047]).await.expect("second block");
     let mut reply = [0u8; 24];
-    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut reply)).await.expect("answered").expect("read");
+    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut reply))
+        .await
+        .expect("answered")
+        .expect("read");
     let (fed, grew, uncovered) = skeg_server::failpoint::native_feeds(&fp_key);
-    assert!(grew >= 2, "the payload's buffer did not regrow ({fed} feeds, {grew} grew): nothing was proved");
-    assert_eq!(uncovered, 0, "{uncovered} of {fed} feeds held past the connection's charge");
+    assert!(
+        grew >= 2,
+        "the payload's buffer did not regrow ({fed} feeds, {grew} grew): nothing was proved"
+    );
+    assert_eq!(
+        uncovered, 0,
+        "{uncovered} of {fed} feeds held past the connection's charge"
+    );
     drop(s);
     fx.stop().await;
 }
@@ -1742,11 +1789,18 @@ async fn pipelined_vgraph_count_2048_reads_are_reserved_not_left_uncharged() {
 /// clients never read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refusal_answers_are_bounded_by_the_connection_limit_and_end_with_the_server() {
-    use skeg_server::failpoint::{PlacementFailpoint::RefusalAnswering, arm_gate_at, entries_at, release_gate_at, wait_entries_at};
+    use skeg_server::failpoint::{
+        PlacementFailpoint::RefusalAnswering, arm_gate_at, entries_at, release_gate_at,
+        wait_entries_at,
+    };
     for native in [false, true] {
         // A budget that admits no connection: every accept is refused.
         let ingress = budget(1, Duration::ZERO);
-        let (addr, fx) = if native { native_server(&ingress, 1).await } else { resp3_server(&ingress, 1).await };
+        let (addr, fx) = if native {
+            native_server(&ingress, 1).await
+        } else {
+            resp3_server(&ingress, 1).await
+        };
         let key = key(addr);
         arm_gate_at(RefusalAnswering, &key);
         let mut clients = Vec::new();
@@ -1755,8 +1809,16 @@ async fn refusal_answers_are_bounded_by_the_connection_limit_and_end_with_the_se
         }
         wait_entries_at(RefusalAnswering, &key, 1).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(entries_at(RefusalAnswering, &key), 1, "native={native}: more answers in flight than connection slots");
-        assert_eq!(skeg_server::failpoint::refusal_answers_alive(&key), 1, "native={native}: answers alive past the limit");
+        assert_eq!(
+            entries_at(RefusalAnswering, &key),
+            1,
+            "native={native}: more answers in flight than connection slots"
+        );
+        assert_eq!(
+            skeg_server::failpoint::refusal_answers_alive(&key),
+            1,
+            "native={native}: answers alive past the limit"
+        );
         fx.stop().await;
         // Stopped with its answer parked: no task of the server's is left,
         // and no client's socket is held open by one.
@@ -1764,13 +1826,19 @@ async fn refusal_answers_are_bounded_by_the_connection_limit_and_end_with_the_se
         let mut held = 0;
         for c in &mut clients {
             let mut buf = [0u8; 64];
-            if tokio::time::timeout(Duration::from_secs(2), c.read(&mut buf)).await.is_err() {
+            if tokio::time::timeout(Duration::from_secs(2), c.read(&mut buf))
+                .await
+                .is_err()
+            {
                 held += 1;
             }
         }
         release_gate_at(RefusalAnswering, &key);
         assert_eq!(alive, 0, "native={native}: an answer outlived its server");
-        assert_eq!(held, 0, "native={native}: {held} client sockets still held open after the server stopped");
+        assert_eq!(
+            held, 0,
+            "native={native}: {held} client sockets still held open after the server stopped"
+        );
         drop(clients);
     }
 }
@@ -1781,19 +1849,30 @@ async fn refusal_answers_are_bounded_by_the_connection_limit_and_end_with_the_se
 /// task of it remains to keep anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_read_s_credit_outlives_its_cancelled_connection_until_the_shard_lets_go() {
-    a_pipelined_search_keeps_its_credit(0, skeg_server::failpoint::SearchFailpoint::ShardHoldsTheReply).await;
+    a_pipelined_search_keeps_its_credit(
+        0,
+        skeg_server::failpoint::SearchFailpoint::ShardHoldsTheReply,
+    )
+    .await;
 }
 
 /// The same, with the walk on a search pool, held there with the index's lock: the
 /// shard's request waits for the pool's reply, and the credit with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_search_s_credit_outlives_its_listener_while_the_pool_walks() {
-    a_pipelined_search_keeps_its_credit(1, skeg_server::failpoint::SearchFailpoint::WalkHoldsTheIndexLock).await;
+    a_pipelined_search_keeps_its_credit(
+        1,
+        skeg_server::failpoint::SearchFailpoint::WalkHoldsTheIndexLock,
+    )
+    .await;
 }
 
 /// A pipelined `VSEARCH` held at `at` while its listener ends: `workers`
 /// search threads per shard (none: inline).
-async fn a_pipelined_search_keeps_its_credit(workers: usize, at: skeg_server::failpoint::SearchFailpoint) {
+async fn a_pipelined_search_keeps_its_credit(
+    workers: usize,
+    at: skeg_server::failpoint::SearchFailpoint,
+) {
     use skeg_server::failpoint::{arm_search_gate_at, release_search_gate_at, wait_search_reached};
     let _turn = REPLY_OVER_BUDGET_COUNTER_TESTS.lock().await;
     let ingress = budget(4096 * CHUNK_BYTES, Duration::from_millis(50));
@@ -1802,16 +1881,23 @@ async fn a_pipelined_search_keeps_its_credit(workers: usize, at: skeg_server::fa
     let mut s = TcpStream::connect(addr).await.expect("connect");
     s.write_all(&vindex_create_flat(&name, 4)).await.unwrap();
     read_one_reply(&mut s, Duration::from_secs(10)).await;
-    s.write_all(&vset_with_payload(&name, 1, 4, 16)).await.unwrap();
+    s.write_all(&vset_with_payload(&name, 1, 4, 16))
+        .await
+        .unwrap();
     read_one_reply(&mut s, Duration::from_secs(10)).await;
     let idle = ingress.held_bytes();
 
     let gate = Gate(at, name.clone());
     arm_search_gate_at(at, &gate.1);
-    s.write_all(&vsearch_withpayload(&name, 1, 4)).await.unwrap();
+    s.write_all(&vsearch_withpayload(&name, 1, 4))
+        .await
+        .unwrap();
     wait_search_reached(at, &gate.1).await;
     let admitted = ingress.held_bytes();
-    assert!(admitted > idle, "fixture: the read's reply was admitted against the class ({idle} -> {admitted})");
+    assert!(
+        admitted > idle,
+        "fixture: the read's reply was admitted against the class ({idle} -> {admitted})"
+    );
 
     tokio::task::block_in_place(|| listener.end());
     let while_held = ingress.held_bytes();
@@ -1822,7 +1908,11 @@ async fn a_pipelined_search_keeps_its_credit(workers: usize, at: skeg_server::fa
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     while ingress.held_bytes() != 0 {
-        assert!(Instant::now() < deadline, "the credit did not come back once the shard let go: {}", ingress.held_bytes());
+        assert!(
+            Instant::now() < deadline,
+            "the credit did not come back once the shard let go: {}",
+            ingress.held_bytes()
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     drop(s);
@@ -1881,8 +1971,15 @@ async fn a_connection_waits_for_the_capacity_another_lets_go_and_is_charged_once
     waiting.write_all(b"\r\n").await.unwrap();
     let mut reply = [0u8; 256];
     let early = tokio::time::timeout(Duration::from_millis(1500), waiting.read(&mut reply)).await;
-    assert!(early.is_err(), "the waiting connection was answered before any capacity came back: {early:?}");
-    assert_eq!(ingress.held_bytes(), holders + FLOOR_BYTES, "the waiting connection holds more than its floor while it waits");
+    assert!(
+        early.is_err(),
+        "the waiting connection was answered before any capacity came back: {early:?}"
+    );
+    assert_eq!(
+        ingress.held_bytes(),
+        holders + FLOOR_BYTES,
+        "the waiting connection holds more than its floor while it waits"
+    );
 
     // The last owner of a holder's capacity goes; the waiting frame completes
     // and reaches the handler, which has no index by that name.
@@ -1898,26 +1995,54 @@ async fn a_connection_waits_for_the_capacity_another_lets_go_and_is_charged_once
     // Its bytes past what the connection may buffer: refused once they arrive.
     let past = (ingress.per_connection_max() / PARSE_FACTOR) as usize + buffer;
     let mut refused = TcpStream::connect(addr).await.expect("connect");
-    refused.write_all(&dribbled_command_head(64 << 20)).await.unwrap();
+    refused
+        .write_all(&dribbled_command_head(64 << 20))
+        .await
+        .unwrap();
     // The server may refuse and close while these bytes are still going out.
     let _ = refused.write_all(&vec![b'x'; past]).await;
     let mut out = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(10), refused.read_to_end(&mut out)).await.expect("the oversized frame was neither refused nor closed");
-    assert!(String::from_utf8_lossy(&out).contains("ingress budget"), "the oversized frame was not refused by the budget: {:?}", String::from_utf8_lossy(&out));
+    let _ = tokio::time::timeout(Duration::from_secs(10), refused.read_to_end(&mut out))
+        .await
+        .expect("the oversized frame was neither refused nor closed");
+    assert!(
+        String::from_utf8_lossy(&out).contains("ingress budget"),
+        "the oversized frame was not refused by the budget: {:?}",
+        String::from_utf8_lossy(&out)
+    );
     drop(refused);
-    until("the refused connection's charge to go", Duration::from_secs(5), || ingress.held_bytes() == before).await;
+    until(
+        "the refused connection's charge to go",
+        Duration::from_secs(5),
+        || ingress.held_bytes() == before,
+    )
+    .await;
 
     // The holders gone, the waiting connection, idle, holds its floor once.
     held.clear();
     drop(idle);
-    until("the holders' charges to go", Duration::from_secs(5), || ingress.held_bytes() <= FLOOR_BYTES).await;
-    assert_eq!(ingress.held_bytes(), FLOOR_BYTES, "the connection that waited is not charged exactly its floor");
+    until("the holders' charges to go", Duration::from_secs(5), || {
+        ingress.held_bytes() <= FLOOR_BYTES
+    })
+    .await;
+    assert_eq!(
+        ingress.held_bytes(),
+        FLOOR_BYTES,
+        "the connection that waited is not charged exactly its floor"
+    );
     drop(waiting);
-    until("the class to empty", Duration::from_secs(5), || ingress.held_bytes() == 0).await;
+    until("the class to empty", Duration::from_secs(5), || {
+        ingress.held_bytes() == 0
+    })
+    .await;
     sampler.abort();
     let peak = peak.load(std::sync::atomic::Ordering::Acquire);
     assert!(peak <= cap, "the class peaked at {peak} past its cap {cap}");
-    assert_eq!(ingress.governor().reserved_bytes(), 0, "the governor kept a share");
+    assert_eq!(
+        ingress.governor().reserved_bytes(),
+        0,
+        "the governor kept a share"
+    );
     fx.stop().await;
 }
 
@@ -1952,7 +2077,10 @@ async fn two_native_frames_cut_anywhere_are_both_answered_in_order() {
         s.write_all(&wire[cut..]).await.unwrap();
         for want in [1u64, 2] {
             let mut head = [0u8; 24];
-            tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut head)).await.expect("answered").expect("read");
+            tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut head))
+                .await
+                .expect("answered")
+                .expect("read");
             let got = u64::from_le_bytes(head[8..16].try_into().unwrap());
             assert_eq!(got, want, "cut at {cut}: the answers came out of order");
             let len = u32::from_le_bytes(head[16..20].try_into().unwrap()) as usize;
@@ -1960,7 +2088,10 @@ async fn two_native_frames_cut_anywhere_are_both_answered_in_order() {
             s.read_exact(&mut body).await.expect("the answer's payload");
         }
     }
-    until("the class to empty", Duration::from_secs(5), || ingress.held_bytes() == 0).await;
+    until("the class to empty", Duration::from_secs(5), || {
+        ingress.held_bytes() == 0
+    })
+    .await;
     fx.stop().await;
 }
 
@@ -1976,10 +2107,19 @@ async fn a_native_frame_cut_by_the_end_of_its_stream_is_dropped_and_its_charge_r
         s.write_all(&wire[..cut]).await.unwrap();
         s.shutdown().await.unwrap();
         let mut out = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out)).await.expect("closed").expect("read");
-        assert!(out.is_empty(), "cut at {cut}: answered a frame that never completed: {out:?}");
+        tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out))
+            .await
+            .expect("closed")
+            .expect("read");
+        assert!(
+            out.is_empty(),
+            "cut at {cut}: answered a frame that never completed: {out:?}"
+        );
     }
-    until("the class to empty", Duration::from_secs(5), || ingress.held_bytes() == 0).await;
+    until("the class to empty", Duration::from_secs(5), || {
+        ingress.held_bytes() == 0
+    })
+    .await;
     fx.stop().await;
 }
 
@@ -1995,9 +2135,18 @@ async fn a_native_protocol_error_ends_the_connection_before_the_next_frame() {
     let mut s = TcpStream::connect(addr).await.expect("connect");
     s.write_all(&wire).await.unwrap();
     let mut out = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out)).await.expect("closed").expect("read");
-    assert!(out.is_empty(), "the frame behind a protocol error was answered: {out:?}");
-    until("the class to empty", Duration::from_secs(5), || ingress.held_bytes() == 0).await;
+    tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out))
+        .await
+        .expect("closed")
+        .expect("read");
+    assert!(
+        out.is_empty(),
+        "the frame behind a protocol error was answered: {out:?}"
+    );
+    until("the class to empty", Duration::from_secs(5), || {
+        ingress.held_bytes() == 0
+    })
+    .await;
     fx.stop().await;
 }
 
@@ -2015,11 +2164,21 @@ async fn a_resp3_nested_error_answers_what_came_before_and_nothing_after() {
     let mut s = TcpStream::connect(addr).await.expect("connect");
     s.write_all(&wire).await.unwrap();
     let mut out = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out)).await.expect("closed").expect("read");
+    tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out))
+        .await
+        .expect("closed")
+        .expect("read");
     let text = String::from_utf8_lossy(&out);
     assert!(text.starts_with("+PONG\r\n-ERR protocol"), "{text:?}");
-    assert_eq!(text.matches("PONG").count(), 1, "the command behind the error was answered: {text:?}");
-    until("the class to empty", Duration::from_secs(5), || ingress.held_bytes() == 0).await;
+    assert_eq!(
+        text.matches("PONG").count(),
+        1,
+        "the command behind the error was answered: {text:?}"
+    );
+    until("the class to empty", Duration::from_secs(5), || {
+        ingress.held_bytes() == 0
+    })
+    .await;
     fx.stop().await;
 }
 
@@ -2035,9 +2194,19 @@ async fn a_resp3_aggregate_cut_by_the_end_of_its_stream_is_dropped() {
         s.write_all(&wire[..cut]).await.unwrap();
         s.shutdown().await.unwrap();
         let mut out = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out)).await.expect("closed").expect("read");
-        assert!(out.is_empty(), "cut at {cut}: answered a frame that never completed: {:?}", String::from_utf8_lossy(&out));
+        tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out))
+            .await
+            .expect("closed")
+            .expect("read");
+        assert!(
+            out.is_empty(),
+            "cut at {cut}: answered a frame that never completed: {:?}",
+            String::from_utf8_lossy(&out)
+        );
     }
-    until("the class to empty", Duration::from_secs(5), || ingress.held_bytes() == 0).await;
+    until("the class to empty", Duration::from_secs(5), || {
+        ingress.held_bytes() == 0
+    })
+    .await;
     fx.stop().await;
 }

@@ -181,7 +181,11 @@ fn write(root: &Path, entries: &[(Op, String)]) -> io::Result<()> {
 /// Record `name` as in flight under `op`. Idempotent for the same pair; a
 /// later operation on a name already in flight replaces the earlier one,
 /// because the later is what the store is now in the middle of.
-pub(crate) fn record_held(root: &crate::shard::WritableRoot<'_>, op: Op, name: &str) -> io::Result<()> {
+pub(crate) fn record_held(
+    root: &crate::shard::WritableRoot<'_>,
+    op: Op,
+    name: &str,
+) -> io::Result<()> {
     record_at(root.path(), op, name)
 }
 

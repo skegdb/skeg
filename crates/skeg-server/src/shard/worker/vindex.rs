@@ -285,7 +285,9 @@ pub(in crate::shard) async fn on_vindex_create(
     #[cfg(test)]
     crate::shard::create_crash_tests::probe("S", cx.dir);
     let Some(kind) = super::super::code_policy::select_create_kind(kind, disk) else {
-        return ShardResp::Err(format!("kind {kind:?} is not supported by the disk backend"));
+        return ShardResp::Err(format!(
+            "kind {kind:?} is not supported by the disk backend"
+        ));
     };
     let WorkerCx {
         vlog,
@@ -310,9 +312,17 @@ pub(in crate::shard) async fn on_vindex_create(
     // leave out: held beside them for as long as the engine is open. The
     // catalogue entry's share is held by the entry, until the drop.
     let entry = crate::shard::resident_entry_bytes(&created_name)
-        + if disk { skeg_vector::index_fixed_heap_bytes() as u64 } else { 0 };
+        + if disk {
+            skeg_vector::index_fixed_heap_bytes() as u64
+        } else {
+            0
+        };
     let listed = crate::shard::catalogue_entry_bytes(&created_name);
-    let (_ledgers, entry, listed) = match (memory.try_reserve(ledgers), memory.try_reserve(entry), memory.try_reserve(listed)) {
+    let (_ledgers, entry, listed) = match (
+        memory.try_reserve(ledgers),
+        memory.try_reserve(entry),
+        memory.try_reserve(listed),
+    ) {
         (Ok(ledgers), Ok(held), Ok(listed)) => (ledgers, held, listed),
         (Err(refused), _, _) | (_, Err(refused), _) | (_, _, Err(refused)) => {
             return ShardResp::Err(format!(
@@ -354,9 +364,25 @@ pub(in crate::shard) async fn on_vindex_create(
                     // promised before, and refused with nothing built when
                     // the budget has not the room; settled to its resident
                     // bytes once it is made.
-                    let making = (skeg_vector::entry_cache_bytes() + skeg_vector::create_scratch_bytes()) as u64;
+                    let making = (skeg_vector::entry_cache_bytes()
+                        + skeg_vector::create_scratch_bytes())
+                        as u64;
                     let fixed = memory.try_reserve(making);
-                    match fixed.map(|fixed| (fixed, DiskVamanaIndex::create_empty_placed(&vdir, dim, l_search, tier, skeg_vector::Placement { mmap_tier, mmap_graph }))) {
+                    match fixed.map(|fixed| {
+                        (
+                            fixed,
+                            DiskVamanaIndex::create_empty_placed(
+                                &vdir,
+                                dim,
+                                l_search,
+                                tier,
+                                skeg_vector::Placement {
+                                    mmap_tier,
+                                    mmap_graph,
+                                },
+                            ),
+                        )
+                    }) {
                         Err(refused) => Err(format!(
                             "vindex '{}': making it needs {making} bytes the memory budget refused: {refused:?}",
                             e.key()
@@ -387,7 +413,8 @@ pub(in crate::shard) async fn on_vindex_create(
                     &created_name,
                     Vindex::new_at(
                         VectorBackend::Flat(Box::new(FlatIndex::new(dim, kind))),
-                        kind.to_wire().expect("accepted flat kind has a wire encoding"),
+                        kind.to_wire()
+                            .expect("accepted flat kind has a wire encoding"),
                         generation,
                         Arc::clone(memory),
                     )
@@ -421,7 +448,10 @@ pub(in crate::shard) async fn on_vindex_create(
                 // own commit already answers for the name.
                 return ShardResp::Done;
             };
-            catalogue.write().insert(created_name.clone(), crate::shard::Cataloged::new(identity, listed));
+            catalogue.write().insert(
+                created_name.clone(),
+                crate::shard::Cataloged::new(identity, listed),
+            );
             // Before the create answers, so before the index takes a write:
             // a namespace is certified empty or not at all.
             provenance.lock().certify(vlog, &created_name, generation);
@@ -437,7 +467,9 @@ pub(in crate::shard) async fn on_vindex_create(
                 // shard no longer has - so registry, catalogue and files stay
                 // in agreement, and the coordinator's undo of the failed
                 // create is an ordinary drop of it.
-                Err(e) if e.published => ShardResp::Err(format!("vindex registry not made durable: {e}")),
+                Err(e) if e.published => {
+                    ShardResp::Err(format!("vindex registry not made durable: {e}"))
+                }
                 Err(e) => {
                     // Not published, so not committed: out of both, and off
                     // the disk. The directory is the one this create wrote -
@@ -865,24 +897,44 @@ pub(in crate::shard) async fn on_payload_loaded(cx: WorkerCx<'_>, name: String) 
 /// by structure, and the credit it holds for it.
 #[cfg(test)]
 pub(in crate::shard) async fn on_census(cx: WorkerCx<'_>, name: String) -> ShardResp {
-    let WorkerCx { vindexes, catalogue, .. } = cx;
+    let WorkerCx {
+        vindexes,
+        catalogue,
+        ..
+    } = cx;
     let entry = vindexes.read().get(&name).cloned();
-    let catalogued = catalogue.read().get(&name).map(|c| ("catalogue_memory", c.held(), c.held()));
+    let catalogued = catalogue
+        .read()
+        .get(&name)
+        .map(|c| ("catalogue_memory", c.held(), c.held()));
     match entry {
         None if catalogued.is_some() => ShardResp::Census(catalogued.into_iter().collect()),
         Some(entry) => ShardResp::Census(
             entry
                 .with_read(|idx| {
                     let mut out: Vec<(&'static str, u64, u64)> = match &idx.backend {
-                        crate::shard::VectorBackend::Disk(i) => {
-                            i.census().into_iter().map(|(n, l, c)| (n, l as u64, c as u64)).collect()
-                        }
+                        crate::shard::VectorBackend::Disk(i) => i
+                            .census()
+                            .into_iter()
+                            .map(|(n, l, c)| (n, l as u64, c as u64))
+                            .collect(),
                         crate::shard::VectorBackend::Flat(_) => Vec::new(),
                     };
-                    let held = |r: &Option<crate::memory::MemoryReservation>| r.as_ref().map_or(0, crate::memory::MemoryReservation::bytes);
+                    let held = |r: &Option<crate::memory::MemoryReservation>| {
+                        r.as_ref()
+                            .map_or(0, crate::memory::MemoryReservation::bytes)
+                    };
                     out.push(("memory", held(&idx.memory), held(&idx.memory)));
-                    out.push(("catalog_memory", held(&idx.catalog_memory), held(&idx.catalog_memory)));
-                    out.push(("payload_memory", held(&idx.payload_memory), held(&idx.payload_memory)));
+                    out.push((
+                        "catalog_memory",
+                        held(&idx.catalog_memory),
+                        held(&idx.catalog_memory),
+                    ));
+                    out.push((
+                        "payload_memory",
+                        held(&idx.payload_memory),
+                        held(&idx.payload_memory),
+                    ));
                     let resident = idx.backend.approx_ram_bytes();
                     out.push(("resident_bytes", resident, resident));
                     out.extend(catalogued);

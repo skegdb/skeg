@@ -55,7 +55,11 @@ pub(super) fn may_drop_folded_wal(pending: &[Pending], base_certified: bool) -> 
 ///
 /// `base_certified`: while it is not, a crash may come back to the previous
 /// base, which still holds rows the new one dropped; every tombstone stays.
-pub(super) fn tombstone_keep(pending: &[Pending], flush_reserved: bool, base_certified: bool) -> TombstoneKeep {
+pub(super) fn tombstone_keep(
+    pending: &[Pending],
+    flush_reserved: bool,
+    base_certified: bool,
+) -> TombstoneKeep {
     if !base_certified || flush_reserved || pending.iter().any(|(_, ids)| ids.is_none()) {
         TombstoneKeep::All
     } else {
@@ -87,19 +91,31 @@ mod tests {
     #[test]
     fn known_pending_ids_prune_by_coverage() {
         assert_eq!(tombstone_keep(&[], false, true), TombstoneKeep::Covering);
-        assert_eq!(tombstone_keep(&[(1, Some(vec![7])), (2, Some(Vec::new()))], false, true), TombstoneKeep::Covering);
+        assert_eq!(
+            tombstone_keep(&[(1, Some(vec![7])), (2, Some(Vec::new()))], false, true),
+            TombstoneKeep::Covering
+        );
     }
 
     #[test]
     fn unknown_ids_anywhere_keep_every_tombstone() {
-        assert_eq!(tombstone_keep(&[(1, Some(vec![7])), (2, None)], false, true), TombstoneKeep::All);
-        assert_eq!(tombstone_keep(&[(2, None), (1, Some(vec![7]))], false, true), TombstoneKeep::All);
+        assert_eq!(
+            tombstone_keep(&[(1, Some(vec![7])), (2, None)], false, true),
+            TombstoneKeep::All
+        );
+        assert_eq!(
+            tombstone_keep(&[(2, None), (1, Some(vec![7]))], false, true),
+            TombstoneKeep::All
+        );
     }
 
     #[test]
     fn a_reserved_flush_keeps_every_tombstone() {
         assert_eq!(tombstone_keep(&[], true, true), TombstoneKeep::All);
-        assert_eq!(tombstone_keep(&[(1, Some(vec![7]))], true, true), TombstoneKeep::All);
+        assert_eq!(
+            tombstone_keep(&[(1, Some(vec![7]))], true, true),
+            TombstoneKeep::All
+        );
     }
 
     #[test]

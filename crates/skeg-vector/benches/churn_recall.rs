@@ -260,8 +260,10 @@ fn main() {
     let dim_native: usize = env("SKEG_DIM", 1024);
     let bits: u8 = env("SKEG_BITS", 2);
     let max_runs: usize = env("SKEG_MAXRUNS", 4);
-    let ls_sweep: Vec<usize> = std::env::var("SKEG_LS")
-        .ok().map_or_else(|| vec![300usize, 600, 1200], |v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
+    let ls_sweep: Vec<usize> = std::env::var("SKEG_LS").ok().map_or_else(
+        || vec![300usize, 600, 1200],
+        |v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
+    );
     let dim = dim_native.next_multiple_of(8);
     let tier = QuantKind::TurboQuant { bits };
     let name = std::env::var("SKEG_NAME").unwrap_or_else(|_| "wiki".into());

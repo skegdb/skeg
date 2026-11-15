@@ -32,7 +32,8 @@ static SLOTS: OnceLock<usize> = OnceLock::new();
 
 /// Test probe: reads waiting for a slot now.
 #[cfg(test)]
-pub(crate) static SLOT_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(crate) static SLOT_WAITERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Set the process's read slots (`search.payload_read_slots`), once, before
 /// the first read. `Err` with the slots already in force when they differ.
@@ -78,7 +79,10 @@ impl Admitted {
 /// (the record, its decode, its job) or the refusal, then a slot, waited
 /// for. Nothing is read and nothing is allocated for it before this
 /// returns.
-pub(crate) async fn admit(governor: &Arc<MemoryGovernor>, bytes: u64) -> Result<Admitted, MemoryRejected> {
+pub(crate) async fn admit(
+    governor: &Arc<MemoryGovernor>,
+    bytes: u64,
+) -> Result<Admitted, MemoryRejected> {
     let credit = governor.try_reserve(bytes)?;
     let decode = governor.try_reserve(bytes)?;
     let job = governor.try_reserve(READ_JOB)?;
@@ -88,7 +92,13 @@ pub(crate) async fn admit(governor: &Arc<MemoryGovernor>, bytes: u64) -> Result<
     #[cfg(test)]
     SLOT_WAITERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     let slot = slot.expect("the read slots are never closed");
-    Ok(Admitted { credit: Arc::new(credit), _decode: decode, job: Arc::new(job), slot: Arc::new(slot), bound: bytes })
+    Ok(Admitted {
+        credit: Arc::new(credit),
+        _decode: decode,
+        job: Arc::new(job),
+        slot: Arc::new(slot),
+        bound: bytes,
+    })
 }
 
 /// Every slot, taken without waiting, for a test that needs the reads to
@@ -96,7 +106,9 @@ pub(crate) async fn admit(governor: &Arc<MemoryGovernor>, bytes: u64) -> Result<
 #[cfg(test)]
 pub(crate) fn hold_every_slot_for_test() -> SemaphorePermit<'static> {
     let slots = u32::try_from(*SLOTS.get_or_init(|| DEFAULT_READ_SLOTS)).unwrap();
-    reads().try_acquire_many(slots).expect("every slot free for the test to hold")
+    reads()
+        .try_acquire_many(slots)
+        .expect("every slot free for the test to hold")
 }
 
 #[cfg(test)]
@@ -137,8 +149,9 @@ mod tests {
         let g = governor(2 * 4096 + READ_JOB);
         let held = admit(&g, 4096).await.unwrap();
         let mut refused = std::pin::pin!(admit(&g, 1));
-        let Poll::Ready(Err(MemoryRejected::NoHeadroom { .. })) =
-            refused.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        let Poll::Ready(Err(MemoryRejected::NoHeadroom { .. })) = refused
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
         else {
             panic!("a read with no room was not refused at once");
         };
@@ -160,7 +173,11 @@ mod tests {
         // borrow, which is not what a cancelled query does.
         let mut work = Box::pin(work);
         assert!(is_pending(&mut work.as_mut()));
-        assert_eq!(g.reserved_bytes(), 2 * 4096 + READ_JOB, "the record, its decode and its job");
+        assert_eq!(
+            g.reserved_bytes(),
+            2 * 4096 + READ_JOB,
+            "the record, its decode and its job"
+        );
         drop(work);
         assert_eq!(g.reserved_bytes(), 0, "a cancelled read kept its credit");
     }
@@ -288,7 +305,15 @@ mod tests {
                 let hits = [(910072, 1.0, 1)];
                 let mut out = Vec::new();
                 let mut overhead = g.try_reserve(0).unwrap();
-                let mut work = Box::pin(attach_overlapped(&vlog, scope, &hits, &mut out, None, &g, &mut overhead));
+                let mut work = Box::pin(attach_overlapped(
+                    &vlog,
+                    scope,
+                    &hits,
+                    &mut out,
+                    None,
+                    &g,
+                    &mut overhead,
+                ));
                 ready_tx.send(()).unwrap();
                 go_rx.recv().unwrap();
                 let pending = is_pending(&mut work.as_mut());
@@ -352,7 +377,15 @@ mod tests {
         arm_search_gate_at(fp, "930063");
         let mut out = Vec::new();
         let mut overhead = g.try_reserve(0).unwrap();
-        let mut work = Box::pin(attach_overlapped(&vlog, scope, &hits, &mut out, None, &g, &mut overhead));
+        let mut work = Box::pin(attach_overlapped(
+            &vlog,
+            scope,
+            &hits,
+            &mut out,
+            None,
+            &g,
+            &mut overhead,
+        ));
         for _ in 0..128 {
             let _ = is_pending(&mut work.as_mut());
             if fired_search_gate_at(fp, "930063") {

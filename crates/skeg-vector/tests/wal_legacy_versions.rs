@@ -15,7 +15,9 @@ use skeg_vector::{DiskVamanaIndex, VamanaConfig, VamanaIndex, VectorVersion};
 const DIM: usize = 8;
 
 fn vec_of(id: u64, version: u64) -> Vec<f32> {
-    (0..DIM).map(|j| ((id as usize * 8 + j + version as usize * 13) % 97) as f32 / 97.0 + 0.01).collect()
+    (0..DIM)
+        .map(|j| ((id as usize * 8 + j + version as usize * 13) % 97) as f32 / 97.0 + 0.01)
+        .collect()
 }
 
 #[test]
@@ -25,16 +27,28 @@ fn an_overwrite_on_a_pre_v3_wal_survives_a_fold_begun_before_it() {
     let dir = tmp.path().join("v");
     let ids: Vec<u64> = (0..64).collect();
     let vectors: Vec<f32> = ids.iter().flat_map(|&i| vec_of(i, 1)).collect();
-    VamanaIndex::build(vectors, ids, DIM, &VamanaConfig::default()).save(&dir).unwrap();
+    VamanaIndex::build(vectors, ids, DIM, &VamanaConfig::default())
+        .save(&dir)
+        .unwrap();
     let mut idx = DiskVamanaIndex::open(&dir).unwrap();
     idx.set_auto_flush(false);
-    idx.insert_versioned(1006, &vec_of(1006, 8), VectorVersion::new(8)).unwrap();
+    idx.insert_versioned(1006, &vec_of(1006, 8), VectorVersion::new(8))
+        .unwrap();
     let job = idx.consolidate_begin().unwrap().expect("something to fold");
-    idx.insert_versioned(1006, &vec_of(1006, 13), VectorVersion::new(13)).unwrap();
+    idx.insert_versioned(1006, &vec_of(1006, 13), VectorVersion::new(13))
+        .unwrap();
     let built = job.build(&dir).unwrap();
     idx.consolidate_finish(built).unwrap().expect_clean();
-    assert_eq!(idx.version_of(1006).get(), 13, "the overwrite made during the fold was dropped");
+    assert_eq!(
+        idx.version_of(1006).get(),
+        13,
+        "the overwrite made during the fold was dropped"
+    );
     drop(idx);
     let idx = DiskVamanaIndex::open(&dir).unwrap();
-    assert_eq!(idx.version_of(1006).get(), 13, "the overwrite was dropped by a reopen");
+    assert_eq!(
+        idx.version_of(1006).get(),
+        13,
+        "the overwrite was dropped by a reopen"
+    );
 }

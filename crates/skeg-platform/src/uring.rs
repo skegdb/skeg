@@ -174,7 +174,11 @@ enum Settled {
 #[cfg(any(test, all(target_os = "linux", feature = "uring")))]
 impl<R: Ring> Batches<R> {
     pub(crate) fn new(ring: R, depth: usize) -> Self {
-        Self { ring: std::mem::ManuallyDrop::new(ring), depth, abandoned: Vec::new() }
+        Self {
+            ring: std::mem::ManuallyDrop::new(ring),
+            depth,
+            abandoned: Vec::new(),
+        }
     }
 
     /// Buffers kept from a batch the ring could not settle.
@@ -191,7 +195,10 @@ impl<R: Ring> Batches<R> {
     pub(crate) fn read(&mut self, file: &File, reqs: &[(u64, usize)]) -> io::Result<Vec<Vec<u8>>> {
         // Lengths go to the kernel as u32: refuse before allocating.
         if reqs.iter().any(|&(_, size)| u32::try_from(size).is_err()) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "io_uring: a read over u32::MAX bytes"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "io_uring: a read over u32::MAX bytes",
+            ));
         }
         if !self.abandoned.is_empty() {
             return read_blocking(file, reqs);
@@ -241,7 +248,8 @@ impl<R: Ring> Batches<R> {
                 pushed += 1;
             } else {
                 *done = true;
-                first_err.get_or_insert_with(|| io::Error::other("io_uring: submission queue full"));
+                first_err
+                    .get_or_insert_with(|| io::Error::other("io_uring: submission queue full"));
             }
         }
         let mut stalls = 0u32;
@@ -251,7 +259,9 @@ impl<R: Ring> Batches<R> {
                 stalls = 0;
                 let i = usize::try_from(user_data).unwrap_or(usize::MAX);
                 if i >= n || done[i] {
-                    first_err.get_or_insert_with(|| io::Error::other("io_uring: a completion not of this batch"));
+                    first_err.get_or_insert_with(|| {
+                        io::Error::other("io_uring: a completion not of this batch")
+                    });
                     continue;
                 }
                 reaped += 1;
@@ -270,7 +280,8 @@ impl<R: Ring> Batches<R> {
                     pushed += 1;
                 } else {
                     done[i] = true;
-                    first_err.get_or_insert_with(|| io::Error::other("io_uring: submission queue full"));
+                    first_err
+                        .get_or_insert_with(|| io::Error::other("io_uring: submission queue full"));
                 }
                 continue;
             }
@@ -288,7 +299,10 @@ impl<R: Ring> Batches<R> {
                 Ok(()) => return Settled::GivenUp(io::Error::other("io_uring: no progress")),
                 Err(e)
                     if stalls <= RETRIES_WITHOUT_PROGRESS
-                        && matches!(e.raw_os_error(), Some(libc::EINTR | libc::EAGAIN | libc::EBUSY)) => {}
+                        && matches!(
+                            e.raw_os_error(),
+                            Some(libc::EINTR | libc::EAGAIN | libc::EBUSY)
+                        ) => {}
                 Err(e) => return Settled::GivenUp(e),
             }
         }
@@ -346,7 +360,10 @@ mod linux_uring {
         }
 
         fn pop(&mut self) -> Option<(u64, i32)> {
-            self.ring.completion().next().map(|cqe| (cqe.user_data(), cqe.result()))
+            self.ring
+                .completion()
+                .next()
+                .map(|cqe| (cqe.user_data(), cqe.result()))
         }
     }
 
@@ -491,7 +508,14 @@ mod tests {
 
         impl Chooser {
             fn new(script: &[&'static str], prefix: Vec<usize>) -> Self {
-                Self { script: script.iter().copied().collect(), prefix, trace: vec![], branches: vec![], faults: 0, log: vec![] }
+                Self {
+                    script: script.iter().copied().collect(),
+                    prefix,
+                    trace: vec![],
+                    branches: vec![],
+                    faults: 0,
+                    log: vec![],
+                }
             }
 
             fn pick(&mut self, label: &str, mut options: Vec<String>) -> Result<String, Pruned> {
@@ -500,7 +524,10 @@ mod tests {
                 }
                 // A scripted choice is taken where it is offered; until then
                 // the search decides.
-                let scripted = self.script.front().and_then(|name| options.iter().position(|o| format!("{label}={o}") == *name));
+                let scripted = self
+                    .script
+                    .front()
+                    .and_then(|name| options.iter().position(|o| format!("{label}={o}") == *name));
                 let choice = if let Some(at) = scripted {
                     self.script.pop_front();
                     options[at].clone()
@@ -557,7 +584,9 @@ mod tests {
             }
 
             fn pick(&mut self, label: &str, options: Vec<String>) -> Option<String> {
-                if let Ok(c) = self.ch.pick(label, options) { Some(c) } else {
+                if let Ok(c) = self.ch.pick(label, options) {
+                    Some(c)
+                } else {
                     self.pruned = true;
                     None
                 }
@@ -572,7 +601,9 @@ mod tests {
                     self.cq.push_back((sqe.user_data, 0, call));
                     return;
                 }
-                let start = usize::try_from(sqe.offset).unwrap_or(usize::MAX).min(self.data.len());
+                let start = usize::try_from(sqe.offset)
+                    .unwrap_or(usize::MAX)
+                    .min(self.data.len());
                 let avail = (self.data.len() - start).min(sqe.len as usize);
                 let res = match how {
                     "err" => -libc::EINVAL,
@@ -582,7 +613,13 @@ mod tests {
                 if res > 0 {
                     // SAFETY: the entry belongs to the running call, whose
                     // buffer is alive until its completion is popped.
-                    unsafe { std::ptr::copy_nonoverlapping(self.data[start..].as_ptr(), sqe.ptr, res as usize) };
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            self.data[start..].as_ptr(),
+                            sqe.ptr,
+                            res as usize,
+                        )
+                    };
                 }
                 self.cq.push_back((sqe.user_data, res, call));
             }
@@ -630,7 +667,9 @@ mod tests {
                         self.found("HANG");
                         return Err(io::Error::other("fake: would wait for ever"));
                     }
-                    let mut options: Vec<String> = (0..self.inflight.len()).map(|j| format!("done{j}")).collect();
+                    let mut options: Vec<String> = (0..self.inflight.len())
+                        .map(|j| format!("done{j}"))
+                        .collect();
                     options.extend(["intr".into(), "fail".into()]);
                     let Some(ev) = self.pick("wait", options) else {
                         return Err(io::Error::from_raw_os_error(libc::EBADF));
@@ -677,7 +716,11 @@ mod tests {
         /// One call, then the checks a return owes: the right bytes when it
         /// succeeds, and nothing of the call left in the ring unless its
         /// buffers were kept.
-        fn call(b: &mut Batches<FakeRing>, file: &File, reqs: &[(u64, usize)]) -> io::Result<Vec<Vec<u8>>> {
+        fn call(
+            b: &mut Batches<FakeRing>,
+            file: &File,
+            reqs: &[(u64, usize)],
+        ) -> io::Result<Vec<Vec<u8>>> {
             b.ring().call += 1;
             let out = b.read(file, reqs);
             let data = b.ring().data.clone();
@@ -694,16 +737,29 @@ mod tests {
                 }
             }
             let now = b.ring().call;
-            let kept: Vec<(usize, usize)> = b.abandoned().iter().map(|v| (v.as_ptr() as usize, v.capacity())).collect();
+            let kept: Vec<(usize, usize)> = b
+                .abandoned()
+                .iter()
+                .map(|v| (v.as_ptr() as usize, v.capacity()))
+                .collect();
             let ring = b.ring();
             // Only a ring that failed for good is given up.
             if !kept.is_empty() && !ring.broken && !ring.pruned {
                 ring.found("GAVE_UP");
             }
-            let pending: Vec<Sqe> =
-                ring.sq.iter().chain(ring.inflight.iter()).filter(|(_, c)| *c == now).map(|(s, _)| *s).collect();
+            let pending: Vec<Sqe> = ring
+                .sq
+                .iter()
+                .chain(ring.inflight.iter())
+                .filter(|(_, c)| *c == now)
+                .map(|(s, _)| *s)
+                .collect();
             let left_cqe = ring.cq.iter().any(|(_, _, c)| *c == now);
-            let unkept = pending.iter().any(|s| !kept.iter().any(|&(p, n)| (s.ptr as usize) >= p && (s.ptr as usize) < p + n.max(1)));
+            let unkept = pending.iter().any(|s| {
+                !kept
+                    .iter()
+                    .any(|&(p, n)| (s.ptr as usize) >= p && (s.ptr as usize) < p + n.max(1))
+            });
             // A ring given up is never entered again: completions left in it
             // write nothing; entries left in it must point into kept buffers.
             if (left_cqe && kept.is_empty()) || unkept {
@@ -722,14 +778,18 @@ mod tests {
 
         /// What the kernel will still do once the test is over.
         fn end(mut b: Batches<FakeRing>) -> FakeRing {
-            let kept: Vec<(usize, usize)> = b.abandoned().iter().map(|v| (v.as_ptr() as usize, v.capacity())).collect();
+            let kept: Vec<(usize, usize)> = b
+                .abandoned()
+                .iter()
+                .map(|v| (v.as_ptr() as usize, v.capacity()))
+                .collect();
             let ring = b.ring();
             ring.call += 1;
-            let unkept = ring
-                .sq
-                .iter()
-                .chain(ring.inflight.iter())
-                .any(|(s, _)| !kept.iter().any(|&(p, n)| (s.ptr as usize) >= p && (s.ptr as usize) < p + n.max(1)));
+            let unkept = ring.sq.iter().chain(ring.inflight.iter()).any(|(s, _)| {
+                !kept
+                    .iter()
+                    .any(|&(p, n)| (s.ptr as usize) >= p && (s.ptr as usize) < p + n.max(1))
+            });
             if unkept {
                 ring.found("UAF");
             }
@@ -769,7 +829,9 @@ mod tests {
 
         /// The two calls with `script`'s choices: what went wrong, and the
         /// choices never offered.
-        fn scripted(script: &[&'static str]) -> (BTreeMap<&'static str, String>, Vec<&'static str>) {
+        fn scripted(
+            script: &[&'static str],
+        ) -> (BTreeMap<&'static str, String>, Vec<&'static str>) {
             let dir = TempDir::new().unwrap();
             let ring = two_calls(&file_of(&dir, &data()), Chooser::new(script, vec![]));
             (ring.found, ring.ch.script.into_iter().collect())
@@ -779,7 +841,10 @@ mod tests {
         fn every_schedule_leaves_the_ring_quiescent() {
             let (traces, pruned, seen) = explore();
             assert!(traces > 100, "the search reached {traces} schedules");
-            assert!(seen.is_empty(), "{traces} schedules, {pruned} pruned: {seen:#?}");
+            assert!(
+                seen.is_empty(),
+                "{traces} schedules, {pruned} pruned: {seen:#?}"
+            );
         }
 
         #[test]
@@ -791,7 +856,10 @@ mod tests {
 
         #[test]
         fn an_interrupted_or_refused_enter_with_reads_pending_is_retried() {
-            for script in [&["enter=all", "wait=intr"][..], &["enter=partial", "enter=eagain"][..]] {
+            for script in [
+                &["enter=all", "wait=intr"][..],
+                &["enter=partial", "enter=eagain"][..],
+            ] {
                 let (found, unplayed) = scripted(script);
                 assert!(found.is_empty(), "{script:?}: {found:#?}");
                 assert!(unplayed.is_empty(), "never offered: {unplayed:?}");
@@ -800,14 +868,26 @@ mod tests {
 
         #[test]
         fn completions_out_of_order_land_in_their_own_slots() {
-            let (found, unplayed) = scripted(&["enter=all", "wait=done1", "res=full", "wait=done0", "res=full"]);
+            let (found, unplayed) = scripted(&[
+                "enter=all",
+                "wait=done1",
+                "res=full",
+                "wait=done0",
+                "res=full",
+            ]);
             assert!(found.is_empty(), "{found:#?}");
             assert!(unplayed.is_empty(), "never offered: {unplayed:?}");
         }
 
         #[test]
         fn an_error_followed_by_good_completions_settles_them_all() {
-            let (found, unplayed) = scripted(&["enter=all", "wait=done0", "res=err", "wait=done0", "res=full"]);
+            let (found, unplayed) = scripted(&[
+                "enter=all",
+                "wait=done0",
+                "res=err",
+                "wait=done0",
+                "res=full",
+            ]);
             assert!(found.is_empty(), "{found:#?}");
             assert!(unplayed.is_empty(), "never offered: {unplayed:?}");
         }
@@ -833,10 +913,24 @@ mod tests {
             let dir = TempDir::new().unwrap();
             let data = data();
             let file = file_of(&dir, &data);
-            let ch = Chooser::new(&["enter=all", "wait=done0", "res=err", "wait=done0", "res=full", "enter=all", "wait=intr"], vec![]);
+            let ch = Chooser::new(
+                &[
+                    "enter=all",
+                    "wait=done0",
+                    "res=err",
+                    "wait=done0",
+                    "res=full",
+                    "enter=all",
+                    "wait=intr",
+                ],
+                vec![],
+            );
             let mut b = Batches::new(FakeRing::new(&data, 2, ch), 2);
             assert!(call(&mut b, &file, &[(0, 8), (8, 8), (16, 8), (24, 8), (32, 8)]).is_err());
-            assert_eq!(call(&mut b, &file, &[(40, 8)]).unwrap(), vec![data[40..48].to_vec()]);
+            assert_eq!(
+                call(&mut b, &file, &[(40, 8)]).unwrap(),
+                vec![data[40..48].to_vec()]
+            );
             let found = end(b).found;
             assert!(found.is_empty(), "{found:#?}");
         }
@@ -849,9 +943,14 @@ mod tests {
             let data = data();
             let file = file_of(&dir, &data);
             let mut b = Batches::new(FakeRing::new(&data, 2, Chooser::new(&[], vec![])), 2);
-            let err = b.read(&file, &[(0, 8), (0, u32::MAX as usize + 1)]).unwrap_err();
+            let err = b
+                .read(&file, &[(0, 8), (0, u32::MAX as usize + 1)])
+                .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-            assert!(b.ring().sq.is_empty() && b.ring().inflight.is_empty(), "nothing pushed");
+            assert!(
+                b.ring().sq.is_empty() && b.ring().inflight.is_empty(),
+                "nothing pushed"
+            );
             std::mem::forget(b);
         }
     }
@@ -921,18 +1020,28 @@ mod tests {
             let mut fds = [0; 2];
             assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
             // SAFETY: both descriptors were just created and are owned here.
-            unsafe { (Arc::new(File::from_raw_fd(fds[0])), File::from_raw_fd(fds[1])) }
+            unsafe {
+                (
+                    Arc::new(File::from_raw_fd(fds[0])),
+                    File::from_raw_fd(fds[1]),
+                )
+            }
         }
 
         /// Whether thread `tid` of this process is inside `io_uring_enter`.
         fn in_uring_enter(tid: i64) -> bool {
-            std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall"))
-                .is_ok_and(|s| s.split_whitespace().next() == Some(&libc::SYS_io_uring_enter.to_string()))
+            std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall")).is_ok_and(|s| {
+                s.split_whitespace().next() == Some(&libc::SYS_io_uring_enter.to_string())
+            })
         }
 
         /// `read_many` on its own thread: the thread's id and pthread, and
         /// where its result arrives.
-        type Call = (i64, libc::pthread_t, mpsc::Receiver<io::Result<Vec<Vec<u8>>>>);
+        type Call = (
+            i64,
+            libc::pthread_t,
+            mpsc::Receiver<io::Result<Vec<Vec<u8>>>>,
+        );
 
         fn spawn_read(reader: &Arc<UringBatchReader>, reqs: Vec<(u64, usize)>) -> Call {
             let (id_tx, id_rx) = mpsc::channel();
@@ -940,10 +1049,14 @@ mod tests {
             let reader = Arc::clone(reader);
             std::thread::spawn(move || {
                 // SAFETY: plain syscalls on the calling thread.
-                id_tx.send(unsafe { (libc::syscall(libc::SYS_gettid), libc::pthread_self()) }).unwrap();
+                id_tx
+                    .send(unsafe { (libc::syscall(libc::SYS_gettid), libc::pthread_self()) })
+                    .unwrap();
                 let _ = out_tx.send(reader.read_many(&reqs));
             });
-            let (tid, pthread) = id_rx.recv_timeout(Duration::from_secs(2)).expect("the reader thread started");
+            let (tid, pthread) = id_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the reader thread started");
             (tid, pthread, out_rx)
         }
 
@@ -958,7 +1071,10 @@ mod tests {
                 if in_uring_enter(call.0) {
                     return None;
                 }
-                assert!(Instant::now() < deadline, "the call neither returned nor waited");
+                assert!(
+                    Instant::now() < deadline,
+                    "the call neither returned nor waited"
+                );
                 std::thread::yield_now();
             }
         }
@@ -982,10 +1098,15 @@ mod tests {
                 assert_eq!(libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut()), 0);
             }
             let (read_end, mut write_end) = pipe();
-            let Some(reader) = ring_for(read_end) else { return };
+            let Some(reader) = ring_for(read_end) else {
+                return;
+            };
             let reader = Arc::new(reader);
             let call = spawn_read(&reader, vec![(0, 8)]);
-            assert!(returned_or_waiting(&call).is_none(), "returned before any byte was written");
+            assert!(
+                returned_or_waiting(&call).is_none(),
+                "returned before any byte was written"
+            );
 
             let handled = USR1_HANDLED.load(Ordering::SeqCst);
             // SAFETY: the thread is alive: it has not returned.
@@ -1002,12 +1123,18 @@ mod tests {
                 panic!("returned while its read was in flight: {out:?}");
             }
             write_end.write_all(b"abcdefgh").unwrap();
-            let out = call.2.recv_timeout(Duration::from_secs(5)).expect("the call returned");
+            let out = call
+                .2
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the call returned");
             assert_eq!(out.unwrap(), vec![b"abcdefgh".to_vec()]);
 
             // Nothing of that call is left in the ring: the next one gets its own bytes.
             write_end.write_all(b"12345678").unwrap();
-            assert_eq!(reader.read_many(&[(0, 8)]).unwrap(), vec![b"12345678".to_vec()]);
+            assert_eq!(
+                reader.read_many(&[(0, 8)]).unwrap(),
+                vec![b"12345678".to_vec()]
+            );
         }
 
         /// A failed read leaves nothing behind: the next batches, one over
@@ -1021,19 +1148,38 @@ mod tests {
             // Offset -2 as the kernel reads it: EINVAL.
             let bad = u64::MAX - 1;
             let bytes = |reqs: &[(u64, usize)]| -> Vec<Vec<u8>> {
-                reqs.iter().map(|&(o, n)| data[o as usize..o as usize + n].to_vec()).collect()
+                reqs.iter()
+                    .map(|&(o, n)| data[o as usize..o as usize + n].to_vec())
+                    .collect()
             };
 
-            let a: Vec<(u64, usize)> = std::iter::once((bad, 8)).chain((0..15).map(|i| (i * 8, 8))).collect();
+            let a: Vec<(u64, usize)> = std::iter::once((bad, 8))
+                .chain((0..15).map(|i| (i * 8, 8)))
+                .collect();
             assert!(reader.read_many(&a).is_err());
             let b = [(16u64, 8usize)];
-            assert_eq!(reader.read_many(&b).unwrap(), bytes(&b), "a small batch after a failed one");
+            assert_eq!(
+                reader.read_many(&b).unwrap(),
+                bytes(&b),
+                "a small batch after a failed one"
+            );
 
-            let big_a: Vec<(u64, usize)> =
-                (0..1500u64).map(|i| if i == 0 || i == 1100 { (bad, 8) } else { (i * 8 % 60_000, 8) }).collect();
+            let big_a: Vec<(u64, usize)> = (0..1500u64)
+                .map(|i| {
+                    if i == 0 || i == 1100 {
+                        (bad, 8)
+                    } else {
+                        (i * 8 % 60_000, 8)
+                    }
+                })
+                .collect();
             assert!(reader.read_many(&big_a).is_err());
             let big_b: Vec<(u64, usize)> = (0..1500u64).map(|i| (i * 16 % 60_000, 16)).collect();
-            assert_eq!(reader.read_many(&big_b).unwrap(), bytes(&big_b), "a batch over the ring's depth");
+            assert_eq!(
+                reader.read_many(&big_b).unwrap(),
+                bytes(&big_b),
+                "a batch over the ring's depth"
+            );
         }
 
         /// A short read that is not the end goes on until the bytes asked
@@ -1041,7 +1187,9 @@ mod tests {
         #[test]
         fn a_short_read_goes_on_until_the_end() {
             let (read_end, mut write_end) = pipe();
-            let Some(reader) = ring_for(read_end) else { return };
+            let Some(reader) = ring_for(read_end) else {
+                return;
+            };
             let reader = Arc::new(reader);
             write_end.write_all(b"abcd").unwrap();
             let call = spawn_read(&reader, vec![(0, 8)]);
@@ -1050,12 +1198,19 @@ mod tests {
                 panic!("returned after a short read that was not the end: {out:?}");
             }
             write_end.write_all(b"efgh").unwrap();
-            let out = call.2.recv_timeout(Duration::from_secs(5)).expect("the call returned");
+            let out = call
+                .2
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the call returned");
             assert_eq!(out.unwrap(), vec![b"abcdefgh".to_vec()]);
 
             write_end.write_all(b"xyz").unwrap();
             drop(write_end);
-            assert_eq!(reader.read_many(&[(0, 8)]).unwrap(), vec![b"xyz".to_vec()], "a real end");
+            assert_eq!(
+                reader.read_many(&[(0, 8)]).unwrap(),
+                vec![b"xyz".to_vec()],
+                "a real end"
+            );
         }
 
         #[test]

@@ -417,6 +417,14 @@ async fn the_resp3_wire_answers_a_cross_shard_mset_with_the_redis_crossslot_line
 fn the_conformance_case_keys_route_the_way_the_cases_assume() {
     const CONFORMANCE_SHARDS: usize = 4;
     let on = |k: &[u8]| shard_for(&skeg_core::keyspace::stored(0, k), CONFORMANCE_SHARDS);
-    assert_ne!(on(b"cf:xs:1"), on(b"cf:xs:2"), "kv.mset.crossslot sends these two and expects CROSSSLOT");
-    assert_eq!(on(b"cf:ss:1"), on(b"cf:ss:4"), "kv.mset.same.slot sends these two and expects +OK");
+    assert_ne!(
+        on(b"cf:xs:1"),
+        on(b"cf:xs:2"),
+        "kv.mset.crossslot sends these two and expects CROSSSLOT"
+    );
+    assert_eq!(
+        on(b"cf:ss:1"),
+        on(b"cf:ss:4"),
+        "kv.mset.same.slot sends these two and expects +OK"
+    );
 }

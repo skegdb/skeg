@@ -35,7 +35,10 @@ fn skeg(args: &[&str], env: &[(&str, &str)]) -> Command {
             command.env_remove(var);
         }
     }
-    command.args(args).env("RUST_LOG", "off").stdin(Stdio::null());
+    command
+        .args(args)
+        .env("RUST_LOG", "off")
+        .stdin(Stdio::null());
     for (k, v) in env {
         command.env(k, v);
     }
@@ -70,7 +73,14 @@ fn line_with(mut command: Command, needle: &str, limit: std::time::Duration) -> 
         }
     }
     child::in_own_group(&mut command);
-    let mut running = Ends(command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap());
+    let mut running = Ends(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let stdout = running.0.stdout.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -93,7 +103,19 @@ fn line_with(mut command: Command, needle: &str, limit: std::time::Duration) -> 
 /// show --format json for these flags and environment: each key's value and source.
 fn show(dir: &Path, flags: &[&str], env: &[(&str, &str)]) -> serde_json::Value {
     let data = dir.join("data");
-    let args = [&["config", "show", "--no-config", "--format", "json", "--data-dir", data.to_str().unwrap()], flags].concat();
+    let args = [
+        &[
+            "config",
+            "show",
+            "--no-config",
+            "--format",
+            "json",
+            "--data-dir",
+            data.to_str().unwrap(),
+        ],
+        flags,
+    ]
+    .concat();
     let (code, out, err) = run(skeg(&args, env));
     assert_eq!(code, 0, "show {flags:?} {env:?}: {err}");
     serde_json::from_str::<serde_json::Value>(&out).unwrap()["settings"].clone()
@@ -102,13 +124,25 @@ fn show(dir: &Path, flags: &[&str], env: &[(&str, &str)]) -> serde_json::Value {
 /// check's exit and its message.
 fn check(dir: &Path, flags: &[&str], env: &[(&str, &str)]) -> (i32, String) {
     let data = dir.join("data");
-    let args = [&["config", "check", "--no-config", "--data-dir", data.to_str().unwrap()], flags].concat();
+    let args = [
+        &[
+            "config",
+            "check",
+            "--no-config",
+            "--data-dir",
+            data.to_str().unwrap(),
+        ],
+        flags,
+    ]
+    .concat();
     let (code, _, err) = run(skeg(&args, env));
     (code, err)
 }
 
 fn value(shown: &serde_json::Value, key: &str) -> u64 {
-    shown[key]["value"].as_u64().unwrap_or_else(|| panic!("{key}: {:?}", shown[key]))
+    shown[key]["value"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{key}: {:?}", shown[key]))
 }
 
 /// Absent everywhere: the contract's defaults, derived from the values they
@@ -130,27 +164,56 @@ fn absent_keys_take_the_contract_s_defaults() {
     }
     assert_eq!(s["listener.pre_auth_connections"]["source"], "derived");
     // Derived from what was given, not from the build's constants.
-    let s = show(d.path(), &["--max-connections", "10", "--password-waiters", "2", "--pre-auth-deadline-ms", "500"], &[]);
+    let s = show(
+        d.path(),
+        &[
+            "--max-connections",
+            "10",
+            "--password-waiters",
+            "2",
+            "--pre-auth-deadline-ms",
+            "500",
+        ],
+        &[],
+    );
     assert_eq!(value(&s, "listener.pre_auth_connections"), 5);
     assert_eq!(value(&s, "listener.pre_auth_connections_per_source"), 5);
     assert_eq!(value(&s, "auth.password_waiters_per_source"), 2);
     assert_eq!(value(&s, "auth.password_wait_ms"), 500);
     let s = show(d.path(), &["--max-connections", "1"], &[]);
-    assert_eq!(value(&s, "listener.pre_auth_connections"), 1, "max(1, 1 / 2)");
+    assert_eq!(
+        value(&s, "listener.pre_auth_connections"),
+        1,
+        "max(1, 1 / 2)"
+    );
 }
 
 /// Explicit values are kept as given, and their source is the layer.
 #[test]
 fn explicit_values_are_kept_with_their_source() {
     let d = tempfile::tempdir().unwrap();
-    let s = show(d.path(), &["--pre-auth-connections", "7"], &[("SKEG_AUTH__PASSWORD_WAITERS", "9")]);
+    let s = show(
+        d.path(),
+        &["--pre-auth-connections", "7"],
+        &[("SKEG_AUTH__PASSWORD_WAITERS", "9")],
+    );
     assert_eq!(value(&s, "listener.pre_auth_connections"), 7);
-    assert_eq!(s["listener.pre_auth_connections"]["source"], "flag:--pre-auth-connections");
+    assert_eq!(
+        s["listener.pre_auth_connections"]["source"],
+        "flag:--pre-auth-connections"
+    );
     assert_eq!(value(&s, "auth.password_waiters"), 9);
-    assert_eq!(s["auth.password_waiters"]["source"], "env:SKEG_AUTH__PASSWORD_WAITERS");
+    assert_eq!(
+        s["auth.password_waiters"]["source"],
+        "env:SKEG_AUTH__PASSWORD_WAITERS"
+    );
     assert_eq!(value(&s, "auth.password_wait_ms"), 2000);
     let s = show(d.path(), &["--password-wait-ms", "0"], &[]);
-    assert_eq!(value(&s, "auth.password_wait_ms"), 0, "zero wait is a setting, not a refusal");
+    assert_eq!(
+        value(&s, "auth.password_wait_ms"),
+        0,
+        "zero wait is a setting, not a refusal"
+    );
 }
 
 /// Explicit values that disagree, or are out of range, are refused by check
@@ -159,32 +222,94 @@ fn explicit_values_are_kept_with_their_source() {
 fn explicit_values_that_disagree_are_refused() {
     let d = tempfile::tempdir().unwrap();
     let cases: &[(&[&str], &str)] = &[
-        (&["--pre-auth-connections", "0"], "listener.pre_auth_connections"),
-        (&["--pre-auth-connections-per-source", "0"], "listener.pre_auth_connections_per_source"),
+        (
+            &["--pre-auth-connections", "0"],
+            "listener.pre_auth_connections",
+        ),
+        (
+            &["--pre-auth-connections-per-source", "0"],
+            "listener.pre_auth_connections_per_source",
+        ),
         (&["--password-waiters", "0"], "auth.password_waiters"),
         (&["--password-waiters", "4097"], "auth.password_waiters"),
-        (&["--password-waiters-per-source", "0"], "auth.password_waiters_per_source"),
-        (&["--pre-auth-deadline-ms", "0"], "auth.pre_auth_deadline_ms"),
-        (&["--pre-auth-deadline-ms", "99"], "auth.pre_auth_deadline_ms"),
-        (&["--pre-auth-deadline-ms", "600001"], "auth.pre_auth_deadline_ms"),
+        (
+            &["--password-waiters-per-source", "0"],
+            "auth.password_waiters_per_source",
+        ),
+        (
+            &["--pre-auth-deadline-ms", "0"],
+            "auth.pre_auth_deadline_ms",
+        ),
+        (
+            &["--pre-auth-deadline-ms", "99"],
+            "auth.pre_auth_deadline_ms",
+        ),
+        (
+            &["--pre-auth-deadline-ms", "600001"],
+            "auth.pre_auth_deadline_ms",
+        ),
         (&["--max-connections", "0"], "server.max_connections"),
         // Against an explicit value.
-        (&["--max-connections", "8", "--pre-auth-connections", "9"], "listener.pre_auth_connections"),
-        (&["--pre-auth-connections", "4", "--pre-auth-connections-per-source", "5"], "listener.pre_auth_connections_per_source"),
-        (&["--password-waiters", "8", "--password-waiters-per-source", "9"], "auth.password_waiters_per_source"),
-        (&["--pre-auth-deadline-ms", "1000", "--password-wait-ms", "1001"], "auth.password_wait_ms"),
+        (
+            &["--max-connections", "8", "--pre-auth-connections", "9"],
+            "listener.pre_auth_connections",
+        ),
+        (
+            &[
+                "--pre-auth-connections",
+                "4",
+                "--pre-auth-connections-per-source",
+                "5",
+            ],
+            "listener.pre_auth_connections_per_source",
+        ),
+        (
+            &[
+                "--password-waiters",
+                "8",
+                "--password-waiters-per-source",
+                "9",
+            ],
+            "auth.password_waiters_per_source",
+        ),
+        (
+            &[
+                "--pre-auth-deadline-ms",
+                "1000",
+                "--password-wait-ms",
+                "1001",
+            ],
+            "auth.password_wait_ms",
+        ),
         // Against a derived value: 1024 / 2 = 512, deadline 10000, waiters 64.
-        (&["--pre-auth-connections-per-source", "513"], "listener.pre_auth_connections_per_source"),
+        (
+            &["--pre-auth-connections-per-source", "513"],
+            "listener.pre_auth_connections_per_source",
+        ),
         (&["--password-wait-ms", "10001"], "auth.password_wait_ms"),
-        (&["--password-waiters-per-source", "65"], "auth.password_waiters_per_source"),
-        (&["--max-connections", "10", "--pre-auth-connections", "11"], "listener.pre_auth_connections"),
+        (
+            &["--password-waiters-per-source", "65"],
+            "auth.password_waiters_per_source",
+        ),
+        (
+            &["--max-connections", "10", "--pre-auth-connections", "11"],
+            "listener.pre_auth_connections",
+        ),
     ];
     for (flags, key) in cases {
         let (code, err) = check(d.path(), flags, &[]);
         assert_eq!(code, 2, "{flags:?} was accepted");
-        assert!(err.contains(key), "{flags:?}: the refusal names no {key}: {err}");
+        assert!(
+            err.contains(key),
+            "{flags:?}: the refusal names no {key}: {err}"
+        );
     }
-    for flags in [&["--pre-auth-connections", "1024"][..], &["--password-wait-ms", "10000"], &["--pre-auth-deadline-ms", "100"], &["--password-waiters", "4096"]] {
+    for flags in [
+        &["--pre-auth-connections", "1024"][..],
+        &["--password-wait-ms", "10000"],
+        &["--pre-auth-deadline-ms", "100"],
+        &["--password-waiters", "4096"],
+    ] {
         let (code, err) = check(d.path(), flags, &[]);
         assert_eq!(code, 0, "{flags:?} at its bound: {err}");
     }
@@ -198,12 +323,24 @@ fn explicit_values_that_disagree_are_refused() {
 fn the_environment_follows_the_layers() {
     let d = tempfile::tempdir().unwrap();
     for (var, key) in [
-        ("SKEG_AUTH__PRE_AUTH_DEADLINE_MS", "auth.pre_auth_deadline_ms"),
+        (
+            "SKEG_AUTH__PRE_AUTH_DEADLINE_MS",
+            "auth.pre_auth_deadline_ms",
+        ),
         ("SKEG_AUTH__PASSWORD_WAITERS", "auth.password_waiters"),
-        ("SKEG_AUTH__PASSWORD_WAITERS_PER_SOURCE", "auth.password_waiters_per_source"),
+        (
+            "SKEG_AUTH__PASSWORD_WAITERS_PER_SOURCE",
+            "auth.password_waiters_per_source",
+        ),
         ("SKEG_AUTH__PASSWORD_WAIT_MS", "auth.password_wait_ms"),
-        ("SKEG_LISTENER__PRE_AUTH_CONNECTIONS", "listener.pre_auth_connections"),
-        ("SKEG_LISTENER__PRE_AUTH_CONNECTIONS_PER_SOURCE", "listener.pre_auth_connections_per_source"),
+        (
+            "SKEG_LISTENER__PRE_AUTH_CONNECTIONS",
+            "listener.pre_auth_connections",
+        ),
+        (
+            "SKEG_LISTENER__PRE_AUTH_CONNECTIONS_PER_SOURCE",
+            "listener.pre_auth_connections_per_source",
+        ),
         ("SKEG_SERVER__MAX_CONNECTIONS", "server.max_connections"),
         ("SKEG_MAX_CONNECTIONS", "server.max_connections"),
     ] {
@@ -211,8 +348,16 @@ fn the_environment_follows_the_layers() {
         assert_eq!(code, 2, "{var}=many was accepted");
         assert!(err.contains(var) || err.contains(key), "{var}: {err}");
     }
-    let s = show(d.path(), &["--password-waiters", "8"], &[("SKEG_AUTH__PASSWORD_WAITERS", "many")]);
-    assert_eq!(value(&s, "auth.password_waiters"), 8, "a flag decides over a bad environment value");
+    let s = show(
+        d.path(),
+        &["--password-waiters", "8"],
+        &[("SKEG_AUTH__PASSWORD_WAITERS", "many")],
+    );
+    assert_eq!(
+        value(&s, "auth.password_waiters"),
+        8,
+        "a flag decides over a bad environment value"
+    );
     let s = show(d.path(), &[], &[("SKEG_MAX_CONNECTIONS", "40")]);
     assert_eq!(value(&s, "server.max_connections"), 40);
     assert_eq!(value(&s, "listener.pre_auth_connections"), 20);
@@ -240,11 +385,28 @@ fn the_auto_file_holds_none_of_them() {
 fn a_user_file_gives_them() {
     let d = tempfile::tempdir().unwrap();
     let file = d.path().join("skeg.yaml");
-    std::fs::write(&file, "version: 1\nauth:\n  password_waiters: 12\nlistener:\n  pre_auth_connections: 30\n").unwrap();
+    std::fs::write(
+        &file,
+        "version: 1\nauth:\n  password_waiters: 12\nlistener:\n  pre_auth_connections: 30\n",
+    )
+    .unwrap();
     let data = d.path().join("data");
-    let (code, out, err) = run(skeg(&["config", "show", "--format", "json", "--config", file.to_str().unwrap(), "--data-dir", data.to_str().unwrap()], &[]));
+    let (code, out, err) = run(skeg(
+        &[
+            "config",
+            "show",
+            "--format",
+            "json",
+            "--config",
+            file.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+        ],
+        &[],
+    ));
     assert_eq!(code, 0, "{err}");
-    let s: serde_json::Value = serde_json::from_str::<serde_json::Value>(&out).unwrap()["settings"].clone();
+    let s: serde_json::Value =
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()["settings"].clone();
     assert_eq!(value(&s, "auth.password_waiters"), 12);
     assert_eq!(value(&s, "auth.password_waiters_per_source"), 4);
     assert_eq!(value(&s, "listener.pre_auth_connections"), 30);
@@ -257,23 +419,70 @@ fn a_user_file_gives_them() {
 fn the_server_applies_what_show_reports_and_refuses_what_check_refuses() {
     let d = tempfile::tempdir().unwrap();
     let data = d.path().join("data");
-    let bad = ["--pre-auth-connections", "4", "--pre-auth-connections-per-source", "5"];
+    let bad = [
+        "--pre-auth-connections",
+        "4",
+        "--pre-auth-connections-per-source",
+        "5",
+    ];
     let (_, check_err) = check(d.path(), &bad, &[]);
-    let mut server = skeg(&[&["--addr", "127.0.0.1:0", "--data-dir", data.to_str().unwrap()], &bad[..]].concat(), &[]);
+    let mut server = skeg(
+        &[
+            &[
+                "--addr",
+                "127.0.0.1:0",
+                "--data-dir",
+                data.to_str().unwrap(),
+            ],
+            &bad[..],
+        ]
+        .concat(),
+        &[],
+    );
     let (code, out, err) = run({
         server.env("RUST_LOG", "info");
         server
     });
     assert_ne!(code, 0, "the server started with what check refuses");
     // The refusal's own line: stderr may carry the allocator's notice first.
-    let first = check_err.lines().find(|l| l.contains("listener.pre_auth_connections_per_source")).unwrap_or("").to_owned();
-    assert!(!first.is_empty() && (out.contains(&first) || err.contains(&first)), "server and check differ: check {check_err:?}, server {err:?}");
+    let first = check_err
+        .lines()
+        .find(|l| l.contains("listener.pre_auth_connections_per_source"))
+        .unwrap_or("")
+        .to_owned();
+    assert!(
+        !first.is_empty() && (out.contains(&first) || err.contains(&first)),
+        "server and check differ: check {check_err:?}, server {err:?}"
+    );
 
-    let flags = ["--max-connections", "40", "--password-waiters", "6", "--pre-auth-deadline-ms", "1500"];
+    let flags = [
+        "--max-connections",
+        "40",
+        "--password-waiters",
+        "6",
+        "--pre-auth-deadline-ms",
+        "1500",
+    ];
     let s = show(d.path(), &flags, &[]);
-    let mut server = skeg(&[&["--addr", "127.0.0.1:0", "--data-dir", data.to_str().unwrap()], &flags[..]].concat(), &[]);
+    let mut server = skeg(
+        &[
+            &[
+                "--addr",
+                "127.0.0.1:0",
+                "--data-dir",
+                data.to_str().unwrap(),
+            ],
+            &flags[..],
+        ]
+        .concat(),
+        &[],
+    );
     server.env("RUST_LOG", "info");
-    let line = line_with(server, "server listening", std::time::Duration::from_secs(20));
+    let line = line_with(
+        server,
+        "server listening",
+        std::time::Duration::from_secs(20),
+    );
     // The log's colours sit between a field and its `=`.
     let line = {
         let mut plain = String::new();
@@ -291,13 +500,22 @@ fn the_server_applies_what_show_reports_and_refuses_what_check_refuses() {
         ("max_connections", "server.max_connections"),
         ("pre_auth_deadline_ms", "auth.pre_auth_deadline_ms"),
         ("password_waiters", "auth.password_waiters"),
-        ("password_waiters_per_source", "auth.password_waiters_per_source"),
+        (
+            "password_waiters_per_source",
+            "auth.password_waiters_per_source",
+        ),
         ("password_wait_ms", "auth.password_wait_ms"),
         ("pre_auth_connections", "listener.pre_auth_connections"),
-        ("pre_auth_connections_per_source", "listener.pre_auth_connections_per_source"),
+        (
+            "pre_auth_connections_per_source",
+            "listener.pre_auth_connections_per_source",
+        ),
     ] {
         let want = format!("{field}={}", value(&s, key));
-        assert!(line.contains(&want), "the server's {field} is not show's {key}: {line}");
+        assert!(
+            line.contains(&want),
+            "the server's {field} is not show's {key}: {line}"
+        );
     }
 }
 
@@ -308,7 +526,10 @@ fn the_server_applies_what_show_reports_and_refuses_what_check_refuses() {
 fn run_bounds_a_mute_child_and_a_descendant_holding_its_pipe() {
     let limit = std::time::Duration::from_secs(1);
     let mut wrong = Vec::new();
-    for (what, script) in [("mute", "sleep 64.{pid}"), ("held pipe", "sleep 63.{pid} & exit 0")] {
+    for (what, script) in [
+        ("mute", "sleep 64.{pid}"),
+        ("held pipe", "sleep 63.{pid} & exit 0"),
+    ] {
         let script = script.replace("{pid}", &std::process::id().to_string());
         let mut command = Command::new("sh");
         command.args(["-c", &script]);
@@ -321,7 +542,13 @@ fn run_bounds_a_mute_child_and_a_descendant_holding_its_pipe() {
             wrong.push(format!("{what}: ended after {:?}", started.elapsed()));
         }
         let sleeping = format!("sleep {}", script.split_whitespace().nth(1).unwrap());
-        if Command::new("pgrep").args(["-f", &sleeping]).output().unwrap().status.success() {
+        if Command::new("pgrep")
+            .args(["-f", &sleeping])
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
             wrong.push(format!("{what}: {sleeping} still alive"));
         }
     }
@@ -337,7 +564,9 @@ fn line_with_bounds_a_mute_server() {
     let mut command = Command::new("sh");
     command.args(["-c", &script]);
     let started = std::time::Instant::now();
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| line_with(command, "server listening", limit)));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        line_with(command, "server listening", limit)
+    }));
     let mut wrong = Vec::new();
     if let Ok(line) = r {
         wrong.push(format!("returned {line:?} instead of failing"));
@@ -345,7 +574,13 @@ fn line_with_bounds_a_mute_server() {
     if started.elapsed() >= limit + child::DRAIN {
         wrong.push(format!("ended after {:?}", started.elapsed()));
     }
-    if Command::new("pgrep").args(["-f", &script]).output().unwrap().status.success() {
+    if Command::new("pgrep")
+        .args(["-f", &script])
+        .output()
+        .unwrap()
+        .status
+        .success()
+    {
         wrong.push(format!("{script} still alive"));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

@@ -15,8 +15,12 @@ use skeg_vector::DiskVamanaIndex;
 #[test]
 #[ignore = "needs SKEG_LAYERS_DIR"]
 fn layers_of_a_store_copy() {
-    let root = std::path::PathBuf::from(std::env::var("SKEG_LAYERS_DIR").expect("set SKEG_LAYERS_DIR"));
-    let mut dirs: Vec<std::path::PathBuf> = walk(&root).into_iter().filter(|d| d.join("delta.log").exists()).collect();
+    let root =
+        std::path::PathBuf::from(std::env::var("SKEG_LAYERS_DIR").expect("set SKEG_LAYERS_DIR"));
+    let mut dirs: Vec<std::path::PathBuf> = walk(&root)
+        .into_iter()
+        .filter(|d| d.join("delta.log").exists())
+        .collect();
     dirs.sort();
     for d in dirs {
         let idx = match DiskVamanaIndex::open(&d) {

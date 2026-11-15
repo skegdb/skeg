@@ -443,10 +443,19 @@ mod tests {
     #[test]
     fn a_waiting_async_writer_is_not_overtaken_by_readers_for_ever() {
         let (got, waited, overtaking) = relay_against(|lock, limit| {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-            rt.block_on(async { tokio::time::timeout(limit, async { drop(lock.write_async().await) }).await }).is_ok()
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                tokio::time::timeout(limit, async { drop(lock.write_async().await) }).await
+            })
+            .is_ok()
         });
-        assert!(got, "the writer waited {waited:?} while readers took the lock {overtaking} times after it began waiting");
+        assert!(
+            got,
+            "the writer waited {waited:?} while readers took the lock {overtaking} times after it began waiting"
+        );
     }
 
     /// The relay with readers that take the lock as the shard's runtime
@@ -454,10 +463,19 @@ mod tests {
     #[test]
     fn a_waiting_async_writer_is_not_overtaken_by_async_readers_for_ever() {
         let (got, waited, overtaking) = relay_of(Read::Async, |lock, limit| {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-            rt.block_on(async { tokio::time::timeout(limit, async { drop(lock.write_async().await) }).await }).is_ok()
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                tokio::time::timeout(limit, async { drop(lock.write_async().await) }).await
+            })
+            .is_ok()
         });
-        assert!(got, "the writer waited {waited:?} while readers took the lock {overtaking} times after it began waiting");
+        assert!(
+            got,
+            "the writer waited {waited:?} while readers took the lock {overtaking} times after it began waiting"
+        );
     }
 
     /// A writer given up while it waited leaves no reader behind it: a
@@ -473,7 +491,10 @@ mod tests {
                 0,
             ),
         ));
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
         let held = lock.read();
         let (tx, rx) = std::sync::mpsc::channel();
         rt.block_on(async {
@@ -491,14 +512,27 @@ mod tests {
             // mutex go only to sleep on the condvar.
             let deadline = Instant::now() + Duration::from_secs(2);
             while lock.queue.waiting() < 2 {
-                assert!(Instant::now() < deadline, "the reader never reached the queue");
+                assert!(
+                    Instant::now() < deadline,
+                    "the reader never reached the queue"
+                );
                 tokio::task::yield_now().await;
             }
         });
-        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok(), "a blocking read still waits for a writer that is gone");
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "a blocking read still waits for a writer that is gone"
+        );
         drop(held);
-        let read = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), lock.read_async()).await.map(drop) });
-        assert!(read.is_ok(), "an asynchronous read waits for a writer that is gone");
+        let read = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), lock.read_async())
+                .await
+                .map(drop)
+        });
+        assert!(
+            read.is_ok(),
+            "an asynchronous read waits for a writer that is gone"
+        );
         assert_eq!(lock.queue.waiting(), 0, "nobody left in the queue");
     }
 
@@ -513,7 +547,10 @@ mod tests {
                 let lock = std::sync::Arc::clone(lock);
                 let (tx, rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
-                    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .build()
+                        .unwrap();
                     match kind {
                         Read::Blocking => drop(lock.read()),
                         Read::Async => drop(rt.block_on(lock.read_async())),
@@ -522,7 +559,10 @@ mod tests {
                 });
                 rx.recv_timeout(limit).is_ok()
             });
-            assert!(got, "the reader waited {waited:?} while writers took the lock {overtaking} times after it arrived");
+            assert!(
+                got,
+                "the reader waited {waited:?} while writers took the lock {overtaking} times after it arrived"
+            );
         }
     }
 
@@ -531,10 +571,19 @@ mod tests {
     #[test]
     fn a_writer_is_not_overtaken_by_writers_for_ever() {
         let (got, waited, overtaking) = writers_against(|lock, limit| {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-            rt.block_on(async { tokio::time::timeout(limit, async { drop(lock.write_async().await) }).await }).is_ok()
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                tokio::time::timeout(limit, async { drop(lock.write_async().await) }).await
+            })
+            .is_ok()
         });
-        assert!(got, "the writer waited {waited:?} while writers took the lock {overtaking} times after it arrived");
+        assert!(
+            got,
+            "the writer waited {waited:?} while writers took the lock {overtaking} times after it arrived"
+        );
     }
 
     /// Run `contender` (whether it got the lock within the limit it is
@@ -560,9 +609,13 @@ mod tests {
         let writes = Arc::new(AtomicU64::new(0));
         let writers: Vec<_> = (0..3)
             .map(|_| {
-                let (lock, stop, writes) = (Arc::clone(&lock), Arc::clone(&stop), Arc::clone(&writes));
+                let (lock, stop, writes) =
+                    (Arc::clone(&lock), Arc::clone(&stop), Arc::clone(&writes));
                 std::thread::spawn(move || {
-                    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .build()
+                        .unwrap();
                     while !stop.load(Ordering::Relaxed) {
                         let g = rt.block_on(lock.write_async());
                         writes.fetch_add(1, Ordering::Relaxed);
@@ -586,7 +639,10 @@ mod tests {
         let deadline = Instant::now() + LIMIT;
         for w in writers {
             while !w.is_finished() {
-                assert!(Instant::now() < deadline, "a writer never came back from the lock");
+                assert!(
+                    Instant::now() < deadline,
+                    "a writer never came back from the lock"
+                );
                 std::thread::sleep(Duration::from_millis(1));
             }
             w.join().unwrap();
@@ -621,16 +677,31 @@ mod tests {
                 gone_tx.send(()).unwrap();
             })
         };
-        held_rx.recv_timeout(Duration::from_secs(2)).expect("the holder took the lock");
+        held_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the holder took the lock");
         *lock.between_try_and_wait.lock() = Some(Box::new(move || {
             go_tx.send(()).unwrap();
-            gone_rx.recv_timeout(Duration::from_secs(2)).expect("the holder released");
+            gone_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the holder released");
         }));
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
         let before = BACKSTOP_EXPIRIES.with(std::cell::Cell::get);
-        let got = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), lock.write_async()).await.map(drop) });
+        let got = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), lock.write_async())
+                .await
+                .map(drop)
+        });
         assert!(got.is_ok(), "the writer never got the lock");
-        assert_eq!(BACKSTOP_EXPIRIES.with(std::cell::Cell::get) - before, 0, "woken by the backstop, not by the release");
+        assert_eq!(
+            BACKSTOP_EXPIRIES.with(std::cell::Cell::get) - before,
+            0,
+            "woken by the backstop, not by the release"
+        );
         holder.join().unwrap();
     }
 
@@ -653,7 +724,10 @@ mod tests {
         let writer = {
             let lock = std::sync::Arc::clone(&lock);
             std::thread::spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap();
                 rt.block_on(async {
                     tokio::select! {
                         _ = lock.write_async() => panic!("the writer got the lock under a reader"),
@@ -671,13 +745,26 @@ mod tests {
         }
         *lock.between_try_and_wait.lock() = Some(Box::new(move || {
             cancel_tx.send(()).unwrap();
-            left_rx.recv_timeout(Duration::from_secs(2)).expect("the writer left");
+            left_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the writer left");
         }));
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
         let before = BACKSTOP_EXPIRIES.with(std::cell::Cell::get);
-        let got = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), lock.read_async()).await.map(drop) });
+        let got = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), lock.read_async())
+                .await
+                .map(drop)
+        });
         assert!(got.is_ok(), "the reader never got the lock");
-        assert_eq!(BACKSTOP_EXPIRIES.with(std::cell::Cell::get) - before, 0, "woken by the backstop, not by the cancellation");
+        assert_eq!(
+            BACKSTOP_EXPIRIES.with(std::cell::Cell::get) - before,
+            0,
+            "woken by the backstop, not by the cancellation"
+        );
         drop(held);
         writer.join().unwrap();
     }
@@ -695,7 +782,10 @@ mod tests {
             });
             rx.recv_timeout(limit).is_ok()
         });
-        assert!(got, "the writer waited {waited:?} while readers took the lock {overtaking} times after it began waiting");
+        assert!(
+            got,
+            "the writer waited {waited:?} while readers took the lock {overtaking} times after it began waiting"
+        );
     }
 
     /// Run `writer` (which returns whether it got the lock within the limit
@@ -738,7 +828,10 @@ mod tests {
         let reader = |me: mpsc::Receiver<()>, peer: mpsc::Sender<()>, first: bool| {
             let (lock, stop, reads) = (Arc::clone(&lock), Arc::clone(&stop), Arc::clone(&reads));
             std::thread::spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap();
                 let read = || match kind {
                     Read::Blocking => lock.read(),
                     Read::Async => rt.block_on(lock.read_async()),
@@ -779,7 +872,10 @@ mod tests {
         let deadline = Instant::now() + LIMIT;
         for r in readers {
             while !r.is_finished() {
-                assert!(Instant::now() < deadline, "a reader never came back from the lock");
+                assert!(
+                    Instant::now() < deadline,
+                    "a reader never came back from the lock"
+                );
                 std::thread::sleep(Duration::from_millis(1));
             }
             r.join().unwrap();

@@ -85,7 +85,10 @@ fn main() {
     let vector = |i: usize| &data[i * DIM..(i + 1) * DIM];
     let corpus_kib = (data.len() * 4 / 1024) as u64;
 
-    let dir: PathBuf = std::env::var("MXBAI_BENCH_DIR").map_or_else(|_| std::env::temp_dir().join("mxbai-100k-bench"), PathBuf::from);
+    let dir: PathBuf = std::env::var("MXBAI_BENCH_DIR").map_or_else(
+        |_| std::env::temp_dir().join("mxbai-100k-bench"),
+        PathBuf::from,
+    );
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 

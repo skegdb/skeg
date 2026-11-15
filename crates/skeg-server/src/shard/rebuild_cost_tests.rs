@@ -8,7 +8,11 @@
 use super::*;
 
 const ROWS: &str = "SKEG_REBUILD_COST_ROWS";
-const SCOPE: BlobScope<'static> = BlobScope { tenant: 0, generation: IndexGeneration::LEGACY, name: "cost" };
+const SCOPE: BlobScope<'static> = BlobScope {
+    tenant: 0,
+    generation: IndexGeneration::LEGACY,
+    name: "cost",
+};
 
 fn blob(id: u64) -> String {
     format!("tag=v{id}")
@@ -17,7 +21,10 @@ fn blob(id: u64) -> String {
 /// Rows `ids` into the log, one field each and a value of their own.
 async fn log_rows(vlog: &VLog, ids: std::ops::Range<u64>) {
     for id in ids {
-        vlog.tenant(0).set(&SCOPE.key(id, 0), blob(id).as_bytes(), Durability::Relaxed).await.unwrap();
+        vlog.tenant(0)
+            .set(&SCOPE.key(id, 0), blob(id).as_bytes(), Durability::Relaxed)
+            .await
+            .unwrap();
     }
 }
 
@@ -27,7 +34,13 @@ fn cold(memory: &Arc<crate::memory::MemoryGovernor>, n: u64) -> VectorEntry {
     for id in 0..n {
         backend.insert(id, &[1.0; 4]);
     }
-    let vindex = Vindex::recovered("v", VectorBackend::Flat(Box::new(backend)), 1, IndexGeneration::LEGACY, Arc::clone(memory));
+    let vindex = Vindex::recovered(
+        "v",
+        VectorBackend::Flat(Box::new(backend)),
+        1,
+        IndexGeneration::LEGACY,
+        Arc::clone(memory),
+    );
     Arc::new(index_lock::IndexLock::new("cost", vindex))
 }
 
@@ -40,7 +53,10 @@ fn work() -> (u64, u64) {
 }
 
 fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
 }
 
 #[test]
@@ -56,10 +72,19 @@ fn the_rebuild_s_work_at_n_rows() {
         let vdir = dir.path().join("vindex-cost");
         reset();
         let started = std::time::Instant::now();
-        assert!(ensure_payload_loaded(&vlog, &vdir, &entry, 0, "cost", false, &memory).await.unwrap(), "the rebuild did not run");
+        assert!(
+            ensure_payload_loaded(&vlog, &vdir, &entry, 0, "cost", false, &memory)
+                .await
+                .unwrap(),
+            "the rebuild did not run"
+        );
         let micros = started.elapsed().as_micros();
         let (calls, visits) = work();
-        assert_eq!(entry.read().payload.len() as u64, n, "the rebuild did not index every row");
+        assert_eq!(
+            entry.read().payload.len() as u64,
+            n,
+            "the rebuild did not index every row"
+        );
         println!("REBUILD-COST rows={n} calls={calls} visits={visits} micros={micros}");
     });
 }
@@ -75,10 +100,29 @@ fn the_rebuild_s_accounting_is_linear() {
         log_rows(&vlog, 0..N).await;
         let entry = cold(&memory, N);
         reset();
-        assert!(ensure_payload_loaded(&vlog, &dir.path().join("vindex-cost"), &entry, 0, "cost", false, &memory).await.unwrap());
-        assert_eq!(entry.read().payload.len() as u64, N, "fixture: every row indexed");
+        assert!(
+            ensure_payload_loaded(
+                &vlog,
+                &dir.path().join("vindex-cost"),
+                &entry,
+                0,
+                "cost",
+                false,
+                &memory
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            entry.read().payload.len() as u64,
+            N,
+            "fixture: every row indexed"
+        );
         let (_, units) = work();
-        assert!(units <= 2 * N + 8, "the accounting work grew past its linear bound: {units} for {N} rows");
+        assert!(
+            units <= 2 * N + 8,
+            "the accounting work grew past its linear bound: {units} for {N} rows"
+        );
     });
 }
 

@@ -21,7 +21,10 @@ fn hex(b: &[u8]) -> String {
 }
 
 fn unhex(s: &str) -> Vec<u8> {
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("corpus hex")).collect()
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("corpus hex"))
+        .collect()
 }
 
 fn resp(f: &Frame) -> Value {
@@ -33,19 +36,33 @@ fn resp(f: &Frame) -> Value {
         Frame::Bulk(b) => json!(["bulk", hex(b)]),
         Frame::Null => json!(["null", null]),
         Frame::Array(v) => json!(["array", list(v)]),
-        Frame::BlobError { code, message } => json!(["blob_error", hex(format!("{code} {message}").as_bytes())]),
+        Frame::BlobError { code, message } => {
+            json!(["blob_error", hex(format!("{code} {message}").as_bytes())])
+        }
         Frame::Boolean(b) => json!(["boolean", b]),
         Frame::Double(d) => json!(["double", d.to_string()]),
-        Frame::Map(kv) => json!(["map", kv.iter().flat_map(|(k, v)| [resp(k), resp(v)]).collect::<Vec<_>>()]),
+        Frame::Map(kv) => json!([
+            "map",
+            kv.iter()
+                .flat_map(|(k, v)| [resp(k), resp(v)])
+                .collect::<Vec<_>>()
+        ]),
         Frame::Set(v) => json!(["set", list(v)]),
         Frame::Push(v) => json!(["push", list(v)]),
-        Frame::Verbatim { fmt, data } => json!(["verbatim", format!("{}3a{}", hex(fmt), hex(data))]),
+        Frame::Verbatim { fmt, data } => {
+            json!(["verbatim", format!("{}3a{}", hex(fmt), hex(data))])
+        }
         Frame::BigNumber(s) => json!(["bignumber", s]),
     }
 }
 
 fn observe(case: &Value) -> Value {
-    let chunks: Vec<Vec<u8>> = case["chunks"].as_array().unwrap().iter().map(|c| unhex(c.as_str().unwrap())).collect();
+    let chunks: Vec<Vec<u8>> = case["chunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| unhex(c.as_str().unwrap()))
+        .collect();
     let mut frames = Vec::new();
     let state = if case["protocol"] == "resp" {
         let mut d = FrameDecoder::new();
@@ -63,7 +80,13 @@ fn observe(case: &Value) -> Value {
                 }
             }
         }
-        if rejected { "reject" } else if d.buffered() > 0 || frames.is_empty() { "incomplete" } else { "complete" }
+        if rejected {
+            "reject"
+        } else if d.buffered() > 0 || frames.is_empty() {
+            "incomplete"
+        } else {
+            "complete"
+        }
     } else {
         let mut p = skeg_proto::FrameParser::new();
         let (mut fed, mut used, mut rejected) = (0usize, 0usize, false);
@@ -84,7 +107,13 @@ fn observe(case: &Value) -> Value {
                 }
             }
         }
-        if rejected { "reject" } else if fed > used || frames.is_empty() { "incomplete" } else { "complete" }
+        if rejected {
+            "reject"
+        } else if fed > used || frames.is_empty() {
+            "incomplete"
+        } else {
+            "complete"
+        }
     };
     json!({"id": case["id"], "frames": frames, "state": state})
 }
@@ -94,7 +123,8 @@ fn observe(case: &Value) -> Value {
 fn ph2_corpus_through_the_server_decoders() {
     let corpus = std::env::var("SKEG_FRAMING_CORPUS").expect("SKEG_FRAMING_CORPUS");
     let out = std::env::var("SKEG_FRAMING_OUT").expect("SKEG_FRAMING_OUT");
-    let cases: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(corpus).unwrap()).unwrap();
+    let cases: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(corpus).unwrap()).unwrap();
     assert!(!cases.is_empty(), "an empty corpus proves nothing");
     let observed: Vec<Value> = cases.iter().map(observe).collect();
     std::fs::write(out, serde_json::to_string_pretty(&observed).unwrap()).unwrap();

@@ -76,18 +76,21 @@
 mod blobs;
 pub(crate) mod code_policy;
 mod conversion;
+#[cfg(test)]
+mod conversion_tests;
 pub(crate) mod provenance;
 #[cfg(test)]
 mod provenance_tests;
-#[cfg(test)]
-mod conversion_tests;
 #[cfg(test)]
 mod vget_row_tests;
 #[cfg(test)]
 pub(crate) use conversion::ShardContents;
 #[cfg(test)]
 pub(crate) use conversion::hold;
-pub(crate) use conversion::{Cursor, Next, Record, blob_key_bytes, payload_blob_of, kv_write_bytes, request_bytes, row_write_bytes, tombstone_write_bytes, window_bytes};
+pub(crate) use conversion::{
+    Cursor, Next, Record, blob_key_bytes, kv_write_bytes, payload_blob_of, request_bytes,
+    row_write_bytes, tombstone_write_bytes, window_bytes,
+};
 
 /// The caller's end of a reply channel and the promise that covers the
 /// channel while it holds it. The receiver is declared first: it goes first,
@@ -101,7 +104,10 @@ struct Reply {
 impl std::future::Future for Reply {
     type Output = Result<ShardResp, oneshot::error::RecvError>;
 
-    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
         std::pin::Pin::new(&mut self.rx).poll(cx)
     }
 }
@@ -133,49 +139,51 @@ pub(crate) fn request_tasks_bytes(requests: usize) -> Option<u64> {
 }
 use std::collections::BTreeMap;
 
-use blobs::{
-    collect_live_rows, count_payload_blobs, count_dropped_index_blobs, sweep_prefix,
-};
+use blobs::{collect_live_rows, count_dropped_index_blobs, count_payload_blobs, sweep_prefix};
 mod health;
 mod index_lock;
-mod lock_queue;
 mod kv;
+mod lock_queue;
 mod maintenance;
 #[path = "../memory_report.rs"]
 pub(crate) mod memory_report;
 mod payload_budget;
-pub use payload_budget::{DEFAULT_READ_SLOTS as DEFAULT_PAYLOAD_READ_SLOTS, install_read_slots as install_payload_read_slots};
-pub use maintenance::{DEFAULT_FOLD_CONCURRENCY, fold_concurrency, install_fold_concurrency};
 #[cfg(test)]
 use maintenance::Rung;
-use maintenance::{MaintenanceOutcome, maintenance_tick_of, try_off_thread_maintenance};
 #[cfg(test)]
 use maintenance::maintenance_tick;
+pub use maintenance::{DEFAULT_FOLD_CONCURRENCY, fold_concurrency, install_fold_concurrency};
+use maintenance::{MaintenanceOutcome, maintenance_tick_of, try_off_thread_maintenance};
+pub use payload_budget::{
+    DEFAULT_READ_SLOTS as DEFAULT_PAYLOAD_READ_SLOTS,
+    install_read_slots as install_payload_read_slots,
+};
 // Seen by the tests through `use super::*`.
 #[cfg(test)]
 use maintenance::{
-    LsmState, fold_budget_for_tests, fold_budget_size_for_tests, is_budgeted, ladder_plan, maintenance_tick_at, maintenance_tick_waiting, off_thread_maintenance,
+    LsmState, fold_budget_for_tests, fold_budget_size_for_tests, is_budgeted, ladder_plan,
+    maintenance_tick_at, maintenance_tick_waiting, off_thread_maintenance,
     try_off_thread_maintenance_with_abort, try_off_thread_maintenance_with_abort_and_budget,
 };
+#[cfg(test)]
+pub(crate) mod create_crash_tests;
+#[cfg(all(test, feature = "diag-timing"))]
+mod diag_job_tests;
 #[cfg(test)]
 mod inspect;
 #[cfg(test)]
 mod inspect_kernels;
 #[cfg(test)]
-mod payload_cache_tests;
-#[cfg(test)]
-mod settle_tests;
-#[cfg(test)]
-mod q1_profile_tests;
+mod intent_table_tests;
 #[cfg(test)]
 mod legacy_store_tests;
 #[cfg(test)]
-mod intent_table_tests;
+mod payload_cache_tests;
 #[cfg(test)]
-pub(crate) mod create_crash_tests;
-#[cfg(all(test, feature = "diag-timing"))]
-mod diag_job_tests;
+mod q1_profile_tests;
 mod recovery;
+#[cfg(test)]
+mod settle_tests;
 use recovery::{get_or_reopen, recover_vindexes};
 mod registry;
 pub(crate) use registry::MAX_VINDEXES_PER_SHARD;
@@ -186,8 +194,8 @@ use registry::{VINDEX_REGISTRY, VINDEX_REGISTRY_V2_MAGIC, write_registry};
 mod job;
 mod reshard;
 mod reshard_page;
-mod tenant;
 mod routed_pool;
+mod tenant;
 mod vector;
 /// The fixture that writes a pre-generation `SVI2` registry, for the crate's
 /// other tests: the alternative is a second copy of that byte layout in every
@@ -198,7 +206,6 @@ pub use vector::{ProbeCost, SearchExplain};
 mod vindex;
 mod worker;
 mod writable;
-pub(crate) use writable::WritableRoot;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -209,6 +216,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 #[cfg(test)]
 pub(crate) use worker::vindex::generation_millis;
+pub(crate) use writable::WritableRoot;
 
 /// Monotonic milliseconds since process start. Cheap; used to stamp a vindex's
 /// `last_access` for the tiering controller's LRU ordering.
@@ -554,7 +562,10 @@ impl Vindex {
     }
 
     fn chunked_memory(want: u64) -> u64 {
-        stepped(want, PROMISE_STEP.load(std::sync::atomic::Ordering::Relaxed))
+        stepped(
+            want,
+            PROMISE_STEP.load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     /// Bring the vector promise to the heap the backend holds now, so it lies
@@ -678,7 +689,11 @@ impl Vindex {
         } else {
             Err(ShardError::IndexNeedsConversion {
                 index: name.to_owned(),
-                form: if self.generation.is_legacy() { self.legacy_form() } else { LegacyForm::Unversioned },
+                form: if self.generation.is_legacy() {
+                    self.legacy_form()
+                } else {
+                    LegacyForm::Unversioned
+                },
             })
         }
     }
@@ -690,7 +705,9 @@ impl Vindex {
     /// again. A flat index is never recorded, so never one.
     fn legacy_form(&self) -> LegacyForm {
         match &self.backend {
-            VectorBackend::Disk(d) => LegacyForm::of_legacy(d.opened_from_slot(), d.records_versions(), true),
+            VectorBackend::Disk(d) => {
+                LegacyForm::of_legacy(d.opened_from_slot(), d.records_versions(), true)
+            }
             VectorBackend::Flat(_) => LegacyForm::Rewritten,
         }
     }
@@ -807,9 +824,9 @@ impl Vindex {
         mut admitted: crate::memory::MemoryReservation,
     ) -> std::io::Result<Self> {
         let entry = resident_entry_bytes(name) + skeg_vector::index_fixed_heap_bytes() as u64;
-        let held = admitted
-            .split(entry)
-            .ok_or_else(|| std::io::Error::other(format!("index '{name}': admitted for less than its entry")))?;
+        let held = admitted.split(entry).ok_or_else(|| {
+            std::io::Error::other(format!("index '{name}': admitted for less than its entry"))
+        })?;
         Ok(Self {
             payload_loaded: false,
             ..Self::new_at(backend, kind, generation, governor)
@@ -898,12 +915,22 @@ pub(super) struct Cataloged {
 
 impl Cataloged {
     pub(super) fn new(identity: IndexIdentity, held: crate::memory::MemoryReservation) -> Self {
-        Self { identity, _held: held }
+        Self {
+            identity,
+            _held: held,
+        }
     }
 
     /// An entry recovery found: what it holds is already in the heap.
-    pub(super) fn recovered(name: &str, identity: IndexIdentity, governor: &Arc<crate::memory::MemoryGovernor>) -> Self {
-        Self::new(identity, governor.charge_resident(catalogue_entry_bytes(name)))
+    pub(super) fn recovered(
+        name: &str,
+        identity: IndexIdentity,
+        governor: &Arc<crate::memory::MemoryGovernor>,
+    ) -> Self {
+        Self::new(
+            identity,
+            governor.charge_resident(catalogue_entry_bytes(name)),
+        )
     }
 
     #[cfg(test)]
@@ -943,7 +970,8 @@ pub(super) fn resident_entry_bytes(name: &str) -> u64 {
 /// entries in the identity catalogue and in the provenance, each with a
 /// copy of the name.
 pub(super) fn catalogue_entry_bytes(name: &str) -> u64 {
-    let fixed = TABLE_SLOTS * (size_of::<(String, Cataloged)>() + 1) + TABLE_SLOTS * size_of::<provenance::Entry>();
+    let fixed = TABLE_SLOTS * (size_of::<(String, Cataloged)>() + 1)
+        + TABLE_SLOTS * size_of::<provenance::Entry>();
     (fixed + 2 * named(name)) as u64
 }
 
@@ -953,7 +981,11 @@ pub(super) fn catalogue_entry_bytes(name: &str) -> u64 {
 /// than accounted for once loaded. `recorded`: the tier the registry
 /// records for the index, which its open takes; without one, the bound
 /// from its files alone.
-pub(super) fn reopened_engine_bytes(name: &str, vdir: &Path, recorded: Option<QuantKind>) -> std::io::Result<u64> {
+pub(super) fn reopened_engine_bytes(
+    name: &str,
+    vdir: &Path,
+    recorded: Option<QuantKind>,
+) -> std::io::Result<u64> {
     let engine = match recorded {
         Some(tier) => skeg_vector::open_heap_bound_for(vdir, tier)?,
         None => skeg_vector::open_heap_bound(vdir)?,
@@ -965,7 +997,11 @@ pub(super) fn reopened_engine_bytes(name: &str, vdir: &Path, recorded: Option<Qu
 
 /// [`reopened_engine_bytes`] and the index's catalogue entry: what a reopen
 /// of the shard is admitted for, per disk index found under it.
-pub(crate) fn admitted_index_bytes(name: &str, vdir: &Path, recorded: Option<QuantKind>) -> std::io::Result<u64> {
+pub(crate) fn admitted_index_bytes(
+    name: &str,
+    vdir: &Path,
+    recorded: Option<QuantKind>,
+) -> std::io::Result<u64> {
     Ok(reopened_engine_bytes(name, vdir, recorded)?.saturating_add(catalogue_entry_bytes(name)))
 }
 
@@ -976,7 +1012,9 @@ pub(crate) fn admitted_index_bytes(name: &str, vdir: &Path, recorded: Option<Qua
 /// # Errors
 ///
 /// The registry does not read, as a reopen of the shard refuses it.
-pub(crate) fn recorded_tiers(dir: &Path) -> std::io::Result<std::collections::BTreeMap<String, QuantKind>> {
+pub(crate) fn recorded_tiers(
+    dir: &Path,
+) -> std::io::Result<std::collections::BTreeMap<String, QuantKind>> {
     Ok(registry::read_registry(dir)?
         .into_iter()
         .filter_map(|e| Some((e.name, QuantKind::from_wire(e.kind?)?)))
@@ -1135,9 +1173,10 @@ async fn stage_payload_blob(
 /// was refused the memory of a new segment.
 pub(crate) fn memory_refused(e: &skeg_core::Error) -> Option<crate::memory::MemoryRejected> {
     match e {
-        skeg_core::Error::Io(io) if io.kind() == std::io::ErrorKind::OutOfMemory => {
-            io.get_ref()?.downcast_ref::<crate::memory::MemoryRejected>().copied()
-        }
+        skeg_core::Error::Io(io) if io.kind() == std::io::ErrorKind::OutOfMemory => io
+            .get_ref()?
+            .downcast_ref::<crate::memory::MemoryRejected>()
+            .copied(),
         _ => None,
     }
 }
@@ -1304,7 +1343,12 @@ impl VectorBackend {
     }
 
     /// A window of the live rows' walk; see [`skeg_vector::DiskVamanaIndex::live_window`].
-    fn live_window(&self, from: usize, max: usize, out: &mut Vec<(usize, u64, VectorVersion)>) -> skeg_vector::LiveWindow {
+    fn live_window(
+        &self,
+        from: usize,
+        max: usize,
+        out: &mut Vec<(usize, u64, VectorVersion)>,
+    ) -> skeg_vector::LiveWindow {
         match self {
             Self::Flat(i) => i.live_window(from, max, out),
             Self::Disk(i) => i.live_window(from, max, out),
@@ -1705,7 +1749,13 @@ impl VectorBackend {
         (k.min(MAX_VSEARCH_K), l_search.min(MAX_VSEARCH_L_SEARCH))
     }
 
-    fn search(&mut self, query: &[f32], k: usize, l_search: u32, exclude: Option<skeg_vector::Exclude<'_>>) -> BackendHits {
+    fn search(
+        &mut self,
+        query: &[f32],
+        k: usize,
+        l_search: u32,
+        exclude: Option<skeg_vector::Exclude<'_>>,
+    ) -> BackendHits {
         let (k, l_search) = Self::clamp_search(k, l_search);
         match self {
             // Flat is brute-force: no search-list, l_search does not apply.
@@ -1739,7 +1789,10 @@ const SHARD_INBOX_CAPACITY: usize = 4096;
 pub(crate) fn inbox_bytes(in_flight: usize) -> Option<u64> {
     const SLOTS: usize = 32;
     let block = SLOTS.checked_mul(std::mem::size_of::<ShardMsg>())?;
-    let blocks = in_flight.min(SHARD_INBOX_CAPACITY).div_ceil(SLOTS).checked_add(2)?;
+    let blocks = in_flight
+        .min(SHARD_INBOX_CAPACITY)
+        .div_ceil(SLOTS)
+        .checked_add(2)?;
     u64::try_from(blocks.checked_mul(block)?).ok()
 }
 
@@ -1773,7 +1826,10 @@ pub fn shard_for(key: &[u8], n_shards: usize) -> usize {
 
 /// [`shard_for`] of the key `parts` make, the key never made.
 #[must_use]
-pub(crate) fn shard_for_parts<'a>(parts: impl IntoIterator<Item = &'a [u8]>, n_shards: usize) -> usize {
+pub(crate) fn shard_for_parts<'a>(
+    parts: impl IntoIterator<Item = &'a [u8]>,
+    n_shards: usize,
+) -> usize {
     debug_assert!(n_shards >= 1);
     let mut hash = xxhash_rust::xxh3::Xxh3::new();
     for p in parts {
@@ -1796,7 +1852,9 @@ pub(crate) fn validate_vindex_name(name: &str) -> Result<(), ShardError> {
     if vindex_name_held(name) {
         Ok(())
     } else {
-        Err(ShardError::Storage(format!("vindex name: 1-{MAX_VINDEX_NAME}{VINDEX_NAME_RULE}")))
+        Err(ShardError::Storage(format!(
+            "vindex name: 1-{MAX_VINDEX_NAME}{VINDEX_NAME_RULE}"
+        )))
     }
 }
 
@@ -1804,7 +1862,8 @@ pub(crate) fn validate_vindex_name(name: &str) -> Result<(), ShardError> {
 /// Whether the disk backend builds an index of wire kind `kind`: the
 /// create's own rule ([`code_policy::select_create_kind`]).
 pub(crate) fn disk_builds_kind(kind: u8) -> bool {
-    skeg_vector::QuantKind::from_wire(kind).is_some_and(|k| code_policy::select_create_kind(k, true).is_some())
+    skeg_vector::QuantKind::from_wire(kind)
+        .is_some_and(|k| code_policy::select_create_kind(k, true).is_some())
 }
 
 pub(crate) fn vindex_name_held(name: &str) -> bool {
@@ -1820,7 +1879,8 @@ pub(crate) fn vindex_name_held(name: &str) -> bool {
 
 /// What [`vindex_name_held`] admits after `1-{MAX_VINDEX_NAME}`, as its
 /// refusals say it.
-pub(crate) const VINDEX_NAME_RULE: &str = " bytes with its tenant scope, [A-Za-z0-9._:-] only, no '..'";
+pub(crate) const VINDEX_NAME_RULE: &str =
+    " bytes with its tenant scope, [A-Za-z0-9._:-] only, no '..'";
 
 /// The longest scoped vindex name. The longest file a name becomes is the
 /// router's temporary sidecar, `router-<name>.bin.tmp` (15 bytes around the
@@ -2117,7 +2177,10 @@ impl FanOut {
         let Some((first, _)) = self.identities.first() else {
             return out;
         };
-        out.convertible = self.identities.iter().all(|(identity, _)| identity.incarnation.convertible());
+        out.convertible = self
+            .identities
+            .iter()
+            .all(|(identity, _)| identity.incarnation.convertible());
         for (identity, _) in &self.identities[1..] {
             match first.agreement(identity) {
                 Agreement::Same => {}
@@ -2370,7 +2433,11 @@ impl Incarnation {
     /// The incarnation of a copy recorded under `g`, `form` being its layout
     /// were `g` the legacy value.
     fn of(g: IndexGeneration, form: LegacyForm) -> Self {
-        if g.is_legacy() { Self::LegacyUnknown(form) } else { Self::Known(g) }
+        if g.is_legacy() {
+            Self::LegacyUnknown(form)
+        } else {
+            Self::Known(g)
+        }
     }
 
     /// A copy recorded before generations, in a layout `skeg convert` reads.
@@ -3261,7 +3328,12 @@ enum ShardResp {
     /// produced the hits, read under the same guard as their versions. Last,
     /// with payloads, the credit of the containers the hits came in: each
     /// payload carries its own.
-    Vsearch(Vec<VsearchHit>, Option<ShardSearchStats>, IndexIdentity, Option<crate::memory::MemoryReservation>),
+    Vsearch(
+        Vec<VsearchHit>,
+        Option<ShardSearchStats>,
+        IndexIdentity,
+        Option<crate::memory::MemoryReservation>,
+    ),
     /// A search refused by the copy it resolved (the query's dimension is
     /// not the copy's): the refusal, and the identity of the copy that
     /// refused, so the verdict can tell "this copy refused" from "the
@@ -3307,7 +3379,11 @@ struct ShardMsg {
 
 impl ShardMsg {
     fn new(req: ShardReq, reply: oneshot::Sender<ShardResp>) -> Self {
-        Self { req, reply, hold: HOLD.try_with(Arc::clone).ok() }
+        Self {
+            req,
+            reply,
+            hold: HOLD.try_with(Arc::clone).ok(),
+        }
     }
 }
 
@@ -3338,7 +3414,9 @@ pub(crate) async fn holding<F: std::future::Future>(hold: WorkHold, work: F) -> 
 
 /// `work` made to run as a task of its own, carrying the hold in force
 /// where it is made: a spawned task does not inherit the caller's.
-pub(crate) fn inheriting<F: std::future::Future>(work: F) -> impl std::future::Future<Output = F::Output> {
+pub(crate) fn inheriting<F: std::future::Future>(
+    work: F,
+) -> impl std::future::Future<Output = F::Output> {
     let hold = current_hold();
     async move {
         match hold {
@@ -3448,7 +3526,8 @@ const PAYLOAD_MARKER_V2: &[u8; 3] = b"\x00vq";
 /// whatever follows. No user KV operation creates, overwrites or deletes such
 /// a key.
 pub(crate) fn is_reserved_key(key: &[u8]) -> bool {
-    key.get(16..19).is_some_and(|m| m == PAYLOAD_MARKER || m == PAYLOAD_MARKER_V2)
+    key.get(16..19)
+        .is_some_and(|m| m == PAYLOAD_MARKER || m == PAYLOAD_MARKER_V2)
 }
 
 /// The refusal of a user KV write to a reserved key.
@@ -3563,7 +3642,11 @@ impl LegacyForm {
     /// whether `CURRENT` names a slot, whether its delta log is V3, whether it
     /// has one.
     pub(crate) fn of_legacy(slotted: bool, v3_log: bool, log: bool) -> Self {
-        if slotted || v3_log || !log { Self::Rewritten } else { Self::Of07 }
+        if slotted || v3_log || !log {
+            Self::Rewritten
+        } else {
+            Self::Of07
+        }
     }
 
     /// What the index is, after its name.
@@ -3847,7 +3930,8 @@ async fn ensure_payload_loaded(
                     // rebuild's are, and held until its blob is parsed.
                     let mut found = None;
                     for key in &keys {
-                        if let (Some(blob), credit) = read_admitted(vlog, key, memory, name).await? {
+                        if let (Some(blob), credit) = read_admitted(vlog, key, memory, name).await?
+                        {
                             found = Some((blob, credit));
                             break;
                         }
@@ -3857,7 +3941,9 @@ async fn ensure_payload_loaded(
                             // One upsert's upper bound at a time, the same admission
                             // shape as the slow rebuild below - a tail refresh this
                             // large is refused before it grows the cache, not after.
-                            if let Err(e) = parsed_upsert(&mut payload, &mut credit, memory, id, &blob) {
+                            if let Err(e) =
+                                parsed_upsert(&mut payload, &mut credit, memory, id, &blob)
+                            {
                                 return Err(format!(
                                     "payload index cache refresh for '{name}' ran out of memory: {e}"
                                 ));
@@ -3869,7 +3955,9 @@ async fn ensure_payload_loaded(
                         // Written and then deleted after the stamp: the file may still
                         // list it, so say so explicitly rather than leaving it there.
                         None => {
-                            let want = payload.payload_heap_bytes().saturating_add(PayloadIndex::estimate_shadow_bytes(1));
+                            let want = payload
+                                .payload_heap_bytes()
+                                .saturating_add(PayloadIndex::estimate_shadow_bytes(1));
                             claim_payload(&mut credit, memory, want).map_err(|e| {
                                 format!("payload index cache refresh for '{name}' ran out of memory: {e}")
                             })?;
@@ -3894,8 +3982,9 @@ async fn ensure_payload_loaded(
                     .payload_heap_bytes()
                     .saturating_add(gone as u64 * 8)
                     .saturating_add(PayloadIndex::estimate_shadow_bytes(gone as u64));
-                claim_payload(&mut credit, memory, want)
-                    .map_err(|e| format!("payload index cache for '{name}' ran out of memory: {e}"))?;
+                claim_payload(&mut credit, memory, want).map_err(|e| {
+                    format!("payload index cache for '{name}' ran out of memory: {e}")
+                })?;
                 let withdrawn = payload.withdraw_disk_ids_not_in(live, gone);
                 // What the check costs at open: every cached id visited once.
                 let withdraw_us = t_withdraw.elapsed().as_micros();
@@ -4024,7 +4113,9 @@ async fn ensure_payload_loaded(
         match next {
             Ok((id, Some(held))) => {
                 parsed_upsert(&mut private.index, &mut private.credit, memory, id, &held.0)
-                    .map_err(|e| format!("payload index rebuild for '{name}' ran out of memory: {e}"))?;
+                    .map_err(|e| {
+                        format!("payload index rebuild for '{name}' ran out of memory: {e}")
+                    })?;
                 // The blob, then the credit that covered it.
                 drop(held);
             }
@@ -4127,7 +4218,13 @@ async fn read_admitted(
     key: &[u8],
     memory: &Arc<crate::memory::MemoryGovernor>,
     name: &str,
-) -> Result<(Option<bytes::Bytes>, Option<crate::memory::MemoryReservation>), String> {
+) -> Result<
+    (
+        Option<bytes::Bytes>,
+        Option<crate::memory::MemoryReservation>,
+    ),
+    String,
+> {
     let Some(record) = vlog.record_bytes(key) else {
         return Ok((None, None));
     };
@@ -4177,10 +4274,21 @@ fn parsed_upsert(
     blob: &[u8],
 ) -> Result<(), crate::memory::MemoryRejected> {
     let parsed = parsed_bytes_bound(blob.len());
-    claim_payload(credit, memory, payload.payload_heap_bytes().saturating_add(parsed))?;
+    claim_payload(
+        credit,
+        memory,
+        payload.payload_heap_bytes().saturating_add(parsed),
+    )?;
     let fields = parse_fields(blob);
     let grows = PayloadIndex::estimate_upsert_bytes(&fields);
-    claim_payload(credit, memory, payload.payload_heap_bytes().saturating_add(parsed).saturating_add(grows))?;
+    claim_payload(
+        credit,
+        memory,
+        payload
+            .payload_heap_bytes()
+            .saturating_add(parsed)
+            .saturating_add(grows),
+    )?;
     payload.upsert(id, fields);
     Ok(())
 }
@@ -4214,7 +4322,8 @@ fn live_ids_admitted(
     const WINDOW: usize = 4096;
     let mut window = Vec::new();
     let len = backend.live_window(0, 0, &mut window).len;
-    let bytes = len * std::mem::size_of::<(u64, u64)>() + WINDOW * std::mem::size_of::<(usize, u64, VectorVersion)>();
+    let bytes = len * std::mem::size_of::<(u64, u64)>()
+        + WINDOW * std::mem::size_of::<(usize, u64, VectorVersion)>();
     let credit = memory.try_reserve(bytes as u64)?;
     let mut ids = Vec::with_capacity(len);
     window.reserve_exact(WINDOW);
@@ -4228,7 +4337,10 @@ fn live_ids_admitted(
         }
         from = w.next;
     }
-    Ok(AdmittedRows { ids, _credit: credit })
+    Ok(AdmittedRows {
+        ids,
+        _credit: credit,
+    })
 }
 
 /// Snapshot the vindex map as owned handles.
@@ -4323,7 +4435,13 @@ const FOLD_REFUSALS_BEFORE_WARN: u32 = 8;
 
 /// Count a pass that refused `scoped`'s fold for `why`: its reason's counter,
 /// and the streak of the incarnation `generation`, said once at the limit.
-fn refuse_fold(written: &mut HashMap<String, PayloadMemo>, shard_id: usize, scoped: &str, generation: u128, why: FoldRefusal) {
+fn refuse_fold(
+    written: &mut HashMap<String, PayloadMemo>,
+    shard_id: usize,
+    scoped: &str,
+    generation: u128,
+    why: FoldRefusal,
+) {
     skeg_telemetry::tick_counter(why.counter());
     let fresh = PayloadMemo {
         stamp: None,
@@ -4414,7 +4532,10 @@ async fn snapshot_and_payload_indexes(
         // stamp alone, a refusal stayed refused until something moved the
         // log - which on a store under memory pressure is exactly when the
         // release the fold exists for matters most.
-        let memo = written.get(&scoped).copied().filter(|m| m.stamp == Some(stamp));
+        let memo = written
+            .get(&scoped)
+            .copied()
+            .filter(|m| m.stamp == Some(stamp));
         let (vdir, persisted, generation, epoch_before) = {
             let g = arc.read_async().await;
             if !g.payload_loaded {
@@ -4447,9 +4568,7 @@ async fn snapshot_and_payload_indexes(
             // candidate, which is one write on a real change, not a rewrite
             // of identical bytes every tick.
             match memo {
-                Some(m) if current(&m) => {
-                    (vdir, None, generation, epoch_before)
-                }
+                Some(m) if current(&m) => (vdir, None, generation, epoch_before),
                 _ => {
                     // What the write allocates, promised before any of it
                     // exists and held until it returns. Refused, the write
@@ -4460,7 +4579,13 @@ async fn snapshot_and_payload_indexes(
                         tracing::debug!(
                             "shard {shard_id}: payload fold for '{scoped}' deferred: its write needs {bound} bytes"
                         );
-                        refuse_fold(written, shard_id, &scoped, generation, FoldRefusal::WriteRoom);
+                        refuse_fold(
+                            written,
+                            shard_id,
+                            &scoped,
+                            generation,
+                            FoldRefusal::WriteRoom,
+                        );
                         continue;
                     };
                     let persisted = g.payload.persist(&vdir, stamp, generation);
@@ -4505,10 +4630,16 @@ async fn snapshot_and_payload_indexes(
                 // budget from ever being built in the first place, the
                 // same fix `ensure_payload_loaded`'s fast path needed for
                 // the same reason.
-                let Some(estimate) =
-                    crate::payload_disk::DiskPostings::peek_directory_heap_bytes(&vdir, stamp, generation)
-                else {
-                    refuse_fold(written, shard_id, &scoped, generation, FoldRefusal::Unreadable);
+                let Some(estimate) = crate::payload_disk::DiskPostings::peek_directory_heap_bytes(
+                    &vdir, stamp, generation,
+                ) else {
+                    refuse_fold(
+                        written,
+                        shard_id,
+                        &scoped,
+                        generation,
+                        FoldRefusal::Unreadable,
+                    );
                     continue;
                 };
                 {
@@ -4536,11 +4667,25 @@ async fn snapshot_and_payload_indexes(
                     let Ok(candidate_credit) =
                         governor.try_reserve(Vindex::chunked_memory(estimate))
                     else {
-                        refuse_fold(written, shard_id, &scoped, generation, FoldRefusal::CandidateCredit);
+                        refuse_fold(
+                            written,
+                            shard_id,
+                            &scoped,
+                            generation,
+                            FoldRefusal::CandidateCredit,
+                        );
                         continue;
                     };
-                    let Some(disk) = crate::payload_disk::DiskPostings::open(&vdir, stamp, generation) else {
-                        refuse_fold(written, shard_id, &scoped, generation, FoldRefusal::Unreadable);
+                    let Some(disk) =
+                        crate::payload_disk::DiskPostings::open(&vdir, stamp, generation)
+                    else {
+                        refuse_fold(
+                            written,
+                            shard_id,
+                            &scoped,
+                            generation,
+                            FoldRefusal::Unreadable,
+                        );
                         continue;
                     };
                     // The adopted index's epoch, read under the swap's own
@@ -4548,7 +4693,8 @@ async fn snapshot_and_payload_indexes(
                     // so the memo's pre-fold epoch would match a later write.
                     let (folded, adopted_epoch) = {
                         let mut g = arc.write_async().await;
-                        let folded = g.try_fold_payload(generation, epoch_before, disk, candidate_credit);
+                        let folded =
+                            g.try_fold_payload(generation, epoch_before, disk, candidate_credit);
                         (folded, g.payload.epoch())
                     };
                     match folded {
@@ -4641,7 +4787,12 @@ async fn warm_payload_indexes(
 /// One shard's search of `idx`: its hits `(id, score, version)`, each with
 /// the version of the row the score was taken from, and the identity of the
 /// copy that answered, all read under the guard the walk scored under.
-type Walked = (Vec<(u64, f32, u64)>, ShardSearchStats, IndexGeneration, IndexIdentity);
+type Walked = (
+    Vec<(u64, f32, u64)>,
+    ShardSearchStats,
+    IndexGeneration,
+    IndexIdentity,
+);
 
 fn search_vindex(
     idx: &mut Vindex,
@@ -4699,9 +4850,16 @@ fn search_vindex(
             .filtered_search(query, k, l_search, &s)
             .map_err(|e| format!("vsearch failed: {e}"))?
     } else {
-        let exclude = |id: u64, version: skeg_vector::VectorVersion| authority.is_some_and(|a| !a.admits(name, id, version));
+        let exclude = |id: u64, version: skeg_vector::VectorVersion| {
+            authority.is_some_and(|a| !a.admits(name, id, version))
+        };
         idx.backend
-            .search(query, k, l_search, authority.map(|_| &exclude as skeg_vector::Exclude<'_>))
+            .search(
+                query,
+                k,
+                l_search,
+                authority.map(|_| &exclude as skeg_vector::Exclude<'_>),
+            )
             .map_err(|e| format!("vsearch failed: {e}"))?
     };
     // Only a walk uses an L; the engine says which one it resolved to,
@@ -4743,13 +4901,18 @@ impl AsRef<[u8]> for Charged {
 /// Test probe: for every payload freed, its governor, its length and what
 /// that governor held at that moment, its own credit still included.
 #[cfg(test)]
-pub(crate) static CHARGED_DROPS: parking_lot::Mutex<Vec<(usize, usize, u64)>> = parking_lot::Mutex::new(Vec::new());
+pub(crate) static CHARGED_DROPS: parking_lot::Mutex<Vec<(usize, usize, u64)>> =
+    parking_lot::Mutex::new(Vec::new());
 
 #[cfg(test)]
 impl Drop for Charged {
     fn drop(&mut self) {
         let governor = self._credit.governor();
-        CHARGED_DROPS.lock().push((Arc::as_ptr(governor) as usize, self.bytes.len(), governor.reserved_bytes()));
+        CHARGED_DROPS.lock().push((
+            Arc::as_ptr(governor) as usize,
+            self.bytes.len(),
+            governor.reserved_bytes(),
+        ));
     }
 }
 
@@ -4762,7 +4925,10 @@ pub(crate) fn charged(blob: Bytes, credit: crate::memory::MemoryReservation) -> 
 /// [`charged`] with a credit the read that produced `blob` shares until it
 /// ends.
 fn charged_shared(blob: Bytes, credit: Arc<crate::memory::MemoryReservation>) -> Bytes {
-    Bytes::from_owner(Charged { bytes: blob, _credit: credit })
+    Bytes::from_owner(Charged {
+        bytes: blob,
+        _credit: credit,
+    })
 }
 
 /// What a payload search allocates per hit past the payload's own bytes:
@@ -4794,7 +4960,8 @@ pub(crate) enum ReadEvent {
 /// Test probe: every payload read's events, by row id, in the order they
 /// happened.
 #[cfg(test)]
-pub(crate) static READ_EVENTS: parking_lot::Mutex<Vec<(u64, ReadEvent)>> = parking_lot::Mutex::new(Vec::new());
+pub(crate) static READ_EVENTS: parking_lot::Mutex<Vec<(u64, ReadEvent)>> =
+    parking_lot::Mutex::new(Vec::new());
 
 #[cfg(test)]
 fn read_event(id: u64, event: ReadEvent) {
@@ -4839,7 +5006,13 @@ async fn attach_payloads(
     want_payload: bool,
     wanted: Option<&tokio::sync::oneshot::Sender<ShardResp>>,
     governor: &Arc<crate::memory::MemoryGovernor>,
-) -> Result<(Vec<(u64, f32, u64, Option<Bytes>)>, Option<crate::memory::MemoryReservation>), ShardError> {
+) -> Result<
+    (
+        Vec<(u64, f32, u64, Option<Bytes>)>,
+        Option<crate::memory::MemoryReservation>,
+    ),
+    ShardError,
+> {
     if !want_payload {
         return Ok((
             hits.into_iter()
@@ -4851,8 +5024,14 @@ async fn attach_payloads(
     let containers = (hits.len() as u64)
         .checked_mul(HIT_OVERHEAD)
         .and_then(|h| h.checked_add(LOOKAHEAD as u64 * REORDER_SLOT))
-        .ok_or_else(|| refused_for_memory(crate::memory::MemoryRejected::ArithmeticOverflow { requested: u64::MAX }))?;
-    let mut overhead = governor.try_reserve(containers).map_err(refused_for_memory)?;
+        .ok_or_else(|| {
+            refused_for_memory(crate::memory::MemoryRejected::ArithmeticOverflow {
+                requested: u64::MAX,
+            })
+        })?;
+    let mut overhead = governor
+        .try_reserve(containers)
+        .map_err(refused_for_memory)?;
     let mut out: Vec<(u64, f32, u64, Option<Bytes>)> = Vec::with_capacity(hits.len());
     // Reads that the page cache answers cost less than the machinery to
     // overlap them - about 0,15 us against 0,6 for admission, a place in the
@@ -4879,7 +5058,16 @@ async fn attach_payloads(
         }
     }
     if read_at < hits.len() {
-        attach_overlapped(vlog, scope, &hits[read_at..], &mut out, wanted, governor, &mut overhead).await?;
+        attach_overlapped(
+            vlog,
+            scope,
+            &hits[read_at..],
+            &mut out,
+            wanted,
+            governor,
+            &mut overhead,
+        )
+        .await?;
     }
     Ok((out, Some(overhead)))
 }
@@ -4892,7 +5080,9 @@ async fn attach_payloads(
 /// but no further read is STARTED for an answer nobody is waiting for.
 fn abandoned(wanted: Option<&tokio::sync::oneshot::Sender<ShardResp>>) -> Result<(), ShardError> {
     match wanted {
-        Some(reply) if reply.is_closed() => Err(ShardError::Storage("vsearch abandoned by its caller".to_owned())),
+        Some(reply) if reply.is_closed() => Err(ShardError::Storage(
+            "vsearch abandoned by its caller".to_owned(),
+        )),
         _ => Ok(()),
     }
 }
@@ -4949,7 +5139,8 @@ async fn attach_overlapped(
             // at once, and racing against that answer is a spin.
             let (id, _, version) = hits[next_start];
             let prepared = prepare_payload_read(vlog, scope, id, version, governor).await?;
-            let read = read_payload_admitted_at(vlog, scope, id, version, next_start, prepared, governor);
+            let read =
+                read_payload_admitted_at(vlog, scope, id, version, next_start, prepared, governor);
             admit_tasks(&mut tasks_admitted, overhead, &read)?;
             reading.push(read);
             next_start += 1;
@@ -4984,11 +5175,17 @@ async fn attach_overlapped(
 
 /// The room of the window's read tasks, added to `overhead` once, before the
 /// first task exists: each holds a future the size of `read`.
-fn admit_tasks<F>(admitted: &mut bool, overhead: &mut crate::memory::MemoryReservation, read: &F) -> Result<(), ShardError> {
+fn admit_tasks<F>(
+    admitted: &mut bool,
+    overhead: &mut crate::memory::MemoryReservation,
+    read: &F,
+) -> Result<(), ShardError> {
     if !*admitted {
         let tasks = LOOKAHEAD as u64 * (std::mem::size_of_val(read) as u64 + TASK_OVERHEAD);
         let grown = overhead.bytes().checked_add(tasks).ok_or_else(|| {
-            refused_for_memory(crate::memory::MemoryRejected::ArithmeticOverflow { requested: u64::MAX })
+            refused_for_memory(crate::memory::MemoryRejected::ArithmeticOverflow {
+                requested: u64::MAX,
+            })
         })?;
         overhead.resize(grown).map_err(refused_for_memory)?;
         *admitted = true;
@@ -5069,7 +5266,9 @@ async fn read_payload_admitted(
     governor: &Arc<crate::memory::MemoryGovernor>,
 ) -> Result<Option<Bytes>, ShardError> {
     let prepared = prepare_payload_read(vlog, scope, id, version, governor).await?;
-    read_payload_admitted_at(vlog, scope, id, version, 0, prepared, governor).await.1
+    read_payload_admitted_at(vlog, scope, id, version, 0, prepared, governor)
+        .await
+        .1
 }
 
 /// [`read_payload_admitted`] for the overlapped path, which places the blob
@@ -5100,7 +5299,12 @@ async fn read_payload_admitted_at(
                     Err(e) => return (at, Err(e)),
                 };
             }
-            Err(e) => return (at, Err(ShardError::Storage(format!("vsearch payload failed: {e}")))),
+            Err(e) => {
+                return (
+                    at,
+                    Err(ShardError::Storage(format!("vsearch payload failed: {e}"))),
+                );
+            }
         }
     }
 }
@@ -5148,10 +5352,22 @@ async fn read_bounded(
     // credit come back when the read ends; the record's stays with the blob.
     // The decode's is this future's: the decode runs only when it is polled.
     let hold = || -> Box<dyn Send> {
-        Box::new((Arc::clone(&admitted.credit), Arc::clone(&admitted.job), Arc::clone(&admitted.slot)))
+        Box::new((
+            Arc::clone(&admitted.credit),
+            Arc::clone(&admitted.job),
+            Arc::clone(&admitted.slot),
+        ))
     };
-    match store.get_bounded_holding(&scope.key(id, version), bound, hold()).await? {
-        skeg_core::BoundedGet::Found(blob) => return Ok(Some(Some(charged_shared(blob, Arc::clone(&admitted.credit))))),
+    match store
+        .get_bounded_holding(&scope.key(id, version), bound, hold())
+        .await?
+    {
+        skeg_core::BoundedGet::Found(blob) => {
+            return Ok(Some(Some(charged_shared(
+                blob,
+                Arc::clone(&admitted.credit),
+            ))));
+        }
         skeg_core::BoundedGet::Oversize { .. } => return Ok(None),
         skeg_core::BoundedGet::Missing => {}
     }
@@ -5159,7 +5375,10 @@ async fn read_bounded(
         return Ok(Some(None));
     };
     match store.get_bounded_holding(&legacy, bound, hold()).await? {
-        skeg_core::BoundedGet::Found(blob) => Ok(Some(Some(charged_shared(blob, Arc::clone(&admitted.credit))))),
+        skeg_core::BoundedGet::Found(blob) => Ok(Some(Some(charged_shared(
+            blob,
+            Arc::clone(&admitted.credit),
+        )))),
         skeg_core::BoundedGet::Oversize { .. } => Ok(None),
         skeg_core::BoundedGet::Missing => Ok(Some(None)),
     }
@@ -5369,7 +5588,10 @@ fn report_copies_that_are_not_one_index(reports: &[ShardReady], n_shards: usize)
         let identities: Vec<IndexIdentity> = copies.iter().map(|(_, i)| *i).collect();
         match verdict_over_copies(&identities) {
             CopiesVerdict::OneIndex => {}
-            CopiesVerdict::Uncertified { copies: held_by, convertible } => tracing::warn!(
+            CopiesVerdict::Uncertified {
+                copies: held_by,
+                convertible,
+            } => tracing::warn!(
                 state = "LEGACY_MULTI_SHARD_UNADOPTED",
                 index = %name,
                 tenant,
@@ -5450,7 +5672,9 @@ async fn drop_vindex(
     // Measured as a hang, not reasoned about. `clippy::await_holding_lock` is
     // denied workspace-wide so the compiler holds this rule now.
     let resident = vindexes.write().remove(name);
-    let target = if let Some(arc) = resident { DropTarget::Live(arc) } else {
+    let target = if let Some(arc) = resident {
+        DropTarget::Live(arc)
+    } else {
         // Not resident. Readiness built the catalogue fail-closed and
         // create/drop update it with the registry commit, so it is the
         // process-lifetime answer without synchronous filesystem work.
@@ -5704,7 +5928,9 @@ fn remove_vindex_dir(dir: &Path, name: &str) {
 fn remove_vindex_dirs(dir: &Path, name: &str) -> std::io::Result<()> {
     #[cfg(any(test, feature = "failpoints"))]
     if crate::failpoint::armed_at(crate::failpoint::WriteFailpoint::DropDirRemove, name) {
-        return Err(std::io::Error::other("failpoint: vindex directory removal refused"));
+        return Err(std::io::Error::other(
+            "failpoint: vindex directory removal refused",
+        ));
     }
     for vdir in [
         payload_dir(dir, name, Persistence::Durable),
@@ -5713,7 +5939,12 @@ fn remove_vindex_dirs(dir: &Path, name: &str) -> std::io::Result<()> {
         match std::fs::remove_dir_all(&vdir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(std::io::Error::new(e.kind(), format!("{}: {e}", vdir.display()))),
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!("{}: {e}", vdir.display()),
+                ));
+            }
         }
     }
     Ok(())
@@ -5855,7 +6086,10 @@ impl IntoIterator for PayloadAnswer {
     type IntoIter = PayloadHits;
 
     fn into_iter(self) -> PayloadHits {
-        PayloadHits { hits: self.hits.into_iter(), _overhead: self.overhead }
+        PayloadHits {
+            hits: self.hits.into_iter(),
+            _overhead: self.overhead,
+        }
     }
 }
 
@@ -5892,13 +6126,20 @@ impl Authority {
     /// Whether this shard's copy of `id`, at `version`, may answer.
     fn admits(&self, name: &str, id: u64, version: skeg_vector::VectorVersion) -> bool {
         let owners = self.owners.read();
-        vector::authoritative(owners.get(name).and_then(|m| m.get(&id).copied()), self.shard, version.get())
+        vector::authoritative(
+            owners.get(name).and_then(|m| m.get(&id).copied()),
+            self.shard,
+            version.get(),
+        )
     }
 }
 
 /// Bind `owner` as the runtime `memory`'s routed writes run on for the
 /// governor's whole life. A governor that has one keeps it.
-pub(crate) fn open_routed_scope(memory: &Arc<crate::memory::MemoryGovernor>, owner: tokio::runtime::Handle) -> Result<(), ShardError> {
+pub(crate) fn open_routed_scope(
+    memory: &Arc<crate::memory::MemoryGovernor>,
+    owner: tokio::runtime::Handle,
+) -> Result<(), ShardError> {
     routed_pool::bind_owner(memory, owner);
     Ok(())
 }
@@ -6211,10 +6452,17 @@ fn lock_existing_shards(
         };
         // The one spelling the layout accepts; another would map two
         // directories to one shard, and one of their locks would be lost.
-        let Some(id) = number.parse::<usize>().ok().filter(|id| id.to_string() == number) else {
+        let Some(id) = number
+            .parse::<usize>()
+            .ok()
+            .filter(|id| id.to_string() == number)
+        else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("{} is not the canonical name of a shard", entry.path().display()),
+                format!(
+                    "{} is not the canonical name of a shard",
+                    entry.path().display()
+                ),
             ));
         };
         // Not one of this store's shards: nothing is written into it, and
@@ -6230,8 +6478,9 @@ fn lock_existing_shards(
         let deadline = std::time::Instant::now() + LOCK_WAIT;
         let lock = loop {
             match skeg_platform::ExclusiveDirLock::acquire(&entry.path()) {
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
-                    && std::time::Instant::now() < deadline =>
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
                 {
                     std::thread::sleep(LOCK_POLL);
                 }
@@ -6315,7 +6564,11 @@ pub(crate) mod spawn_fault {
     /// Fail the spawn of shard `at`; the events come to the receiver.
     pub(crate) fn arm(at: usize) -> (Sender<Event>, Receiver<Event>) {
         let (tx, rx) = channel();
-        *ARMED.lock().unwrap() = Some(Armed { at, events: tx.clone(), released: false });
+        *ARMED.lock().unwrap() = Some(Armed {
+            at,
+            events: tx.clone(),
+            released: false,
+        });
         (tx, rx)
     }
 
@@ -6336,7 +6589,9 @@ pub(crate) mod spawn_fault {
     /// The spawn of shard `id`, refused when armed for it.
     pub(crate) fn spawn(id: usize) -> std::io::Result<()> {
         match ARMED.lock().unwrap().as_ref() {
-            Some(a) if a.at == id => Err(std::io::Error::other(format!("spawn_fault: shard {id}'s thread not spawned"))),
+            Some(a) if a.at == id => Err(std::io::Error::other(format!(
+                "spawn_fault: shard {id}'s thread not spawned"
+            ))),
             _ => Ok(()),
         }
     }
@@ -6367,7 +6622,10 @@ pub(crate) mod spawn_fault {
 
 /// Stop the shards an open started and wait for them: every inbox closed
 /// first, so each worker leaves its loop, then every worker joined.
-fn stop_started(senders: Vec<tokio::sync::mpsc::Sender<ShardMsg>>, handles: Vec<std::thread::JoinHandle<Result<(), String>>>) {
+fn stop_started(
+    senders: Vec<tokio::sync::mpsc::Sender<ShardMsg>>,
+    handles: Vec<std::thread::JoinHandle<Result<(), String>>>,
+) {
     drop(senders);
     #[allow(clippy::unused_enumerate_index)] // the index is the test build's
     for (_shard, h) in handles.into_iter().enumerate() {
@@ -6382,7 +6640,8 @@ fn stop_started(senders: Vec<tokio::sync::mpsc::Sender<ShardMsg>>, handles: Vec<
 /// process: a gate of the whole process's heap, in a process of its own,
 /// turns them off.
 #[cfg(test)]
-pub(crate) static TEST_REGISTRIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub(crate) static TEST_REGISTRIES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
 
 #[cfg(test)]
 pub(crate) fn open_probe(at: &Path) {
@@ -6545,8 +6804,9 @@ impl ShardSet {
         mmap_tier: bool,
         mmap_graph: bool,
     ) -> std::io::Result<Self> {
-        let memory =
-            Arc::new(crate::memory::MemoryGovernor::platform(None, None).map_err(std::io::Error::other)?);
+        let memory = Arc::new(
+            crate::memory::MemoryGovernor::platform(None, None).map_err(std::io::Error::other)?,
+        );
         Self::open_mode_full_governed(
             base_dir, n_shards, read_only, tier, workers, mmap_tier, mmap_graph, memory,
         )
@@ -6597,7 +6857,17 @@ impl ShardSet {
         memory: Arc<crate::memory::MemoryGovernor>,
     ) -> std::io::Result<Self> {
         Self::open_with(
-            base_dir, n_shards, read_only, tier, workers, mmap_tier, mmap_graph, memory, Activation::Gate, Vec::new(), skeg_core::new_shared_disk(),
+            base_dir,
+            n_shards,
+            read_only,
+            tier,
+            workers,
+            mmap_tier,
+            mmap_graph,
+            memory,
+            Activation::Gate,
+            Vec::new(),
+            skeg_core::new_shared_disk(),
         )
     }
 
@@ -6618,7 +6888,14 @@ impl ShardSet {
         read_only: bool,
         governor: Arc<crate::memory::MemoryGovernor>,
     ) -> std::io::Result<Self> {
-        Self::open_for_conversion_admitted(base_dir, n_shards, read_only, governor, Vec::new(), skeg_core::new_shared_disk())
+        Self::open_for_conversion_admitted(
+            base_dir,
+            n_shards,
+            read_only,
+            governor,
+            Vec::new(),
+            skeg_core::new_shared_disk(),
+        )
     }
 
     /// [`Self::open_for_conversion`], each shard's disk indexes admitted
@@ -6792,7 +7069,9 @@ impl ShardSet {
             remove
         };
         #[cfg(test)]
-        OPEN_DECISIONS.lock().push((base_dir.to_path_buf(), in_flight.clone(), blocked.clone()));
+        OPEN_DECISIONS
+            .lock()
+            .push((base_dir.to_path_buf(), in_flight.clone(), blocked.clone()));
         // A read-only open can DECIDE - reading registries writes nothing - but
         // it cannot act, so it refuses rather than serve around a half-state.
         //
@@ -6841,31 +7120,33 @@ impl ShardSet {
             let refused: Option<std::io::Error> = None;
             let spawned = match refused {
                 Some(e) => Err(e),
-                None => std::thread::Builder::new().name(format!("skeg-shard-{id}")).spawn(move || {
-                    worker::run_shard(
-                        id,
-                        dir,
-                        rx,
-                        read_only,
-                        converting,
-                        tier,
-                        workers,
-                        mmap_tier,
-                        mmap_graph,
-                        #[cfg(test)]
-                        snapshot_tick,
-                        #[cfg(test)]
-                        compaction_tick,
-                        quota,
-                        memory,
-                        disk_counter,
-                        in_flight,
-                        routed,
-                        lock,
-                        admitted,
-                        ready_tx,
-                    )
-                }),
+                None => std::thread::Builder::new()
+                    .name(format!("skeg-shard-{id}"))
+                    .spawn(move || {
+                        worker::run_shard(
+                            id,
+                            dir,
+                            rx,
+                            read_only,
+                            converting,
+                            tier,
+                            workers,
+                            mmap_tier,
+                            mmap_graph,
+                            #[cfg(test)]
+                            snapshot_tick,
+                            #[cfg(test)]
+                            compaction_tick,
+                            quota,
+                            memory,
+                            disk_counter,
+                            in_flight,
+                            routed,
+                            lock,
+                            admitted,
+                            ready_tx,
+                        )
+                    }),
             };
             let handle = match spawned {
                 Ok(handle) => handle,
@@ -6957,7 +7238,10 @@ impl ShardSet {
         let set = Self {
             inner: Arc::new(ShardSetInner {
                 converting: activation == Activation::Converting,
-                memory_placement: skeg_vector::Placement { mmap_tier, mmap_graph },
+                memory_placement: skeg_vector::Placement {
+                    mmap_tier,
+                    mmap_graph,
+                },
                 memory_profile: std::sync::OnceLock::new(),
                 owner_prefixed_keys,
                 senders: Mutex::new(senders),
@@ -7077,7 +7361,11 @@ impl ShardSet {
     /// The memory profile in force: `latency` unless one was named.
     #[must_use]
     pub fn memory_profile(&self) -> &'static str {
-        self.inner.memory_profile.get().copied().unwrap_or("latency")
+        self.inner
+            .memory_profile
+            .get()
+            .copied()
+            .unwrap_or("latency")
     }
 
     /// Number of shards.
@@ -7140,18 +7428,26 @@ impl ShardSet {
     /// this while the caller holds its own.
     // The block is promised twice while both ends live; one promise would need
     // its last owner known in advance.
-    fn reply_channel(&self, req: &ShardReq) -> Result<(oneshot::Sender<ShardResp>, Reply), ShardError> {
+    fn reply_channel(
+        &self,
+        req: &ShardReq,
+    ) -> Result<(oneshot::Sender<ShardResp>, Reply), ShardError> {
         let credit = match req {
-            ShardReq::Held { .. } => Some(
-                self.inner
-                    .memory
-                    .try_reserve(reply_bytes())
-                    .map_err(|e| ShardError::Admission(crate::admission::AdmissionError::MemoryAtWrite(e)))?,
-            ),
+            ShardReq::Held { .. } => {
+                Some(self.inner.memory.try_reserve(reply_bytes()).map_err(|e| {
+                    ShardError::Admission(crate::admission::AdmissionError::MemoryAtWrite(e))
+                })?)
+            }
             _ => None,
         };
         let (tx, rx) = oneshot::channel();
-        Ok((tx, Reply { rx, _credit: credit }))
+        Ok((
+            tx,
+            Reply {
+                rx,
+                _credit: credit,
+            },
+        ))
     }
 
     async fn call(&self, shard: usize, req: ShardReq) -> Result<ShardResp, ShardError> {
@@ -7161,8 +7457,17 @@ impl ShardSet {
     /// [`call`](Self::call) through a sender the caller kept: an admitted
     /// routed write still reaches its shards once a shutdown has taken the
     /// set's.
-    async fn call_on(&self, senders: &[Sender<ShardMsg>], shard: usize, req: ShardReq) -> Result<ShardResp, ShardError> {
-        self.call_via(|| senders.get(shard).cloned().ok_or(ShardError::Unavailable), req).await
+    async fn call_on(
+        &self,
+        senders: &[Sender<ShardMsg>],
+        shard: usize,
+        req: ShardReq,
+    ) -> Result<ShardResp, ShardError> {
+        self.call_via(
+            || senders.get(shard).cloned().ok_or(ShardError::Unavailable),
+            req,
+        )
+        .await
     }
 
     /// The routed writes' pool: the governor's, made with the first routed
@@ -7185,8 +7490,6 @@ impl ShardSet {
             .map_err(|_| ShardError::Unavailable)?;
         rx.await.map_err(|_| ShardError::Unavailable)
     }
-
-
 
     /// Test probe: whether shard `shard` holds this vindex OPEN with its
     /// payload index loaded. `None` when the index is not open there at
@@ -7233,11 +7536,14 @@ impl ShardSet {
         Ok(ids
             .iter()
             .map(|&id| {
-                self.owner_entry_at(&placement, name, id).map_or_else(|| {
+                self.owner_entry_at(&placement, name, id).map_or_else(
+                    || {
                         // Unrouted vindex: placement is computable from the id.
                         #[allow(clippy::cast_possible_truncation)] // n <= 255 shards
                         (shard_for(&id.to_le_bytes(), self.inner.n) as u8, None)
-                    }, |(p, r, _)| (p, r))
+                    },
+                    |(p, r, _)| (p, r),
+                )
             })
             .collect())
     }
@@ -7314,8 +7620,7 @@ impl ShardSet {
                 match match via {
                     Some(senders) => self.call_on(senders, shard, req).await?,
                     None => self.call(shard, req).await?,
-                }
-                {
+                } {
                     ShardResp::LiveIds(LiveIdsAnswer::Held { ids, high_water }) => {
                         // The shard's own high-water, not the maximum over the
                         // live ids: a row deleted right after it was written
@@ -7463,7 +7768,11 @@ impl ShardSet {
 
     /// [`placement_shared`](Self::placement_shared), a cold map built
     /// through `via` (see [`rebuild_owner_map_locked`](Self::rebuild_owner_map_locked)).
-    async fn placement_shared_via(&self, name: &str, via: Option<&[Sender<ShardMsg>]>) -> Result<PlacementShared, ShardError> {
+    async fn placement_shared_via(
+        &self,
+        name: &str,
+        via: Option<&[Sender<ShardMsg>]>,
+    ) -> Result<PlacementShared, ShardError> {
         self.ensure_owner_map_via(name, via).await?;
         let lock = self.placement_of(name);
         let guard = Arc::clone(&lock).read_owned().await;
@@ -7608,7 +7917,11 @@ impl ShardSet {
     }
 
     /// [`ensure_owner_map`](Self::ensure_owner_map), built through `via`.
-    async fn ensure_owner_map_via(&self, name: &str, via: Option<&[Sender<ShardMsg>]>) -> Result<(), ShardError> {
+    async fn ensure_owner_map_via(
+        &self,
+        name: &str,
+        via: Option<&[Sender<ShardMsg>]>,
+    ) -> Result<(), ShardError> {
         if !self.inner.routers.read().contains_key(name) {
             return Ok(());
         }
@@ -7992,13 +8305,13 @@ impl ShardTenantView<'_> {
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-#[path = "router_protocol_tests.rs"]
-mod router_protocol_tests;
-#[cfg(test)]
 #[path = "placement_job_tests.rs"]
 mod placement_job_tests;
 #[cfg(test)]
 mod reshard_page_tests;
+#[cfg(test)]
+#[path = "router_protocol_tests.rs"]
+mod router_protocol_tests;
 
 #[cfg(test)]
 mod snapshot_tick_tests;
@@ -8541,7 +8854,12 @@ mod tests {
         let (loaded_flag, directory_heap, delta_heap, vector) = arc
             .with_read(|g| {
                 let (directory_heap, _mapped, delta_heap) = g.payload.memory_bytes();
-                (g.payload_loaded, directory_heap, delta_heap, vector_share(g))
+                (
+                    g.payload_loaded,
+                    directory_heap,
+                    delta_heap,
+                    vector_share(g),
+                )
             })
             .await;
         assert!(loaded_flag);
@@ -8603,7 +8921,14 @@ mod tests {
         );
 
         let (loaded, delta, vector, engine) = arc
-            .with_read(|g| (g.payload_loaded, g.payload.memory_bytes().2, vector_share(g), Vindex::reservation_bytes(&g.memory)))
+            .with_read(|g| {
+                (
+                    g.payload_loaded,
+                    g.payload.memory_bytes().2,
+                    vector_share(g),
+                    Vindex::reservation_bytes(&g.memory),
+                )
+            })
             .await;
         assert!(!loaded, "a refused fast-path load left payload_loaded set");
         assert_eq!(
@@ -8650,7 +8975,14 @@ mod tests {
         );
 
         let (loaded, delta, vector, engine) = arc
-            .with_read(|g| (g.payload_loaded, g.payload.memory_bytes().2, vector_share(g), Vindex::reservation_bytes(&g.memory)))
+            .with_read(|g| {
+                (
+                    g.payload_loaded,
+                    g.payload.memory_bytes().2,
+                    vector_share(g),
+                    Vindex::reservation_bytes(&g.memory),
+                )
+            })
             .await;
         assert!(!loaded, "a refused rebuild left payload_loaded set");
         assert_eq!(delta, 0, "a refused rebuild published a partial index");
@@ -8686,7 +9018,12 @@ mod tests {
             .with_read(|g| {
                 let hits =
                     Filter::Eq("tag".into(), Value::Keyword("v7".into())).evaluate(&g.payload);
-                (g.payload_loaded, g.payload.memory_bytes().2, hits, vector_share(g))
+                (
+                    g.payload_loaded,
+                    g.payload.memory_bytes().2,
+                    hits,
+                    vector_share(g),
+                )
             })
             .await;
         assert!(loaded, "a successful rebuild must mark the index loaded");
@@ -8784,7 +9121,12 @@ mod tests {
             .with_read(|g| {
                 let hits =
                     Filter::Eq("tag".into(), Value::Keyword("v9".into())).evaluate(&g.payload);
-                (g.payload_loaded, g.payload.memory_bytes().2, hits, vector_share(g))
+                (
+                    g.payload_loaded,
+                    g.payload.memory_bytes().2,
+                    hits,
+                    vector_share(g),
+                )
             })
             .await;
         assert!(loaded);
@@ -9221,7 +9563,10 @@ mod tests {
         let credit = governor
             .try_reserve(Vindex::chunked_memory(expected_directory))
             .expect("the candidate's own credit");
-        assert!(idx.try_fold_payload(generation, epoch_before, disk, credit).is_ok());
+        assert!(
+            idx.try_fold_payload(generation, epoch_before, disk, credit)
+                .is_ok()
+        );
         let (_, mapped, delta) = idx.payload.memory_bytes();
         assert_eq!(delta, 0, "the delta did not clear after a clean fold");
         assert!(mapped > 0, "the fold did not adopt the mapped file");
@@ -9280,7 +9625,10 @@ mod tests {
         let credit = governor
             .try_reserve(Vindex::chunked_memory(expected_directory))
             .expect("the candidate's own credit");
-        assert!(idx.try_fold_payload(generation, epoch_before, disk, credit).is_ok());
+        assert!(
+            idx.try_fold_payload(generation, epoch_before, disk, credit)
+                .is_ok()
+        );
         assert_eq!(
             governor.reserved_bytes(),
             Vindex::chunked_memory(expected_directory),
@@ -9317,7 +9665,10 @@ mod tests {
         let credit = governor
             .try_reserve(Vindex::chunked_memory(disk.directory_heap_bytes()))
             .expect("the candidate's own credit");
-        assert!(idx.try_fold_payload(generation, epoch_before, disk, credit).is_ok());
+        assert!(
+            idx.try_fold_payload(generation, epoch_before, disk, credit)
+                .is_ok()
+        );
         assert!(
             governor.reserved_bytes() > 0,
             "the fold must have admitted the directory"
@@ -9364,7 +9715,10 @@ mod tests {
         let credit = governor
             .try_reserve(Vindex::chunked_memory(disk.directory_heap_bytes()))
             .expect("the candidate's own credit");
-        assert_eq!(idx.try_fold_payload(generation, epoch_before, disk, credit), Err(FoldRefusal::Stale));
+        assert_eq!(
+            idx.try_fold_payload(generation, epoch_before, disk, credit),
+            Err(FoldRefusal::Stale)
+        );
         assert_eq!(
             crate::payload::Filter::Eq("tag".into(), Value::Keyword("new".into()))
                 .evaluate(&idx.payload),
@@ -9408,7 +9762,10 @@ mod tests {
         let credit = governor
             .try_reserve(Vindex::chunked_memory(disk.directory_heap_bytes()))
             .expect("the candidate's own credit");
-        assert_eq!(idx.try_fold_payload(generation, epoch_before, disk, credit), Err(FoldRefusal::Stale));
+        assert_eq!(
+            idx.try_fold_payload(generation, epoch_before, disk, credit),
+            Err(FoldRefusal::Stale)
+        );
         assert_eq!(
             crate::payload::Filter::Eq("tag".into(), Value::Keyword("old".into()))
                 .evaluate(&idx.payload),
@@ -9510,9 +9867,8 @@ mod tests {
         let resident = idx.backend.resident_bytes();
         assert!(resident > 2 * MEMORY_CHUNK);
         idx.reserve_memory(&governor, MEMORY_CHUNK).unwrap();
-        let over_before = skeg_telemetry::counter_value(
-            skeg_telemetry::Counter::MemoryResidentOverBudget,
-        );
+        let over_before =
+            skeg_telemetry::counter_value(skeg_telemetry::Counter::MemoryResidentOverBudget);
 
         idx.settle_memory();
         assert_eq!(Vindex::reservation_bytes(&idx.memory), resident);
@@ -9522,12 +9878,20 @@ mod tests {
                 > over_before,
             "the excess was not recorded"
         );
-        assert!(governor.try_reserve(1).is_err(), "an admission past the excess");
         assert!(
-            idx.reserve_write_memory(&governor, resident + 1024, None).is_err(),
+            governor.try_reserve(1).is_err(),
+            "an admission past the excess"
+        );
+        assert!(
+            idx.reserve_write_memory(&governor, resident + 1024, None)
+                .is_err(),
             "a write admitted past the excess"
         );
-        assert_eq!(governor.reserved_bytes(), resident, "a refusal moved the promise");
+        assert_eq!(
+            governor.reserved_bytes(),
+            resident,
+            "a refusal moved the promise"
+        );
     }
 
     /// `resident_bytes` is the backend's estimate, and the promise follows
@@ -9549,20 +9913,35 @@ mod tests {
             ])
             .output()
             .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let stdout = String::from_utf8_lossy(&output.stdout);
         let rows: Vec<(String, u64, u64)> = stdout
             .lines()
             .filter_map(|l| l.split_once("RESIDENT-ESTIMATE ").map(|(_, m)| m))
             .map(|m| {
                 let f: Vec<&str> = m.split(' ').collect();
-                (f[0].to_owned(), f[1].parse().unwrap(), f[2].parse().unwrap())
+                (
+                    f[0].to_owned(),
+                    f[1].parse().unwrap(),
+                    f[2].parse().unwrap(),
+                )
             })
             .collect();
         let shapes: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
-        assert_eq!(shapes, ["delta", "flushed", "consolidated", "ivf"], "{stdout}");
+        assert_eq!(
+            shapes,
+            ["delta", "flushed", "consolidated", "ivf"],
+            "{stdout}"
+        );
         for (shape, estimate, heap) in &rows {
-            assert!(estimate <= heap, "{shape}: estimate {estimate} over the heap {heap}");
+            assert!(
+                estimate <= heap,
+                "{shape}: estimate {estimate} over the heap {heap}"
+            );
             assert!(*estimate > 0, "{shape}: nothing estimated");
         }
     }
@@ -9609,12 +9988,25 @@ mod tests {
     #[test]
     fn a_planned_runs_merge_stays_within_its_plan() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["shard::tests::planned_merge_child", "--exact", "--include-ignored", "--nocapture", "--test-threads=1"])
+            .args([
+                "shard::tests::planned_merge_child",
+                "--exact",
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .output()
             .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let m = stdout.lines().find_map(|l| l.split_once("PLANNED-MERGE ").map(|(_, m)| m.to_owned())).expect(&stdout);
+        let m = stdout
+            .lines()
+            .find_map(|l| l.split_once("PLANNED-MERGE ").map(|(_, m)| m.to_owned()))
+            .expect(&stdout);
         let f: Vec<i64> = m.split(' ').map(|x| x.parse().unwrap()).collect();
         let (plan, peak, rows) = (f[0], f[1], f[2]);
         assert_eq!(rows, 8192, "the plan took two runs");
@@ -9625,16 +10017,22 @@ mod tests {
     #[test]
     #[ignore = "measures the whole process: run alone, by the test above"]
     fn planned_merge_child() {
-        use crate::counting_allocator::{process_live_bytes, process_peak_bytes, process_reset_peak};
+        use crate::counting_allocator::{
+            process_live_bytes, process_peak_bytes, process_reset_peak,
+        };
         let dir = tempfile::TempDir::new().unwrap();
         let mut idx = DiskVamanaIndex::create_empty(dir.path(), 384, 64).unwrap();
         idx.set_auto_flush(false);
         for id in 0..3 * 4096u64 {
-            let v: Vec<f32> = (0..384).map(|d| ((id * 7 + d) % 97) as f32 / 97.0).collect();
+            let v: Vec<f32> = (0..384)
+                .map(|d| ((id * 7 + d) % 97) as f32 / 97.0)
+                .collect();
             idx.insert(id, &v).unwrap();
             if idx.delta_len() == 4096 {
                 let job = idx.flush_begin().unwrap().unwrap();
-                idx.flush_finish(job.build(dir.path()).unwrap()).unwrap().expect_clean();
+                idx.flush_finish(job.build(dir.path()).unwrap())
+                    .unwrap()
+                    .expect_clean();
             }
         }
         let plan = idx.runs_merge_plan(8192, false).unwrap().unwrap();
@@ -10011,10 +10409,21 @@ mod tests {
         for (name, ok) in [
             ("n".repeat(MAX_VINDEX_NAME), true),
             ("n".repeat(MAX_VINDEX_NAME + 1), false),
-            (format!("{scope}{}", "n".repeat(MAX_VINDEX_NAME - scope.len())), true),
-            (format!("{scope}{}", "n".repeat(MAX_VINDEX_NAME - scope.len() + 1)), false),
+            (
+                format!("{scope}{}", "n".repeat(MAX_VINDEX_NAME - scope.len())),
+                true,
+            ),
+            (
+                format!("{scope}{}", "n".repeat(MAX_VINDEX_NAME - scope.len() + 1)),
+                false,
+            ),
         ] {
-            assert_eq!(validate_vindex_name(&name).is_ok(), ok, "{} bytes", name.len());
+            assert_eq!(
+                validate_vindex_name(&name).is_ok(),
+                ok,
+                "{} bytes",
+                name.len()
+            );
         }
     }
 
@@ -10029,15 +10438,27 @@ mod tests {
         let name = "n".repeat(MAX_VINDEX_NAME);
         shards.vindex_create(&name, 4, 1, 1).await.unwrap();
         for id in 0..64u64 {
-            shards.vset(&name, id, vec![id as f32, 1.0, 2.0, 3.0], 0, None, None).await.unwrap();
+            shards
+                .vset(&name, id, vec![id as f32, 1.0, 2.0, 3.0], 0, None, None)
+                .await
+                .unwrap();
         }
         shards.reshard(&name, 0.5, 4, 0).await.expect("reshard");
         assert!(crate::router::router_path(dir.path(), &name).exists());
         let long = "n".repeat(MAX_VINDEX_NAME + 1);
-        assert!(shards.vindex_create(&long, 4, 1, 1).await.is_err(), "{} bytes created", long.len());
+        assert!(
+            shards.vindex_create(&long, 4, 1, 1).await.is_err(),
+            "{} bytes created",
+            long.len()
+        );
         shards.shutdown().await.unwrap();
         for shard in 0..2 {
-            assert!(!dir.path().join(format!("shard-{shard}/vindex-{long}")).exists(), "shard {shard}");
+            assert!(
+                !dir.path()
+                    .join(format!("shard-{shard}/vindex-{long}"))
+                    .exists(),
+                "shard {shard}"
+            );
         }
         let shards = ShardSet::open(dir.path(), 2).unwrap();
         assert!(shards.router(&name).is_some(), "the router reopens");
@@ -10046,7 +10467,10 @@ mod tests {
 
     /// A search that ran and found nothing, for a pool job to answer.
     fn nothing_walked() -> Walked {
-        let mut idx = Vindex::new(VectorBackend::Flat(Box::new(skeg_vector::FlatIndex::new(4, QuantKind::F32))), 1);
+        let mut idx = Vindex::new(
+            VectorBackend::Flat(Box::new(skeg_vector::FlatIndex::new(4, QuantKind::F32))),
+            1,
+        );
         search_vindex(&mut idx, "t", &[0.0; 4], 0, 0, &None, None).unwrap()
     }
 
@@ -10065,12 +10489,8 @@ mod tests {
             .unwrap();
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
-        let second = pool
-            .submit(|| Ok(nothing_walked()))
-            .unwrap();
-        let err = pool
-            .submit(|| Ok(nothing_walked()))
-            .unwrap_err();
+        let second = pool.submit(|| Ok(nothing_walked())).unwrap();
+        let err = pool.submit(|| Ok(nothing_walked())).unwrap_err();
         assert_eq!(err, "vsearch queue is full");
 
         release_tx.send(()).unwrap();
@@ -10228,7 +10648,9 @@ mod tests {
         // written past the KV path, which refuses that namespace.
         {
             let vlog = VLog::open(&dir.path().join("shard-0")).await.unwrap();
-            vlog.set(&payload_key(0, "lg", 1), b"colour=red", Durability::Relaxed).await.unwrap();
+            vlog.set(&payload_key(0, "lg", 1), b"colour=red", Durability::Relaxed)
+                .await
+                .unwrap();
             vlog.flush().await.unwrap();
         }
         // Downgrade the catalogue to what the previous version wrote: same
@@ -13469,10 +13891,20 @@ mod tests {
 
         #[test]
         fn a_wal_past_what_a_reopen_needs_by_flush_rows_is_compacted() {
-            for (wal, tombs, due) in [(4096, 0, true), (4095, 0, false), (5096, 1000, true), (5095, 1000, false), (5000, 5000, false)] {
+            for (wal, tombs, due) in [
+                (4096, 0, true),
+                (4095, 0, false),
+                (5096, 1000, true),
+                (5095, 1000, false),
+                (5000, 5000, false),
+            ] {
                 let mut s = st(0, 0, 0, tombs, 10_000);
                 s.wal_records = wal;
-                assert_eq!(ladder_plan(&s, 4096).contains(&Rung::CompactWal), due, "wal {wal}, tombs {tombs}");
+                assert_eq!(
+                    ladder_plan(&s, 4096).contains(&Rung::CompactWal),
+                    due,
+                    "wal {wal}, tombs {tombs}"
+                );
             }
         }
 
@@ -13831,11 +14263,30 @@ mod tests {
         /// The router's rung: only on a quiet store, and only with nothing else to do.
         #[test]
         fn the_ladder_builds_a_missing_router_last_and_only_when_quiet() {
-            let state = |delta: usize, quiet: bool, wants_ivf: bool| maintenance::LsmState { delta, wal_records: delta, runs: 0, run_rows: 0, tombs: 0, base_dead: 0, base: 100_000, flush_streak: 0, quiet, wants_ivf };
+            let state = |delta: usize, quiet: bool, wants_ivf: bool| maintenance::LsmState {
+                delta,
+                wal_records: delta,
+                runs: 0,
+                run_rows: 0,
+                tombs: 0,
+                base_dead: 0,
+                base: 100_000,
+                flush_streak: 0,
+                quiet,
+                wants_ivf,
+            };
             let plan = |s: &maintenance::LsmState| maintenance::ladder_plan(s, FLUSH_ROWS);
-            assert_eq!(plan(&state(0, true, true)), vec![Rung::Ivf], "quiet, nothing else");
+            assert_eq!(
+                plan(&state(0, true, true)),
+                vec![Rung::Ivf],
+                "quiet, nothing else"
+            );
             assert_eq!(plan(&state(0, false, true)), vec![], "still being written");
-            assert_eq!(plan(&state(5, true, true)), vec![Rung::Flush], "a flush first");
+            assert_eq!(
+                plan(&state(5, true, true)),
+                vec![Rung::Flush],
+                "a flush first"
+            );
             assert_eq!(plan(&state(0, true, false)), vec![], "it has its router");
         }
 
@@ -13846,7 +14297,13 @@ mod tests {
         async fn a_quiet_store_rebuilds_a_router_it_refused_at_open() {
             let dir = TempDir::new().unwrap();
             let vdir = dir.path().join("vindex-t");
-            let mut idx = DiskVamanaIndex::create_empty_with_tier(&vdir, 64, 64, QuantKind::TurboQuant { bits: 2 }).unwrap();
+            let mut idx = DiskVamanaIndex::create_empty_with_tier(
+                &vdir,
+                64,
+                64,
+                QuantKind::TurboQuant { bits: 2 },
+            )
+            .unwrap();
             // At least the base size a router pays for itself at.
             for id in 0u64..50_000 {
                 idx.insert(id, &tvec(id + 1)).unwrap();
@@ -13867,9 +14324,13 @@ mod tests {
             let crc = crc32c::crc32c(&bytes[..end]);
             bytes[end..].copy_from_slice(&crc.to_le_bytes());
             std::fs::write(&path, &bytes).unwrap();
-            let idx = DiskVamanaIndex::open_with_tier(&vdir, QuantKind::TurboQuant { bits: 2 }).unwrap();
+            let idx =
+                DiskVamanaIndex::open_with_tier(&vdir, QuantKind::TurboQuant { bits: 2 }).unwrap();
             assert!(idx.wants_ivf(), "refused, so wanted");
-            let arc: VectorEntry = Arc::new(index_lock::IndexLock::new("t", Vindex::new(VectorBackend::Disk(Box::new(idx)), 4)));
+            let arc: VectorEntry = Arc::new(index_lock::IndexLock::new(
+                "t",
+                Vindex::new(VectorBackend::Disk(Box::new(idx)), 4),
+            ));
             let mut rebuilt = false;
             for _ in 0..4 {
                 if maintenance_tick(&arc, &vdir, 0, true).await == Some(Rung::Ivf) {
@@ -13878,9 +14339,20 @@ mod tests {
                 }
             }
             assert!(rebuilt, "a quiet store kept its fallback");
-            assert!(!arc.with_read(|idx| idx.backend.wants_ivf()).await, "the router is not installed");
-            assert_ne!(std::fs::read(&path).unwrap(), bytes, "the refused sidecar is still on disk");
-            assert_eq!(maintenance_tick(&arc, &vdir, 0, true).await, None, "a quiet store with its router does work");
+            assert!(
+                !arc.with_read(|idx| idx.backend.wants_ivf()).await,
+                "the router is not installed"
+            );
+            assert_ne!(
+                std::fs::read(&path).unwrap(),
+                bytes,
+                "the refused sidecar is still on disk"
+            );
+            assert_eq!(
+                maintenance_tick(&arc, &vdir, 0, true).await,
+                None,
+                "a quiet store with its router does work"
+            );
         }
 
         /// That is O(live) work to tidy up a run, and on a large index it is
@@ -14163,21 +14635,59 @@ mod tests {
         let vdir = dir.path().join("vindex-cw");
         let arc = disk_entry(&vdir, "cw", 8);
         for row in [false, true] {
-            let permit = crate::shard::maintenance::converted_flushes().acquire().await.unwrap();
-            arc.read_async().await.converted_flushing.store(true, Ordering::Release);
+            let permit = crate::shard::maintenance::converted_flushes()
+                .acquire()
+                .await
+                .unwrap();
+            arc.read_async()
+                .await
+                .converted_flushing
+                .store(true, Ordering::Release);
             let gate = {
                 let (arc, vdir) = (Arc::clone(&arc), vdir.clone());
-                tokio::spawn(async move { crate::shard::maintenance::converted_write_gate(&arc, vdir.parent().unwrap(), "cw", 0, row).await })
+                tokio::spawn(async move {
+                    crate::shard::maintenance::converted_write_gate(
+                        &arc,
+                        vdir.parent().unwrap(),
+                        "cw",
+                        0,
+                        row,
+                    )
+                    .await
+                })
             };
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            assert!(!gate.is_finished(), "row={row}: written while the flush works");
-            arc.read_async().await.converted_flushing.store(false, Ordering::Release);
+            assert!(
+                !gate.is_finished(),
+                "row={row}: written while the flush works"
+            );
+            arc.read_async()
+                .await
+                .converted_flushing
+                .store(false, Ordering::Release);
             drop(permit);
             gate.await.unwrap().unwrap();
         }
-        arc.read_async().await.converted_flushing.store(true, Ordering::Release);
-        crate::shard::maintenance::converted_write_gate(&arc, vdir.parent().unwrap(), "cw", 0, false).await.unwrap();
-        assert!(!arc.read_async().await.converted_flushing.load(Ordering::Acquire), "the stale flag is cleared");
+        arc.read_async()
+            .await
+            .converted_flushing
+            .store(true, Ordering::Release);
+        crate::shard::maintenance::converted_write_gate(
+            &arc,
+            vdir.parent().unwrap(),
+            "cw",
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !arc.read_async()
+                .await
+                .converted_flushing
+                .load(Ordering::Acquire),
+            "the stale flag is cleared"
+        );
     }
 
     /// A VINDEX.DROP racing a maintenance job of the same index, through the
@@ -14202,9 +14712,15 @@ mod tests {
                 if stage != BuildStage::StagingPrepared {
                     return;
                 }
-                let Some(tx) = reached_tx.lock().unwrap().take() else { return };
+                let Some(tx) = reached_tx.lock().unwrap().take() else {
+                    return;
+                };
                 tx.send(()).unwrap();
-                go_rx.lock().unwrap().recv_timeout(WAIT).expect("the test never released the build");
+                go_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(WAIT)
+                    .expect("the test never released the build");
             });
             (hook, reached_rx, go_tx)
         }
@@ -14218,7 +14734,10 @@ mod tests {
                     if p.is_dir() {
                         stack.push(p);
                     } else {
-                        out.insert(p.strip_prefix(dir).unwrap().to_path_buf(), std::fs::read(&p).unwrap());
+                        out.insert(
+                            p.strip_prefix(dir).unwrap().to_path_buf(),
+                            std::fs::read(&p).unwrap(),
+                        );
                     }
                 }
             }
@@ -14240,9 +14759,17 @@ mod tests {
                 let vlog = VLog::open(dir.path()).await.unwrap();
                 let entry = disk_entry(&dir.path().join(format!("vindex-{name}")), name, rows);
                 let catalogue: RwLock<IdentityCatalogue> = RwLock::new(HashMap::new());
-                catalogue.write().insert(name.to_owned(), Cataloged::recovered(name, entry.read().identity(), &crate::memory::MemoryGovernor::unlimited_for_tests()));
+                catalogue.write().insert(
+                    name.to_owned(),
+                    Cataloged::recovered(
+                        name,
+                        entry.read().identity(),
+                        &crate::memory::MemoryGovernor::unlimited_for_tests(),
+                    ),
+                );
                 persist_registry(dir.path(), &catalogue).unwrap();
-                let vindexes: RwLock<VindexSet> = RwLock::new(HashMap::from([(name.to_owned(), Arc::clone(&entry))]));
+                let vindexes: RwLock<VindexSet> =
+                    RwLock::new(HashMap::from([(name.to_owned(), Arc::clone(&entry))]));
                 let shard = Self {
                     dir,
                     vlog,
@@ -14280,7 +14807,10 @@ mod tests {
 
         /// A consolidate of `entry`, started now; its build is held by the
         /// caller's hook until released.
-        fn consolidate(entry: &VectorEntry, vdir: PathBuf) -> tokio::task::JoinHandle<MaintenanceOutcome> {
+        fn consolidate(
+            entry: &VectorEntry,
+            vdir: PathBuf,
+        ) -> tokio::task::JoinHandle<MaintenanceOutcome> {
             let entry = Arc::clone(entry);
             tokio::spawn(async move {
                 off_thread_maintenance(
@@ -14314,11 +14844,16 @@ mod tests {
             let (_hook, at_build, go) = hold_build(&va);
             let first = {
                 let (a, va) = (Arc::clone(&a), va.clone());
-                tokio::spawn(async move { crate::shard::maintenance::converted_flush(&a, &va, 0, true, 1).await })
+                tokio::spawn(async move {
+                    crate::shard::maintenance::converted_flush(&a, &va, 0, true, 1).await
+                })
             };
             reached(at_build).await;
             first.abort();
-            assert!(first.await.unwrap_err().is_cancelled(), "the caller was cancelled");
+            assert!(
+                first.await.unwrap_err().is_cancelled(),
+                "the caller was cancelled"
+            );
             assert_eq!(
                 crate::shard::maintenance::converted_flush(&b, &vb, 0, false, 1).await,
                 MaintenanceOutcome::BudgetBusy,
@@ -14326,10 +14861,22 @@ mod tests {
             );
             let gate = {
                 let (a, va) = (Arc::clone(&a), va.clone());
-                tokio::spawn(async move { crate::shard::maintenance::converted_write_gate(&a, va.parent().unwrap(), "ca", 0, false).await })
+                tokio::spawn(async move {
+                    crate::shard::maintenance::converted_write_gate(
+                        &a,
+                        va.parent().unwrap(),
+                        "ca",
+                        0,
+                        false,
+                    )
+                    .await
+                })
             };
             tokio::time::sleep(Duration::from_millis(100)).await;
-            assert!(!gate.is_finished(), "a converted write went on beside the running build");
+            assert!(
+                !gate.is_finished(),
+                "a converted write went on beside the running build"
+            );
             go.send(()).unwrap();
             gate.await.unwrap().unwrap();
             assert_eq!(
@@ -14350,20 +14897,35 @@ mod tests {
             let job = consolidate(&old, vdir.clone());
             reached(at_build).await;
 
-            assert!(shard.drop_index("dc").await.unwrap(), "the drop did not commit");
+            assert!(
+                shard.drop_index("dc").await.unwrap(),
+                "the drop did not commit"
+            );
             drop(old);
             let new = disk_entry(&vdir, "dc", 50);
             let recreated = files(&vdir);
 
             go.send(()).unwrap();
             let outcome = job.await.unwrap();
-            assert_ne!(outcome, MaintenanceOutcome::Ran, "a job of the dropped index was installed");
-            assert_eq!(files(&vdir), recreated, "the old job changed the recreated index's files");
+            assert_ne!(
+                outcome,
+                MaintenanceOutcome::Ran,
+                "a job of the dropped index was installed"
+            );
+            assert_eq!(
+                files(&vdir),
+                recreated,
+                "the old job changed the recreated index's files"
+            );
             drop(new);
             let reopened = DiskVamanaIndex::open(&vdir).unwrap();
             let mut ids = reopened.live_ids();
             ids.sort_unstable();
-            assert_eq!(ids, (0..50).collect::<Vec<u64>>(), "the recreated index serves other rows");
+            assert_eq!(
+                ids,
+                (0..50).collect::<Vec<u64>>(),
+                "the recreated index serves other rows"
+            );
         }
 
         /// A DROP whose registry commit fails changes nothing: the index stays
@@ -14376,12 +14938,29 @@ mod tests {
             let job = consolidate(&entry, vdir.clone());
             reached(at_build).await;
 
-            std::fs::write(shard.dir.path().join(super::super::registry::VINDEX_REGISTRY), b"not a registry").unwrap();
-            assert!(shard.drop_index("rf").await.is_err(), "a drop whose commit failed reported success");
-            assert!(shard.vindexes.read().contains_key("rf"), "the refused drop took the index out");
+            std::fs::write(
+                shard
+                    .dir
+                    .path()
+                    .join(super::super::registry::VINDEX_REGISTRY),
+                b"not a registry",
+            )
+            .unwrap();
+            assert!(
+                shard.drop_index("rf").await.is_err(),
+                "a drop whose commit failed reported success"
+            );
+            assert!(
+                shard.vindexes.read().contains_key("rf"),
+                "the refused drop took the index out"
+            );
 
             go.send(()).unwrap();
-            assert_eq!(job.await.unwrap(), MaintenanceOutcome::Ran, "the refused drop stopped the job");
+            assert_eq!(
+                job.await.unwrap(),
+                MaintenanceOutcome::Ran,
+                "the refused drop stopped the job"
+            );
             assert_eq!(entry.read().backend.len(), 200);
         }
 
@@ -14419,7 +14998,9 @@ mod tests {
 
             {
                 let mut g = entry.write_async().await;
-                let VectorBackend::Disk(idx) = &mut g.backend else { unreachable!("a disk entry") };
+                let VectorBackend::Disk(idx) = &mut g.backend else {
+                    unreachable!("a disk entry")
+                };
                 for id in 1000..1010u64 {
                     idx.insert(id, &[id as f32; 16]).unwrap();
                 }
@@ -14435,7 +15016,11 @@ mod tests {
                 }
                 tokio::task::yield_now().await;
             }
-            assert_eq!(outcome, MaintenanceOutcome::Ran, "the cancelled flush still holds the flush");
+            assert_eq!(
+                outcome,
+                MaintenanceOutcome::Ran,
+                "the cancelled flush still holds the flush"
+            );
             let mut ids = entry.read().backend.live_ids();
             ids.sort_unstable();
             let want: Vec<u64> = (0..200).chain(1000..1010).collect();
@@ -14453,14 +15038,28 @@ mod tests {
             reached(at_build).await;
 
             crate::failpoint::arm_at(crate::failpoint::WriteFailpoint::DropDirRemove, "rm");
-            assert!(shard.drop_index("rm").await.unwrap(), "the drop did not commit");
-            assert!(crate::failpoint::fired_at(crate::failpoint::WriteFailpoint::DropDirRemove, "rm"));
+            assert!(
+                shard.drop_index("rm").await.unwrap(),
+                "the drop did not commit"
+            );
+            assert!(crate::failpoint::fired_at(
+                crate::failpoint::WriteFailpoint::DropDirRemove,
+                "rm"
+            ));
             crate::failpoint::disarm_at(crate::failpoint::WriteFailpoint::DropDirRemove, "rm");
             let left = files(&vdir);
 
             go.send(()).unwrap();
-            assert_ne!(job.await.unwrap(), MaintenanceOutcome::Ran, "a job of the dropped index was installed");
-            assert_eq!(files(&vdir), left, "the old job changed the orphaned directory");
+            assert_ne!(
+                job.await.unwrap(),
+                MaintenanceOutcome::Ran,
+                "a job of the dropped index was installed"
+            );
+            assert_eq!(
+                files(&vdir),
+                left,
+                "the old job changed the orphaned directory"
+            );
         }
     }
 
@@ -14929,9 +15528,14 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let held = disk_entry(&dir.path().join("vindex-held"), "held", 8);
         let catalogue: Arc<RwLock<IdentityCatalogue>> = Arc::new(RwLock::new(HashMap::new()));
-        catalogue
-            .write()
-            .insert("held".to_owned(), Cataloged::recovered("held", held.read().identity(), &crate::memory::MemoryGovernor::unlimited_for_tests()));
+        catalogue.write().insert(
+            "held".to_owned(),
+            Cataloged::recovered(
+                "held",
+                held.read().identity(),
+                &crate::memory::MemoryGovernor::unlimited_for_tests(),
+            ),
+        );
         // A walk on "held" keeps its lock for its whole duration.
         let release = hold_the_lock(&held);
         let writing = ShardLikeJob::run({
@@ -15360,14 +15964,29 @@ mod filtered_layer_visibility {
         disk.insert(3, &moved).unwrap();
         let mut idx = Vindex::new(VectorBackend::Disk(Box::new(disk)), 1);
         for id in (0..8_u64).chain([9000]) {
-            idx.payload.upsert(id, crate::payload::parse_fields(format!("uid={id}").as_bytes()));
+            idx.payload.upsert(
+                id,
+                crate::payload::parse_fields(format!("uid={id}").as_bytes()),
+            );
         }
-        let job = idx.backend.flush_begin().unwrap().expect("a delta to flush");
+        let job = idx
+            .backend
+            .flush_begin()
+            .unwrap()
+            .expect("a delta to flush");
         for (id, v) in [(9000_u64, fresh), (3, moved)] {
             let (hits, ..) = search_vindex(&mut idx, "t", &v, 1, 0, &uid_filter(id), None).unwrap();
-            assert_eq!(hits.len(), 1, "id {id}: a confirmed write missing from its filter while its flush runs");
+            assert_eq!(
+                hits.len(),
+                1,
+                "id {id}: a confirmed write missing from its filter while its flush runs"
+            );
             assert_eq!(hits[0].0, id);
-            assert!((hits[0].1 - 1.0).abs() < 1e-4, "id {id} scored {} on a stale copy", hits[0].1);
+            assert!(
+                (hits[0].1 - 1.0).abs() < 1e-4,
+                "id {id} scored {} on a stale copy",
+                hits[0].1
+            );
         }
         drop(job);
     }
@@ -15383,8 +16002,14 @@ mod hold_tests {
     async fn a_nested_hold_keeps_the_outer_one() {
         let outer: WorkHold = Arc::new(());
         let gone = Arc::downgrade(&outer);
-        let carried = holding(outer, async { holding(Arc::new(()), async { current_hold().unwrap() }).await }).await;
-        assert!(gone.upgrade().is_some(), "a request sent in the inner scope let the outer hold go");
+        let carried = holding(outer, async {
+            holding(Arc::new(()), async { current_hold().unwrap() }).await
+        })
+        .await;
+        assert!(
+            gone.upgrade().is_some(),
+            "a request sent in the inner scope let the outer hold go"
+        );
         drop(carried);
         assert!(gone.upgrade().is_none());
     }

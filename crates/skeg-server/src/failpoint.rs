@@ -1102,7 +1102,12 @@ mod gate_state {
 
         /// Tasks that have entered `bit` for `key` since it was armed.
         pub fn entries(&self, bit: u64, key: &str) -> u64 {
-            self.with(|entries| entries.iter().find(|e| e.bit == bit && e.key == key).map_or(0, |e| *e.entries.borrow()))
+            self.with(|entries| {
+                entries
+                    .iter()
+                    .find(|e| e.bit == bit && e.key == key)
+                    .map_or(0, |e| *e.entries.borrow())
+            })
         }
 
         /// Wait until at least `wanted` tasks have entered one armed gate.
@@ -1242,8 +1247,9 @@ pub use placement_gate_state::{
 
 /// Refused connections' answers whose task is alive, by listener key.
 #[cfg(any(test, feature = "failpoints"))]
-pub(crate) static REFUSAL_ANSWERS_ALIVE: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+pub(crate) static REFUSAL_ANSWERS_ALIVE: std::sync::Mutex<
+    std::collections::BTreeMap<String, usize>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// The native loop's feeds that held payload, by listener key: how many, how
 /// many grew the parser's buffer, and how many held more than the connection
@@ -1259,7 +1265,9 @@ static NATIVE_PEAKS: std::sync::Mutex<std::collections::BTreeMap<String, (u64, u
 pub(crate) fn native_feed(key: &str, input: usize, before: usize, after: usize, held: u64) {
     let grew = after > before;
     let peak = (input + after + if grew { before } else { 0 }) as u64;
-    let mut peaks = NATIVE_PEAKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut peaks = NATIVE_PEAKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let entry = peaks.entry(key.to_owned()).or_default();
     entry.0 += 1;
     entry.1 += u64::from(grew);
@@ -1270,20 +1278,28 @@ pub(crate) fn native_feed(key: &str, input: usize, before: usize, after: usize, 
 #[cfg(any(test, feature = "failpoints"))]
 #[must_use]
 pub fn native_feeds(key: &str) -> (u64, u64, u64) {
-    NATIVE_PEAKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(key).copied().unwrap_or_default()
+    NATIVE_PEAKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(key)
+        .copied()
+        .unwrap_or_default()
 }
 
 /// Accept errors queued for the listener `key`, as raw OS error codes, and
 /// how many accepts it has run: each accept takes the next code, if any,
 /// before it reaches the socket.
 #[cfg(any(test, feature = "failpoints"))]
-static ACCEPT_FAULTS: std::sync::Mutex<std::collections::BTreeMap<String, (std::collections::VecDeque<i32>, u64)>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static ACCEPT_FAULTS: std::sync::Mutex<
+    std::collections::BTreeMap<String, (std::collections::VecDeque<i32>, u64)>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Make the next accepts of the listener `key` fail with these OS errors, in order.
 #[cfg(any(test, feature = "failpoints"))]
 pub fn inject_accept_errors(key: &str, codes: impl IntoIterator<Item = i32>) {
-    let mut faults = ACCEPT_FAULTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut faults = ACCEPT_FAULTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     faults.entry(key.to_owned()).or_default().0.extend(codes);
 }
 
@@ -1296,14 +1312,22 @@ static ACCEPT_RETRIES: std::sync::Mutex<std::collections::BTreeMap<String, (u64,
 /// Forget the listener `key`'s queued errors and counts.
 #[cfg(any(test, feature = "failpoints"))]
 pub fn clear_accept_errors(key: &str) {
-    ACCEPT_FAULTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(key);
-    ACCEPT_RETRIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(key);
+    ACCEPT_FAULTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(key);
+    ACCEPT_RETRIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(key);
 }
 
 /// The listener `key` is retrying after `e`.
 #[cfg(any(test, feature = "failpoints"))]
 pub(crate) fn accept_retried(key: &str, e: &std::io::Error) {
-    let mut retries = ACCEPT_RETRIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut retries = ACCEPT_RETRIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let entry = retries.entry(key.to_owned()).or_default();
     entry.0 += 1;
     entry.1 = e.raw_os_error();
@@ -1313,13 +1337,20 @@ pub(crate) fn accept_retried(key: &str, e: &std::io::Error) {
 #[cfg(any(test, feature = "failpoints"))]
 #[must_use]
 pub fn accept_retries(key: &str) -> (u64, Option<i32>) {
-    ACCEPT_RETRIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(key).copied().unwrap_or_default()
+    ACCEPT_RETRIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(key)
+        .copied()
+        .unwrap_or_default()
 }
 
 /// One accept on the listener `key`: counted, and failed when an error is queued.
 #[cfg(any(test, feature = "failpoints"))]
 pub(crate) fn accept_fault(key: &str) -> Option<std::io::Error> {
-    let mut faults = ACCEPT_FAULTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut faults = ACCEPT_FAULTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let entry = faults.entry(key.to_owned()).or_default();
     entry.1 += 1;
     entry.0.pop_front().map(std::io::Error::from_raw_os_error)
@@ -1329,14 +1360,23 @@ pub(crate) fn accept_fault(key: &str) -> Option<std::io::Error> {
 #[cfg(any(test, feature = "failpoints"))]
 #[must_use]
 pub fn accept_attempts(key: &str) -> u64 {
-    ACCEPT_FAULTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(key).map_or(0, |e| e.1)
+    ACCEPT_FAULTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(key)
+        .map_or(0, |e| e.1)
 }
 
 /// Refused connections' answers alive on the listener `key`.
 #[cfg(any(test, feature = "failpoints"))]
 #[must_use]
 pub fn refusal_answers_alive(key: &str) -> usize {
-    REFUSAL_ANSWERS_ALIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(key).copied().unwrap_or(0)
+    REFUSAL_ANSWERS_ALIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(key)
+        .copied()
+        .unwrap_or(0)
 }
 
 #[cfg(any(test, feature = "failpoints"))]
@@ -1443,8 +1483,8 @@ mod search_gate_state {
 #[cfg(any(test, feature = "failpoints"))]
 pub use search_gate_state::{
     arm_search_gate_at, fired_search_gate_at, release_search_gate_at, search_gate_at,
-    search_gate_blocking_at, search_reached_or_ended, wait_search_entries_at,
-    wait_search_reached, wait_search_reached_blocking,
+    search_gate_blocking_at, search_reached_or_ended, wait_search_entries_at, wait_search_reached,
+    wait_search_reached_blocking,
 };
 
 /// PARK at `$fp` for `$key` while the gate is armed.
@@ -1711,12 +1751,15 @@ macro_rules! fp_check {
 /// The thread each index's placement training last ran on, for a test to
 /// tell it from the runtime's.
 #[cfg(any(test, feature = "failpoints"))]
-static TRAINING_THREADS: std::sync::Mutex<Vec<(String, std::thread::ThreadId)>> = std::sync::Mutex::new(Vec::new());
+static TRAINING_THREADS: std::sync::Mutex<Vec<(String, std::thread::ThreadId)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// Record that `key`'s training runs on this thread.
 #[cfg(any(test, feature = "failpoints"))]
 pub fn record_training_thread(key: &str) {
-    let mut seen = TRAINING_THREADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut seen = TRAINING_THREADS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     seen.retain(|(k, _)| k != key);
     seen.push((key.to_owned(), std::thread::current().id()));
 }
@@ -1747,14 +1790,23 @@ static REMOVAL_WAITS: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> =
 
 #[cfg(any(test, feature = "failpoints"))]
 pub(crate) fn note_removal_waiting(backend: usize) {
-    *REMOVAL_WAITS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(backend).or_default() += 1;
+    *REMOVAL_WAITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(backend)
+        .or_default() += 1;
 }
 
 /// The count [`note_removal_waiting`] keeps for `backend`.
 #[cfg(any(test, feature = "failpoints"))]
 #[must_use]
 pub fn removal_waits(backend: usize) -> u64 {
-    REMOVAL_WAITS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&backend).copied().unwrap_or(0)
+    REMOVAL_WAITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&backend)
+        .copied()
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -32,7 +32,11 @@ impl Drop for Gate {
 /// A store being converted, with one index of `dim`, on `budget`.
 async fn destination(budget: &Budget, name: &str, dim: u32) -> (tempfile::TempDir, ShardSet) {
     let d = tempfile::TempDir::new().unwrap();
-    std::fs::write(d.path().join(crate::conversion_marker::CONVERTING), b"a conversion in progress\n").unwrap();
+    std::fs::write(
+        d.path().join(crate::conversion_marker::CONVERTING),
+        b"a conversion in progress\n",
+    )
+    .unwrap();
     let s = ShardSet::open_for_conversion(d.path(), 2, false, budget.governor()).unwrap();
     s.vindex_create_scoped(name, dim, 4, 1).await.unwrap();
     (d, s)
@@ -50,14 +54,29 @@ async fn drained(budget: &Budget, before: u64) {
     while budget.reserved() != before && std::time::Instant::now() < end {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(budget.reserved(), before, "a row's credit outlived its shard's work");
+    assert_eq!(
+        budget.reserved(),
+        before,
+        "a row's credit outlived its shard's work"
+    );
 }
 
 /// `n` rows of `dim`, each with a payload of `payload` bytes when it has one
 /// (an empty one when `payload` is zero).
-fn rows(name: &str, n: u64, dim: usize, payload: Option<usize>) -> (BTreeMap<u64, Vec<u32>>, BTreeMap<(String, u64), Vec<u8>>) {
-    let vectors = (1..=n).map(|id| (id, vec![(id as f32).to_bits(); dim])).collect();
-    let payloads = payload.map_or_else(BTreeMap::new, |p| (1..=n).map(|id| ((name.to_owned(), id), vec![7u8; p])).collect());
+fn rows(
+    name: &str,
+    n: u64,
+    dim: usize,
+    payload: Option<usize>,
+) -> (BTreeMap<u64, Vec<u32>>, BTreeMap<(String, u64), Vec<u8>>) {
+    let vectors = (1..=n)
+        .map(|id| (id, vec![(id as f32).to_bits(); dim]))
+        .collect();
+    let payloads = payload.map_or_else(BTreeMap::new, |p| {
+        (1..=n)
+            .map(|id| ((name.to_owned(), id), vec![7u8; p]))
+            .collect()
+    });
     (vectors, payloads)
 }
 
@@ -78,11 +97,22 @@ async fn a_row_keeps_its_credit_until_it_is_answered() {
         r = &mut write => panic!("the write ended with a row still held: {r:?}"),
         () = reached(name) => {}
     }
-    assert!(tokio::time::timeout(Duration::from_millis(100), &mut write).await.is_err(), "the write ended with a row still held");
-    assert!(budget.reserved() >= before + row, "the held row's credit went before it was answered");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut write)
+            .await
+            .is_err(),
+        "the write ended with a row still held"
+    );
+    assert!(
+        budget.reserved() >= before + row,
+        "the held row's credit went before it was answered"
+    );
 
     drop(gate);
-    tokio::time::timeout(Duration::from_secs(10), write).await.expect("the write did not end").unwrap();
+    tokio::time::timeout(Duration::from_secs(10), write)
+        .await
+        .expect("the write did not end")
+        .unwrap();
     // Each credit comes back when its shard reaps the row's task, just after
     // it answered.
     drained(&budget, before).await;
@@ -113,7 +143,10 @@ async fn an_abandoned_batch_s_row_stays_charged_until_its_shard_lets_it_go() {
     // Dropped as an unwinding thread drops it.
     drop(write);
     let held = budget.reserved() - before;
-    assert!(held >= row, "a row held in its shard after its batch was abandoned: {held} charged for a row of {row}");
+    assert!(
+        held >= row,
+        "a row held in its shard after its batch was abandoned: {held} charged for a row of {row}"
+    );
 
     drop(gate);
     drained(&budget, before).await;
@@ -131,14 +164,20 @@ async fn an_abandoned_tombstone_stays_charged_until_its_shard_lets_it_go() {
     let before = budget.reserved();
 
     let gate = Gate::arm(name);
-    let credit = budget.charge("a converted tombstone", bytes).unwrap().into_reservation();
+    let credit = budget
+        .charge("a converted tombstone", bytes)
+        .unwrap()
+        .into_reservation();
     let mut write = Box::pin(s.vdel_converted(name, 7, 0, 1, credit));
     tokio::select! {
         r = &mut write => panic!("the tombstone ended while held: {r:?}"),
         () = reached(name) => {}
     }
     drop(write);
-    assert!(budget.reserved() >= before + bytes, "a tombstone held in its shard lost its credit when its writer was dropped");
+    assert!(
+        budget.reserved() >= before + bytes,
+        "a tombstone held in its shard lost its credit when its writer was dropped"
+    );
 
     drop(gate);
     drained(&budget, before).await;
@@ -150,17 +189,29 @@ async fn an_abandoned_tombstone_stays_charged_until_its_shard_lets_it_go() {
 /// the empty key's, taken alone.
 #[test]
 fn an_abandoned_record_stays_charged_until_its_shard_lets_it_go() {
-    let _kv_gate = crate::failpoint::CONVERTED_KV_GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let _kv_gate = crate::failpoint::CONVERTED_KV_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     let budget = Budget::new(1 << 32).unwrap();
     let (_d, s) = rt.block_on(destination(&budget, "unused", 4));
-    let (key, value) = (bytes::Bytes::from_static(b"a-record"), bytes::Bytes::from(vec![7u8; 32 << 10]));
+    let (key, value) = (
+        bytes::Bytes::from_static(b"a-record"),
+        bytes::Bytes::from(vec![7u8; 32 << 10]),
+    );
     let bytes = kv_write_bytes(key.len(), value.len()).unwrap();
     let before = budget.reserved();
 
     let gate = Gate::arm("");
     rt.block_on(async {
-        let credit = budget.charge("a converted record", bytes).unwrap().into_reservation();
+        let credit = budget
+            .charge("a converted record", bytes)
+            .unwrap()
+            .into_reservation();
         let mut write = Box::pin(s.set_converted(key, value, credit));
         tokio::select! {
             r = &mut write => panic!("the record ended while held: {r:?}"),
@@ -168,7 +219,10 @@ fn an_abandoned_record_stays_charged_until_its_shard_lets_it_go() {
         }
         drop(write);
     });
-    assert!(budget.reserved() >= before + bytes, "a record held in its shard lost its credit when its writer was dropped");
+    assert!(
+        budget.reserved() >= before + bytes,
+        "a record held in its shard lost its credit when its writer was dropped"
+    );
     drop(gate);
     rt.block_on(drained(&budget, before));
     rt.block_on(s.shutdown()).unwrap();
@@ -184,11 +238,26 @@ async fn an_ordinary_write_is_refused_by_a_store_being_converted() {
     let name = "ordinary";
     let (_d, s) = destination(&budget, name, 4).await;
     let before = budget.reserved();
-    let refused = |what: &str, ok: bool| assert!(!ok, "{what}: an ordinary write was taken by a store being converted");
-    refused("vset", s.vset(name, 1, vec![1.0, 0.0, 0.0, 0.0], 0, None, None).await.is_ok());
+    let refused = |what: &str, ok: bool| {
+        assert!(
+            !ok,
+            "{what}: an ordinary write was taken by a store being converted"
+        )
+    };
+    refused(
+        "vset",
+        s.vset(name, 1, vec![1.0, 0.0, 0.0, 0.0], 0, None, None)
+            .await
+            .is_ok(),
+    );
     refused("vdel", s.vdel(name, 1, 0).await.is_ok());
     refused("set", s.set(b"k", b"v", Durability::Relaxed).await.is_ok());
-    refused("mset", s.mset(&[(&b"k"[..], &b"v"[..])], Durability::Relaxed).await.is_ok());
+    refused(
+        "mset",
+        s.mset(&[(&b"k"[..], &b"v"[..])], Durability::Relaxed)
+            .await
+            .is_ok(),
+    );
     refused("del", s.del(b"k", Durability::Relaxed).await.is_ok());
     drained(&budget, before).await;
     s.shutdown().await.unwrap();

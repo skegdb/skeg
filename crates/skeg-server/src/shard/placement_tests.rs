@@ -20,11 +20,15 @@ fn open(dir: &std::path::Path, read_only: bool) -> ShardSet {
 }
 
 fn vector(id: u64) -> Vec<f32> {
-    (0..u64::from(DIM)).map(|j| ((id * 7 + j * 3) % 31) as f32 / 31.0 + 0.01).collect()
+    (0..u64::from(DIM))
+        .map(|j| ((id * 7 + j * 3) % 31) as f32 / 31.0 + 0.01)
+        .collect()
 }
 
 async fn created(s: &ShardSet) {
-    s.vindex_create_scoped(NAME, DIM, tq2().to_wire().unwrap(), 1).await.unwrap();
+    s.vindex_create_scoped(NAME, DIM, tq2().to_wire().unwrap(), 1)
+        .await
+        .unwrap();
 }
 
 async fn put(s: &ShardSet, from: u64, n: u64) {
@@ -38,7 +42,10 @@ async fn flushed(s: &ShardSet) {
 }
 
 async fn info(s: &ShardSet) -> VindexInfoRow {
-    s.vindex_info_scoped(&scope_key(0, NAME)).await.unwrap().expect("the index")
+    s.vindex_info_scoped(&scope_key(0, NAME))
+        .await
+        .unwrap()
+        .expect("the index")
 }
 
 /// Every materialized segment's graph and codes mapped, none on the heap.
@@ -55,7 +62,12 @@ async fn assert_mapped(s: &ShardSet, after: &str) {
 }
 
 async fn answers(s: &ShardSet) -> Vec<u64> {
-    s.vsearch(NAME, vector(7), 10, 0, 0, false, None).await.unwrap().into_iter().map(|h| h.0).collect()
+    s.vsearch(NAME, vector(7), 10, 0, 0, false, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|h| h.0)
+        .collect()
 }
 
 /// Created empty, nothing is materialized and nothing is counted anywhere;
@@ -67,7 +79,12 @@ async fn the_first_materialized_segment_is_mapped() {
     created(&s).await;
     let empty = info(&s).await;
     assert_eq!(
-        (empty.graph_heap, empty.graph_mapped, empty.codes_heap, empty.codes_mapped),
+        (
+            empty.graph_heap,
+            empty.graph_mapped,
+            empty.codes_heap,
+            empty.codes_mapped
+        ),
         (0, 0, 0, 0),
         "an empty index holds no graph and no codes"
     );
@@ -100,7 +117,11 @@ async fn an_evicted_index_reopens_mapped() {
     let before = answers(&s).await;
     assert!(s.control_handle().evict(0, NAME).await.unwrap(), "evicted");
     assert_mapped(&s, "evict and reopen").await;
-    assert_eq!(answers(&s).await, before, "the answers moved with the backing");
+    assert_eq!(
+        answers(&s).await,
+        before,
+        "the answers moved with the backing"
+    );
     s.shutdown().await.unwrap();
 }
 
@@ -120,7 +141,11 @@ async fn a_restart_reopens_mapped() {
     };
     let s = open(d.path(), false);
     assert_mapped(&s, "restart").await;
-    assert_eq!(answers(&s).await, before, "the answers moved with the backing");
+    assert_eq!(
+        answers(&s).await,
+        before,
+        "the answers moved with the backing"
+    );
     s.shutdown().await.unwrap();
 }
 
@@ -140,7 +165,11 @@ async fn a_serving_open_is_mapped() {
     };
     let s = open(d.path(), true);
     assert_mapped(&s, "read-only serve open").await;
-    assert_eq!(answers(&s).await, before, "the answers moved with the backing");
+    assert_eq!(
+        answers(&s).await,
+        before,
+        "the answers moved with the backing"
+    );
     s.shutdown().await.unwrap();
 }
 
@@ -157,14 +186,21 @@ async fn a_missing_tier_cache_is_rebuilt_mapped() {
         s.shutdown().await.unwrap();
         before
     };
-    let caches: Vec<_> = walk(d.path()).into_iter().filter(|p| p.ends_with("tier.cache.bin")).collect();
+    let caches: Vec<_> = walk(d.path())
+        .into_iter()
+        .filter(|p| p.ends_with("tier.cache.bin"))
+        .collect();
     assert!(!caches.is_empty(), "the fixture wrote no tier cache");
     for c in &caches {
         std::fs::remove_file(c).unwrap();
     }
     let s = open(d.path(), false);
     assert_mapped(&s, "writable open with the tier cache gone").await;
-    assert_eq!(answers(&s).await, before, "the answers moved with the backing");
+    assert_eq!(
+        answers(&s).await,
+        before,
+        "the answers moved with the backing"
+    );
     s.shutdown().await.unwrap();
 }
 

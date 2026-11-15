@@ -39,14 +39,26 @@ pub(crate) type TableRefusal = Arc<parking_lot::Mutex<Option<Refusal>>>;
 /// Why a conversion did not take memory it asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    Exceeds { what: What, requested: u64, reserved: u64, cap: u64 },
-    Overflow { what: What },
+    Exceeds {
+        what: What,
+        requested: u64,
+        reserved: u64,
+        cap: u64,
+    },
+    Overflow {
+        what: What,
+    },
 }
 
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Exceeds { what, requested, reserved, cap } => write!(
+            Self::Exceeds {
+                what,
+                requested,
+                reserved,
+                cap,
+            } => write!(
                 f,
                 "memory budget: {what} needs {requested} bytes, {reserved} of the {cap} allowed are already held"
             ),
@@ -87,10 +99,21 @@ pub(crate) struct Asks {
 
 #[cfg(test)]
 impl Asks {
-    fn refused(&self, what: &'static str, requested: u64, reserved: u64, cap: u64) -> Result<(), Refusal> {
+    fn refused(
+        &self,
+        what: &'static str,
+        requested: u64,
+        reserved: u64,
+        cap: u64,
+    ) -> Result<(), Refusal> {
         use std::sync::atomic::Ordering;
         if self.seen.fetch_add(1, Ordering::AcqRel) == self.refuse.load(Ordering::Acquire) {
-            return Err(Refusal::Exceeds { what: what.into(), requested, reserved, cap });
+            return Err(Refusal::Exceeds {
+                what: what.into(),
+                requested,
+                reserved,
+                cap,
+            });
         }
         Ok(())
     }
@@ -109,10 +132,19 @@ pub struct Charge {
 
 fn refusal(what: &'static str, cap: u64, rejected: MemoryRejected) -> Refusal {
     match rejected {
-        MemoryRejected::NoHeadroom { reserved, requested, .. } => {
-            Refusal::Exceeds { what: what.into(), requested, reserved, cap }
+        MemoryRejected::NoHeadroom {
+            reserved,
+            requested,
+            ..
+        } => Refusal::Exceeds {
+            what: what.into(),
+            requested,
+            reserved,
+            cap,
+        },
+        MemoryRejected::ArithmeticOverflow { .. } | MemoryRejected::Unknown => {
+            Refusal::Overflow { what: what.into() }
         }
-        MemoryRejected::ArithmeticOverflow { .. } | MemoryRejected::Unknown => Refusal::Overflow { what: what.into() },
     }
 }
 
@@ -128,7 +160,10 @@ impl Budget {
             governor,
             cap,
             #[cfg(test)]
-            asks: Arc::new(Asks { seen: 0.into(), refuse: u64::MAX.into() }),
+            asks: Arc::new(Asks {
+                seen: 0.into(),
+                refuse: u64::MAX.into(),
+            }),
         }))
     }
 
@@ -162,7 +197,10 @@ impl Budget {
     pub fn charge(&self, what: &'static str, bytes: u64) -> Result<Charge, Refusal> {
         #[cfg(test)]
         self.asks.refused(what, bytes, self.reserved(), self.cap)?;
-        let reservation = self.governor.try_reserve(bytes).map_err(|e| refusal(what, self.cap, e))?;
+        let reservation = self
+            .governor
+            .try_reserve(bytes)
+            .map_err(|e| refusal(what, self.cap, e))?;
         Ok(Charge {
             what,
             reservation,
@@ -176,14 +214,19 @@ impl Budget {
     /// its credit kept by the counter and gone with it; and where a refusal
     /// is left, for an open that reports the error as text. A write answers
     /// with the governor's rejection.
-    pub(crate) fn held_table(&self, what: &'static str) -> (skeg_core::SharedTenantDisk, TableRefusal) {
+    pub(crate) fn held_table(
+        &self,
+        what: &'static str,
+    ) -> (skeg_core::SharedTenantDisk, TableRefusal) {
         let refused = TableRefusal::default();
         let (governor, cap, left) = (self.governor(), self.cap, Arc::clone(&refused));
         let mut held: Option<MemoryReservation> = None;
         let disk = skeg_core::vlog::new_shared_disk_held(Box::new(move |bytes| {
             let made = match held.as_mut() {
                 Some(held) => held.resize(bytes),
-                None => governor.try_reserve(bytes).map(|credit| held = Some(credit)),
+                None => governor
+                    .try_reserve(bytes)
+                    .map(|credit| held = Some(credit)),
             };
             made.map_err(|why| {
                 *left.lock() = Some(refusal(what, cap, why));
@@ -215,9 +258,12 @@ impl Charge {
     pub fn resize(&mut self, bytes: u64) -> Result<(), Refusal> {
         #[cfg(test)]
         if bytes > self.bytes() {
-            self.asks.refused(self.what, bytes - self.bytes(), 0, self.cap)?;
+            self.asks
+                .refused(self.what, bytes - self.bytes(), 0, self.cap)?;
         }
-        self.reservation.resize(bytes).map_err(|e| refusal(self.what, self.cap, e))
+        self.reservation
+            .resize(bytes)
+            .map_err(|e| refusal(self.what, self.cap, e))
     }
 
     /// Merge `other` into this charge, no release in between.
@@ -225,7 +271,10 @@ impl Charge {
     /// # Panics
     /// `other` is another budget's.
     pub fn absorb(&mut self, other: Self) {
-        assert!(self.reservation.merge(other.reservation).is_ok(), "a charge of another budget");
+        assert!(
+            self.reservation.merge(other.reservation).is_ok(),
+            "a charge of another budget"
+        );
     }
 
     /// The whole charge, for a holder outside the converter: the engine's
@@ -366,7 +415,8 @@ pub(crate) fn conversion_threads(n_shards: usize) -> Option<usize> {
     let per_shard = 1usize.checked_add(crate::shard::SHARD_IO_CONVERTING)?;
     let cores = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
     let flush = cores.checked_add((cores / 4).max(1))?;
-    (1 + CONVERT_WORKERS + CONVERT_BLOCKING + 1 + COMMITTER_THREADS + flush).checked_add(n_shards.checked_mul(per_shard)?)
+    (1 + CONVERT_WORKERS + CONVERT_BLOCKING + 1 + COMMITTER_THREADS + flush)
+        .checked_add(n_shards.checked_mul(per_shard)?)
 }
 
 #[must_use]
@@ -379,7 +429,11 @@ pub fn floor_bytes(f: &Floor, tables: &[KeyTable]) -> Option<u64> {
     f.shards
         .checked_mul(f.value_cache_per_shard)?
         .checked_add(indexes)?
-        .checked_add(if f.segments == 0 { 0 } else { f.query_cache_process })
+        .checked_add(if f.segments == 0 {
+            0
+        } else {
+            f.query_cache_process
+        })
 }
 
 #[cfg(test)]

@@ -161,7 +161,6 @@ impl ConnectionBoundResolver {
     pub fn bind_peer(&self, ip: std::net::IpAddr, t: TenantId) {
         self.inner.write().by_peer_ip.insert(ip, t);
     }
-
 }
 
 impl TenantResolver for ConnectionBoundResolver {

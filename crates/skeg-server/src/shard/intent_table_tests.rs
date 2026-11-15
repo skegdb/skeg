@@ -120,7 +120,10 @@ fn shard(root: &Path, id: usize) -> PathBuf {
 }
 
 fn lists(root: &Path, id: usize) -> bool {
-    read_registry(&shard(root, id)).unwrap().iter().any(|e| e.name == NAME)
+    read_registry(&shard(root, id))
+        .unwrap()
+        .iter()
+        .any(|e| e.name == NAME)
 }
 
 fn unlist(root: &Path, id: usize) {
@@ -178,11 +181,19 @@ fn decision(at: &Path) -> Option<Decision> {
 
 /// Registry certifications recovery made under `root`.
 fn certified(root: &Path) -> usize {
-    super::recovery::CERTIFIED.lock().iter().filter(|(dir, ..)| dir.starts_with(root)).count()
+    super::recovery::CERTIFIED
+        .lock()
+        .iter()
+        .filter(|(dir, ..)| dir.starts_with(root))
+        .count()
 }
 
 fn names(yes: bool) -> Vec<String> {
-    if yes { vec![NAME.to_owned()] } else { Vec::new() }
+    if yes {
+        vec![NAME.to_owned()]
+    } else {
+        Vec::new()
+    }
 }
 
 fn rows(intent: Option<Op>, listed: [bool; 2]) -> Vec<Row> {
@@ -195,7 +206,13 @@ fn rows(intent: Option<Op>, listed: [bool; 2]) -> Vec<Row> {
                         continue;
                     }
                     for extra in [false, true] {
-                        out.push(Row { intent, listed, dir1, registry1, extra });
+                        out.push(Row {
+                            intent,
+                            listed,
+                            dir1,
+                            registry1,
+                            extra,
+                        });
                     }
                 }
             }
@@ -250,7 +267,10 @@ async fn table(intent: Option<Op>, listed: [bool; 2]) {
         let pf = super::recovery::refuse_stores_needing_conversion(&a);
         let pf_removed = take(&super::recovery::PREFLIGHT_REMOVED, &a);
         if !r.extra && pf.is_err() != refuses {
-            fail(format!("preflight {:?}, the reference refuses: {refuses}", pf.as_ref().err()));
+            fail(format!(
+                "preflight {:?}, the reference refuses: {refuses}",
+                pf.as_ref().err()
+            ));
         }
 
         // The writable open.
@@ -261,10 +281,14 @@ async fn table(intent: Option<Op>, listed: [bool; 2]) {
         let _ = take(&super::recovery::PREFLIGHT_REMOVED, &b);
         if let Some((in_flight, _)) = &decided {
             if pf_removed.as_ref() != Some(in_flight) {
-                fail(format!("P1: preflight decided {pf_removed:?}, the open {in_flight:?}"));
+                fail(format!(
+                    "P1: preflight decided {pf_removed:?}, the open {in_flight:?}"
+                ));
             }
             if *in_flight != names(removed) {
-                fail(format!("P1: the open decided {in_flight:?}, the reference removed={removed}"));
+                fail(format!(
+                    "P1: the open decided {in_flight:?}, the reference removed={removed}"
+                ));
             }
         }
         let phase = match (&opened, &decided) {
@@ -272,9 +296,12 @@ async fn table(intent: Option<Op>, listed: [bool; 2]) {
                 s.shutdown().await.unwrap();
                 for id in 0..SHARDS {
                     let dir = shard(&b, id).join(format!("vindex-{NAME}"));
-                    let listed = std::fs::metadata(shard(&b, id).join(VINDEX_REGISTRY)).is_ok() && lists(&b, id);
+                    let listed = std::fs::metadata(shard(&b, id).join(VINDEX_REGISTRY)).is_ok()
+                        && lists(&b, id);
                     if removed && (listed || dir.exists()) {
-                        fail(format!("P2: shard {id} keeps the removed name (listed {listed})"));
+                        fail(format!(
+                            "P2: shard {id} keeps the removed name (listed {listed})"
+                        ));
                     }
                     if !removed && r.listed[id] && !listed {
                         fail(format!("P2: shard {id} lost the kept name"));
@@ -289,18 +316,26 @@ async fn table(intent: Option<Op>, listed: [bool; 2]) {
                 if state(&b) != before {
                     fail("P3: refused before deciding, the persistent state changed".into());
                 }
-                if pf.is_ok() { "refused-after-preflight" } else { "refused-by-preflight" }
+                if pf.is_ok() {
+                    "refused-after-preflight"
+                } else {
+                    "refused-by-preflight"
+                }
             }
             (Err(_), Some(_)) => "failed-after-deciding",
         };
         if !r.extra && !refuses && opened.is_err() {
-            fail(format!("P2: the reference admits it, the open failed: {}", opened.as_ref().err().unwrap()));
+            fail(format!(
+                "P2: the reference admits it, the open failed: {}",
+                opened.as_ref().err().unwrap()
+            ));
         }
 
         // The read-only open.
         let c = copy("read-only");
         let before = state(&c);
-        let ro = ShardSet::open_mode_with_workers(&c, SHARDS, true, super::legacy_store_tests::TIER, 0);
+        let ro =
+            ShardSet::open_mode_with_workers(&c, SHARDS, true, super::legacy_store_tests::TIER, 0);
         let ro_decided = decision(&c);
         let over_intents = match &ro {
             Ok(s) => {
@@ -313,7 +348,9 @@ async fn table(intent: Option<Op>, listed: [bool; 2]) {
             fail("P4: a read-only open served a name not settled".into());
         }
         if over_intents != (blocked && ro_decided.is_some()) {
-            fail(format!("P4: refused over intents {over_intents}, the reference blocks {blocked}"));
+            fail(format!(
+                "P4: refused over intents {over_intents}, the reference blocks {blocked}"
+            ));
         }
         if let Some((_, b)) = &ro_decided
             && *b != names(blocked)
@@ -322,7 +359,9 @@ async fn table(intent: Option<Op>, listed: [bool; 2]) {
         }
         if unlisted_intent && ro_decided.is_some() {
             if let Err(e) = &ro {
-                fail(format!("a read-only open of an unlisted intent failed: {e}"));
+                fail(format!(
+                    "a read-only open of an unlisted intent failed: {e}"
+                ));
             }
             if certified(&c) > 0 {
                 fail("a read-only open certified a registry".into());
@@ -341,7 +380,12 @@ async fn table(intent: Option<Op>, listed: [bool; 2]) {
     for line in &seen {
         eprintln!("{line}");
     }
-    assert!(failures.is_empty(), "{} row(s) off the contract:\n{}", failures.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} row(s) off the contract:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 #[tokio::test]
@@ -378,7 +422,12 @@ async fn guard_rows_are_refused_before_any_intent_is_weighed() {
         }
     }
 
-    assert!(failures.is_empty(), "{} guard row(s) off the contract:\n{}", failures.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} guard row(s) off the contract:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 /// A read-only open resolves no catalogue operation. With an intent on a name
@@ -395,18 +444,39 @@ async fn a_read_only_open_leaves_an_unlisted_intent_as_found() {
         }
         catalog_intent::record(d.path(), op, NAME).unwrap();
         let before = state(d.path());
-        let s = ShardSet::open_mode_with_workers(d.path(), SHARDS, true, super::legacy_store_tests::TIER, 0)
-            .unwrap_or_else(|e| panic!("{op:?}: the read-only open failed: {e}"));
+        let s = ShardSet::open_mode_with_workers(
+            d.path(),
+            SHARDS,
+            true,
+            super::legacy_store_tests::TIER,
+            0,
+        )
+        .unwrap_or_else(|e| panic!("{op:?}: the read-only open failed: {e}"));
         s.shutdown().await.unwrap();
-        assert_eq!(certified(d.path()), 0, "{op:?}: the read-only open certified a registry");
+        assert_eq!(
+            certified(d.path()),
+            0,
+            "{op:?}: the read-only open certified a registry"
+        );
         for id in 0..SHARDS {
             assert!(
-                shard(d.path(), id).join(format!("vindex-{NAME}")).join("delta.log").is_file(),
+                shard(d.path(), id)
+                    .join(format!("vindex-{NAME}"))
+                    .join("delta.log")
+                    .is_file(),
                 "{op:?}: shard {id}: the read-only open removed the index's directory"
             );
         }
-        assert_eq!(state(d.path()), before, "{op:?}: the read-only open changed the persistent state");
-        assert_eq!(catalog_intent::pending(d.path()).unwrap(), vec![(op, NAME.to_owned())], "{op:?}: the intent");
+        assert_eq!(
+            state(d.path()),
+            before,
+            "{op:?}: the read-only open changed the persistent state"
+        );
+        assert_eq!(
+            catalog_intent::pending(d.path()).unwrap(),
+            vec![(op, NAME.to_owned())],
+            "{op:?}: the intent"
+        );
     }
 }
 
@@ -431,10 +501,26 @@ async fn read_only_recovery_refuses_names_to_resolve() {
         &crate::memory::MemoryGovernor::unlimited_for_tests(),
         &mut None,
     );
-    assert!(got.is_err(), "a read-only recovery resolved a name it was handed");
-    assert_eq!(certified(&sdir), 0, "a read-only recovery certified the registry");
-    assert!(sdir.join(format!("vindex-{NAME}")).join("delta.log").is_file(), "a read-only recovery removed the directory");
-    assert_eq!(state(d.path()), before, "a read-only recovery changed the persistent state");
+    assert!(
+        got.is_err(),
+        "a read-only recovery resolved a name it was handed"
+    );
+    assert_eq!(
+        certified(&sdir),
+        0,
+        "a read-only recovery certified the registry"
+    );
+    assert!(
+        sdir.join(format!("vindex-{NAME}"))
+            .join("delta.log")
+            .is_file(),
+        "a read-only recovery removed the directory"
+    );
+    assert_eq!(
+        state(d.path()),
+        before,
+        "a read-only recovery changed the persistent state"
+    );
 }
 
 /// An index the open is about to remove, whose directory on a shard is
@@ -451,7 +537,16 @@ async fn a_file_in_place_of_a_removed_index_is_refused_before_recovery() {
     ] {
         let d = TempDir::new().unwrap();
         made(d.path(), SHARDS, NAME).await;
-        apply(d.path(), Row { intent: Some(op), listed, dir1: Dir::File, registry1, extra: false });
+        apply(
+            d.path(),
+            Row {
+                intent: Some(op),
+                listed,
+                dir1: Dir::File,
+                registry1,
+                extra: false,
+            },
+        );
         // The fixture's own opens left their probes for this path.
         while decision(d.path()).is_some() {}
         while take(&super::recovery::PREFLIGHT_REMOVED, d.path()).is_some() {}
@@ -460,8 +555,18 @@ async fn a_file_in_place_of_a_removed_index_is_refused_before_recovery() {
             panic!("{op:?} {listed:?}: opened over a file in place of the index's directory");
         };
         let _ = take(&super::recovery::PREFLIGHT_REMOVED, d.path());
-        assert!(decision(d.path()).is_none(), "{op:?} {listed:?}: the open reached its decision: {e}");
-        assert!(e.to_string().contains("is not its directory"), "{op:?} {listed:?}: {e}");
-        assert_eq!(state(d.path()), before, "{op:?} {listed:?}: the refused open changed the persistent state");
+        assert!(
+            decision(d.path()).is_none(),
+            "{op:?} {listed:?}: the open reached its decision: {e}"
+        );
+        assert!(
+            e.to_string().contains("is not its directory"),
+            "{op:?} {listed:?}: {e}"
+        );
+        assert_eq!(
+            state(d.path()),
+            before,
+            "{op:?} {listed:?}: the refused open changed the persistent state"
+        );
     }
 }

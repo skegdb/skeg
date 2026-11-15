@@ -80,7 +80,13 @@ pub async fn handle_connection(
                 _ => parser.buffered_capacity(),
             };
             if after > 0 {
-                crate::failpoint::native_feed(&fp_key, fed_from.0, fed_from.1, after, budget.held_bytes());
+                crate::failpoint::native_feed(
+                    &fp_key,
+                    fed_from.0,
+                    fed_from.1,
+                    after,
+                    budget.held_bytes(),
+                );
             }
         }
         match fed {
@@ -295,7 +301,9 @@ fn native_persistence(
             Err("an ephemeral disk index is not offered: a disk index is its files")
         }
         (0, Persistence::Ephemeral) => Ok(Persistence::Ephemeral),
-        (0, Persistence::Durable) => Err("a durable flat index is not offered: a flat index is ephemeral"),
+        (0, Persistence::Durable) => {
+            Err("a durable flat index is not offered: a flat index is ephemeral")
+        }
         _ => Err("vindex backend must be 0 (flat) or 1 (disk)"),
     }
 }
@@ -357,7 +365,9 @@ fn shard_err_to_response(req_id: u64, e: &ShardError) -> Bytes {
         }
         // Not reached from this listener (no whole-row read on the native
         // wire); answered as `Busy` is, with its own reason.
-        ShardError::RowKeptChanging { .. } => (crate::admission::AdmissionError::Busy.code(), e.to_string()),
+        ShardError::RowKeptChanging { .. } => {
+            (crate::admission::AdmissionError::Busy.code(), e.to_string())
+        }
         ShardError::InvalidRequest(msg) => {
             crate::admission::debug_assert_not_a_smuggled_refusal(msg);
             crate::admission::log_invalid_request(msg);
@@ -518,7 +528,9 @@ async fn dispatch(
         return Some(encode_err(
             req_id,
             ErrCode::InvalidRequest,
-            &format!("flags {raw:#x} are not supported by this operation (supported: {allowed:#x})"),
+            &format!(
+                "flags {raw:#x} are not supported by this operation (supported: {allowed:#x})"
+            ),
         ));
     }
 
@@ -609,7 +621,14 @@ async fn dispatch(
 
         skeg_proto::Op::Set => match decode_set_payload(payload) {
             // The anonymous subject's key: owner zero, as GET reads it.
-            Ok((key, val)) => match shards.set(&skeg_core::keyspace::stored(0, &key), &val, DEFAULT_DURABILITY).await {
+            Ok((key, val)) => match shards
+                .set(
+                    &skeg_core::keyspace::stored(0, &key),
+                    &val,
+                    DEFAULT_DURABILITY,
+                )
+                .await
+            {
                 Ok(()) => {
                     if frame.header.flags.contains(Flags::NO_REPLY) {
                         None
@@ -623,7 +642,10 @@ async fn dispatch(
         },
 
         skeg_proto::Op::Del => match decode_key_payload(payload) {
-            Ok(key) => match shards.del(&skeg_core::keyspace::stored(0, &key), DEFAULT_DURABILITY).await {
+            Ok(key) => match shards
+                .del(&skeg_core::keyspace::stored(0, &key), DEFAULT_DURABILITY)
+                .await
+            {
                 Ok(existed) => Some(encode_ok_bool(req_id, existed)),
                 Err(e) => Some(shard_err_to_response(req_id, &e)),
             },
@@ -866,7 +888,10 @@ mod tests {
         for bound in [1usize, 4095, 4096, 100_000, 1 << 20] {
             for input in [0usize, 4096, 8192, 300_000] {
                 let peak = input + 2 * bound - 1;
-                assert!(charge_for(native_held_for(input, bound)) >= peak as u64, "input {input}, bound {bound}");
+                assert!(
+                    charge_for(native_held_for(input, bound)) >= peak as u64,
+                    "input {input}, bound {bound}"
+                );
             }
         }
     }
@@ -878,9 +903,15 @@ mod tests {
         for allowance in [1u64 << 20, 2 << 20, 5_636_096, 130 << 20] {
             let limit = native_frame_limit(allowance) as usize;
             let ceiling = native_read_ceiling(allowance, limit);
-            assert!(ceiling >= crate::resp3_handler::read_reserve(0), "allowance {allowance}: no room to read");
+            assert!(
+                ceiling >= crate::resp3_handler::read_reserve(0),
+                "allowance {allowance}: no room to read"
+            );
             let held = crate::ingress::charge_for(native_held_for(ceiling, limit));
-            assert!(held <= allowance, "allowance {allowance}: {held} charged at the largest frame");
+            assert!(
+                held <= allowance,
+                "allowance {allowance}: {held} charged at the largest frame"
+            );
         }
     }
 
@@ -924,7 +955,11 @@ mod tests {
         let (frame, v2) = a_frame_and_its_v2();
         let whole = Bytes::from(frame.clone());
         let patched = response_for_version(whole.clone(), VERSION_V2);
-        assert_eq!(whole[..], frame[..], "the other holder still reads its version");
+        assert_eq!(
+            whole[..],
+            frame[..],
+            "the other holder still reads its version"
+        );
         assert_eq!(patched[..], v2[..], "the version byte is set");
     }
 
@@ -935,7 +970,11 @@ mod tests {
         longer.extend_from_slice(b"beside");
         let buffer = Bytes::from(longer.clone());
         let patched = response_for_version(buffer.slice(..frame.len()), VERSION_V2);
-        assert_eq!(buffer[..], longer[..], "the other holder still reads its version");
+        assert_eq!(
+            buffer[..],
+            longer[..],
+            "the other holder still reads its version"
+        );
         assert_eq!(patched[..], v2[..], "the version byte is set");
     }
 
@@ -944,7 +983,11 @@ mod tests {
         let (frame, v2) = a_frame_and_its_v2();
         let stored: &'static [u8] = Box::leak(frame.clone().into_boxed_slice());
         let patched = response_for_version(Bytes::from_static(stored), VERSION_V2);
-        assert_eq!(stored, &frame[..], "the other holder still reads its version");
+        assert_eq!(
+            stored,
+            &frame[..],
+            "the other holder still reads its version"
+        );
         assert_eq!(patched[..], v2[..], "the version byte is set");
     }
 
@@ -954,7 +997,11 @@ mod tests {
         let response = skeg_proto::encode_ping(7);
         let held = response.clone();
         let passed = response_for_version(response, VERSION_V1);
-        assert_eq!(passed.as_ptr(), held.as_ptr(), "a v1 response keeps the encoder's buffer");
+        assert_eq!(
+            passed.as_ptr(),
+            held.as_ptr(),
+            "a v1 response keeps the encoder's buffer"
+        );
     }
 
     #[test]
@@ -1037,16 +1084,37 @@ mod tests {
         let shards = ShardSet::open(dir.path(), 1).unwrap();
         let t: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
         let spelled = [&t.to_le_bytes()[..], b"k"].concat();
-        native_roundtrip(&shards, skeg_proto::encode_set(1, &spelled, b"v", Flags::empty())).await;
-        assert_eq!(shards.get(&skeg_core::keyspace::stored(t, b"k")).await.unwrap(), None, "T's key");
+        native_roundtrip(
+            &shards,
+            skeg_proto::encode_set(1, &spelled, b"v", Flags::empty()),
+        )
+        .await;
         assert_eq!(
-            shards.get(&skeg_core::keyspace::stored(0, &spelled)).await.unwrap().as_deref(),
+            shards
+                .get(&skeg_core::keyspace::stored(t, b"k"))
+                .await
+                .unwrap(),
+            None,
+            "T's key"
+        );
+        assert_eq!(
+            shards
+                .get(&skeg_core::keyspace::stored(0, &spelled))
+                .await
+                .unwrap()
+                .as_deref(),
             Some(&b"v"[..])
         );
         let got = native_roundtrip(&shards, skeg_proto::encode_get(2, &spelled)).await;
         assert!(got.payload.ends_with(b"v"), "{got:?}");
         native_roundtrip(&shards, skeg_proto::encode_del(3, &spelled)).await;
-        assert_eq!(shards.get(&skeg_core::keyspace::stored(0, &spelled)).await.unwrap(), None);
+        assert_eq!(
+            shards
+                .get(&skeg_core::keyspace::stored(0, &spelled))
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     /// A 0.7 store converted with its long keys declared anonymous, then
@@ -1060,16 +1128,36 @@ mod tests {
         let t: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
         let spelled = [&t.to_le_bytes()[..], b"k"].concat();
         let zeros = [&[0u8; 16][..], b"z"].concat();
-        let (src, out) = (tempfile::TempDir::new().unwrap(), tempfile::TempDir::new().unwrap());
+        let (src, out) = (
+            tempfile::TempDir::new().unwrap(),
+            tempfile::TempDir::new().unwrap(),
+        );
         test_store::write(src.path(), N, &[]);
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            test_store::put_routed(src.path(), N, &[(spelled.clone(), b"v".to_vec()), (zeros.clone(), b"zv".to_vec())]).await;
+            test_store::put_routed(
+                src.path(),
+                N,
+                &[
+                    (spelled.clone(), b"v".to_vec()),
+                    (zeros.clone(), b"zv".to_vec()),
+                ],
+            )
+            .await;
             test_store::ensure_logs(src.path(), N).await;
         });
         let to = out.path().join("converted");
-        let report = crate::convert::run_with(src.path(), &to, PrefixedKeys::Anonymous, crate::convert::DEFAULT_BUDGET);
-        assert!(matches!(report.outcome, crate::convert::Outcome::Verified(_)), "{:?}", report.outcome);
+        let report = crate::convert::run_with(
+            src.path(),
+            &to,
+            PrefixedKeys::Anonymous,
+            crate::convert::DEFAULT_BUDGET,
+        );
+        assert!(
+            matches!(report.outcome, crate::convert::Outcome::Verified(_)),
+            "{:?}",
+            report.outcome
+        );
         let none = crate::conversion_marker::Security {
             auth: crate::conversion_marker::Declared::None,
             quotas: crate::conversion_marker::Declared::None,
@@ -1082,7 +1170,11 @@ mod tests {
             let got = native_roundtrip(&shards, skeg_proto::encode_get(2, &zeros)).await;
             assert!(got.payload.ends_with(b"zv"), "{got:?}");
             let got = native_roundtrip(&shards, skeg_proto::encode_get(3, b"z")).await;
-            assert_eq!(err_message(&got), "key not found", "zeros taken for an owner");
+            assert_eq!(
+                err_message(&got),
+                "key not found",
+                "zeros taken for an owner"
+            );
             shards.shutdown().await.unwrap();
         });
     }
@@ -1141,16 +1233,41 @@ mod tests {
         let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry());
         let dir = tempfile::TempDir::new().unwrap();
         let shards = ShardSet::open(dir.path(), 1).unwrap();
-        let created = native_roundtrip(&shards, skeg_proto::encode_vindex_create_v2(7, "eph", 8, 0, 0, 0)).await;
-        assert_eq!(created.header.op, skeg_proto::Op::Ok, "{}", err_message(&created));
+        let created = native_roundtrip(
+            &shards,
+            skeg_proto::encode_vindex_create_v2(7, "eph", 8, 0, 0, 0),
+        )
+        .await;
+        assert_eq!(
+            created.header.op,
+            skeg_proto::Op::Ok,
+            "{}",
+            err_message(&created)
+        );
         let query = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let mut search = std::pin::pin!(native_roundtrip(&shards, skeg_proto::encode_vsearch(8, "eph", 1, &query)));
-        let first = search.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
-        assert!(first.is_pending(), "the search must wait on its shard for this test to say anything");
+        let mut search = std::pin::pin!(native_roundtrip(
+            &shards,
+            skeg_proto::encode_vsearch(8, "eph", 1, &query)
+        ));
+        let first = search
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert!(
+            first.is_pending(),
+            "the search must wait on its shard for this test to say anything"
+        );
         let current = tracing::Span::current().metadata().map(|m| m.name());
-        assert_ne!(current, Some("vsearch"), "the vsearch span stays entered while its future waits");
+        assert_ne!(
+            current,
+            Some("vsearch"),
+            "the vsearch span stays entered while its future waits"
+        );
         let frame = search.await;
-        assert_eq!(frame.header.op, skeg_proto::Op::Ok, "the search answers once polled again");
+        assert_eq!(
+            frame.header.op,
+            skeg_proto::Op::Ok,
+            "the search answers once polled again"
+        );
         shards.shutdown().await.unwrap();
     }
 
@@ -1167,7 +1284,13 @@ mod tests {
                 let frame = native_roundtrip(&shards, request).await;
                 assert_eq!(frame.header.op, skeg_proto::Op::Err);
                 assert!(err_message(&frame).contains("not supported by the disk backend"));
-                assert!(shards.vindex_info_scoped("unsupported").await.unwrap().is_none());
+                assert!(
+                    shards
+                        .vindex_info_scoped("unsupported")
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
             }
         }
         shards.shutdown().await.unwrap();
@@ -1449,7 +1572,14 @@ mod tests {
         let value = vec![7u8; 1 << 20];
         let keys: Vec<Vec<u8>> = (0..20u8).map(|i| vec![b'k', i]).collect();
         for k in &keys {
-            shards.set(&skeg_core::keyspace::stored(0, k), &value, Durability::Relaxed).await.unwrap();
+            shards
+                .set(
+                    &skeg_core::keyspace::stored(0, k),
+                    &value,
+                    Durability::Relaxed,
+                )
+                .await
+                .unwrap();
         }
         let refs: Vec<&[u8]> = keys.iter().map(std::vec::Vec::as_slice).collect();
         let (frame, held) = native_roundtrip_held(&shards, skeg_proto::encode_mget(9, &refs)).await;

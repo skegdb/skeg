@@ -146,7 +146,10 @@ fn value_text(v: &Value) -> u64 {
 /// drift in this accounting: a test build stops on it, a release build
 /// saturates rather than wrap.
 fn untake(total: &mut u64, part: u64) {
-    debug_assert!(*total >= part, "payload accounting drifted: {part} taken from {total}");
+    debug_assert!(
+        *total >= part,
+        "payload accounting drifted: {part} taken from {total}"
+    );
     *total = total.saturating_sub(part);
 }
 
@@ -165,7 +168,13 @@ fn worked() {}
 /// `id` into `f = v`'s postings, the totals moved by what that changes: a
 /// new field's name, a new value's text, the floors of the two maps it
 /// grows. A pair already there changes nothing.
-fn insert_posting(by_field: &mut BTreeMap<String, BTreeMap<Value, BTreeSet<u64>>>, totals: &mut Totals, f: &str, v: &Value, id: u64) {
+fn insert_posting(
+    by_field: &mut BTreeMap<String, BTreeMap<Value, BTreeSet<u64>>>,
+    totals: &mut Totals,
+    f: &str,
+    v: &Value,
+    id: u64,
+) {
     worked();
     if !by_field.contains_key(f) {
         totals.field_text = totals.field_text.saturating_add(f.len() as u64);
@@ -180,17 +189,25 @@ fn insert_posting(by_field: &mut BTreeMap<String, BTreeMap<Value, BTreeSet<u64>>
     if n_ids == 0 {
         totals.values = totals.values.saturating_add(value_text(v));
     }
-    let set_grew = node_floored(n_ids + 1, SET_ENTRY, SET_NODE_FLOOR) - node_floored(n_ids, SET_ENTRY, SET_NODE_FLOOR);
+    let set_grew = node_floored(n_ids + 1, SET_ENTRY, SET_NODE_FLOOR)
+        - node_floored(n_ids, SET_ENTRY, SET_NODE_FLOOR);
     totals.values = totals.values.saturating_add(set_grew);
     let now_values = values.len() as u64;
-    let map_grew = node_floored(now_values, VALUE_ENTRY, BTREE_NODE_FLOOR) - node_floored(n_values, VALUE_ENTRY, BTREE_NODE_FLOOR);
+    let map_grew = node_floored(now_values, VALUE_ENTRY, BTREE_NODE_FLOOR)
+        - node_floored(n_values, VALUE_ENTRY, BTREE_NODE_FLOOR);
     totals.inner = totals.inner.saturating_add(map_grew);
 }
 
 /// `id` out of `f = v`'s postings, the totals taken back by exactly what
 /// [`insert_posting`] added for what this empties. A pair already gone
 /// changes nothing.
-fn remove_posting(by_field: &mut BTreeMap<String, BTreeMap<Value, BTreeSet<u64>>>, totals: &mut Totals, f: &str, v: &Value, id: u64) {
+fn remove_posting(
+    by_field: &mut BTreeMap<String, BTreeMap<Value, BTreeSet<u64>>>,
+    totals: &mut Totals,
+    f: &str,
+    v: &Value,
+    id: u64,
+) {
     worked();
     let Some(values) = by_field.get_mut(f) else {
         return;
@@ -199,11 +216,19 @@ fn remove_posting(by_field: &mut BTreeMap<String, BTreeMap<Value, BTreeSet<u64>>
     if let Some(ids) = values.get_mut(v) {
         let n_ids = ids.len() as u64;
         if ids.remove(&id) {
-            untake(&mut totals.values, node_floored(n_ids, SET_ENTRY, SET_NODE_FLOOR) - node_floored(n_ids - 1, SET_ENTRY, SET_NODE_FLOOR));
+            untake(
+                &mut totals.values,
+                node_floored(n_ids, SET_ENTRY, SET_NODE_FLOOR)
+                    - node_floored(n_ids - 1, SET_ENTRY, SET_NODE_FLOOR),
+            );
             if ids.is_empty() {
                 values.remove(v);
                 untake(&mut totals.values, value_text(v));
-                untake(&mut totals.inner, node_floored(n_values, VALUE_ENTRY, BTREE_NODE_FLOOR) - node_floored(n_values - 1, VALUE_ENTRY, BTREE_NODE_FLOOR));
+                untake(
+                    &mut totals.inner,
+                    node_floored(n_values, VALUE_ENTRY, BTREE_NODE_FLOOR)
+                        - node_floored(n_values - 1, VALUE_ENTRY, BTREE_NODE_FLOOR),
+                );
             }
         }
     }
@@ -504,8 +529,14 @@ impl PayloadIndex {
             }
         }
         worked();
-        self.totals.by_id_text = self.totals.by_id_text.saturating_add(canonical.len() as u64);
-        if let Some(old) = self.by_id.insert(id, canonical.into_bytes().into_boxed_slice()) {
+        self.totals.by_id_text = self
+            .totals
+            .by_id_text
+            .saturating_add(canonical.len() as u64);
+        if let Some(old) = self
+            .by_id
+            .insert(id, canonical.into_bytes().into_boxed_slice())
+        {
             untake(&mut self.totals.by_id_text, old.len() as u64);
         }
     }
@@ -531,7 +562,10 @@ impl PayloadIndex {
             return 0;
         };
         let mut gone = Vec::with_capacity(count);
-        gone.extend(disk.all_ids().filter(|&id| !live(id) && !self.shadowed.contains(&id)));
+        gone.extend(
+            disk.all_ids()
+                .filter(|&id| !live(id) && !self.shadowed.contains(&id)),
+        );
         for &id in &gone {
             self.remove(id);
         }
@@ -542,7 +576,11 @@ impl PayloadIndex {
     /// `live`, counted without allocating.
     #[must_use]
     pub fn disk_ids_not_in(&self, live: impl Fn(u64) -> bool) -> usize {
-        self.disk.as_ref().map_or(0, |d| d.all_ids().filter(|&id| !live(id) && !self.shadowed.contains(&id)).count())
+        self.disk.as_ref().map_or(0, |d| {
+            d.all_ids()
+                .filter(|&id| !live(id) && !self.shadowed.contains(&id))
+                .count()
+        })
     }
 
     /// What `n` more shadowed ids add to the delta heap, at most: the same
@@ -675,22 +713,33 @@ impl PayloadIndex {
     #[must_use]
     pub fn persist_bytes_bound(&self) -> u64 {
         let ids = (self.all_ids_bound() + self.longest_list_bound()) as u64 * 8;
-        let directory = self.disk.as_ref().map_or(0, crate::payload_disk::DiskPostings::directory_heap_bytes)
+        let directory = self
+            .disk
+            .as_ref()
+            .map_or(0, crate::payload_disk::DiskPostings::directory_heap_bytes)
             + crate::payload_disk::directory_heap_bound(
                 self.by_field.iter().map(|(f, vs)| (f.len(), vs.keys())),
             );
-        ids.saturating_add(directory).saturating_add(crate::payload_disk::WRITE_BUFFER as u64 + PERSIST_FIXED)
+        ids.saturating_add(directory)
+            .saturating_add(crate::payload_disk::WRITE_BUFFER as u64 + PERSIST_FIXED)
     }
 
     fn all_ids_bound(&self) -> usize {
-        self.disk.as_ref().map_or(0, crate::payload_disk::DiskPostings::len) + self.by_id.len()
+        self.disk
+            .as_ref()
+            .map_or(0, crate::payload_disk::DiskPostings::len)
+            + self.by_id.len()
     }
 
     fn longest_list_bound(&self) -> usize {
         self.persist_keys()
             .map(|(f, v)| {
                 let disk = self.disk.as_ref().map_or(0, |d| d.postings_len(f, v));
-                let mem = self.by_field.get(f).and_then(|vs| vs.get(v)).map_or(0, BTreeSet::len);
+                let mem = self
+                    .by_field
+                    .get(f)
+                    .and_then(|vs| vs.get(v))
+                    .map_or(0, BTreeSet::len);
                 disk + mem
             })
             .max()
@@ -699,13 +748,19 @@ impl PayloadIndex {
 
     /// Every `(field, value)` either half holds, in order, each once.
     fn persist_keys(&self) -> impl Iterator<Item = (&str, &Value)> {
-        let disk = self.disk.as_ref().map(crate::payload_disk::DiskPostings::directory);
+        let disk = self
+            .disk
+            .as_ref()
+            .map(crate::payload_disk::DiskPostings::directory);
         let fields = merge_sorted(
             disk.into_iter().flat_map(|d| d.keys().map(String::as_str)),
             self.by_field.keys().map(String::as_str),
         );
         fields.flat_map(move |f| {
-            let on_disk = disk.and_then(|d| d.get(f)).into_iter().flat_map(|vs| vs.keys());
+            let on_disk = disk
+                .and_then(|d| d.get(f))
+                .into_iter()
+                .flat_map(|vs| vs.keys());
             let in_memory = self.by_field.get(f).into_iter().flat_map(|vs| vs.keys());
             merge_sorted(on_disk, in_memory).map(move |v| (f, v))
         })

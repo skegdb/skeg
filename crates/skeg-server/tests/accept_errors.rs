@@ -18,7 +18,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use skeg_server::Server;
-use skeg_server::failpoint::{accept_attempts, accept_retries, clear_accept_errors, inject_accept_errors};
+use skeg_server::failpoint::{
+    accept_attempts, accept_retries, clear_accept_errors, inject_accept_errors,
+};
 use skeg_server::ingress::IngressBudget;
 use skeg_server::memory::{Headroom, MemoryGovernor, MemorySource};
 
@@ -30,7 +32,9 @@ const STEP: Duration = Duration::from_secs(10);
 
 /// `f` within [`STEP`], or the test fails naming `what`.
 async fn within<T>(what: &str, f: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(STEP, f).await.unwrap_or_else(|_| panic!("{what}: no end within {STEP:?}"))
+    tokio::time::timeout(STEP, f)
+        .await
+        .unwrap_or_else(|_| panic!("{what}: no end within {STEP:?}"))
 }
 
 #[derive(Debug)]
@@ -47,7 +51,13 @@ fn budget() -> Arc<IngressBudget> {
         MemoryGovernor::new(Arc::new(Fixed(Headroom::Known(1 << 30))), None, Some(0))
             .expect("a governor over a fixed headroom"),
     );
-    Arc::new(IngressBudget::new(governor, None, Some(1 << 26), Some(Duration::ZERO), u64::from(u32::MAX)))
+    Arc::new(IngressBudget::new(
+        governor,
+        None,
+        Some(1 << 26),
+        Some(Duration::ZERO),
+        u64::from(u32::MAX),
+    ))
 }
 
 /// A RESP3 server with one connection slot; `stop` ends it and returns what `run` returned.
@@ -84,7 +94,12 @@ impl Running {
                 )
                 .await
         });
-        Self { addr, stop: Some(stop), task, _dir: dir }
+        Self {
+            addr,
+            stop: Some(stop),
+            task,
+            _dir: dir,
+        }
     }
 
     fn key(&self) -> String {
@@ -93,7 +108,9 @@ impl Running {
 
     async fn stop(mut self) -> std::io::Result<()> {
         let _ = self.stop.take().expect("stopped once").send(());
-        within("the server's stop", &mut self.task).await.expect("the server task")
+        within("the server's stop", &mut self.task)
+            .await
+            .expect("the server task")
     }
 }
 
@@ -105,8 +122,12 @@ impl Drop for Running {
 }
 
 async fn ping(addr: std::net::SocketAddr) -> String {
-    let mut s = within("connect", TcpStream::connect(addr)).await.expect("connect");
-    within("write", s.write_all(b"*1\r\n$4\r\nPING\r\n")).await.expect("write");
+    let mut s = within("connect", TcpStream::connect(addr))
+        .await
+        .expect("connect");
+    within("write", s.write_all(b"*1\r\n$4\r\nPING\r\n"))
+        .await
+        .expect("write");
     let mut buf = [0u8; 64];
     let n = within("the answer", s.read(&mut buf)).await.expect("read");
     String::from_utf8_lossy(&buf[..n]).into_owned()
@@ -118,9 +139,22 @@ async fn ping(addr: std::net::SocketAddr) -> String {
 /// skeg-platform; this is the loop's answer to a sample of each side.
 fn transient() -> Vec<i32> {
     #[allow(unused_mut)]
-    let mut codes = vec![libc::ECONNABORTED, libc::EINTR, libc::EMFILE, libc::ENFILE, libc::ENOMEM];
+    let mut codes = vec![
+        libc::ECONNABORTED,
+        libc::EINTR,
+        libc::EMFILE,
+        libc::ENFILE,
+        libc::ENOMEM,
+    ];
     #[cfg(target_os = "linux")]
-    codes.extend([libc::EPROTO, libc::ENETDOWN, libc::EOPNOTSUPP, libc::ENOBUFS, libc::EPERM, libc::ENONET]);
+    codes.extend([
+        libc::EPROTO,
+        libc::ENETDOWN,
+        libc::EOPNOTSUPP,
+        libc::ENOBUFS,
+        libc::EPERM,
+        libc::ENONET,
+    ]);
     codes
 }
 
@@ -142,8 +176,13 @@ async fn a_transient_accept_error_is_retried_and_the_next_connection_is_served()
         let ingress = budget();
         let srv = Running::start(&ingress, &[code]).await;
         assert_eq!(ping(srv.addr).await, "+PONG\r\n", "after errno {code}");
-        assert!(accept_attempts(&srv.key()) >= 2, "errno {code}: not retried");
-        srv.stop().await.expect("a transient error is not a failure of the run");
+        assert!(
+            accept_attempts(&srv.key()) >= 2,
+            "errno {code}: not retried"
+        );
+        srv.stop()
+            .await
+            .expect("a transient error is not a failure of the run");
     }
 }
 
@@ -162,7 +201,11 @@ async fn repeated_accept_errors_back_off_and_a_shutdown_ends_the_wait() {
     assert!(attempts <= 13, "{attempts} accepts in 600 ms: no backoff");
     let start = Instant::now();
     srv.stop().await.expect("a run stopped while backing off");
-    assert!(start.elapsed() < Duration::from_millis(200), "the shutdown waited out the backoff: {:?}", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_millis(200),
+        "the shutdown waited out the backoff: {:?}",
+        start.elapsed()
+    );
 }
 
 /// An error that says the listener itself is gone stops the server, with
@@ -178,8 +221,14 @@ async fn a_permanent_accept_error_stops_the_server_with_its_cause() {
             drop(srv);
             r
         });
-        let e = task.await.expect("the server stopped by itself").expect_err("a failed run");
-        assert!(e.to_string().contains("listener accept failed"), "errno {code}: {e}");
+        let e = task
+            .await
+            .expect("the server stopped by itself")
+            .expect_err("a failed run");
+        assert!(
+            e.to_string().contains("listener accept failed"),
+            "errno {code}: {e}"
+        );
     }
 }
 
@@ -200,10 +249,20 @@ fn running_out_of_descriptors_is_survived() {
         return emfile_child();
     }
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    command.args(["running_out_of_descriptors_is_survived", "--exact", "--nocapture", "--test-threads=1"]).env(CHILD, "1");
+    command
+        .args([
+            "running_out_of_descriptors_is_survived",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD, "1");
     let (code, stdout, stderr, _) = child::run_within(command, Duration::from_secs(60));
     assert_eq!(code, 0, "child failed:\n{stdout}\n{stderr}");
-    assert!(stdout.contains("running 1 test") && stdout.contains("emfile child: served after"), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("running 1 test") && stdout.contains("emfile child: served after"),
+        "{stdout}\n{stderr}"
+    );
 }
 
 /// The child runner ends what does not end by itself, within its limit, and
@@ -212,23 +271,41 @@ fn running_out_of_descriptors_is_survived() {
 /// process group the runner names, and again by command line.
 #[test]
 fn the_child_runner_ends_a_stuck_child_and_a_descendant_holding_its_pipe() {
-    for (what, script) in [("stuck", "sleep 62.{pid}"), ("held pipe", "sleep 61.{pid} & exit 0")] {
+    for (what, script) in [
+        ("stuck", "sleep 62.{pid}"),
+        ("held pipe", "sleep 61.{pid} & exit 0"),
+    ] {
         let mark = std::process::id();
         let script = script.replace("{pid}", &mark.to_string());
         let mut command = std::process::Command::new("sh");
         command.args(["-c", &script]);
         let started = Instant::now();
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| child::run_within(command, Duration::from_secs(1))));
-        let message = r.err().and_then(|e| e.downcast::<String>().ok()).unwrap_or_else(|| panic!("{what}: the runner returned"));
-        assert!(started.elapsed() < Duration::from_secs(1) + child::DRAIN, "{what}: {:?}", started.elapsed());
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            child::run_within(command, Duration::from_secs(1))
+        }));
+        let message = r
+            .err()
+            .and_then(|e| e.downcast::<String>().ok())
+            .unwrap_or_else(|| panic!("{what}: the runner returned"));
+        assert!(
+            started.elapsed() < Duration::from_secs(1) + child::DRAIN,
+            "{what}: {:?}",
+            started.elapsed()
+        );
         let group: u32 = message
             .strip_prefix("group ")
             .and_then(|m| m.split(':').next())
             .and_then(|g| g.parse().ok())
             .unwrap_or_else(|| panic!("{what}: no group in {message:?}"));
-        assert!(!child::group_alive(group), "{what}: group {group} still alive");
+        assert!(
+            !child::group_alive(group),
+            "{what}: group {group} still alive"
+        );
         let sleeping = format!("sleep {}", script.split_whitespace().nth(1).unwrap());
-        let alive = std::process::Command::new("pgrep").args(["-f", &sleeping]).output().unwrap();
+        let alive = std::process::Command::new("pgrep")
+            .args(["-f", &sleeping])
+            .output()
+            .unwrap();
         assert!(!alive.status.success(), "{what}: {sleeping} still alive");
     }
 }
@@ -243,12 +320,26 @@ const DRAIN_FATAL_CHILD: &str = "SKEG_DRAIN_FATAL_CHILD";
 #[test]
 fn a_drain_not_confirmed_stops_the_test_process() {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    command.args(["drain_fatal_child_", "--nocapture", "--test-threads=1"]).env(DRAIN_FATAL_CHILD, "1");
+    command
+        .args(["drain_fatal_child_", "--nocapture", "--test-threads=1"])
+        .env(DRAIN_FATAL_CHILD, "1");
     let (code, stdout, stderr, _) = child::run_within(command, Duration::from_secs(30));
-    assert_eq!(code, -1, "ended by a signal, not an exit:\n{stdout}\n{stderr}");
-    assert!(stderr.contains("still alive") && stderr.contains("stopping the test process"), "{stderr}");
-    assert!(stdout.contains("drain fatal: before"), "the fatal test did not run:\n{stdout}");
-    assert!(!stdout.contains("drain fatal: after"), "the test process went on:\n{stdout}");
+    assert_eq!(
+        code, -1,
+        "ended by a signal, not an exit:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("still alive") && stderr.contains("stopping the test process"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("drain fatal: before"),
+        "the fatal test did not run:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("drain fatal: after"),
+        "the test process went on:\n{stdout}"
+    );
 }
 
 #[test]
@@ -274,7 +365,9 @@ fn drain_fatal_child_b_sentinel() {
 #[test]
 fn the_drain_check_sees_a_live_group() {
     let mut command = std::process::Command::new("sh");
-    command.args(["-c", "sleep 30 & sleep 30"]).stdin(std::process::Stdio::null());
+    command
+        .args(["-c", "sleep 30 & sleep 30"])
+        .stdin(std::process::Stdio::null());
     child::in_own_group(&mut command);
     let mut c = command.spawn().expect("spawn");
     let pid = c.id();
@@ -282,7 +375,10 @@ fn the_drain_check_sees_a_live_group() {
     child::kill_group(pid);
     let _ = c.wait();
     assert!(!live, "a live group read as gone");
-    assert!(child::group_gone_within(pid, child::DRAIN), "group {pid} still alive after SIGKILL");
+    assert!(
+        child::group_gone_within(pid, child::DRAIN),
+        "group {pid} still alive after SIGKILL"
+    );
 }
 
 /// Retries the EMFILE child waits for: Linux keeps failing the queued
@@ -290,10 +386,21 @@ fn the_drain_check_sees_a_live_group() {
 const RETRIES_OUT_OF_DESCRIPTORS: u64 = if cfg!(target_os = "macos") { 1 } else { 4 };
 
 fn emfile_child() {
-    let lim = libc::rlimit { rlim_cur: LIMIT, rlim_max: LIMIT };
+    let lim = libc::rlimit {
+        rlim_cur: LIMIT,
+        rlim_max: LIMIT,
+    };
     // SAFETY: setrlimit reads the struct it is given.
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) }, 0, "setrlimit");
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    assert_eq!(
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) },
+        0,
+        "setrlimit"
+    );
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     rt.block_on(async {
         let ingress = budget();
         let srv = Running::start(&ingress, &[]).await;

@@ -877,12 +877,20 @@ async fn a_wide_mget_of_absent_keys_is_charged_for_its_own_preflight() {
 /// `Gate` lets it go.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wide_mget_is_refused_before_the_shard_measures_it() {
-    use skeg_server::failpoint::{SearchFailpoint::ShardHoldsTheSizes, arm_search_gate_at, fired_search_gate_at, wait_search_reached};
+    use skeg_server::failpoint::{
+        SearchFailpoint::ShardHoldsTheSizes, arm_search_gate_at, fired_search_gate_at,
+        wait_search_reached,
+    };
     const MEASURED: &str = "the shard measured a request whose preflight was not granted";
     let ingress = budget(4 * 1024 * 1024);
     let (addr, fx) = resp3_server(&ingress, 8).await;
-    let keys: Vec<Vec<u8>> = (0..4000).map(|i| format!("wide-{}-{i}", addr.port()).into_bytes()).collect();
-    let gate = Gate(ShardHoldsTheSizes, String::from_utf8(keys[0].clone()).unwrap());
+    let keys: Vec<Vec<u8>> = (0..4000)
+        .map(|i| format!("wide-{}-{i}", addr.port()).into_bytes())
+        .collect();
+    let gate = Gate(
+        ShardHoldsTheSizes,
+        String::from_utf8(keys[0].clone()).unwrap(),
+    );
     arm_search_gate_at(gate.0, &gate.1);
 
     let mut s = TcpStream::connect(addr).await.expect("connect");
@@ -907,21 +915,51 @@ async fn a_wide_mget_is_refused_before_the_shard_measures_it() {
 /// credit is. The listener's runtime is
 /// dropped whole, so no task of it remains to keep anything. All the credit
 /// held at the gate stays until the shard lets go, then comes back whole.
-async fn a_cancelled_read_keeps_its_credit(native: bool, keys: usize, at: skeg_server::failpoint::SearchFailpoint) {
-    use skeg_server::failpoint::{SearchFailpoint::ShardHoldsTheSizes, arm_search_gate_at, release_search_gate_at, wait_search_reached};
+async fn a_cancelled_read_keeps_its_credit(
+    native: bool,
+    keys: usize,
+    at: skeg_server::failpoint::SearchFailpoint,
+) {
+    use skeg_server::failpoint::{
+        SearchFailpoint::ShardHoldsTheSizes, arm_search_gate_at, release_search_gate_at,
+        wait_search_reached,
+    };
     let ingress = budget(CAP);
     let (addr, mut listener) = OwnRuntime::start(&ingress, native, 0);
     // Keys of this listener alone: the gate is keyed by the first one, and
     // the tests of this binary run at once.
-    let names: Vec<Vec<u8>> = (0..keys).map(|i| format!("cancelled-{}-{i}", addr.port()).into_bytes()).collect();
+    let names: Vec<Vec<u8>> = (0..keys)
+        .map(|i| format!("cancelled-{}-{i}", addr.port()).into_bytes())
+        .collect();
     let mut seeder = TcpStream::connect(addr).await.expect("connect");
     for (i, k) in names.iter().enumerate() {
         if native {
-            seeder.write_all(&skeg_proto::encode_set(i as u64, k, &vec![b'v'; VALUE], Flags::empty())).await.unwrap();
-            assert_eq!(native_reply(&mut seeder, Duration::from_secs(30)).await.header.op, Op::Ok);
+            seeder
+                .write_all(&skeg_proto::encode_set(
+                    i as u64,
+                    k,
+                    &vec![b'v'; VALUE],
+                    Flags::empty(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                native_reply(&mut seeder, Duration::from_secs(30))
+                    .await
+                    .header
+                    .op,
+                Op::Ok
+            );
         } else {
-            seeder.write_all(&resp_array(&[b"SET", k, &vec![b'v'; VALUE]])).await.unwrap();
-            assert!(read_reply(&mut seeder, Duration::from_secs(30)).await.starts_with(b"+OK"));
+            seeder
+                .write_all(&resp_array(&[b"SET", k, &vec![b'v'; VALUE]]))
+                .await
+                .unwrap();
+            assert!(
+                read_reply(&mut seeder, Duration::from_secs(30))
+                    .await
+                    .starts_with(b"+OK")
+            );
         }
     }
     drop(seeder);
@@ -941,9 +979,15 @@ async fn a_cancelled_read_keeps_its_credit(native: bool, keys: usize, at: skeg_s
     wait_search_reached(at, &gate.1).await;
     let admitted = ingress.held_bytes();
     if at != ShardHoldsTheSizes {
-        assert!(admitted >= idle + VALUE as u64, "fixture: the read was admitted for its value ({idle} -> {admitted})");
+        assert!(
+            admitted >= idle + VALUE as u64,
+            "fixture: the read was admitted for its value ({idle} -> {admitted})"
+        );
     } else {
-        assert!(admitted > 0, "fixture: the connection holds credit while the shard measures");
+        assert!(
+            admitted > 0,
+            "fixture: the connection holds credit while the shard measures"
+        );
     }
 
     tokio::task::block_in_place(|| listener.end());
@@ -955,7 +999,11 @@ async fn a_cancelled_read_keeps_its_credit(native: bool, keys: usize, at: skeg_s
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     while ingress.held_bytes() != 0 {
-        assert!(Instant::now() < deadline, "native={native} keys={keys} at={at:?}: the credit did not come back once the shard let go: {}", ingress.held_bytes());
+        assert!(
+            Instant::now() < deadline,
+            "native={native} keys={keys} at={at:?}: the credit did not come back once the shard let go: {}",
+            ingress.held_bytes()
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     drop(s);
@@ -963,68 +1011,155 @@ async fn a_cancelled_read_keeps_its_credit(native: bool, keys: usize, at: skeg_s
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_resp3_get_keeps_its_credit_until_the_shard_lets_go() {
-    a_cancelled_read_keeps_its_credit(false, 1, skeg_server::failpoint::SearchFailpoint::ShardHoldsTheRead).await;
+    a_cancelled_read_keeps_its_credit(
+        false,
+        1,
+        skeg_server::failpoint::SearchFailpoint::ShardHoldsTheRead,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_resp3_mget_keeps_its_credit_until_the_shard_lets_go() {
-    a_cancelled_read_keeps_its_credit(false, 3, skeg_server::failpoint::SearchFailpoint::ShardHoldsTheRead).await;
+    a_cancelled_read_keeps_its_credit(
+        false,
+        3,
+        skeg_server::failpoint::SearchFailpoint::ShardHoldsTheRead,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_native_get_keeps_its_credit_until_the_shard_lets_go() {
-    a_cancelled_read_keeps_its_credit(true, 1, skeg_server::failpoint::SearchFailpoint::ShardHoldsTheRead).await;
+    a_cancelled_read_keeps_its_credit(
+        true,
+        1,
+        skeg_server::failpoint::SearchFailpoint::ShardHoldsTheRead,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_native_mget_keeps_its_credit_until_the_shard_lets_go() {
-    a_cancelled_read_keeps_its_credit(true, 3, skeg_server::failpoint::SearchFailpoint::ShardHoldsTheRead).await;
+    a_cancelled_read_keeps_its_credit(
+        true,
+        3,
+        skeg_server::failpoint::SearchFailpoint::ShardHoldsTheRead,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_resp3_mget_keeps_its_credit_while_the_shard_measures() {
-    a_cancelled_read_keeps_its_credit(false, 3, skeg_server::failpoint::SearchFailpoint::ShardHoldsTheSizes).await;
+    a_cancelled_read_keeps_its_credit(
+        false,
+        3,
+        skeg_server::failpoint::SearchFailpoint::ShardHoldsTheSizes,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_native_mget_keeps_its_credit_while_the_shard_measures() {
-    a_cancelled_read_keeps_its_credit(true, 3, skeg_server::failpoint::SearchFailpoint::ShardHoldsTheSizes).await;
+    a_cancelled_read_keeps_its_credit(
+        true,
+        3,
+        skeg_server::failpoint::SearchFailpoint::ShardHoldsTheSizes,
+    )
+    .await;
 }
 
 /// A VGET whose listener ends while the shard holds the vector: the credit
 /// its reply was admitted against stays until the shard lets go, then comes
 /// back whole. The shard is held at `at`, keyed by the index's name.
-async fn a_cancelled_vget_keeps_its_credit(native: bool, at: skeg_server::failpoint::SearchFailpoint) {
+async fn a_cancelled_vget_keeps_its_credit(
+    native: bool,
+    at: skeg_server::failpoint::SearchFailpoint,
+) {
     use skeg_server::failpoint::{arm_search_gate_at, release_search_gate_at, wait_search_reached};
     let ingress = budget(CAP);
     let (addr, mut listener) = OwnRuntime::start(&ingress, native, 0);
     let name = format!("vget_{}", addr.port());
     let mut s = TcpStream::connect(addr).await.expect("connect");
     if native {
-        s.write_all(&skeg_proto::encode_vindex_create_v2(1, &name, 4, 0, 0, 0)).await.unwrap();
-        assert_eq!(native_reply(&mut s, Duration::from_secs(30)).await.header.op, Op::Ok);
-        s.write_all(&skeg_proto::encode_vset(2, &name, 1, &[1.0, 2.0, 3.0, 4.0], Flags::empty())).await.unwrap();
-        assert_eq!(native_reply(&mut s, Duration::from_secs(30)).await.header.op, Op::Ok);
+        s.write_all(&skeg_proto::encode_vindex_create_v2(1, &name, 4, 0, 0, 0))
+            .await
+            .unwrap();
+        assert_eq!(
+            native_reply(&mut s, Duration::from_secs(30))
+                .await
+                .header
+                .op,
+            Op::Ok
+        );
+        s.write_all(&skeg_proto::encode_vset(
+            2,
+            &name,
+            1,
+            &[1.0, 2.0, 3.0, 4.0],
+            Flags::empty(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            native_reply(&mut s, Duration::from_secs(30))
+                .await
+                .header
+                .op,
+            Op::Ok
+        );
     } else {
-        s.write_all(&resp_array(&[b"SKEG.VINDEX.CREATE", name.as_bytes(), b"4", b"KIND", b"f32", b"BACKEND", b"flat", b"PERSISTENCE", b"ephemeral"])).await.unwrap();
-        assert!(read_reply(&mut s, Duration::from_secs(30)).await.starts_with(b"+OK"));
-        let vector: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0].iter().flat_map(|x| x.to_le_bytes()).collect();
-        s.write_all(&resp_array(&[b"SKEG.VSET", name.as_bytes(), b"1", &vector])).await.unwrap();
+        s.write_all(&resp_array(&[
+            b"SKEG.VINDEX.CREATE",
+            name.as_bytes(),
+            b"4",
+            b"KIND",
+            b"f32",
+            b"BACKEND",
+            b"flat",
+            b"PERSISTENCE",
+            b"ephemeral",
+        ]))
+        .await
+        .unwrap();
+        assert!(
+            read_reply(&mut s, Duration::from_secs(30))
+                .await
+                .starts_with(b"+OK")
+        );
+        let vector: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        s.write_all(&resp_array(&[b"SKEG.VSET", name.as_bytes(), b"1", &vector]))
+            .await
+            .unwrap();
         let set = read_reply(&mut s, Duration::from_secs(30)).await;
-        assert!(!set.starts_with(b"-"), "fixture: the vector was not set: {}", String::from_utf8_lossy(&set));
+        assert!(
+            !set.starts_with(b"-"),
+            "fixture: the vector was not set: {}",
+            String::from_utf8_lossy(&set)
+        );
     }
     let gate = Gate(at, name.clone());
     let idle = ingress.held_bytes();
 
     arm_search_gate_at(at, &gate.1);
     if native {
-        s.write_all(&skeg_proto::encode_vget(3, &name, 1)).await.unwrap();
+        s.write_all(&skeg_proto::encode_vget(3, &name, 1))
+            .await
+            .unwrap();
     } else {
-        s.write_all(&resp_array(&[b"SKEG.VGET", name.as_bytes(), b"1"])).await.unwrap();
+        s.write_all(&resp_array(&[b"SKEG.VGET", name.as_bytes(), b"1"]))
+            .await
+            .unwrap();
     }
     wait_search_reached(at, &gate.1).await;
     let admitted = ingress.held_bytes();
-    assert!(admitted > idle, "fixture: the VGET's reply was admitted ({idle} -> {admitted})");
+    assert!(
+        admitted > idle,
+        "fixture: the VGET's reply was admitted ({idle} -> {admitted})"
+    );
 
     tokio::task::block_in_place(|| listener.end());
     let while_held = ingress.held_bytes();
@@ -1035,7 +1170,11 @@ async fn a_cancelled_vget_keeps_its_credit(native: bool, at: skeg_server::failpo
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     while ingress.held_bytes() != 0 {
-        assert!(Instant::now() < deadline, "native={native} VGET: the credit did not come back once the shard let go: {}", ingress.held_bytes());
+        assert!(
+            Instant::now() < deadline,
+            "native={native} VGET: the credit did not come back once the shard let go: {}",
+            ingress.held_bytes()
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     drop(s);
@@ -1043,25 +1182,44 @@ async fn a_cancelled_vget_keeps_its_credit(native: bool, at: skeg_server::failpo
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_native_vget_keeps_its_credit_until_the_shard_lets_go() {
-    a_cancelled_vget_keeps_its_credit(true, skeg_server::failpoint::SearchFailpoint::ShardHoldsTheRead).await;
+    a_cancelled_vget_keeps_its_credit(
+        true,
+        skeg_server::failpoint::SearchFailpoint::ShardHoldsTheRead,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_resp3_vget_keeps_its_credit_until_the_shard_lets_go() {
-    a_cancelled_vget_keeps_its_credit(false, skeg_server::failpoint::SearchFailpoint::ShardHoldsTheRead).await;
+    a_cancelled_vget_keeps_its_credit(
+        false,
+        skeg_server::failpoint::SearchFailpoint::ShardHoldsTheRead,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_resp3_mget_keeps_its_credit_while_the_shard_has_the_reply() {
-    a_cancelled_read_keeps_its_credit(false, 3, skeg_server::failpoint::SearchFailpoint::ShardAnswered).await;
+    a_cancelled_read_keeps_its_credit(
+        false,
+        3,
+        skeg_server::failpoint::SearchFailpoint::ShardAnswered,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_native_get_keeps_its_credit_while_the_shard_has_the_reply() {
-    a_cancelled_read_keeps_its_credit(true, 1, skeg_server::failpoint::SearchFailpoint::ShardAnswered).await;
+    a_cancelled_read_keeps_its_credit(
+        true,
+        1,
+        skeg_server::failpoint::SearchFailpoint::ShardAnswered,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_native_vget_keeps_its_credit_while_the_shard_has_the_reply() {
-    a_cancelled_vget_keeps_its_credit(true, skeg_server::failpoint::SearchFailpoint::ShardAnswered).await;
+    a_cancelled_vget_keeps_its_credit(true, skeg_server::failpoint::SearchFailpoint::ShardAnswered)
+        .await;
 }

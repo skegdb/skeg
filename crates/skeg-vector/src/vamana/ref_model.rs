@@ -24,7 +24,8 @@ pub(super) struct Model {
 
 impl Model {
     pub fn new(base: impl IntoIterator<Item = (u64, Vec<f32>)>) -> Self {
-        let live: HashMap<u64, (u64, Vec<f32>)> = base.into_iter().map(|(id, v)| (id, (0, v))).collect();
+        let live: HashMap<u64, (u64, Vec<f32>)> =
+            base.into_iter().map(|(id, v)| (id, (0, v))).collect();
         Self {
             known: live.keys().map(|&id| (id, 0)).collect(),
             live,
@@ -35,7 +36,8 @@ impl Model {
     }
 
     pub fn insert(&mut self, idx: &mut DiskVamanaIndex, id: u64, v: &[f32], ver: u64) {
-        idx.insert_versioned(id, v, VectorVersion::new(ver)).unwrap();
+        idx.insert_versioned(id, v, VectorVersion::new(ver))
+            .unwrap();
         if ver >= self.known.get(&id).copied().unwrap_or(0) {
             if let Some((_, old)) = self.live.get(&id) {
                 self.origin.entry(id).or_insert_with(|| old.clone());
@@ -61,7 +63,8 @@ impl Model {
     /// under `bench-jemalloc`.
     #[cfg(not(feature = "bench-jemalloc"))]
     pub fn reference(&self) -> super::filtered_trace::Reference {
-        super::filtered_trace::Reference { live: self.live.clone() }
+        super::filtered_trace::Reference {
+            live: self.live.clone(),
+        }
     }
 }
-

@@ -14,7 +14,12 @@ const CHILD: &str = "SKEG_TEST_PROCESS_WATCH";
 /// Run `test` alone in a child process and read what its watch saw.
 fn in_child(test: &str) -> Watched {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([&format!("process_watch_tests::{test}"), "--exact", "--nocapture", "--test-threads=1"])
+        .args([
+            &format!("process_watch_tests::{test}"),
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env(CHILD, "1")
         .output()
         .unwrap();
@@ -22,9 +27,24 @@ fn in_child(test: &str) -> Watched {
     let line = stdout
         .lines()
         .find_map(|l| l.split_once("PROCESS-WATCH ").map(|(_, m)| m.to_owned()))
-        .unwrap_or_else(|| panic!("{test}: no watch\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr)));
-    let field = |k: &str| line.split(' ').find_map(|f| f.strip_prefix(&format!("{k}="))).unwrap().parse::<i64>().unwrap();
-    Watched { deficit: field("deficit"), unwatched: field("unwatched") as isize, credit: field("credit") }
+        .unwrap_or_else(|| {
+            panic!(
+                "{test}: no watch\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+    let field = |k: &str| {
+        line.split(' ')
+            .find_map(|f| f.strip_prefix(&format!("{k}=")))
+            .unwrap()
+            .parse::<i64>()
+            .unwrap()
+    };
+    Watched {
+        deficit: field("deficit"),
+        unwatched: field("unwatched") as isize,
+        credit: field("credit"),
+    }
 }
 
 /// In the child: `case` runs on another thread, started and parked before
@@ -52,7 +72,10 @@ fn watch(case: impl FnOnce(&Arc<MemoryGovernor>) + Send + 'static) {
     done.wait();
     let seen = watch.finish();
     worker.join().unwrap();
-    println!("PROCESS-WATCH deficit={} unwatched={} credit={}", seen.deficit, seen.unwatched, seen.credit);
+    println!(
+        "PROCESS-WATCH deficit={} unwatched={} credit={}",
+        seen.deficit, seen.unwatched, seen.credit
+    );
 }
 
 fn hold(bytes: usize) -> Vec<u8> {
@@ -169,7 +192,10 @@ fn jobs_that_keep_the_order_are_never_short_however_they_interleave() {
         for j in jobs {
             j.join().unwrap();
         }
-        println!("PROCESS-WATCH deficit={} unwatched={} credit={}", seen.deficit, seen.unwatched, seen.credit);
+        println!(
+            "PROCESS-WATCH deficit={} unwatched={} credit={}",
+            seen.deficit, seen.unwatched, seen.credit
+        );
         return;
     }
     let w = in_child("jobs_that_keep_the_order_are_never_short_however_they_interleave");
@@ -199,12 +225,16 @@ fn a_watch_armed_inside_one_is_refused_and_the_outer_keeps_its_deficit() {
         let other = MemoryGovernor::unlimited_for_tests();
         let outer = ProcessWatch::arm(&governor);
         let before = hold(4000);
-        let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ProcessWatch::arm(&other)));
+        let inner =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ProcessWatch::arm(&other)));
         let after = hold(1000);
         let seen = outer.finish();
         drop((before, after));
         assert!(inner.is_err(), "a watch inside a watch was armed");
-        println!("PROCESS-WATCH deficit={} unwatched={} credit={}", seen.deficit, seen.unwatched, seen.credit);
+        println!(
+            "PROCESS-WATCH deficit={} unwatched={} credit={}",
+            seen.deficit, seen.unwatched, seen.credit
+        );
         return;
     }
     let w = in_child("a_watch_armed_inside_one_is_refused_and_the_outer_keeps_its_deficit");
@@ -225,7 +255,10 @@ fn memory_from_before_the_watch_freed_inside_it_covers_nothing() {
         let uncredited = hold(4000);
         let seen = watch.finish();
         drop(uncredited);
-        println!("PROCESS-WATCH deficit={} unwatched={} credit={}", seen.deficit, seen.unwatched, seen.credit);
+        println!(
+            "PROCESS-WATCH deficit={} unwatched={} credit={}",
+            seen.deficit, seen.unwatched, seen.credit
+        );
         return;
     }
     let w = in_child("memory_from_before_the_watch_freed_inside_it_covers_nothing");
@@ -244,7 +277,10 @@ fn memory_from_before_the_watch_grown_inside_it_counts_whole() {
         grown.reserve_exact(3000);
         let seen = watch.finish();
         drop(grown);
-        println!("PROCESS-WATCH deficit={} unwatched={} credit={}", seen.deficit, seen.unwatched, seen.credit);
+        println!(
+            "PROCESS-WATCH deficit={} unwatched={} credit={}",
+            seen.deficit, seen.unwatched, seen.credit
+        );
         return;
     }
     let w = in_child("memory_from_before_the_watch_grown_inside_it_counts_whole");

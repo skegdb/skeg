@@ -19,9 +19,12 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 use skeg_vector::{DiskVamanaIndex, QuantKind};
 
-use super::registry::RegistryEntry;
 use super::inspect_kernels::{FieldValue, encode_row};
-use super::{BlobScope, SCRATCH, VectorBackend, Vindex, ensure_payload_loaded, read_registry, tenant_of_scoped_index};
+use super::registry::RegistryEntry;
+use super::{
+    BlobScope, SCRATCH, VectorBackend, Vindex, ensure_payload_loaded, read_registry,
+    tenant_of_scoped_index,
+};
 use crate::payload::{PayloadIndex, Value, parse_fields, parse_filter};
 
 /// Version of the digest's encoding: bumped by any change to what
@@ -118,17 +121,28 @@ pub(crate) struct IdDiff {
 
 /// Two sorted id sets, compared id by id: equal counts are not equal sets.
 pub(crate) fn compare_ids(reference: &[u64], served: &[u64]) -> Result<(), IdDiff> {
-    let (r, s): (BTreeSet<u64>, BTreeSet<u64>) = (reference.iter().copied().collect(), served.iter().copied().collect());
+    let (r, s): (BTreeSet<u64>, BTreeSet<u64>) = (
+        reference.iter().copied().collect(),
+        served.iter().copied().collect(),
+    );
     let d = IdDiff {
         only_reference: r.difference(&s).copied().collect(),
         only_served: s.difference(&r).copied().collect(),
     };
-    if d.only_reference.is_empty() && d.only_served.is_empty() { Ok(()) } else { Err(d) }
+    if d.only_reference.is_empty() && d.only_served.is_empty() {
+        Ok(())
+    } else {
+        Err(d)
+    }
 }
 
 /// The served sets against the reference, filter by filter, id by id; a
 /// filter the served run did not answer is a failure too.
-pub(crate) fn served_check(cond: Served, reference: &BTreeMap<String, Vec<u64>>, run: &ServedRun) -> Check {
+pub(crate) fn served_check(
+    cond: Served,
+    reference: &BTreeMap<String, Vec<u64>>,
+    run: &ServedRun,
+) -> Check {
     let failed: Vec<String> = reference
         .iter()
         .filter_map(|(f, ids)| match run.matches.get(f) {
@@ -138,7 +152,11 @@ pub(crate) fn served_check(cond: Served, reference: &BTreeMap<String, Vec<u64>>,
         .collect();
     Check {
         name: format!("served matches: {cond:?}"),
-        outcome: if failed.is_empty() { Outcome::Passed } else { Outcome::Failed(failed.join("; ")) },
+        outcome: if failed.is_empty() {
+            Outcome::Passed
+        } else {
+            Outcome::Failed(failed.join("; "))
+        },
     }
 }
 
@@ -161,21 +179,49 @@ pub(crate) struct Report {
 #[derive(Debug)]
 #[allow(dead_code)] // the fields are read through `Debug`: the failed check's detail in the JSON report
 pub(crate) enum InspectError {
-    Io { path: PathBuf, error: String },
+    Io {
+        path: PathBuf,
+        error: String,
+    },
     Layout(String),
     /// The shards' catalogues do not describe one store.
     Catalog(String),
     /// A value log that does not read cleanly to its end.
-    Store { shard: usize, structure: skeg_core::verify::Structure, detail: String },
-    Engine { shard: usize, index: String, error: String },
-    Payload { shard: usize, id: Option<u64>, error: String },
-    Duplicate { id: u64, shards: (usize, usize) },
-    Version { shard: usize, id: u64, error: String },
-    Filter { filter: String, error: String },
+    Store {
+        shard: usize,
+        structure: skeg_core::verify::Structure,
+        detail: String,
+    },
+    Engine {
+        shard: usize,
+        index: String,
+        error: String,
+    },
+    Payload {
+        shard: usize,
+        id: Option<u64>,
+        error: String,
+    },
+    Duplicate {
+        id: u64,
+        shards: (usize, usize),
+    },
+    Version {
+        shard: usize,
+        id: u64,
+        error: String,
+    },
+    Filter {
+        filter: String,
+        error: String,
+    },
 }
 
 fn io_err(path: &Path) -> impl FnOnce(io::Error) -> InspectError + '_ {
-    move |e| InspectError::Io { path: path.to_path_buf(), error: e.to_string() }
+    move |e| InspectError::Io {
+        path: path.to_path_buf(),
+        error: e.to_string(),
+    }
 }
 
 /// A row's bytes in the digest, through the one encoding
@@ -193,7 +239,14 @@ pub(crate) fn encode_record(r: &Record) -> Vec<u8> {
         })
         .collect();
     let mut out = Vec::with_capacity(24 + r.vector.len() * 4);
-    encode_row(&mut out, r.id, r.version, &r.vector, r.blob.as_deref(), &fields);
+    encode_row(
+        &mut out,
+        r.id,
+        r.version,
+        &r.vector,
+        r.blob.as_deref(),
+        &fields,
+    );
     out
 }
 
@@ -202,10 +255,22 @@ pub(crate) fn encode_record(r: &Record) -> Vec<u8> {
 /// is allowed.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Node {
-    Dir { mode: u32, mtime_ns: i128 },
-    File { len: u64, mode: u32, mtime_ns: i128, sha256: [u8; 32] },
-    Symlink { target: PathBuf },
-    Other { mode: u32 },
+    Dir {
+        mode: u32,
+        mtime_ns: i128,
+    },
+    File {
+        len: u64,
+        mode: u32,
+        mtime_ns: i128,
+        sha256: [u8; 32],
+    },
+    Symlink {
+        target: PathBuf,
+    },
+    Other {
+        mode: u32,
+    },
 }
 
 /// Every entry under `root` and `root` itself (the empty path): files hashed
@@ -232,12 +297,22 @@ pub(crate) fn tree_manifest(root: &Path) -> io::Result<BTreeMap<PathBuf, Node>> 
             let mtime_ns = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
             let rel = p.strip_prefix(root).expect("under root").to_path_buf();
             let node = if m.file_type().is_symlink() {
-                Node::Symlink { target: std::fs::read_link(&p)? }
+                Node::Symlink {
+                    target: std::fs::read_link(&p)?,
+                }
             } else if m.is_dir() {
                 walk(root, &p, out)?;
-                Node::Dir { mode: m.mode(), mtime_ns }
+                Node::Dir {
+                    mode: m.mode(),
+                    mtime_ns,
+                }
             } else if m.is_file() {
-                Node::File { len: m.len(), mode: m.mode(), mtime_ns, sha256: sha256_of(&p)? }
+                Node::File {
+                    len: m.len(),
+                    mode: m.mode(),
+                    mtime_ns,
+                    sha256: sha256_of(&p)?,
+                }
             } else {
                 Node::Other { mode: m.mode() }
             };
@@ -249,14 +324,23 @@ pub(crate) fn tree_manifest(root: &Path) -> io::Result<BTreeMap<PathBuf, Node>> 
     walk(root, root, &mut out)?;
     let m = std::fs::symlink_metadata(root)?;
     let mtime_ns = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
-    out.insert(PathBuf::new(), Node::Dir { mode: m.mode(), mtime_ns });
+    out.insert(
+        PathBuf::new(),
+        Node::Dir {
+            mode: m.mode(),
+            mtime_ns,
+        },
+    );
     Ok(out)
 }
 
 /// The rows of one index across shards, by id: `(id, version, shard)`,
 /// through the one merge (`inspect_kernels::merge_ids`) its proof is about.
-pub(crate) fn merge_ids(per_shard: Vec<Vec<(u64, u64)>>) -> Result<Vec<(u64, u64, usize)>, InspectError> {
-    super::inspect_kernels::merge_ids(per_shard).map_err(|(id, a, b)| InspectError::Duplicate { id, shards: (a, b) })
+pub(crate) fn merge_ids(
+    per_shard: Vec<Vec<(u64, u64)>>,
+) -> Result<Vec<(u64, u64, usize)>, InspectError> {
+    super::inspect_kernels::merge_ids(per_shard)
+        .map_err(|(id, a, b)| InspectError::Duplicate { id, shards: (a, b) })
 }
 
 fn residues_of_index(vdir: &Path) -> Result<Vec<String>, InspectError> {
@@ -273,7 +357,11 @@ fn residues_of_index(vdir: &Path) -> Result<Vec<String>, InspectError> {
             && hex.bytes().all(|b| b.is_ascii_hexdigit())
         {
             out.push(name);
-        } else if name.strip_prefix("run-").is_some_and(|n| n.parse::<u64>().is_ok()) && !e.path().join("run.ok").exists() {
+        } else if name
+            .strip_prefix("run-")
+            .is_some_and(|n| n.parse::<u64>().is_ok())
+            && !e.path().join("run.ok").exists()
+        {
             out.push(format!("{name} (no run.ok)"));
         }
     }
@@ -301,24 +389,36 @@ fn check_catalogues(base: &Path, n_shards: usize) -> Result<Vec<Vec<RegistryEntr
         let entries = read_registry(&dir).map_err(io_err(&dir))?;
         let listed: BTreeSet<String> = entries.iter().map(|e| e.name.clone()).collect();
         if let Some(name) = dirs.difference(&listed).next() {
-            return Err(InspectError::Catalog(format!("shard {shard}: vindex-{name} is not in its catalogue")));
+            return Err(InspectError::Catalog(format!(
+                "shard {shard}: vindex-{name} is not in its catalogue"
+            )));
         }
         per_shard.push(entries);
     }
-    let names: BTreeSet<&str> = per_shard.iter().flatten().map(|e| e.name.as_str()).collect();
+    let names: BTreeSet<&str> = per_shard
+        .iter()
+        .flatten()
+        .map(|e| e.name.as_str())
+        .collect();
     for name in names {
         let mut first: Option<&RegistryEntry> = None;
         for (shard, entries) in per_shard.iter().enumerate() {
             let Some(e) = entries.iter().find(|e| e.name == name) else {
-                return Err(InspectError::Catalog(format!("index '{name}' is missing from shard {shard}")));
+                return Err(InspectError::Catalog(format!(
+                    "index '{name}' is missing from shard {shard}"
+                )));
             };
             match first {
                 None => first = Some(e),
                 Some(f) if f.generation != e.generation => {
-                    return Err(InspectError::Catalog(format!("index '{name}': shard {shard} holds another generation")));
+                    return Err(InspectError::Catalog(format!(
+                        "index '{name}': shard {shard} holds another generation"
+                    )));
                 }
                 Some(f) if (f.kind, f.dim) != (e.kind, e.dim) => {
-                    return Err(InspectError::Catalog(format!("index '{name}': shard {shard} holds another tier or dimension")));
+                    return Err(InspectError::Catalog(format!(
+                        "index '{name}': shard {shard} holds another tier or dimension"
+                    )));
                 }
                 Some(_) => {}
             }
@@ -348,22 +448,50 @@ async fn served_matches(
     allow_cache: bool,
 ) -> Result<ServedRun, InspectError> {
     let governor = crate::memory::MemoryGovernor::unlimited_for_tests();
-    let mut run = ServedRun { cache_used: vec![false; vlogs.len()], matches: BTreeMap::new() };
+    let mut run = ServedRun {
+        cache_used: vec![false; vlogs.len()],
+        matches: BTreeMap::new(),
+    };
     for (name, opened) in by_name {
         for o in opened {
             let idx = DiskVamanaIndex::open_with_tier_full_read_only(&o.vdir, o.tier, false, false)
-                .map_err(|e| InspectError::Engine { shard: o.shard, index: name.clone(), error: e.to_string() })?;
+                .map_err(|e| InspectError::Engine {
+                    shard: o.shard,
+                    index: name.clone(),
+                    error: e.to_string(),
+                })?;
             let entry = std::sync::Arc::new(super::index_lock::IndexLock::new(
                 name,
-                Vindex::recovered(name, VectorBackend::Disk(Box::new(idx)), o.kind, o.generation, std::sync::Arc::clone(&governor)),
+                Vindex::recovered(
+                    name,
+                    VectorBackend::Disk(Box::new(idx)),
+                    o.kind,
+                    o.generation,
+                    std::sync::Arc::clone(&governor),
+                ),
             ));
-            let rebuilt = ensure_payload_loaded(&vlogs[o.shard], &o.vdir, &entry, o.tenant, name, allow_cache, &governor)
-                .await
-                .map_err(|error| InspectError::Payload { shard: o.shard, id: None, error })?;
+            let rebuilt = ensure_payload_loaded(
+                &vlogs[o.shard],
+                &o.vdir,
+                &entry,
+                o.tenant,
+                name,
+                allow_cache,
+                &governor,
+            )
+            .await
+            .map_err(|error| InspectError::Payload {
+                shard: o.shard,
+                id: None,
+                error,
+            })?;
             run.cache_used[o.shard] = !rebuilt;
             let guard = entry.read();
             for (f, p) in filters.iter().zip(parsed) {
-                run.matches.entry((*f).to_owned()).or_default().extend(p.evaluate(&guard.payload));
+                run.matches
+                    .entry((*f).to_owned())
+                    .or_default()
+                    .extend(p.evaluate(&guard.payload));
             }
         }
     }
@@ -377,17 +505,31 @@ async fn served_matches(
 /// Inspect the copy at `base`. `filters` are evaluated against the one index
 /// the store holds; `keep_records` returns every row (tests; a corpus would
 /// not fit).
-pub(crate) async fn inspect_copy(base: &Path, filters: &[&str], keep_records: bool) -> Result<Report, InspectError> {
-    let layout = crate::layout_manifest::LayoutManifest::open_or_migrate(base, crate::layout_manifest::OpenMode::ReadOnly)
-        .map_err(|e| InspectError::Layout(e.to_string()))?;
+pub(crate) async fn inspect_copy(
+    base: &Path,
+    filters: &[&str],
+    keep_records: bool,
+) -> Result<Report, InspectError> {
+    let layout = crate::layout_manifest::LayoutManifest::open_or_migrate(
+        base,
+        crate::layout_manifest::OpenMode::ReadOnly,
+    )
+    .map_err(|e| InspectError::Layout(e.to_string()))?;
     let n_shards = layout.shard_count().get();
     let pending = crate::catalog_intent::pending(base).map_err(io_err(base))?;
     if !pending.is_empty() {
-        return Err(InspectError::Layout(format!("unfinished catalogue operations: {pending:?}")));
+        return Err(InspectError::Layout(format!(
+            "unfinished catalogue operations: {pending:?}"
+        )));
     }
     let parsed = filters
         .iter()
-        .map(|f| parse_filter(f).map_err(|error| InspectError::Filter { filter: (*f).to_owned(), error }))
+        .map(|f| {
+            parse_filter(f).map_err(|error| InspectError::Filter {
+                filter: (*f).to_owned(),
+                error,
+            })
+        })
         .collect::<Result<Vec<_>, _>>()?;
 
     let catalogues = check_catalogues(base, n_shards)?;
@@ -398,16 +540,25 @@ pub(crate) async fn inspect_copy(base: &Path, filters: &[&str], keep_records: bo
         let dir = base.join(format!("shard-{shard}"));
         let verified = skeg_core::verify::verify_store(&dir).map_err(io_err(&dir))?;
         if verified.structure != skeg_core::verify::Structure::Intact {
-            let findings: Vec<_> = verified.segments.iter().filter_map(|s| s.finding.clone().map(|f| (s.id, f))).collect();
+            let findings: Vec<_> = verified
+                .segments
+                .iter()
+                .filter_map(|s| s.finding.clone().map(|f| (s.id, f)))
+                .collect();
             return Err(InspectError::Store {
                 shard,
                 structure: verified.structure,
                 detail: format!("{findings:?} snapshot {:?}", verified.snapshot),
             });
         }
-        let vlog = skeg_core::VLog::open_read_only_with_shared_disk(&dir, skeg_core::new_shared_disk())
-            .await
-            .map_err(|e| InspectError::Payload { shard, id: None, error: e.to_string() })?;
+        let vlog =
+            skeg_core::VLog::open_read_only_with_shared_disk(&dir, skeg_core::new_shared_disk())
+                .await
+                .map_err(|e| InspectError::Payload {
+                    shard,
+                    id: None,
+                    error: e.to_string(),
+                })?;
         vlogs.push(vlog);
         let mut report = ShardReport {
             shard,
@@ -421,11 +572,18 @@ pub(crate) async fn inspect_copy(base: &Path, filters: &[&str], keep_records: bo
         }
         for entry in catalogue {
             let Some(tier) = entry.kind.and_then(QuantKind::from_wire) else {
-                return Err(InspectError::Layout(format!("shard {shard}: '{}' has no readable tier", entry.name)));
+                return Err(InspectError::Layout(format!(
+                    "shard {shard}: '{}' has no readable tier",
+                    entry.name
+                )));
             };
             let vdir = dir.join(format!("vindex-{}", entry.name));
             let idx = DiskVamanaIndex::open_with_tier_full_read_only(&vdir, tier, false, false)
-                .map_err(|e| InspectError::Engine { shard, index: entry.name.clone(), error: e.to_string() })?;
+                .map_err(|e| InspectError::Engine {
+                    shard,
+                    index: entry.name.clone(),
+                    error: e.to_string(),
+                })?;
             if idx.dim() != entry.dim {
                 return Err(InspectError::Catalog(format!(
                     "shard {shard}: '{}' is catalogued at dimension {} and stored at {}",
@@ -445,20 +603,26 @@ pub(crate) async fn inspect_copy(base: &Path, filters: &[&str], keep_records: bo
                 ivf: format!("{:?}", idx.ivf_sidecar_verdict()),
                 residues: residues_of_index(&vdir)?,
             });
-            by_name.entry(entry.name.clone()).or_default().push(OpenIndex {
-                shard,
-                tenant: tenant_of_scoped_index(&entry.name),
-                generation: entry.generation,
-                kind: entry.kind.expect("a readable tier was required above"),
-                tier,
-                vdir: vdir.clone(),
-                idx,
-            });
+            by_name
+                .entry(entry.name.clone())
+                .or_default()
+                .push(OpenIndex {
+                    shard,
+                    tenant: tenant_of_scoped_index(&entry.name),
+                    generation: entry.generation,
+                    kind: entry.kind.expect("a readable tier was required above"),
+                    tier,
+                    vdir: vdir.clone(),
+                    idx,
+                });
         }
         shards.push(report);
     }
     if !parsed.is_empty() && by_name.len() != 1 {
-        return Err(InspectError::Layout(format!("filters need exactly one index, the store has {}", by_name.len())));
+        return Err(InspectError::Layout(format!(
+            "filters need exactly one index, the store has {}",
+            by_name.len()
+        )));
     }
 
     let mut hasher = Sha256::new();
@@ -469,7 +633,12 @@ pub(crate) async fn inspect_copy(base: &Path, filters: &[&str], keep_records: bo
     for (name, opened) in &by_name {
         let mut per_shard = vec![Vec::new(); n_shards];
         for o in opened {
-            per_shard[o.shard] = o.idx.live_ids_with_versions().into_iter().map(|(id, v)| (id, v.get())).collect();
+            per_shard[o.shard] = o
+                .idx
+                .live_ids_with_versions()
+                .into_iter()
+                .map(|(id, v)| (id, v.get()))
+                .collect();
         }
         let rows = merge_ids(per_shard)?;
         hasher.update((name.len() as u32).to_le_bytes());
@@ -480,14 +649,30 @@ pub(crate) async fn inspect_copy(base: &Path, filters: &[&str], keep_records: bo
             let o = of_shard[&shard];
             let reported = o.idx.version_of(id).get();
             if reported != version {
-                return Err(InspectError::Version { shard, id, error: format!("listed at {version}, reported at {reported}") });
+                return Err(InspectError::Version {
+                    shard,
+                    id,
+                    error: format!("listed at {version}, reported at {reported}"),
+                });
             }
             let vector = o
                 .idx
                 .get(id)
-                .map_err(|e| InspectError::Engine { shard, index: name.clone(), error: format!("row {id}: {e}") })?
-                .ok_or_else(|| InspectError::Version { shard, id, error: "listed live, no current copy".to_owned() })?;
-            let scope = BlobScope { tenant: o.tenant, generation: o.generation, name };
+                .map_err(|e| InspectError::Engine {
+                    shard,
+                    index: name.clone(),
+                    error: format!("row {id}: {e}"),
+                })?
+                .ok_or_else(|| InspectError::Version {
+                    shard,
+                    id,
+                    error: "listed live, no current copy".to_owned(),
+                })?;
+            let scope = BlobScope {
+                tenant: o.tenant,
+                generation: o.generation,
+                name,
+            };
             let mut blob = None;
             for key in std::iter::once(scope.key(id, version)).chain(scope.legacy_key(id)) {
                 match vlogs[shard].get_uncached(&key).await {
@@ -496,11 +681,28 @@ pub(crate) async fn inspect_copy(base: &Path, filters: &[&str], keep_records: bo
                         break;
                     }
                     Ok(None) => {}
-                    Err(e) => return Err(InspectError::Payload { shard, id: Some(id), error: e.to_string() }),
+                    Err(e) => {
+                        return Err(InspectError::Payload {
+                            shard,
+                            id: Some(id),
+                            error: e.to_string(),
+                        });
+                    }
                 }
             }
-            let fields: BTreeSet<(String, Value)> = blob.as_deref().map(parse_fields).unwrap_or_default().into_iter().collect();
-            let record = Record { id, version, vector, blob, fields };
+            let fields: BTreeSet<(String, Value)> = blob
+                .as_deref()
+                .map(parse_fields)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let record = Record {
+                id,
+                version,
+                vector,
+                blob,
+                fields,
+            };
             hasher.update(encode_record(&record));
             if !parsed.is_empty() {
                 payload.upsert(id, record.fields.iter().cloned().collect());
@@ -510,12 +712,18 @@ pub(crate) async fn inspect_copy(base: &Path, filters: &[&str], keep_records: bo
             }
         }
     }
-    let reference: BTreeMap<String, Vec<u64>> =
-        filters.iter().zip(&parsed).map(|(f, p)| ((*f).to_owned(), p.evaluate(&payload))).collect();
+    let reference: BTreeMap<String, Vec<u64>> = filters
+        .iter()
+        .zip(&parsed)
+        .map(|(f, p)| ((*f).to_owned(), p.evaluate(&payload)))
+        .collect();
     let mut served = BTreeMap::new();
     let mut checks = Vec::new();
     if parsed.is_empty() {
-        checks.push(Check { name: "served matches".to_owned(), outcome: Outcome::NotRun("no filters given".to_owned()) });
+        checks.push(Check {
+            name: "served matches".to_owned(),
+            outcome: Outcome::NotRun("no filters given".to_owned()),
+        });
     } else {
         for (cond, allow_cache) in [(Served::Cache, true), (Served::NoCache, false)] {
             let run = served_matches(&by_name, &vlogs, filters, &parsed, allow_cache).await?;
@@ -530,10 +738,25 @@ pub(crate) async fn inspect_copy(base: &Path, filters: &[&str], keep_records: bo
             for id in &ids {
                 h.update(id.to_le_bytes());
             }
-            (f, MatchSet { count: ids.len(), ids_sha256: hex(&h.finalize()), ids: keep_records.then_some(ids) })
+            (
+                f,
+                MatchSet {
+                    count: ids.len(),
+                    ids_sha256: hex(&h.finalize()),
+                    ids: keep_records.then_some(ids),
+                },
+            )
         })
         .collect();
-    Ok(Report { format: DIGEST_FORMAT, shards, digest: hex(&hasher.finalize()), matches, served, checks, records })
+    Ok(Report {
+        format: DIGEST_FORMAT,
+        shards,
+        digest: hex(&hasher.finalize()),
+        matches,
+        served,
+        checks,
+        records,
+    })
 }
 
 type Manifest = BTreeMap<PathBuf, Node>;
@@ -577,10 +800,16 @@ pub(crate) async fn inspect_to_json(base: &Path, filters: &[&str]) -> serde_json
     let result = inspect_copy(base, filters, false).await;
     let after = tree_manifest(base);
     let files = files_check(&before, &after);
-    let mut checks = vec![Check { name: "files unchanged".to_owned(), outcome: files }];
+    let mut checks = vec![Check {
+        name: "files unchanged".to_owned(),
+        outcome: files,
+    }];
     let body = match result {
         Ok(r) => {
-            checks.push(Check { name: "inspection".to_owned(), outcome: Outcome::Passed });
+            checks.push(Check {
+                name: "inspection".to_owned(),
+                outcome: Outcome::Passed,
+            });
             checks.extend(r.checks);
             let set = |count: usize, ids: &[u64]| {
                 let mut h = Sha256::new();
@@ -610,8 +839,14 @@ pub(crate) async fn inspect_to_json(base: &Path, filters: &[&str]) -> serde_json
             })
         }
         Err(e) => {
-            checks.push(Check { name: "inspection".to_owned(), outcome: Outcome::Failed(format!("{e:?}")) });
-            checks.push(Check { name: "served matches".to_owned(), outcome: Outcome::NotRun("the inspection failed".to_owned()) });
+            checks.push(Check {
+                name: "inspection".to_owned(),
+                outcome: Outcome::Failed(format!("{e:?}")),
+            });
+            checks.push(Check {
+                name: "served matches".to_owned(),
+                outcome: Outcome::NotRun("the inspection failed".to_owned()),
+            });
             json!({})
         }
     };
@@ -644,7 +879,10 @@ mod tests {
     use bytes::Bytes;
     use tempfile::TempDir;
 
-    use super::{DIGEST_FORMAT, InspectError, Outcome, Record, Served, encode_record, inspect_copy, tree_manifest};
+    use super::{
+        DIGEST_FORMAT, InspectError, Outcome, Record, Served, encode_record, inspect_copy,
+        tree_manifest,
+    };
     use crate::payload::Value;
     use crate::shard::ShardSet;
 
@@ -676,9 +914,24 @@ mod tests {
         }
     }
 
-    async fn put(s: &ShardSet, id: u64, v: Vec<f32>, blob: Option<&'static [u8]>, want: &mut BTreeMap<u64, Want>) {
-        s.vset("idx", id, v.clone(), 0, None, blob.map(Bytes::from_static)).await.unwrap();
-        want.insert(id, Want { version: None, vector: v, blob });
+    async fn put(
+        s: &ShardSet,
+        id: u64,
+        v: Vec<f32>,
+        blob: Option<&'static [u8]>,
+        want: &mut BTreeMap<u64, Want>,
+    ) {
+        s.vset("idx", id, v.clone(), 0, None, blob.map(Bytes::from_static))
+            .await
+            .unwrap();
+        want.insert(
+            id,
+            Want {
+                version: None,
+                vector: v,
+                blob,
+            },
+        );
     }
 
     /// Phase A folded into the base; phase B flushed into runs; phase C in
@@ -723,16 +976,30 @@ mod tests {
 
     fn copy(src: &Path) -> TempDir {
         let dst = TempDir::new().unwrap();
-        let ok = std::process::Command::new("cp").arg("-R").arg(format!("{}/.", src.display())).arg(dst.path()).status().unwrap();
+        let ok = std::process::Command::new("cp")
+            .arg("-R")
+            .arg(format!("{}/.", src.display()))
+            .arg(dst.path())
+            .status()
+            .unwrap();
         assert!(ok.success());
         dst
     }
 
     fn fields(blob: Option<&[u8]>) -> BTreeSet<(String, Value)> {
-        blob.map(crate::payload::parse_fields).unwrap_or_default().into_iter().collect()
+        blob.map(crate::payload::parse_fields)
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
     }
 
-    const FILTERS: [&str; 5] = ["g = 1", "tag EXISTS", "NOT g = 1", "n >= 7", "tag = a AND g = 2"];
+    const FILTERS: [&str; 5] = [
+        "g = 1",
+        "tag EXISTS",
+        "NOT g = 1",
+        "n >= 7",
+        "tag = a AND g = 2",
+    ];
 
     /// The match sets, written out by hand from the payloads above.
     fn want_matches() -> BTreeMap<&'static str, Vec<u64>> {
@@ -754,8 +1021,17 @@ mod tests {
         let want = build(src.path(), false).await;
         let c = copy(src.path());
         let report = inspect_copy(c.path(), &FILTERS, true).await.unwrap();
-        let got: BTreeMap<u64, &Record> = report.records.as_ref().unwrap().iter().map(|r| (r.id, r)).collect();
-        assert_eq!(got.keys().copied().collect::<Vec<_>>(), want.keys().copied().collect::<Vec<_>>());
+        let got: BTreeMap<u64, &Record> = report
+            .records
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|r| (r.id, r))
+            .collect();
+        assert_eq!(
+            got.keys().copied().collect::<Vec<_>>(),
+            want.keys().copied().collect::<Vec<_>>()
+        );
         for (id, w) in &want {
             let r = got[id];
             assert_eq!(r.vector, w.vector, "id {id}");
@@ -766,14 +1042,22 @@ mod tests {
         // Overwritten ids carry a newer version than an id written once.
         assert!(got[&5].version > got[&1].version && got[&21].version > got[&20].version);
         for (filter, ids) in want_matches() {
-            assert_eq!(report.matches[filter].ids.as_deref(), Some(&ids[..]), "{filter}");
+            assert_eq!(
+                report.matches[filter].ids.as_deref(),
+                Some(&ids[..]),
+                "{filter}"
+            );
             assert_eq!(report.matches[filter].count, ids.len(), "{filter}");
         }
     }
 
     fn payload_caches(dir: &Path) -> Vec<std::path::PathBuf> {
         (0..SHARDS)
-            .map(|i| dir.join(format!("shard-{i}")).join("vindex-idx").join("payload.idx"))
+            .map(|i| {
+                dir.join(format!("shard-{i}"))
+                    .join("vindex-idx")
+                    .join("payload.idx")
+            })
             .filter(|p| p.exists())
             .collect()
     }
@@ -783,17 +1067,31 @@ mod tests {
         let src = TempDir::new().unwrap();
         build(src.path(), false).await;
         let c = copy(src.path());
-        assert!(!payload_caches(c.path()).is_empty(), "fixture: a payload cache on disk");
+        assert!(
+            !payload_caches(c.path()).is_empty(),
+            "fixture: a payload cache on disk"
+        );
         let r = inspect_copy(c.path(), &FILTERS, true).await.unwrap();
         for served in [Served::Cache, Served::NoCache] {
             let run = &r.served[&served];
             for f in FILTERS {
-                assert_eq!(Some(&run.matches[f]), r.matches[f].ids.as_ref(), "{served:?} {f}");
+                assert_eq!(
+                    Some(&run.matches[f]),
+                    r.matches[f].ids.as_ref(),
+                    "{served:?} {f}"
+                );
             }
         }
-        assert!(r.served[&Served::Cache].cache_used.iter().any(|&u| u), "the warm path never took the cache");
+        assert!(
+            r.served[&Served::Cache].cache_used.iter().any(|&u| u),
+            "the warm path never took the cache"
+        );
         assert!(r.served[&Served::NoCache].cache_used.iter().all(|&u| !u));
-        assert!(r.checks.iter().all(|c| c.outcome == Outcome::Passed), "{:?}", r.checks);
+        assert!(
+            r.checks.iter().all(|c| c.outcome == Outcome::Passed),
+            "{:?}",
+            r.checks
+        );
     }
 
     #[tokio::test]
@@ -808,9 +1106,16 @@ mod tests {
             std::fs::write(&p, vec![0x5Au8; len]).unwrap();
         }
         let r = inspect_copy(c.path(), &FILTERS, true).await.unwrap();
-        assert!(r.served[&Served::Cache].cache_used.iter().all(|&u| !u), "a corrupt cache was taken");
+        assert!(
+            r.served[&Served::Cache].cache_used.iter().all(|&u| !u),
+            "a corrupt cache was taken"
+        );
         for f in FILTERS {
-            assert_eq!(Some(&r.served[&Served::Cache].matches[f]), r.matches[f].ids.as_ref(), "{f}");
+            assert_eq!(
+                Some(&r.served[&Served::Cache].matches[f]),
+                r.matches[f].ids.as_ref(),
+                "{f}"
+            );
         }
     }
 
@@ -826,12 +1131,27 @@ mod tests {
         }
         let before = tree_manifest(c.path()).unwrap();
         let r = inspect_copy(c.path(), &FILTERS, true).await.unwrap();
-        assert_eq!(tree_manifest(c.path()).unwrap(), before, "the rebuild wrote into the copy");
-        assert!(r.served[&Served::Cache].cache_used.iter().all(|&u| !u), "a cache that is not there was taken");
+        assert_eq!(
+            tree_manifest(c.path()).unwrap(),
+            before,
+            "the rebuild wrote into the copy"
+        );
+        assert!(
+            r.served[&Served::Cache].cache_used.iter().all(|&u| !u),
+            "a cache that is not there was taken"
+        );
         for f in FILTERS {
-            assert_eq!(Some(&r.served[&Served::Cache].matches[f]), r.matches[f].ids.as_ref(), "{f}");
+            assert_eq!(
+                Some(&r.served[&Served::Cache].matches[f]),
+                r.matches[f].ids.as_ref(),
+                "{f}"
+            );
         }
-        assert!(r.checks.iter().all(|c| c.outcome == Outcome::Passed), "{:?}", r.checks);
+        assert!(
+            r.checks.iter().all(|c| c.outcome == Outcome::Passed),
+            "{:?}",
+            r.checks
+        );
     }
 
     #[test]
@@ -845,17 +1165,27 @@ mod tests {
 
     #[test]
     fn a_served_run_that_differs_from_the_reference_fails_its_check() {
-        let reference = BTreeMap::from([("g = 1".to_owned(), vec![1, 2]), ("n >= 7".to_owned(), vec![3])]);
+        let reference = BTreeMap::from([
+            ("g = 1".to_owned(), vec![1, 2]),
+            ("n >= 7".to_owned(), vec![3]),
+        ]);
         let run = |m: Vec<(&str, Vec<u64>)>| super::ServedRun {
             cache_used: vec![true],
             matches: m.into_iter().map(|(f, ids)| (f.to_owned(), ids)).collect(),
         };
         let same = run(vec![("g = 1", vec![1, 2]), ("n >= 7", vec![3])]);
-        assert_eq!(super::served_check(Served::Cache, &reference, &same).outcome, Outcome::Passed);
+        assert_eq!(
+            super::served_check(Served::Cache, &reference, &same).outcome,
+            Outcome::Passed
+        );
         let other = run(vec![("g = 1", vec![1, 4]), ("n >= 7", vec![3])]);
-        assert!(matches!(super::served_check(Served::Cache, &reference, &other).outcome, Outcome::Failed(m) if m.contains("g = 1")));
+        assert!(
+            matches!(super::served_check(Served::Cache, &reference, &other).outcome, Outcome::Failed(m) if m.contains("g = 1"))
+        );
         let missing = run(vec![("g = 1", vec![1, 2])]);
-        assert!(matches!(super::served_check(Served::NoCache, &reference, &missing).outcome, Outcome::Failed(m) if m.contains("not served")));
+        assert!(
+            matches!(super::served_check(Served::NoCache, &reference, &missing).outcome, Outcome::Failed(m) if m.contains("not served"))
+        );
     }
 
     #[tokio::test]
@@ -865,18 +1195,43 @@ mod tests {
         let c = copy(src.path());
         let j = super::inspect_to_json(c.path(), &FILTERS).await;
         let checks = j["checks"].as_array().unwrap();
-        let outcome = |name: &str| checks.iter().find(|c| c["name"] == name).map(|c| c["outcome"].as_str().unwrap().to_owned());
+        let outcome = |name: &str| {
+            checks
+                .iter()
+                .find(|c| c["name"] == name)
+                .map(|c| c["outcome"].as_str().unwrap().to_owned())
+        };
         assert_eq!(outcome("files unchanged").as_deref(), Some("passed"), "{j}");
-        assert_eq!(outcome("served matches: Cache").as_deref(), Some("passed"), "{j}");
-        assert_eq!(outcome("served matches: NoCache").as_deref(), Some("passed"), "{j}");
+        assert_eq!(
+            outcome("served matches: Cache").as_deref(),
+            Some("passed"),
+            "{j}"
+        );
+        assert_eq!(
+            outcome("served matches: NoCache").as_deref(),
+            Some("passed"),
+            "{j}"
+        );
         assert_eq!(outcome("inspection").as_deref(), Some("passed"), "{j}");
-        assert_eq!(j["completeness"]["certified"], false, "no boundary was declared: {j}");
+        assert_eq!(
+            j["completeness"]["certified"], false,
+            "no boundary was declared: {j}"
+        );
         assert_eq!(j["format"], DIGEST_FORMAT);
         assert_eq!(j["matches"]["g = 1"]["count"], 6);
-        assert!(j["shards"][0]["store"].as_str().unwrap().contains("Intact"), "{j}");
+        assert!(
+            j["shards"][0]["store"].as_str().unwrap().contains("Intact"),
+            "{j}"
+        );
 
         let j = super::inspect_to_json(c.path(), &[]).await;
-        let served = j["checks"].as_array().unwrap().iter().find(|c| c["name"] == "served matches").unwrap().clone();
+        let served = j["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "served matches")
+            .unwrap()
+            .clone();
         assert_eq!(served["outcome"], "not_run");
         assert!(served["detail"].as_str().unwrap().contains("no filters"));
     }
@@ -886,11 +1241,18 @@ mod tests {
         let d = TempDir::new().unwrap();
         std::fs::write(d.path().join("f"), b"one").unwrap();
         let before = tree_manifest(d.path());
-        assert_eq!(super::files_check(&before, &tree_manifest(d.path())), Outcome::Passed);
+        assert_eq!(
+            super::files_check(&before, &tree_manifest(d.path())),
+            Outcome::Passed
+        );
         std::fs::write(d.path().join("g"), b"new").unwrap();
-        assert!(matches!(super::files_check(&before, &tree_manifest(d.path())), Outcome::Failed(m) if m.contains('g')));
+        assert!(
+            matches!(super::files_check(&before, &tree_manifest(d.path())), Outcome::Failed(m) if m.contains('g'))
+        );
         let missing = tree_manifest(&d.path().join("absent"));
-        assert!(matches!(super::files_check(&before, &missing), Outcome::Failed(m) if m.contains("not taken")));
+        assert!(
+            matches!(super::files_check(&before, &missing), Outcome::Failed(m) if m.contains("not taken"))
+        );
     }
 
     #[tokio::test]
@@ -903,18 +1265,38 @@ mod tests {
         let checks = j["checks"].as_array().unwrap();
         let inspection = checks.iter().find(|c| c["name"] == "inspection").unwrap();
         assert_eq!(inspection["outcome"], "failed", "{j}");
-        assert!(inspection["detail"].as_str().unwrap().contains("Catalog"), "{j}");
-        let served = checks.iter().find(|c| c["name"] == "served matches").unwrap();
+        assert!(
+            inspection["detail"].as_str().unwrap().contains("Catalog"),
+            "{j}"
+        );
+        let served = checks
+            .iter()
+            .find(|c| c["name"] == "served matches")
+            .unwrap();
         assert_eq!(served["outcome"], "not_run", "{j}");
-        assert_eq!(checks.iter().find(|c| c["name"] == "files unchanged").unwrap()["outcome"], "passed");
+        assert_eq!(
+            checks
+                .iter()
+                .find(|c| c["name"] == "files unchanged")
+                .unwrap()["outcome"],
+            "passed"
+        );
     }
 
     #[tokio::test]
     async fn checks_without_filters_are_reported_not_run() {
         let src = TempDir::new().unwrap();
         build(src.path(), true).await;
-        let r = inspect_copy(copy(src.path()).path(), &[], false).await.unwrap();
-        assert!(r.checks.iter().any(|c| c.name == "served matches" && matches!(c.outcome, Outcome::NotRun(_))), "{:?}", r.checks);
+        let r = inspect_copy(copy(src.path()).path(), &[], false)
+            .await
+            .unwrap();
+        assert!(
+            r.checks
+                .iter()
+                .any(|c| c.name == "served matches" && matches!(c.outcome, Outcome::NotRun(_))),
+            "{:?}",
+            r.checks
+        );
     }
 
     #[tokio::test]
@@ -924,21 +1306,57 @@ mod tests {
         let c = copy(src.path());
         let r = inspect_copy(c.path(), &[], false).await.unwrap();
         assert_eq!(r.shards.len(), SHARDS);
-        let sum = |f: fn(&super::IndexReport) -> usize| r.shards.iter().flat_map(|s| &s.indexes).map(f).sum::<usize>();
+        let sum = |f: fn(&super::IndexReport) -> usize| {
+            r.shards
+                .iter()
+                .flat_map(|s| &s.indexes)
+                .map(f)
+                .sum::<usize>()
+        };
         assert_eq!(sum(|i| i.base_rows), 12, "phase A folded");
         assert_eq!(sum(|i| i.run_rows), 6, "phase B flushed");
-        assert_eq!(sum(|i| i.run_count), r.shards.iter().flat_map(|s| &s.indexes).filter(|i| i.run_rows > 0).count());
-        assert_eq!(sum(|i| i.delta_rows), 6, "phase C: four new ids and two overwrites");
+        assert_eq!(
+            sum(|i| i.run_count),
+            r.shards
+                .iter()
+                .flat_map(|s| &s.indexes)
+                .filter(|i| i.run_rows > 0)
+                .count()
+        );
+        assert_eq!(
+            sum(|i| i.delta_rows),
+            6,
+            "phase C: four new ids and two overwrites"
+        );
         assert_eq!(sum(|i| i.tombstones), 2, "phase C: two deletes");
         assert_eq!(sum(|i| i.live), 20);
-        assert!(r.shards.iter().flat_map(|s| &s.indexes).all(|i| i.residues.is_empty()));
+        assert!(
+            r.shards
+                .iter()
+                .flat_map(|s| &s.indexes)
+                .all(|i| i.residues.is_empty())
+        );
 
         let src = TempDir::new().unwrap();
         build(src.path(), true).await;
         let c = copy(src.path());
         let r = inspect_copy(c.path(), &[], false).await.unwrap();
-        let sum = |f: fn(&super::IndexReport) -> usize| r.shards.iter().flat_map(|s| &s.indexes).map(f).sum::<usize>();
-        assert_eq!((sum(|i| i.base_rows), sum(|i| i.run_rows), sum(|i| i.delta_rows), sum(|i| i.tombstones)), (20, 0, 0, 0));
+        let sum = |f: fn(&super::IndexReport) -> usize| {
+            r.shards
+                .iter()
+                .flat_map(|s| &s.indexes)
+                .map(f)
+                .sum::<usize>()
+        };
+        assert_eq!(
+            (
+                sum(|i| i.base_rows),
+                sum(|i| i.run_rows),
+                sum(|i| i.delta_rows),
+                sum(|i| i.tombstones)
+            ),
+            (20, 0, 0, 0)
+        );
         assert_eq!(sum(|i| i.live), 20);
     }
 
@@ -954,14 +1372,22 @@ mod tests {
         assert_eq!(rm.format, DIGEST_FORMAT);
         assert_eq!(rm.digest, rf.digest, "same content, other layers");
         for filter in FILTERS {
-            assert_eq!(rm.matches[filter].ids_sha256, rf.matches[filter].ids_sha256, "{filter}");
+            assert_eq!(
+                rm.matches[filter].ids_sha256, rf.matches[filter].ids_sha256,
+                "{filter}"
+            );
         }
         // One filter field of one row differs, same history: another digest.
         let changed = TempDir::new().unwrap();
         build_variant(changed.path(), true, true).await;
-        let rc = inspect_copy(copy(changed.path()).path(), &FILTERS, false).await.unwrap();
+        let rc = inspect_copy(copy(changed.path()).path(), &FILTERS, false)
+            .await
+            .unwrap();
         assert_ne!(rc.digest, rf.digest);
-        assert_ne!(rc.matches["g = 1"].ids_sha256, rf.matches["g = 1"].ids_sha256);
+        assert_ne!(
+            rc.matches["g = 1"].ids_sha256,
+            rf.matches["g = 1"].ids_sha256
+        );
     }
 
     #[tokio::test]
@@ -973,16 +1399,43 @@ mod tests {
         // marker, a shard's scratch. Reported, never removed.
         let vdir = c.path().join("shard-0").join("vindex-idx");
         std::fs::create_dir(vdir.join("consolidating-00000000deadbeef")).unwrap();
-        std::fs::write(vdir.join("consolidating-00000000deadbeef").join("partial"), b"x").unwrap();
+        std::fs::write(
+            vdir.join("consolidating-00000000deadbeef").join("partial"),
+            b"x",
+        )
+        .unwrap();
         std::fs::create_dir(vdir.join("run-99")).unwrap();
-        std::fs::create_dir_all(c.path().join("shard-1").join(crate::shard::SCRATCH).join("tmp")).unwrap();
+        std::fs::create_dir_all(
+            c.path()
+                .join("shard-1")
+                .join(crate::shard::SCRATCH)
+                .join("tmp"),
+        )
+        .unwrap();
         let before = tree_manifest(c.path()).unwrap();
         let r = inspect_copy(c.path(), &FILTERS, true).await.unwrap();
-        assert_eq!(tree_manifest(c.path()).unwrap(), before, "the inspection wrote or removed something");
-        let residues: BTreeSet<String> = r.shards.iter().flat_map(|s| s.indexes.iter().flat_map(|i| i.residues.clone()).chain(s.residues.clone())).collect();
+        assert_eq!(
+            tree_manifest(c.path()).unwrap(),
+            before,
+            "the inspection wrote or removed something"
+        );
+        let residues: BTreeSet<String> = r
+            .shards
+            .iter()
+            .flat_map(|s| {
+                s.indexes
+                    .iter()
+                    .flat_map(|i| i.residues.clone())
+                    .chain(s.residues.clone())
+            })
+            .collect();
         assert_eq!(
             residues,
-            BTreeSet::from(["consolidating-00000000deadbeef".to_owned(), "run-99 (no run.ok)".to_owned(), "scratch".to_owned()])
+            BTreeSet::from([
+                "consolidating-00000000deadbeef".to_owned(),
+                "run-99 (no run.ok)".to_owned(),
+                "scratch".to_owned()
+            ])
         );
     }
 
@@ -994,11 +1447,23 @@ mod tests {
         let c = copy(src.path());
         let graph = find(&c.path().join("shard-1").join("vindex-idx"), "graph.vmn");
         let len = std::fs::metadata(&graph).unwrap().len();
-        std::fs::OpenOptions::new().write(true).open(&graph).unwrap().set_len(len / 2).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&graph)
+            .unwrap()
+            .set_len(len / 2)
+            .unwrap();
         let before = tree_manifest(c.path()).unwrap();
         let err = inspect_copy(c.path(), &FILTERS, false).await.unwrap_err();
-        assert!(matches!(err, InspectError::Engine { shard: 1, .. }), "{err:?}");
-        assert_eq!(tree_manifest(c.path()).unwrap(), before, "a failed inspection changed the copy");
+        assert!(
+            matches!(err, InspectError::Engine { shard: 1, .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            tree_manifest(c.path()).unwrap(),
+            before,
+            "a failed inspection changed the copy"
+        );
     }
 
     #[tokio::test]
@@ -1021,7 +1486,10 @@ mod tests {
         assert!(hit > 0, "no value log file found under {}", shard.display());
         let before = tree_manifest(c.path()).unwrap();
         let err = inspect_copy(c.path(), &FILTERS, false).await.unwrap_err();
-        assert!(matches!(err, InspectError::Store { shard: 0, .. }), "{err:?}");
+        assert!(
+            matches!(err, InspectError::Store { shard: 0, .. }),
+            "{err:?}"
+        );
         assert_eq!(tree_manifest(c.path()).unwrap(), before);
     }
 
@@ -1030,7 +1498,12 @@ mod tests {
         let (from, to) = (src.join(rel), dst.join(rel));
         if from.is_dir() {
             std::fs::remove_dir_all(&to).unwrap();
-            let ok = std::process::Command::new("cp").arg("-R").arg(&from).arg(&to).status().unwrap();
+            let ok = std::process::Command::new("cp")
+                .arg("-R")
+                .arg(&from)
+                .arg(&to)
+                .status()
+                .unwrap();
             assert!(ok.success());
         } else {
             std::fs::copy(&from, &to).unwrap();
@@ -1043,9 +1516,15 @@ mod tests {
         build(src.path(), true).await;
         let c = copy(src.path());
         std::fs::remove_file(c.path().join("shard-0").join("vindexes.registry")).unwrap();
-        assert!(c.path().join("shard-0").join("vindex-idx").is_dir(), "the index directory stays");
+        assert!(
+            c.path().join("shard-0").join("vindex-idx").is_dir(),
+            "the index directory stays"
+        );
         let err = inspect_copy(c.path(), &FILTERS, false).await.unwrap_err();
-        assert!(matches!(&err, InspectError::Catalog(m) if m.contains("shard 0")), "{err:?}");
+        assert!(
+            matches!(&err, InspectError::Catalog(m) if m.contains("shard 0")),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -1058,7 +1537,10 @@ mod tests {
         let c = copy(a.path());
         swap(c.path(), b.path(), "shard-1");
         let err = inspect_copy(c.path(), &FILTERS, false).await.unwrap_err();
-        assert!(matches!(&err, InspectError::Catalog(m) if m.contains("generation")), "{err:?}");
+        assert!(
+            matches!(&err, InspectError::Catalog(m) if m.contains("generation")),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -1081,8 +1563,15 @@ mod tests {
                 std::fs::remove_dir_all(c.path().join("shard-1").join("vindex-other")).unwrap();
             }
             let err = inspect_copy(c.path(), &[], false).await.unwrap_err();
-            let want = if drop_dir { "missing from shard 1" } else { "vindex-other is not in its catalogue" };
-            assert!(matches!(&err, InspectError::Catalog(m) if m.contains(want)), "{drop_dir}: {err:?}");
+            let want = if drop_dir {
+                "missing from shard 1"
+            } else {
+                "vindex-other is not in its catalogue"
+            };
+            assert!(
+                matches!(&err, InspectError::Catalog(m) if m.contains(want)),
+                "{drop_dir}: {err:?}"
+            );
         }
     }
 
@@ -1095,12 +1584,22 @@ mod tests {
         // then the dimension.
         let p = c.path().join("shard-1").join("vindexes.registry");
         let mut bytes = std::fs::read(&p).unwrap();
-        assert_eq!((&bytes[..4], &bytes[10..13]), (&b"SVI3"[..], &b"idx"[..]), "fixture: the catalogue layout");
-        assert_eq!(u32::from_le_bytes(bytes[13..17].try_into().unwrap()), DIM as u32);
+        assert_eq!(
+            (&bytes[..4], &bytes[10..13]),
+            (&b"SVI3"[..], &b"idx"[..]),
+            "fixture: the catalogue layout"
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[13..17].try_into().unwrap()),
+            DIM as u32
+        );
         bytes[13..17].copy_from_slice(&8u32.to_le_bytes());
         std::fs::write(&p, &bytes).unwrap();
         let err = inspect_copy(c.path(), &[], false).await.unwrap_err();
-        assert!(matches!(&err, InspectError::Catalog(m) if m.contains("another tier or dimension")), "{err:?}");
+        assert!(
+            matches!(&err, InspectError::Catalog(m) if m.contains("another tier or dimension")),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -1110,7 +1609,10 @@ mod tests {
         let c = copy(src.path());
         std::fs::create_dir(c.path().join("shard-0").join("vindex-ghost")).unwrap();
         let err = inspect_copy(c.path(), &FILTERS, false).await.unwrap_err();
-        assert!(matches!(&err, InspectError::Catalog(m) if m.contains("vindex-ghost")), "{err:?}");
+        assert!(
+            matches!(&err, InspectError::Catalog(m) if m.contains("vindex-ghost")),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -1121,7 +1623,9 @@ mod tests {
             let s = ShardSet::open(wide.path(), SHARDS).unwrap();
             s.vindex_create("idx", 8, 1, 1).await.unwrap();
             for id in 1..=12u64 {
-                s.vset("idx", id, vec![id as f32; 8], 0, None, None).await.unwrap();
+                s.vset("idx", id, vec![id as f32; 8], 0, None, None)
+                    .await
+                    .unwrap();
             }
             s.vindex_consolidate("idx").await.unwrap();
             s.shutdown().await.unwrap();
@@ -1129,15 +1633,26 @@ mod tests {
         let c = copy(a.path());
         swap(c.path(), wide.path(), "shard-0/vindex-idx");
         let err = inspect_copy(c.path(), &[], false).await.unwrap_err();
-        assert!(matches!(&err, InspectError::Catalog(m) if m.contains("dimension 4 and stored at 8")), "{err:?}");
+        assert!(
+            matches!(&err, InspectError::Catalog(m) if m.contains("dimension 4 and stored at 8")),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
     async fn every_shard_value_log_is_read_to_its_end_and_reported() {
         let src = TempDir::new().unwrap();
         build(src.path(), false).await;
-        let r = inspect_copy(copy(src.path()).path(), &[], false).await.unwrap();
-        assert!(r.shards.iter().all(|s| s.store == skeg_core::verify::Structure::Intact), "{:?}", r.shards);
+        let r = inspect_copy(copy(src.path()).path(), &[], false)
+            .await
+            .unwrap();
+        assert!(
+            r.shards
+                .iter()
+                .all(|s| s.store == skeg_core::verify::Structure::Intact),
+            "{:?}",
+            r.shards
+        );
     }
 
     #[test]
@@ -1173,9 +1688,15 @@ mod tests {
             })
         };
         // A split in another place is another encoding.
-        assert_ne!(with(None, vec![("a", Value::Keyword("bc".into()))]), with(None, vec![("ab", Value::Keyword("c".into()))]));
+        assert_ne!(
+            with(None, vec![("a", Value::Keyword("bc".into()))]),
+            with(None, vec![("ab", Value::Keyword("c".into()))])
+        );
         // An integer and the keyword spelling it are different values.
-        assert_ne!(with(None, vec![("a", Value::Int(1))]), with(None, vec![("a", Value::Keyword("1".into()))]));
+        assert_ne!(
+            with(None, vec![("a", Value::Int(1))]),
+            with(None, vec![("a", Value::Keyword("1".into()))])
+        );
         // No blob, and a blob no filter can read: the same for the filters,
         // not the same content.
         assert_ne!(with(None, vec![]), with(Some(b"free text"), vec![]));
@@ -1186,7 +1707,10 @@ mod tests {
     fn a_manifest_includes_its_root() {
         let d = TempDir::new().unwrap();
         let m = tree_manifest(d.path()).unwrap();
-        assert!(matches!(m.get(Path::new("")), Some(super::Node::Dir { .. })), "{m:?}");
+        assert!(
+            matches!(m.get(Path::new("")), Some(super::Node::Dir { .. })),
+            "{m:?}"
+        );
     }
 
     #[test]
@@ -1196,23 +1720,42 @@ mod tests {
         std::fs::create_dir(d.path().join("sub")).unwrap();
         let m0 = tree_manifest(d.path()).unwrap();
         std::fs::write(d.path().join("f"), b"two").unwrap();
-        assert_ne!(tree_manifest(d.path()).unwrap(), m0, "same size, other bytes");
+        assert_ne!(
+            tree_manifest(d.path()).unwrap(),
+            m0,
+            "same size, other bytes"
+        );
         let d2 = TempDir::new().unwrap();
         std::fs::write(d2.path().join("f"), b"one").unwrap();
         std::fs::write(d2.path().join("sub"), b"").unwrap();
-        assert_ne!(tree_manifest(d2.path()).unwrap().get(Path::new("sub")), m0.get(Path::new("sub")), "a directory became a file");
+        assert_ne!(
+            tree_manifest(d2.path()).unwrap().get(Path::new("sub")),
+            m0.get(Path::new("sub")),
+            "a directory became a file"
+        );
         std::fs::create_dir(d.path().join("sub").join("new")).unwrap();
-        assert!(tree_manifest(d.path()).unwrap().contains_key(Path::new("sub/new")), "an empty directory is an entry");
+        assert!(
+            tree_manifest(d.path())
+                .unwrap()
+                .contains_key(Path::new("sub/new")),
+            "an empty directory is an entry"
+        );
     }
 
     #[test]
     fn records_of_one_id_on_two_shards_are_refused() {
         let err = super::merge_ids(vec![vec![(1, 2), (3, 1)], vec![(3, 1)]]).unwrap_err();
-        assert!(matches!(err, InspectError::Duplicate { id: 3, .. }), "{err:?}");
-        assert_eq!(super::merge_ids(vec![vec![(3, 1)], vec![(1, 2)]]).unwrap(), vec![(1, 2, 1), (3, 1, 0)]);
+        assert!(
+            matches!(err, InspectError::Duplicate { id: 3, .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            super::merge_ids(vec![vec![(3, 1)], vec![(1, 2)]]).unwrap(),
+            vec![(1, 2, 1), (3, 1, 0)]
+        );
     }
 
-/// The inspection of a store copy: writes the JSON report.
+    /// The inspection of a store copy: writes the JSON report.
     ///
     /// ```text
     /// SKEG_INSPECT_DIR=<copy of a stopped store> SKEG_INSPECT_OUT=<file.json> \
@@ -1223,14 +1766,24 @@ mod tests {
     #[ignore = "needs SKEG_INSPECT_DIR and SKEG_INSPECT_OUT"]
     async fn inspect_a_store_copy() {
         let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
-        let filters_text = std::env::var("SKEG_INSPECT_FILTERS").map(|p| std::fs::read_to_string(p).unwrap()).unwrap_or_default();
-        let filters: Vec<&str> = filters_text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let filters_text = std::env::var("SKEG_INSPECT_FILTERS")
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .unwrap_or_default();
+        let filters: Vec<&str> = filters_text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
         let j = super::inspect_to_json(Path::new(&env("SKEG_INSPECT_DIR")), &filters).await;
-        std::fs::write(env("SKEG_INSPECT_OUT"), serde_json::to_vec_pretty(&j).unwrap()).unwrap();
+        std::fs::write(
+            env("SKEG_INSPECT_OUT"),
+            serde_json::to_vec_pretty(&j).unwrap(),
+        )
+        .unwrap();
         println!("{}", j["checks"]);
     }
 
-        fn find(dir: &Path, name: &str) -> std::path::PathBuf {
+    fn find(dir: &Path, name: &str) -> std::path::PathBuf {
         fn walk(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
             for e in std::fs::read_dir(dir).ok()?.flatten() {
                 let p = e.path();

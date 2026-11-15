@@ -72,7 +72,10 @@ pub(crate) fn probe(event: &'static str, dir: &Path) {
         Thread::Coordinator
     } else {
         copy_tree(dir, &image);
-        let id = dir.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("shard-"));
+        let id = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("shard-"));
         Thread::Shard(id.and_then(|n| n.parse().ok()).expect("a shard directory"))
     };
     c.events.push((t, thread, event, image));
@@ -93,7 +96,8 @@ fn copy_tree(from: &Path, to: &Path) {
 }
 
 fn is_shard_dir(name: &str) -> bool {
-    name.strip_prefix("shard-").is_some_and(|n| n.parse::<usize>().is_ok())
+    name.strip_prefix("shard-")
+        .is_some_and(|n| n.parse::<usize>().is_ok())
 }
 
 /// The store's root without its shard directories.
@@ -143,9 +147,14 @@ fn catalogue_state(root: &Path) -> BTreeMap<String, String> {
         .into_iter()
         .filter(|(k, _)| {
             let mut parts = Path::new(k).components();
-            let first = parts.next().map(|c| c.as_os_str().to_string_lossy().into_owned());
-            let second = parts.next().map(|c| c.as_os_str().to_string_lossy().into_owned());
-            first.is_some_and(|f| is_shard_dir(&f)) && second.is_some_and(|s| s.starts_with("vindex-"))
+            let first = parts
+                .next()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned());
+            let second = parts
+                .next()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned());
+            first.is_some_and(|f| is_shard_dir(&f))
+                && second.is_some_and(|s| s.starts_with("vindex-"))
         })
         .collect()
 }
@@ -158,7 +167,9 @@ fn decision(at: &Path) -> Option<Vec<String>> {
 
 fn drain(at: &Path) {
     while decision(at).is_some() {}
-    super::recovery::PREFLIGHT_REMOVED.lock().retain(|(p, _)| p != at);
+    super::recovery::PREFLIGHT_REMOVED
+        .lock()
+        .retain(|(p, _)| p != at);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,7 +221,10 @@ struct Times {
 
 /// The order the contract requires: R, then the shards in any order, then C.
 fn required(n: usize) -> Times {
-    Times { coordinator: [0, 10], shards: vec![[1, 2, 3, 4]; n] }
+    Times {
+        coordinator: [0, 10],
+        shards: vec![[1, 2, 3, 4]; n],
+    }
 }
 
 /// Admitted when no event in the state follows, in `times`, an event of the
@@ -274,16 +288,25 @@ struct Observed {
     keep_tags: BTreeMap<u64, Vec<u8>>,
 }
 
-async fn keep_answers(s: &ShardSet) -> Result<(Vec<Option<Vec<f32>>>, BTreeMap<u64, Vec<u8>>), String> {
+async fn keep_answers(
+    s: &ShardSet,
+) -> Result<(Vec<Option<Vec<f32>>>, BTreeMap<u64, Vec<u8>>), String> {
     let mut rows = Vec::new();
     for id in 0..KEEP_ROWS {
-        rows.push(s.vget(KEEP, id).await.map_err(|e| format!("vget {KEEP} {id}: {e}"))?);
+        rows.push(
+            s.vget(KEEP, id)
+                .await
+                .map_err(|e| format!("vget {KEEP} {id}: {e}"))?,
+        );
     }
     let hits = s
         .vsearch(KEEP, v(0), KEEP_ROWS as usize, 128, 0, true, None)
         .await
         .map_err(|e| format!("search {KEEP}: {e}"))?;
-    let tags = hits.iter().filter_map(|(id, _, p)| p.as_ref().map(|p| (*id, p.to_vec()))).collect();
+    let tags = hits
+        .iter()
+        .filter_map(|(id, _, p)| p.as_ref().map(|p| (*id, p.to_vec())))
+        .collect();
     Ok((rows, tags))
 }
 
@@ -302,7 +325,11 @@ async fn capture(n: usize) -> Observed {
     drain(&store);
     let (keep_rows, keep_tags) = keep_answers(&s).await.unwrap();
     assert_eq!(keep_tags.len(), 40, "fixture: keep's payloads");
-    ARMED.lock().push(Capture { root: store.clone(), images, events: Vec::new() });
+    ARMED.lock().push(Capture {
+        root: store.clone(),
+        images,
+        events: Vec::new(),
+    });
     let created = s.vindex_create(NAME, DIM, 1, 1).await;
     let events = {
         let mut armed = ARMED.lock();
@@ -340,7 +367,10 @@ async fn capture(n: usize) -> Observed {
         }
     }
     let times = missing.is_empty().then(|| Times {
-        coordinator: [at[&(Thread::Coordinator, "R")], at[&(Thread::Coordinator, "C")]],
+        coordinator: [
+            at[&(Thread::Coordinator, "R")],
+            at[&(Thread::Coordinator, "C")],
+        ],
         shards: (0..n)
             .map(|i| SHARD_EVENTS.map(|e| at[&(Thread::Shard(i), e)]))
             .collect(),
@@ -348,14 +378,27 @@ async fn capture(n: usize) -> Observed {
     if let Some(t) = &times {
         for (i, s) in t.shards.iter().enumerate() {
             if s[0] < t.coordinator[0] {
-                order.push(format!("P0: shard {i} entered the create before the intent was recorded"));
+                order.push(format!(
+                    "P0: shard {i} entered the create before the intent was recorded"
+                ));
             }
             if t.coordinator[1] < s[3] {
-                order.push(format!("P0: the intent was cleared before shard {i} published its registry"));
+                order.push(format!(
+                    "P0: the intent was cleared before shard {i} published its registry"
+                ));
             }
         }
     }
-    Observed { _dir: dir, fixture, images, times, order, missing, keep_rows, keep_tags }
+    Observed {
+        _dir: dir,
+        fixture,
+        images,
+        times,
+        order,
+        missing,
+        keep_rows,
+        keep_tags,
+    }
 }
 
 impl Observed {
@@ -394,7 +437,11 @@ impl Observed {
                 St::S2c => copy_tree(img("V"), &sdir),
                 St::S3 => {
                     copy_tree(img("V"), &sdir);
-                    std::fs::copy(img("G").join(VINDEX_REGISTRY), sdir.join(format!("{VINDEX_REGISTRY}.tmp"))).unwrap();
+                    std::fs::copy(
+                        img("G").join(VINDEX_REGISTRY),
+                        sdir.join(format!("{VINDEX_REGISTRY}.tmp")),
+                    )
+                    .unwrap();
                 }
                 St::S5 => copy_tree(img("G"), &sdir),
             }
@@ -437,11 +484,17 @@ impl Observed {
 /// Present: listed with every shard resident and a point read answers.
 /// Absent: not listed and a point read refuses with `NotFound` for the
 /// name. Any other answer, another error included, is neither.
-fn classify(listed: Option<u32>, read: &Result<Option<Vec<f32>>, ShardError>, n: usize) -> Result<bool, String> {
+fn classify(
+    listed: Option<u32>,
+    read: &Result<Option<Vec<f32>>, ShardError>,
+    n: usize,
+) -> Result<bool, String> {
     match (listed, read) {
         (Some(r), Ok(_)) if r as usize == n => Ok(true),
         (None, Err(ShardError::NotFound { index })) if index == NAME => Ok(false),
-        _ => Err(format!("neither present nor absent: listed on {listed:?} shards, point read {read:?}")),
+        _ => Err(format!(
+            "neither present nor absent: listed on {listed:?} shards, point read {read:?}"
+        )),
     }
 }
 
@@ -469,7 +522,9 @@ fn judge_read_only(c: Coord, ss: &[St], outcome: &Result<(), String>) -> Option<
     let blocked = read_only_blocked(c, ss);
     match outcome {
         Ok(()) if blocked => Some("P5: read-only opened a durable intent on a listed name".into()),
-        Err(e) if !blocked => Some(format!("P5: read-only refused where nothing is blocked: {e}")),
+        Err(e) if !blocked => Some(format!(
+            "P5: read-only refused where nothing is blocked: {e}"
+        )),
         Err(e) if !e.contains("unfinished catalogue operation") => {
             Some(format!("P5: read-only refused, not over the intent: {e}"))
         }
@@ -478,7 +533,8 @@ fn judge_read_only(c: Coord, ss: &[St], outcome: &Result<(), String>) -> Option<
 }
 
 fn lists(root: &Path, i: usize) -> bool {
-    read_registry(&root.join(format!("shard-{i}"))).is_ok_and(|es| es.iter().any(|e| e.name == NAME))
+    read_registry(&root.join(format!("shard-{i}")))
+        .is_ok_and(|es| es.iter().any(|e| e.name == NAME))
 }
 
 /// Every property of one state; each failure names its property.
@@ -499,7 +555,9 @@ async fn check(obs: &Observed, n: usize, c: Coord, ss: &[St], work: &Path) -> Ve
     let outcome = match ro {
         Ok(s) => {
             match presence(&s, n).await {
-                Ok(p) if p != present => out.push(format!("P5: read-only, present {p}, the persisted commit point says {present}")),
+                Ok(p) if p != present => out.push(format!(
+                    "P5: read-only, present {p}, the persisted commit point says {present}"
+                )),
                 Err(e) => out.push(format!("P5: read-only, {e}")),
                 Ok(_) => {}
             }
@@ -529,15 +587,21 @@ async fn check(obs: &Observed, n: usize, c: Coord, ss: &[St], work: &Path) -> Ve
         }
     };
     let listed = (0..n).filter(|i| lists(&w, *i)).count();
-    let dirs = (0..n).filter(|i| w.join(format!("shard-{i}/vindex-{NAME}")).exists()).count();
+    let dirs = (0..n)
+        .filter(|i| w.join(format!("shard-{i}/vindex-{NAME}")).exists())
+        .count();
     if listed != 0 && listed != n {
         out.push(format!("P2: listed on {listed} of {n} shards"));
     }
     if listed == 0 && dirs > 0 {
-        out.push(format!("P2: unlisted everywhere, a directory left on {dirs} shards"));
+        out.push(format!(
+            "P2: unlisted everywhere, a directory left on {dirs} shards"
+        ));
     }
     match presence(&s, n).await {
-        Ok(p) if p != present => out.push(format!("P3: present {p}, the persisted commit point says {present}")),
+        Ok(p) if p != present => out.push(format!(
+            "P3: present {p}, the persisted commit point says {present}"
+        )),
         Err(e) => out.push(format!("P3: {e}")),
         Ok(_) => {}
     }
@@ -561,7 +625,9 @@ async fn check(obs: &Observed, n: usize, c: Coord, ss: &[St], work: &Path) -> Ve
         }
     };
     match decided {
-        Some(in_flight) if !in_flight.is_empty() => out.push(format!("P6: the second open decided {in_flight:?}")),
+        Some(in_flight) if !in_flight.is_empty() => {
+            out.push(format!("P6: the second open decided {in_flight:?}"))
+        }
         None => out.push("P6: the second open's decision was not observed".into()),
         Some(_) => {}
     }
@@ -594,7 +660,10 @@ async fn check(obs: &Observed, n: usize, c: Coord, ss: &[St], work: &Path) -> Ve
             duplicate = true;
             match s.vindex_create(NAME, DIM, 1, 1).await {
                 Err(ShardError::AlreadyExists(_)) => {}
-                other => out.push(format!("P2: present after recovery, CREATE answered {:?}", other.err())),
+                other => out.push(format!(
+                    "P2: present after recovery, CREATE answered {:?}",
+                    other.err()
+                )),
             }
         }
         Err(e) => out.push(format!("P2: after the second open, {e}")),
@@ -623,8 +692,17 @@ async fn explore(n: usize, slice: Option<St>) {
         }
         let _ = std::fs::remove_dir_all(&at);
     }
-    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
-    assert!(states.len() == baseline, "{INCOMPLETE}: reached {}, the baseline has {baseline}", states.len());
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    assert!(
+        states.len() == baseline,
+        "{INCOMPLETE}: reached {}, the baseline has {baseline}",
+        states.len()
+    );
 }
 
 #[tokio::test]
@@ -664,7 +742,12 @@ fn the_baseline_has_62_states() {
 #[tokio::test]
 async fn the_oracle_sees_a_lost_commit() {
     let obs = capture(2).await;
-    assert!(obs.missing.is_empty() && obs.order.is_empty(), "{:?} {:?}", obs.missing, obs.order);
+    assert!(
+        obs.missing.is_empty() && obs.order.is_empty(),
+        "{:?} {:?}",
+        obs.missing,
+        obs.order
+    );
     let work = TempDir::new().unwrap();
     let failures = check(&obs, 2, Coord::C3, &[St::S5, St::S3], work.path()).await;
     assert!(
@@ -677,12 +760,22 @@ async fn the_oracle_sees_a_lost_commit() {
 /// `NotFound` for another name, is neither present nor absent.
 #[test]
 fn the_oracle_refuses_an_error_as_absence() {
-    let missing = Err(ShardError::NotFound { index: NAME.to_owned() });
+    let missing = Err(ShardError::NotFound {
+        index: NAME.to_owned(),
+    });
     assert_eq!(classify(None, &missing, 2), Ok(false));
     let storage = Err(ShardError::Storage("disk unreadable".into()));
-    assert!(classify(None, &storage, 2).is_err(), "a storage error passed as absence");
-    let other = Err(ShardError::NotFound { index: KEEP.to_owned() });
-    assert!(classify(None, &other, 2).is_err(), "another name's NotFound passed as absence");
+    assert!(
+        classify(None, &storage, 2).is_err(),
+        "a storage error passed as absence"
+    );
+    let other = Err(ShardError::NotFound {
+        index: KEEP.to_owned(),
+    });
+    assert!(
+        classify(None, &other, 2).is_err(),
+        "another name's NotFound passed as absence"
+    );
 }
 
 /// O3, the oracle: a read-only refusal over the intent where the reference
@@ -690,9 +783,24 @@ fn the_oracle_refuses_an_error_as_absence() {
 #[test]
 fn the_oracle_sees_a_false_read_only_refusal() {
     let refused = Err("a read-only open: unfinished catalogue operation on 'fresh'".to_owned());
-    assert!(judge_read_only(Coord::C3, &[St::S5, St::S5], &refused).is_some(), "a refusal of a committed index passed");
-    assert!(judge_read_only(Coord::C2, &[St::S3, St::S0], &refused).is_some(), "a refusal of an unlisted intent passed");
-    assert!(judge_read_only(Coord::C2, &[St::S5, St::S0], &Ok(())).is_some(), "an open over a listed intent passed");
-    assert!(judge_read_only(Coord::C2, &[St::S5, St::S0], &refused).is_none(), "the expected refusal was flagged");
-    assert!(judge_read_only(Coord::C3, &[St::S5, St::S5], &Ok(())).is_none(), "the expected open was flagged");
+    assert!(
+        judge_read_only(Coord::C3, &[St::S5, St::S5], &refused).is_some(),
+        "a refusal of a committed index passed"
+    );
+    assert!(
+        judge_read_only(Coord::C2, &[St::S3, St::S0], &refused).is_some(),
+        "a refusal of an unlisted intent passed"
+    );
+    assert!(
+        judge_read_only(Coord::C2, &[St::S5, St::S0], &Ok(())).is_some(),
+        "an open over a listed intent passed"
+    );
+    assert!(
+        judge_read_only(Coord::C2, &[St::S5, St::S0], &refused).is_none(),
+        "the expected refusal was flagged"
+    );
+    assert!(
+        judge_read_only(Coord::C3, &[St::S5, St::S5], &Ok(())).is_none(),
+        "the expected open was flagged"
+    );
 }

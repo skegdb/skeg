@@ -42,7 +42,11 @@ pub(crate) fn write(root: &Path, n_shards: usize, indexes: &[Index<'_>]) {
             reg.extend_from_slice(&ix.dim.to_le_bytes());
             // int8: any dim (tq2 needs one divisible by 4).
             reg.push(1);
-            legacy_index(&dir.join(format!("vindex-{}", ix.name)), ix.dim, &ix.shards[s]);
+            legacy_index(
+                &dir.join(format!("vindex-{}", ix.name)),
+                ix.dim,
+                &ix.shards[s],
+            );
         }
         std::fs::write(dir.join("vindexes.registry"), reg).unwrap();
     }
@@ -100,8 +104,18 @@ pub(crate) async fn put(root: &Path, shard: usize, records: &[(Vec<u8>, Vec<u8>)
 
 /// Records written into shard `shard`'s log, its segments preallocated to
 /// `max_segment` bytes: a source every pass over it reads in little.
-pub(crate) async fn put_within(root: &Path, shard: usize, records: &[(Vec<u8>, Vec<u8>)], max_segment: u64) {
-    let vlog = skeg_core::vlog::VLog::open_with_max_segment(&root.join(format!("shard-{shard}")), max_segment).await.unwrap();
+pub(crate) async fn put_within(
+    root: &Path,
+    shard: usize,
+    records: &[(Vec<u8>, Vec<u8>)],
+    max_segment: u64,
+) {
+    let vlog = skeg_core::vlog::VLog::open_with_max_segment(
+        &root.join(format!("shard-{shard}")),
+        max_segment,
+    )
+    .await
+    .unwrap();
     for (k, v) in records {
         vlog.set(k, v, skeg_core::Durability::Kernel).await.unwrap();
     }

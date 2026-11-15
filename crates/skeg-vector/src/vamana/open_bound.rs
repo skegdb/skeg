@@ -134,7 +134,9 @@ pub fn open_heap_bound_for(dir: &Path, tier: QuantKind) -> io::Result<u64> {
                 let keeps = super::segment_kept_bytes(n, dim, tier);
                 kept = kept.saturating_add(keeps);
                 rows = rows.saturating_add(n);
-                let open = super::segment_open_bytes(n, dim, tier, len, workers).saturating_sub(keeps).saturating_add(cache.saturating_mul(2));
+                let open = super::segment_open_bytes(n, dim, tier, len, workers)
+                    .saturating_sub(keeps)
+                    .saturating_add(cache.saturating_mul(2));
                 largest = largest.max(open);
             }
             // No open reads a directory without a graph; its cache is
@@ -144,7 +146,10 @@ pub fn open_heap_bound_for(dir: &Path, tier: QuantKind) -> io::Result<u64> {
     }
     let live_ids = super::hash_table_bytes(rows, 8);
     let pool = workers.saturating_mul(super::POOL_THREAD);
-    Ok(files.saturating_add(kept).saturating_add(largest.max(live_ids)).saturating_add(pool))
+    Ok(files
+        .saturating_add(kept)
+        .saturating_add(largest.max(live_ids))
+        .saturating_add(pool))
 }
 
 /// Rows and dimension a graph's header declares; zero for a header that
@@ -156,6 +161,10 @@ fn graph_header(path: &Path) -> (u64, u64) {
     if read.is_err() {
         return (0, 0);
     }
-    let word = |at: usize| u64::from(u32::from_le_bytes(header[at..at + 4].try_into().expect("4 bytes")));
+    let word = |at: usize| {
+        u64::from(u32::from_le_bytes(
+            header[at..at + 4].try_into().expect("4 bytes"),
+        ))
+    };
     (word(8), word(12))
 }

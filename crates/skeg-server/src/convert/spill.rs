@@ -109,9 +109,17 @@ impl Largest {
     /// # Errors
     /// The budget cannot hold the table of `k` sizes.
     pub(crate) fn new(budget: &Budget, k: usize) -> Result<Self, Refusal> {
-        let bytes = (k as u64).checked_mul(std::mem::size_of::<u64>() as u64).ok_or(Refusal::Overflow { what: "the largest writes, counted".into() })?;
+        let bytes = (k as u64)
+            .checked_mul(std::mem::size_of::<u64>() as u64)
+            .ok_or(Refusal::Overflow {
+                what: "the largest writes, counted".into(),
+            })?;
         let _charge = budget.charge("the largest writes, counted", bytes)?;
-        Ok(Self { k, sizes: std::collections::BinaryHeap::with_capacity(k), _charge })
+        Ok(Self {
+            k,
+            sizes: std::collections::BinaryHeap::with_capacity(k),
+            _charge,
+        })
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -121,7 +129,11 @@ impl Largest {
     pub(crate) fn offer(&mut self, size: u64) {
         if self.sizes.len() < self.k {
             self.sizes.push(std::cmp::Reverse(size));
-        } else if self.sizes.peek().is_some_and(|std::cmp::Reverse(least)| size > *least) {
+        } else if self
+            .sizes
+            .peek()
+            .is_some_and(|std::cmp::Reverse(least)| size > *least)
+        {
             self.sizes.pop();
             self.sizes.push(std::cmp::Reverse(size));
         }
@@ -134,7 +146,13 @@ impl Largest {
         let sizes = self.sizes.into_sorted_vec();
         let (mut count, mut sum, mut held) = (0usize, 0u64, 0u64);
         for std::cmp::Reverse(size) in &sizes {
-            let Some(with) = held.checked_add(*size).and_then(|h| h.checked_add(each)).filter(|h| *h <= room) else { break };
+            let Some(with) = held
+                .checked_add(*size)
+                .and_then(|h| h.checked_add(each))
+                .filter(|h| *h <= room)
+            else {
+                break;
+            };
             held = with;
             sum += size;
             count += 1;
@@ -144,7 +162,10 @@ impl Largest {
 
     /// The sum, and how many sizes it holds (at most `k`); `None` past `u64`.
     pub(crate) fn sum(&self) -> Option<(u64, usize)> {
-        self.sizes.iter().try_fold(0u64, |a, std::cmp::Reverse(b)| a.checked_add(*b)).map(|s| (s, self.sizes.len()))
+        self.sizes
+            .iter()
+            .try_fold(0u64, |a, std::cmp::Reverse(b)| a.checked_add(*b))
+            .map(|s| (s, self.sizes.len()))
     }
 }
 
@@ -154,7 +175,14 @@ impl Largest {
 /// charges while they live. Refused, naming the phase, when that quota
 /// cannot merge two runs of records of up to `max` bytes; an overflow or no
 /// sort at all is refused too.
-pub(crate) fn sort_quota(budget: &Budget, phase: &'static str, ceiling: u64, sorts: u64, others: u64, max: u64) -> Result<u64, Refusal> {
+pub(crate) fn sort_quota(
+    budget: &Budget,
+    phase: &'static str,
+    ceiling: u64,
+    sorts: u64,
+    others: u64,
+    max: u64,
+) -> Result<u64, Refusal> {
     let overflow = || Refusal::Overflow { what: phase.into() };
     if sorts == 0 {
         return Err(overflow());
@@ -166,8 +194,16 @@ pub(crate) fn sort_quota(budget: &Budget, phase: &'static str, ceiling: u64, sor
     if shape(quota, max).is_some() {
         return Ok(quota);
     }
-    let requested = least_charge(max).and_then(|least| least.checked_mul(sorts)).and_then(|b| b.checked_add(others)).ok_or_else(overflow)?;
-    Err(Refusal::Exceeds { what: phase.into(), requested, reserved, cap })
+    let requested = least_charge(max)
+        .and_then(|least| least.checked_mul(sorts))
+        .and_then(|b| b.checked_add(others))
+        .ok_or_else(overflow)?;
+    Err(Refusal::Exceeds {
+        what: phase.into(),
+        requested,
+        reserved,
+        cap,
+    })
 }
 
 #[cfg(test)]
@@ -195,7 +231,13 @@ impl Scratch {
             let n = SORTERS.fetch_add(1, Ordering::Relaxed);
             let dir = parent.join(format!("sort-{}-{n}", std::process::id()));
             match std::fs::create_dir(&dir) {
-                Ok(()) => return Ok(Self { dir: Some(dir), runs: Vec::with_capacity(capacity), next: 0 }),
+                Ok(()) => {
+                    return Ok(Self {
+                        dir: Some(dir),
+                        runs: Vec::with_capacity(capacity),
+                        next: 0,
+                    });
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
             }
@@ -203,7 +245,10 @@ impl Scratch {
     }
 
     fn path(&self, run: u64) -> PathBuf {
-        self.dir.as_ref().expect("a scratch in use has its directory").join(format!("{run}.run"))
+        self.dir
+            .as_ref()
+            .expect("a scratch in use has its directory")
+            .join(format!("{run}.run"))
     }
 
     /// A new run file, the sorter's once created.
@@ -220,7 +265,9 @@ impl Scratch {
 
     /// Every run and the directory; the first failure, after trying all.
     fn clear(&mut self) -> io::Result<()> {
-        let Some(dir) = self.dir.clone() else { return Ok(()) };
+        let Some(dir) = self.dir.clone() else {
+            return Ok(());
+        };
         let mut first = None;
         for run in std::mem::take(&mut self.runs) {
             if let Err(e) = self.remove(run) {
@@ -238,7 +285,11 @@ impl Scratch {
 
     /// The directory and its runs, handed to a new owner.
     fn take(&mut self) -> Self {
-        Self { dir: self.dir.take(), runs: std::mem::take(&mut self.runs), next: self.next }
+        Self {
+            dir: self.dir.take(),
+            runs: std::mem::take(&mut self.runs),
+            next: self.next,
+        }
     }
 }
 
@@ -263,7 +314,10 @@ fn shape(charge: u64, max: u64) -> Option<Shape> {
     // Merge cost: per run a buffer, a head, a reader and its number twice (a
     // compaction keeps the old list until the new run is written); once a
     // writer and the output slot; plus the sorter's fixed part.
-    let per_run = buf.checked_add(record)?.checked_add(READER)?.checked_add(16)?;
+    let per_run = buf
+        .checked_add(record)?
+        .checked_add(READER)?
+        .checked_add(16)?;
     let once = buf.checked_add(record)?.checked_add(FIXED)?;
     let fan_in = charge.checked_sub(once)? / per_run;
     if fan_in < 2 {
@@ -271,11 +325,18 @@ fn shape(charge: u64, max: u64) -> Option<Shape> {
     }
     // While pushing: the buffer, a writer for a spill, the run numbers.
     let numbers = fan_in.checked_mul(16)?;
-    let allowance = charge.checked_sub(buf)?.checked_sub(numbers)?.checked_sub(FIXED)?;
+    let allowance = charge
+        .checked_sub(buf)?
+        .checked_sub(numbers)?
+        .checked_sub(FIXED)?;
     if allowance < max.checked_add(ENTRY)? {
         return None;
     }
-    Some(Shape { buf, fan_in: usize::try_from(fan_in).ok()?, allowance })
+    Some(Shape {
+        buf,
+        fan_in: usize::try_from(fan_in).ok()?,
+        allowance,
+    })
 }
 
 #[derive(Debug)]
@@ -298,18 +359,39 @@ impl Sorter {
     /// # Errors
     /// The budget cannot give `bytes`, `bytes` cannot merge two runs of such
     /// records, or the scratch directory cannot be made.
-    pub(crate) fn new(budget: &Budget, dir: &Path, bytes: u64, max: u64) -> Result<Self, SpillError> {
+    pub(crate) fn new(
+        budget: &Budget,
+        dir: &Path,
+        bytes: u64,
+        max: u64,
+    ) -> Result<Self, SpillError> {
         let shape = shape(bytes, max).ok_or_else(|| {
             SpillError::Refused(Refusal::Exceeds {
-                what: format!("an external sort of {bytes} bytes merging records of up to {max} bytes").into(),
-                requested: max.saturating_add(HELD).saturating_mul(3).saturating_add(buf_size(bytes) * 3),
+                what: format!(
+                    "an external sort of {bytes} bytes merging records of up to {max} bytes"
+                )
+                .into(),
+                requested: max
+                    .saturating_add(HELD)
+                    .saturating_mul(3)
+                    .saturating_add(buf_size(bytes) * 3),
                 reserved: 0,
                 cap: bytes,
             })
         })?;
-        let charge = budget.charge("an external sort", bytes).map_err(SpillError::Refused)?;
+        let charge = budget
+            .charge("an external sort", bytes)
+            .map_err(SpillError::Refused)?;
         let scratch = Scratch::make(dir, shape.fan_in)?;
-        Ok(Self { max, shape, buf: Vec::new(), pushed: 0, held: 0, scratch, charge })
+        Ok(Self {
+            max,
+            shape,
+            buf: Vec::new(),
+            pushed: 0,
+            held: 0,
+            scratch,
+            charge,
+        })
     }
 
     /// Set aside while what it cannot size takes the budget: its buffer
@@ -356,7 +438,11 @@ impl Sorter {
         let bytes = key.len() as u64 + value.len() as u64;
         if bytes > self.max {
             return Err(SpillError::Refused(Refusal::Exceeds {
-                what: format!("a record of {bytes} bytes in an external sort of records up to {}", self.max).into(),
+                what: format!(
+                    "a record of {bytes} bytes in an external sort of records up to {}",
+                    self.max
+                )
+                .into(),
                 requested: bytes,
                 reserved: self.held,
                 cap: self.max,
@@ -380,7 +466,11 @@ impl Sorter {
         self.held = 0;
         let (run, f) = self.scratch.create()?;
         self.scratch.runs.push(run);
-        write_run(f, buf.into_iter().map(|(k, v, _)| Ok((k, v))), self.shape.buf)?;
+        write_run(
+            f,
+            buf.into_iter().map(|(k, v, _)| Ok((k, v))),
+            self.shape.buf,
+        )?;
         #[cfg(test)]
         {
             event(|e| e.0 += 1);
@@ -404,7 +494,11 @@ impl Sorter {
         event(|e| e.1 += 1);
         let (run, f) = self.scratch.create()?;
         self.scratch.runs.push(run);
-        write_run(f, std::iter::from_fn(|| merged.next_owned()), self.shape.buf)?;
+        write_run(
+            f,
+            std::iter::from_fn(|| merged.next_owned()),
+            self.shape.buf,
+        )?;
         drop(merged);
         for r in runs {
             self.scratch.remove(r)?;
@@ -420,7 +514,12 @@ impl Sorter {
     pub(crate) fn finish(mut self) -> Result<Merge, SpillError> {
         if self.scratch.runs.is_empty() {
             let buf = sorted(std::mem::take(&mut self.buf));
-            return Ok(Merge::memory(buf, self.charge, self.scratch.take(), self.shape));
+            return Ok(Merge::memory(
+                buf,
+                self.charge,
+                self.scratch.take(),
+                self.shape,
+            ));
         }
         self.spill()?;
         let runs = self.scratch.runs.clone();
@@ -438,13 +537,25 @@ fn sorted(mut buf: Vec<Buffered>) -> Vec<Buffered> {
     buf
 }
 
-fn write_run(f: File, records: impl Iterator<Item = io::Result<Record>>, buf: u64) -> io::Result<()> {
+fn write_run(
+    f: File,
+    records: impl Iterator<Item = io::Result<Record>>,
+    buf: u64,
+) -> io::Result<()> {
     let mut w = BufWriter::with_capacity(buf as usize, f);
     for r in records {
         let (k, v) = r?;
         w.write_all(&[TAG_RECORD])?;
-        w.write_all(&u32::try_from(k.len()).map_err(io::Error::other)?.to_le_bytes())?;
-        w.write_all(&u32::try_from(v.len()).map_err(io::Error::other)?.to_le_bytes())?;
+        w.write_all(
+            &u32::try_from(k.len())
+                .map_err(io::Error::other)?
+                .to_le_bytes(),
+        )?;
+        w.write_all(
+            &u32::try_from(v.len())
+                .map_err(io::Error::other)?
+                .to_le_bytes(),
+        )?;
         w.write_all(&k)?;
         w.write_all(&v)?;
     }
@@ -466,13 +577,21 @@ impl RunReader {
             TAG_RECORD => {
                 let mut lens = [0u8; 8];
                 self.r.read_exact(&mut lens)?;
-                let k = u64::from(u32::from_le_bytes(lens[..4].try_into().expect("four bytes")));
-                let v = u64::from(u32::from_le_bytes(lens[4..].try_into().expect("four bytes")));
+                let k = u64::from(u32::from_le_bytes(
+                    lens[..4].try_into().expect("four bytes"),
+                ));
+                let v = u64::from(u32::from_le_bytes(
+                    lens[4..].try_into().expect("four bytes"),
+                ));
                 // Checked before anything is sized from them.
                 if k + v > self.max {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!("a sort run names a record of {} bytes, past the {} it admits", k + v, self.max),
+                        format!(
+                            "a sort run names a record of {} bytes, past the {} it admits",
+                            k + v,
+                            self.max
+                        ),
                     ));
                 }
                 let mut key = vec![0u8; k as usize];
@@ -482,7 +601,10 @@ impl RunReader {
                 Ok(Some((key, value)))
             }
             TAG_END => Ok(None),
-            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "a sort run holds an unknown tag")),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a sort run holds an unknown tag",
+            )),
         }
     }
 }
@@ -517,7 +639,10 @@ impl Merge {
         let mut readers = Vec::with_capacity(runs.len());
         let mut heads = Vec::with_capacity(runs.len());
         for &run in runs {
-            let mut r = RunReader { r: BufReader::with_capacity(shape.buf as usize, File::open(scratch.path(run))?), max };
+            let mut r = RunReader {
+                r: BufReader::with_capacity(shape.buf as usize, File::open(scratch.path(run))?),
+                max,
+            };
             heads.push(r.next()?);
             readers.push(Some(r));
         }
@@ -559,9 +684,18 @@ impl Merge {
     /// still in memory with their slots; the output slot until the last
     /// record is let go.
     fn holds(&self) -> u64 {
-        let numbers = self.owned.as_ref().map_or(0, |(scratch, _)| (scratch.runs.capacity() * std::mem::size_of::<u64>()) as u64);
+        let numbers = self.owned.as_ref().map_or(0, |(scratch, _)| {
+            (scratch.runs.capacity() * std::mem::size_of::<u64>()) as u64
+        });
         let reading = self.readers.iter().filter(|r| r.is_some()).count() as u64;
-        let out = if self.done { 0 } else { self.current.as_ref().map_or(self.max, |(k, v)| (k.len() + v.len()) as u64) + HELD };
+        let out = if self.done {
+            0
+        } else {
+            self.current
+                .as_ref()
+                .map_or(self.max, |(k, v)| (k.len() + v.len()) as u64)
+                + HELD
+        };
         FIXED
             + numbers
             + self.readers.len() as u64 * READER
@@ -638,7 +772,9 @@ impl Merge {
         }
         let i = best?;
         let out = self.heads[i].take();
-        let reader = self.readers[i].as_mut().expect("a run with a head is still read");
+        let reader = self.readers[i]
+            .as_mut()
+            .expect("a run with a head is still read");
         match reader.next() {
             Ok(Some(next)) => self.heads[i] = Some(next),
             // Read to its end: its buffer goes now.

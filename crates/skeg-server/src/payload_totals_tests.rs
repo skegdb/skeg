@@ -79,7 +79,8 @@ fn traces_match_the_walk_after_every_step() {
             if step == 150 || step == 300 {
                 let stamp = (step as u64, 0);
                 idx.persist(dir.path(), stamp, 7).unwrap();
-                let disk = crate::payload_disk::DiskPostings::open(dir.path(), stamp, 7).expect("the persisted file opens");
+                let disk = crate::payload_disk::DiskPostings::open(dir.path(), stamp, 7)
+                    .expect("the persisted file opens");
                 idx = PayloadIndex::from_disk(disk);
                 agrees(&idx, seed, step, "from_disk");
             }
@@ -106,10 +107,18 @@ fn a_disk_overlay_reports_mapped_apart_from_heap() {
     let disk = crate::payload_disk::DiskPostings::open(dir.path(), (1, 0), 7).unwrap();
     let (directory, mapped) = (disk.directory_heap_walked(), disk.mapped_len());
     let mut idx = PayloadIndex::from_disk(disk);
-    assert_eq!(idx.memory_bytes(), (directory, mapped, 0), "a fresh overlay reports other than its file");
+    assert_eq!(
+        idx.memory_bytes(),
+        (directory, mapped, 0),
+        "a fresh overlay reports other than its file"
+    );
     idx.upsert(7, vec![("tag".into(), Value::Int(1))]);
     let (d, m, delta) = idx.memory_bytes();
-    assert_eq!((d, m), (directory, mapped), "a write moved the file's share");
+    assert_eq!(
+        (d, m),
+        (directory, mapped),
+        "a write moved the file's share"
+    );
     assert!(delta > 0, "a write over the file reported no delta");
 }
 
@@ -126,7 +135,10 @@ fn n_upserts_account_linearly() {
     }
     let (calls, units) = work();
     assert_eq!(calls, N, "fixture: one read per upsert");
-    assert!(units <= 2 * N + 8, "the accounting work grew past its linear bound: {units} for {N} upserts");
+    assert!(
+        units <= 2 * N + 8,
+        "the accounting work grew past its linear bound: {units} for {N} upserts"
+    );
 }
 
 /// Reading the accounting of a large index walks none of it.
@@ -140,5 +152,8 @@ fn a_getter_walks_nothing() {
     let _ = idx.memory_bytes();
     let (calls, units) = work();
     assert_eq!(calls, 1, "fixture: one read");
-    assert_eq!(units, 0, "the accounting work grew past its linear bound: a read walked {units} entries");
+    assert_eq!(
+        units, 0,
+        "the accounting work grew past its linear bound: a read walked {units} entries"
+    );
 }

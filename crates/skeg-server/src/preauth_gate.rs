@@ -86,7 +86,13 @@ pub(crate) struct Place<S: Copy + Eq + Hash> {
 
 impl<S: Copy + Eq + Hash> Gate<S> {
     pub(crate) fn new(limits: Limits) -> Self {
-        Self { limits, state: Mutex::new(State { total: 0, by_source: HashMap::new() }) }
+        Self {
+            limits,
+            state: Mutex::new(State {
+                total: 0,
+                by_source: HashMap::new(),
+            }),
+        }
     }
 
     pub(crate) fn limits(&self) -> Limits {
@@ -96,16 +102,25 @@ impl<S: Copy + Eq + Hash> Gate<S> {
     /// A place for one connection from `source`, checked and taken under one
     /// lock: two connections never both take the last place.
     pub(crate) fn admit(gate: &Arc<Self>, source: S) -> Result<Place<S>, Refused> {
-        let mut s = gate.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = gate
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let at = s.by_source.get(&source).copied().unwrap_or(0);
         decide(gate.limits, s.total, at)?;
         s.total += 1;
         *s.by_source.entry(source).or_insert(0) += 1;
-        Ok(Place { gate: Arc::clone(gate), source })
+        Ok(Place {
+            gate: Arc::clone(gate),
+            source,
+        })
     }
 
     fn release(&self, source: S) {
-        let mut s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let at = s.by_source.get(&source).copied().unwrap_or(0);
         let (total, at) = released(s.total, at);
         s.total = total;
@@ -118,7 +133,10 @@ impl<S: Copy + Eq + Hash> Gate<S> {
 
     /// Places held, and sources holding any.
     pub(crate) fn counts(&self) -> (usize, usize) {
-        let s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (s.total, s.by_source.len())
     }
 
@@ -148,7 +166,11 @@ impl<S: Copy + Eq + Hash> Held<S> {
     /// Give the place back on a successful login: true only the first time.
     /// The place is dropped outside this lock.
     pub(crate) fn sign_in(&self) -> bool {
-        let place = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let place = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         let freed = place.is_some();
         drop(place);
         freed
@@ -199,11 +221,20 @@ mod tests {
 
     #[test]
     fn ipv4_and_its_mapped_ipv6_are_one_source() {
-        let g: Arc<Gate<IpAddr>> = Arc::new(Gate::new(Limits { global: 8, per_source: 1 }));
+        let g: Arc<Gate<IpAddr>> = Arc::new(Gate::new(Limits {
+            global: 8,
+            per_source: 1,
+        }));
         let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 1000);
-        let mapped = SocketAddr::new(IpAddr::V6(Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped()), 2000);
+        let mapped = SocketAddr::new(
+            IpAddr::V6(Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped()),
+            2000,
+        );
         let held = Gate::admit(&g, source_of(v4)).unwrap();
-        assert_eq!(Gate::admit(&g, source_of(mapped)).err(), Some(Refused::Source));
+        assert_eq!(
+            Gate::admit(&g, source_of(mapped)).err(),
+            Some(Refused::Source)
+        );
         let other = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 1000);
         assert!(Gate::admit(&g, source_of(other)).is_ok());
         drop(held);
@@ -218,7 +249,11 @@ mod tests {
         let other = Gate::admit(&g, 1).unwrap();
         assert!(!held.sign_in(), "a second sign-in gave back a place");
         drop(held);
-        assert_eq!(g.counts(), (1, 1), "the signed-in connection's end gave back another's place");
+        assert_eq!(
+            g.counts(),
+            (1, 1),
+            "the signed-in connection's end gave back another's place"
+        );
         drop(other);
         assert_eq!(g.counts(), (0, 0));
     }
@@ -238,13 +273,23 @@ mod tests {
             drop(Gate::admit(&g, i).unwrap());
         }
         assert_eq!(g.counts(), (0, 0));
-        assert!(g.table_capacity() <= 16, "one source at a time grew the table to {}", g.table_capacity());
+        assert!(
+            g.table_capacity() <= 16,
+            "one source at a time grew the table to {}",
+            g.table_capacity()
+        );
         for round in 0..100u32 {
-            let held: Vec<_> = (0..64).map(|i| Gate::admit(&g, round * 64 + i).unwrap()).collect();
+            let held: Vec<_> = (0..64)
+                .map(|i| Gate::admit(&g, round * 64 + i).unwrap())
+                .collect();
             drop(held);
         }
         assert_eq!(g.counts(), (0, 0));
-        assert!(g.table_capacity() <= 4 * 64, "fresh sources grew the table to {}", g.table_capacity());
+        assert!(
+            g.table_capacity() <= 4 * 64,
+            "fresh sources grew the table to {}",
+            g.table_capacity()
+        );
     }
 
     /// Every sequence of up to five steps (admit or release at either of two
@@ -258,10 +303,20 @@ mod tests {
             Drop(u32),
             SignIn(u32),
         }
-        let ops = [Op::Admit(0), Op::Admit(1), Op::Drop(0), Op::Drop(1), Op::SignIn(0), Op::SignIn(1)];
+        let ops = [
+            Op::Admit(0),
+            Op::Admit(1),
+            Op::Drop(0),
+            Op::Drop(1),
+            Op::SignIn(0),
+            Op::SignIn(1),
+        ];
         let (mut seqs, mut frontier): (Vec<Vec<Op>>, Vec<Vec<Op>>) = (vec![vec![]], vec![vec![]]);
         for _ in 0..5 {
-            frontier = frontier.iter().flat_map(|s| ops.iter().map(move |o| [&s[..], &[*o]].concat())).collect();
+            frontier = frontier
+                .iter()
+                .flat_map(|s| ops.iter().map(move |o| [&s[..], &[*o]].concat()))
+                .collect();
             seqs.extend(frontier.iter().cloned());
         }
         for limits in [(1, 1), (2, 1), (3, 2)] {
@@ -275,8 +330,18 @@ mod tests {
                         Op::Admit(s) => {
                             let r = Gate::admit(&g, s);
                             let total = live[0] + live[1];
-                            let want = if total >= limits.0 { Err(Refused::Global) } else if live[s as usize] >= limits.1 { Err(Refused::Source) } else { Ok(()) };
-                            assert_eq!(r.as_ref().map(|_| ()).map_err(|e| *e), want, "{limits:?} {seq:?}");
+                            let want = if total >= limits.0 {
+                                Err(Refused::Global)
+                            } else if live[s as usize] >= limits.1 {
+                                Err(Refused::Source)
+                            } else {
+                                Ok(())
+                            };
+                            assert_eq!(
+                                r.as_ref().map(|_| ()).map_err(|e| *e),
+                                want,
+                                "{limits:?} {seq:?}"
+                            );
                             if let Ok(p) = r {
                                 held[s as usize].push((Held::new(p), false));
                                 live[s as usize] += 1;
@@ -301,7 +366,11 @@ mod tests {
                         }
                     }
                     let sources = live.iter().filter(|n| **n > 0).count();
-                    assert_eq!(g.counts(), (live[0] + live[1], sources), "{limits:?} {seq:?}");
+                    assert_eq!(
+                        g.counts(),
+                        (live[0] + live[1], sources),
+                        "{limits:?} {seq:?}"
+                    );
                     assert!(live[0] + live[1] <= limits.0 && live.iter().all(|n| *n <= limits.1));
                 }
                 drop(held);

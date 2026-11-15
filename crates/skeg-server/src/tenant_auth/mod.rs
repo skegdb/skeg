@@ -14,15 +14,15 @@
 //! remains as a compatibility shim that re-exports this module.
 
 mod commit;
-pub(crate) mod limits;
 #[cfg(test)]
 mod commit_tests;
+pub(crate) mod limits;
 
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::tenant::{AdmitGuard, AdmitRejected, Admission};
+use crate::tenant::{Admission, AdmitGuard, AdmitRejected};
 use crate::{AnonymousPolicy, QuotaAdminError, TenantBackend, TenantId, TenantLimits};
 use parking_lot::{Mutex, RwLock};
 use skeg_tenant::auth::{Argon2Params, PasswordHash, hash_password_with};
@@ -67,13 +67,23 @@ fn credentials_lease(auth: &Path, read_only: bool) -> std::io::Result<Box<dyn Se
     use std::os::unix::fs::OpenOptionsExt;
     let mut name = auth
         .file_name()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "the auth path has no file name"))?
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the auth path has no file name",
+            )
+        })?
         .to_owned();
     name.push(".lock");
     let path = auth.with_file_name(name);
     if !read_only {
         // O_EXCL: made here owner-only, or already there; a link is not followed.
-        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
             Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
         }
@@ -89,7 +99,10 @@ fn credentials_lease(auth: &Path, read_only: bool) -> std::io::Result<Box<dyn Se
     let held = |e: std::io::Error| {
         std::io::Error::new(
             e.kind(),
-            format!("{} is held by another user of these credentials (a server or a skeg-cli auth command): {e}", path.display()),
+            format!(
+                "{} is held by another user of these credentials (a server or a skeg-cli auth command): {e}",
+                path.display()
+            ),
         )
     };
     Ok(if read_only {
@@ -110,7 +123,10 @@ fn open_own(path: &Path) -> std::io::Result<Option<std::fs::File>> {
             if names > 1 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    format!("{}: the credentials have {names} names; they are kept under one", path.display()),
+                    format!(
+                        "{}: the credentials have {names} names; they are kept under one",
+                        path.display()
+                    ),
                 ));
             }
             Ok(Some(file))
@@ -118,7 +134,10 @@ fn open_own(path: &Path) -> std::io::Result<Option<std::fs::File>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(std::io::Error::new(
             e.kind(),
-            format!("{}: credentials are a regular file opened by its own name, not through a link: {e}", path.display()),
+            format!(
+                "{}: credentials are a regular file opened by its own name, not through a link: {e}",
+                path.display()
+            ),
         )),
     }
 }
@@ -185,7 +204,12 @@ impl AuthStoreBackend {
         Self::open_as(path.as_ref(), strict, admin_tenant, true)
     }
 
-    fn open_as(path: &Path, strict: bool, admin_tenant: Option<&str>, read_only: bool) -> Result<Arc<Self>, Box<dyn Error>> {
+    fn open_as(
+        path: &Path,
+        strict: bool,
+        admin_tenant: Option<&str>,
+        read_only: bool,
+    ) -> Result<Arc<Self>, Box<dyn Error>> {
         // Taken before anything is read: what this backend holds is what no
         // writer changes after.
         let lease = credentials_lease(path, read_only)?;
@@ -194,7 +218,11 @@ impl AuthStoreBackend {
         let (store, auth_file) = match open_own(path)? {
             Some(mut file) => (AuthStore::read_open(path, &mut file)?, Some(file)),
             None if read_only => {
-                return Err(format!("{}: no auth file, and a read-only server creates none", path.display()).into());
+                return Err(format!(
+                    "{}: no auth file, and a read-only server creates none",
+                    path.display()
+                )
+                .into());
             }
             None => (AuthStore::empty(path), None),
         };
@@ -307,10 +335,15 @@ impl TenantBackend for AuthStoreBackend {
         }
         let mut gate = self.gate.lock();
         if gate.revoked.contains(&tenant) {
-            return Err(AdmitRejected { message: "NOAUTH tenant removed".into() });
+            return Err(AdmitRejected {
+                message: "NOAUTH tenant removed".into(),
+            });
         }
         *gate.running.entry(tenant).or_default() += 1;
-        Ok(AdmitGuard::holding(Running { gate: Arc::clone(&self.gate), tenant }))
+        Ok(AdmitGuard::holding(Running {
+            gate: Arc::clone(&self.gate),
+            tenant,
+        }))
     }
 
     fn in_flight(&self, id: TenantId) -> u64 {
@@ -328,7 +361,10 @@ impl TenantBackend for AuthStoreBackend {
         let committed = self
             .limits
             .write()
-            .set(*tid_from_engine(id).as_bytes(), (limits.max_vectors, limits.max_disk_bytes))
+            .set(
+                *tid_from_engine(id).as_bytes(),
+                (limits.max_vectors, limits.max_disk_bytes),
+            )
             .map_err(not_saved)?;
         durable(committed)
     }
@@ -363,7 +399,10 @@ impl TenantBackend for AuthStoreBackend {
             .limits
             .write()
             .remove(*engine_tid.as_bytes())
-            .map_err(|e| QuotaAdminError::LimitsLeft { why: e.to_string(), durable: auth_durable })?;
+            .map_err(|e| QuotaAdminError::LimitsLeft {
+                why: e.to_string(),
+                durable: auth_durable,
+            })?;
         durable(committed).map(|()| removed as u64)
     }
 }
@@ -379,7 +418,9 @@ mod tests {
         let mut store = AuthStore::open(&path).unwrap();
         let hash = hash_password_with(b"pw", Argon2Params::default()).unwrap();
         for (user, tenant) in users {
-            store.upsert(*user, TenantTenantId::from_name(tenant), hash.clone()).unwrap();
+            store
+                .upsert(*user, TenantTenantId::from_name(tenant), hash.clone())
+                .unwrap();
         }
         store.save().unwrap();
         path

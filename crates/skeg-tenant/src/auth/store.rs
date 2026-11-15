@@ -46,7 +46,9 @@ pub enum StoreError {
     BadCrc(usize),
     #[error("user already exists: {0}")]
     DuplicateUser(String),
-    #[error("user {0} is bound to tenant id zero, the anonymous owner of every stored key: no tenant has it")]
+    #[error(
+        "user {0} is bound to tenant id zero, the anonymous owner of every stored key: no tenant has it"
+    )]
     ZeroTenant(String),
 }
 
@@ -106,7 +108,10 @@ impl AuthStore {
     /// no file there itself and must not open the path again.
     #[must_use]
     pub fn empty(path: impl AsRef<Path>) -> Self {
-        Self { path: path.as_ref().to_path_buf(), by_user: HashMap::new() }
+        Self {
+            path: path.as_ref().to_path_buf(),
+            by_user: HashMap::new(),
+        }
     }
 
     /// The store `file` holds, read through that descriptor - never by
@@ -397,7 +402,8 @@ mod tests {
     /// the bytes are patched - the id, then the record's crc.
     pub(crate) fn file_with_a_zero_tenant(path: &std::path::Path) {
         let mut s = AuthStore::open(path).unwrap();
-        s.upsert("z", TenantId::from_name("x"), mk_hash(b"pw")).unwrap();
+        s.upsert("z", TenantId::from_name("x"), mk_hash(b"pw"))
+            .unwrap();
         s.save().unwrap();
         let mut bytes = std::fs::read(path).unwrap();
         bytes[20..36].fill(0);
@@ -414,8 +420,12 @@ mod tests {
         let d = tempdir().unwrap();
         let path = d.path().join("auth.kdb");
         let mut s = AuthStore::open(&path).unwrap();
-        assert!(matches!(s.insert("z", TenantId::ZERO, mk_hash(b"pw")), Err(StoreError::ZeroTenant(u)) if u == "z"));
-        assert!(matches!(s.upsert("z", TenantId::ZERO, mk_hash(b"pw")), Err(StoreError::ZeroTenant(u)) if u == "z"));
+        assert!(
+            matches!(s.insert("z", TenantId::ZERO, mk_hash(b"pw")), Err(StoreError::ZeroTenant(u)) if u == "z")
+        );
+        assert!(
+            matches!(s.upsert("z", TenantId::ZERO, mk_hash(b"pw")), Err(StoreError::ZeroTenant(u)) if u == "z")
+        );
         assert!(s.get("z").is_none(), "a refused upsert stored the user");
         file_with_a_zero_tenant(&path);
         assert!(matches!(AuthStore::open(&path), Err(StoreError::ZeroTenant(u)) if u == "z"));
@@ -443,7 +453,8 @@ mod tests {
         let d = tempdir().unwrap();
         let path = d.path().join("auth.kdb");
         let mut s = AuthStore::open(&path).unwrap();
-        s.upsert("alice", TenantId::from_name("alice"), mk_hash(b"hunter2")).unwrap();
+        s.upsert("alice", TenantId::from_name("alice"), mk_hash(b"hunter2"))
+            .unwrap();
         s.save().unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(
@@ -510,7 +521,8 @@ mod tests {
         let path = d.path().join("auth.kdb");
         {
             let mut s = AuthStore::open(&path).unwrap();
-            s.upsert("alice", TenantId::from_name("alice"), mk_hash(b"x")).unwrap();
+            s.upsert("alice", TenantId::from_name("alice"), mk_hash(b"x"))
+                .unwrap();
             s.save().unwrap();
         }
         // Flip a byte inside the record body (after header) to corrupt CRC.

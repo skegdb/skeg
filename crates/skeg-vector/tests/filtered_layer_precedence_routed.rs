@@ -49,7 +49,9 @@ fn make(dir: &Path) -> DiskVamanaIndex {
     routed_env();
     let ids: Vec<u64> = (0..N).collect();
     let vectors: Vec<f32> = ids.iter().flat_map(|&i| vec_of(i)).collect();
-    VamanaIndex::build(vectors, ids, DIM, &VamanaConfig::default()).save(dir).unwrap();
+    VamanaIndex::build(vectors, ids, DIM, &VamanaConfig::default())
+        .save(dir)
+        .unwrap();
     let mut idx = DiskVamanaIndex::open(dir).unwrap();
     idx.set_auto_flush(false);
     idx.build_ivf(16, 5).unwrap().expect_clean();
@@ -62,7 +64,11 @@ fn all() -> Vec<u64> {
 
 fn routed(idx: &DiskVamanaIndex, q: &[f32], s: &[u64], k: usize) -> Vec<(u64, f32)> {
     let (hits, stats) = idx.search_filtered_hybrid_stats(q, s, k, 64).unwrap();
-    assert_eq!(stats.expect("a routed search reports its plan").plan, SearchPlan::IvfRoute, "fixture: the route must run");
+    assert_eq!(
+        stats.expect("a routed search reports its plan").plan,
+        SearchPlan::IvfRoute,
+        "fixture: the route must run"
+    );
     hits
 }
 
@@ -79,9 +85,17 @@ fn a_routed_base_row_overwritten_in_a_flush_in_flight_is_scored_on_its_new_vecto
     idx.insert(3, &v).unwrap();
     let job = idx.flush_begin().unwrap().unwrap();
     let hits = routed(&idx, &v, &all(), 5);
-    let got = hits.iter().find(|h| h.0 == 3).unwrap_or_else(|| panic!("id 3 missing: {hits:?}"));
-    assert!((got.1 - cosine(&v, &v)).abs() < 1e-4, "id 3 scored {} on a stale copy (fresh {}, stale {})",
-        got.1, cosine(&v, &v), cosine(&v, &vec_of(3)));
+    let got = hits
+        .iter()
+        .find(|h| h.0 == 3)
+        .unwrap_or_else(|| panic!("id 3 missing: {hits:?}"));
+    assert!(
+        (got.1 - cosine(&v, &v)).abs() < 1e-4,
+        "id 3 scored {} on a stale copy (fresh {}, stale {})",
+        got.1,
+        cosine(&v, &v),
+        cosine(&v, &vec_of(3))
+    );
     drop(job);
 }
 
@@ -98,7 +112,10 @@ fn a_new_row_in_a_flush_in_flight_among_routed_matches_is_found() {
     let mut s = all();
     s.push(9000);
     let (hits, _) = idx.search_filtered_hybrid_stats(&v, &s, 5, 64).unwrap();
-    let got = hits.iter().find(|h| h.0 == 9000).unwrap_or_else(|| panic!("id 9000 missing: {hits:?}"));
+    let got = hits
+        .iter()
+        .find(|h| h.0 == 9000)
+        .unwrap_or_else(|| panic!("id 9000 missing: {hits:?}"));
     assert!((got.1 - 1.0).abs() < 1e-4, "id 9000 scored {}", got.1);
     drop(job);
 }
@@ -115,13 +132,24 @@ fn probe_a_routed_base_row_overwritten_far_away() {
     for layer in ["delta", "flushing", "run"] {
         let v = vec_of(10_000 + layer.len() as u64);
         idx.insert(7, &v).unwrap();
-        let job = if layer == "delta" { None } else { Some(idx.flush_begin().unwrap().unwrap()) };
+        let job = if layer == "delta" {
+            None
+        } else {
+            Some(idx.flush_begin().unwrap().unwrap())
+        };
         if layer == "run" {
-            idx.flush_finish(job.unwrap().build(&dir).unwrap()).unwrap().expect_clean();
+            idx.flush_finish(job.unwrap().build(&dir).unwrap())
+                .unwrap()
+                .expect_clean();
         }
         let (hits, stats) = idx.search_filtered_hybrid_stats(&v, &all(), 5, 64).unwrap();
         let found = hits.iter().find(|h| h.0 == 7).map(|h| h.1);
-        println!("PROBE layer={layer} plan={:?} candidates={:?} id7={found:?} old_cos={} top={:?}",
-            stats.as_ref().map(|s| s.plan), stats.as_ref().map(|s| s.candidates), cosine(&v, &vec_of(7)), &hits[..hits.len().min(3)]);
+        println!(
+            "PROBE layer={layer} plan={:?} candidates={:?} id7={found:?} old_cos={} top={:?}",
+            stats.as_ref().map(|s| s.plan),
+            stats.as_ref().map(|s| s.candidates),
+            cosine(&v, &vec_of(7)),
+            &hits[..hits.len().min(3)]
+        );
     }
 }

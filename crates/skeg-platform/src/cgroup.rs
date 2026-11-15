@@ -55,13 +55,15 @@ fn parse_cpu_list(s: &str) -> Vec<usize> {
     s.trim()
         .split(',')
         .filter(|item| !item.is_empty())
-        .flat_map(|item| if let Some((lo, hi)) = item.split_once('-') {
-            let lo: usize = lo.trim().parse().unwrap_or(0);
-            let hi: usize = hi.trim().parse().unwrap_or(lo);
-            lo..=hi
-        } else {
-            let v: usize = item.trim().parse().unwrap_or(0);
-            v..=v
+        .flat_map(|item| {
+            if let Some((lo, hi)) = item.split_once('-') {
+                let lo: usize = lo.trim().parse().unwrap_or(0);
+                let hi: usize = hi.trim().parse().unwrap_or(lo);
+                lo..=hi
+            } else {
+                let v: usize = item.trim().parse().unwrap_or(0);
+                v..=v
+            }
         })
         .collect()
 }

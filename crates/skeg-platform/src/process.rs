@@ -27,7 +27,17 @@
 pub fn accept_error_is_transient(e: &std::io::Error) -> bool {
     #[cfg(unix)]
     if let Some(code) = e.raw_os_error() {
-        if [libc::EINTR, libc::EAGAIN, libc::EWOULDBLOCK, libc::ECONNABORTED, libc::EMFILE, libc::ENFILE, libc::ENOMEM].contains(&code) {
+        if [
+            libc::EINTR,
+            libc::EAGAIN,
+            libc::EWOULDBLOCK,
+            libc::ECONNABORTED,
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOMEM,
+        ]
+        .contains(&code)
+        {
             return true;
         }
         #[cfg(target_os = "linux")]
@@ -106,7 +116,8 @@ pub fn cpu_seconds() -> f64 {
     }
     // SAFETY: rc == 0 means the struct was written.
     let ru = unsafe { ru.assume_init() };
-    #[allow(clippy::cast_precision_loss)] // `tv_usec` is i32 on macOS, i64 on Linux; below 1e6, exact in f64
+    #[allow(clippy::cast_precision_loss)]
+    // `tv_usec` is i32 on macOS, i64 on Linux; below 1e6, exact in f64
     let tv = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
     tv(ru.ru_utime) + tv(ru.ru_stime)
 }
@@ -116,7 +127,10 @@ pub fn cpu_seconds() -> f64 {
 /// counted: wall minus this is time off the core.
 #[must_use]
 pub fn thread_cpu_ns() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // SAFETY: clock_gettime writes into a fully-owned, correctly-typed struct.
     if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut ts) } != 0 {
         return 0;
@@ -244,12 +258,18 @@ mod tests {
         let r0 = schedstat_run_ns();
         let c0 = thread_cpu_ns();
         while schedstat_run_ns() - r0 < 30_000_000 {
-            assert!(std::time::Instant::now() < deadline, "the thread did not run 30 ms within {DEADLINE:?}");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the thread did not run 30 ms within {DEADLINE:?}"
+            );
             std::hint::spin_loop();
         }
         let counted = thread_cpu_ns() - c0;
         let ran = schedstat_run_ns() - r0;
-        assert!(counted + TICK_NS >= ran, "the kernel ran this thread {ran} ns, the clock counted {counted} ns");
+        assert!(
+            counted + TICK_NS >= ran,
+            "the kernel ran this thread {ran} ns, the clock counted {counted} ns"
+        );
     }
 
     /// Another thread works until the process has run 30 ms more CPU; the
@@ -261,15 +281,24 @@ mod tests {
         std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + DEADLINE;
             while cpu_seconds() - p0 < 0.030 {
-                assert!(std::time::Instant::now() < deadline, "the process did not run 30 ms within {DEADLINE:?}");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the process did not run 30 ms within {DEADLINE:?}"
+                );
                 std::hint::spin_loop();
             }
         })
         .join()
         .unwrap();
         let charged = thread_cpu_ns() - c0;
-        assert!(cpu_seconds() - p0 >= 0.030, "the process ran less than 30 ms");
-        assert!(charged < 5_000_000, "another thread's work charged {charged} ns to the caller");
+        assert!(
+            cpu_seconds() - p0 >= 0.030,
+            "the process ran less than 30 ms"
+        );
+        assert!(
+            charged < 5_000_000,
+            "another thread's work charged {charged} ns to the caller"
+        );
     }
 
     #[test]
@@ -322,7 +351,14 @@ mod accept_error_tests {
 
     #[test]
     fn every_unix_retries_interruptions_aborted_connections_and_exhaustion() {
-        for code in [libc::EINTR, libc::EAGAIN, libc::ECONNABORTED, libc::EMFILE, libc::ENFILE, libc::ENOMEM] {
+        for code in [
+            libc::EINTR,
+            libc::EAGAIN,
+            libc::ECONNABORTED,
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOMEM,
+        ] {
             assert!(transient(code), "{code}");
         }
         for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK, libc::EFAULT] {
@@ -337,8 +373,16 @@ mod accept_error_tests {
     #[test]
     fn linux_retries_the_pending_network_errors_it_reports() {
         for code in [
-            libc::ENETDOWN, libc::EPROTO, libc::ENOPROTOOPT, libc::EHOSTDOWN, libc::ENONET,
-            libc::EHOSTUNREACH, libc::EOPNOTSUPP, libc::ENETUNREACH, libc::EPERM, libc::ENOBUFS,
+            libc::ENETDOWN,
+            libc::EPROTO,
+            libc::ENOPROTOOPT,
+            libc::EHOSTDOWN,
+            libc::ENONET,
+            libc::EHOSTUNREACH,
+            libc::EOPNOTSUPP,
+            libc::ENETUNREACH,
+            libc::EPERM,
+            libc::ENOBUFS,
         ] {
             assert!(transient(code), "{code}");
         }
@@ -351,8 +395,15 @@ mod accept_error_tests {
     #[test]
     fn macos_does_not_retry_what_its_accept_does_not_document_as_passing() {
         for code in [
-            libc::EOPNOTSUPP, libc::ENETDOWN, libc::EPROTO, libc::ENOPROTOOPT, libc::EHOSTDOWN,
-            libc::EHOSTUNREACH, libc::ENETUNREACH, libc::EPERM, libc::ENOBUFS,
+            libc::EOPNOTSUPP,
+            libc::ENETDOWN,
+            libc::EPROTO,
+            libc::ENOPROTOOPT,
+            libc::EHOSTDOWN,
+            libc::EHOSTUNREACH,
+            libc::ENETUNREACH,
+            libc::EPERM,
+            libc::ENOBUFS,
         ] {
             assert!(!transient(code), "{code}");
         }

@@ -51,13 +51,27 @@ fn a_length_is_admitted_at_its_limit_and_refused_past_it_before_any_allocation()
     for marker in ['$', '!', '='] {
         let at = format!("{marker}{MAX_BULK_LEN}\r\n").into_bytes();
         let (r, allocated) = parse_counted(&at);
-        assert_eq!(r, Ok(None), "{marker} at the limit is incomplete, not refused");
-        assert_eq!(allocated, 0, "{marker} at the limit allocated before its bytes arrived");
+        assert_eq!(
+            r,
+            Ok(None),
+            "{marker} at the limit is incomplete, not refused"
+        );
+        assert_eq!(
+            allocated, 0,
+            "{marker} at the limit allocated before its bytes arrived"
+        );
 
         let past = format!("{marker}{}\r\n", MAX_BULK_LEN + 1).into_bytes();
         let (r, allocated) = parse_counted(&past);
-        assert_eq!(r, Err(ParseError::BulkTooLarge(MAX_BULK_LEN + 1)), "{marker}");
-        assert_eq!(allocated, 0, "{marker} past the limit allocated before refusing");
+        assert_eq!(
+            r,
+            Err(ParseError::BulkTooLarge(MAX_BULK_LEN + 1)),
+            "{marker}"
+        );
+        assert_eq!(
+            allocated, 0,
+            "{marker} past the limit allocated before refusing"
+        );
     }
 }
 
@@ -66,13 +80,27 @@ fn a_count_is_admitted_at_its_limit_and_refused_past_it_before_any_allocation() 
     for marker in ['*', '%', '~', '>'] {
         let at = format!("{marker}{MAX_AGGREGATE_LEN}\r\n").into_bytes();
         let (r, allocated) = parse_counted(&at);
-        assert_eq!(r, Ok(None), "{marker} at the limit is incomplete, not refused");
-        assert_eq!(allocated, 0, "{marker} reserved for a claim with nothing behind it");
+        assert_eq!(
+            r,
+            Ok(None),
+            "{marker} at the limit is incomplete, not refused"
+        );
+        assert_eq!(
+            allocated, 0,
+            "{marker} reserved for a claim with nothing behind it"
+        );
 
         let past = format!("{marker}{}\r\n", MAX_AGGREGATE_LEN + 1).into_bytes();
         let (r, allocated) = parse_counted(&past);
-        assert_eq!(r, Err(ParseError::AggregateTooLarge(MAX_AGGREGATE_LEN + 1)), "{marker}");
-        assert_eq!(allocated, 0, "{marker} past the limit allocated before refusing");
+        assert_eq!(
+            r,
+            Err(ParseError::AggregateTooLarge(MAX_AGGREGATE_LEN + 1)),
+            "{marker}"
+        );
+        assert_eq!(
+            allocated, 0,
+            "{marker} past the limit allocated before refusing"
+        );
     }
 }
 
@@ -82,7 +110,13 @@ fn a_map_reads_two_frames_per_pair() {
     assert_eq!(parse_frame(b"%2\r\n:1\r\n:2\r\n:3\r\n"), Ok(None));
     let input = b"%2\r\n:1\r\n:2\r\n:3\r\n:4\r\n+next\r\n";
     let (frame, n) = parse_frame(input).unwrap().unwrap();
-    assert_eq!(frame, Frame::Map(vec![(Frame::Integer(1), Frame::Integer(2)), (Frame::Integer(3), Frame::Integer(4))]));
+    assert_eq!(
+        frame,
+        Frame::Map(vec![
+            (Frame::Integer(1), Frame::Integer(2)),
+            (Frame::Integer(3), Frame::Integer(4))
+        ])
+    );
     assert_eq!(n, input.len() - b"+next\r\n".len());
 }
 
@@ -96,9 +130,14 @@ fn nesting_is_admitted_at_its_limit_and_refused_one_level_past_it() {
         v
     };
     let at = nested(128);
-    let (_, n) = parse_frame(&at).unwrap().expect("128 levels is a complete frame");
+    let (_, n) = parse_frame(&at)
+        .unwrap()
+        .expect("128 levels is a complete frame");
     assert_eq!(n, at.len());
-    assert_eq!(parse_frame(&nested(129)), Err(ParseError::NestingTooDeep(129)));
+    assert_eq!(
+        parse_frame(&nested(129)),
+        Err(ParseError::NestingTooDeep(129))
+    );
 }
 
 /// A claimed count reserves at most a slot per three bytes that arrived, and
@@ -108,20 +147,30 @@ fn an_aggregate_reserves_for_the_bytes_that_arrived_not_the_count_claimed() {
     // Four bytes behind a claim of a million: one slot.
     let (r, allocated) = parse_counted(b"*1048576\r\n:1\r\n");
     assert_eq!(r, Ok(None));
-    assert!(allocated <= FRAME, "{allocated} bytes for one frame that arrived");
+    assert!(
+        allocated <= FRAME,
+        "{allocated} bytes for one frame that arrived"
+    );
 
     // Three levels of claims, each reserving for what is behind it.
     let input = b"*1048576\r\n*1048576\r\n*1048576\r\n:1\r\n";
     let (r, allocated) = parse_counted(input);
     assert_eq!(r, Ok(None));
-    assert!(allocated <= 3 * (input.len() / 3) * FRAME, "{allocated} bytes for {} arrived", input.len());
+    assert!(
+        allocated <= 3 * (input.len() / 3) * FRAME,
+        "{allocated} bytes for {} arrived",
+        input.len()
+    );
 
     // A thousand frames arrived behind the claim: the cap binds, not the input.
     let mut input = b"*1048576\r\n".to_vec();
     input.extend(b":1\r\n".repeat(1000));
     let (r, allocated) = parse_counted(&input);
     assert_eq!(r, Ok(None));
-    assert!(allocated <= 1024 * FRAME, "{allocated} bytes: more than the speculative cap");
+    assert!(
+        allocated <= 1024 * FRAME,
+        "{allocated} bytes: more than the speculative cap"
+    );
 }
 
 /// A length-prefixed frame whose bytes are all there but whose trailing CRLF
@@ -131,9 +180,17 @@ fn an_aggregate_reserves_for_the_bytes_that_arrived_not_the_count_claimed() {
 fn a_length_prefixed_frame_with_a_wrong_terminator_is_refused_not_awaited() {
     for input in [&b"$3\r\nabcXY"[..], b"!3\r\nERRXY", b"=7\r\ntxt:abcXY"] {
         let r = parse_frame(input);
-        assert!(matches!(r, Err(ParseError::Protocol(_))), "{:?}: {r:?}", String::from_utf8_lossy(input));
+        assert!(
+            matches!(r, Err(ParseError::Protocol(_))),
+            "{:?}: {r:?}",
+            String::from_utf8_lossy(input)
+        );
         let mut d = FrameDecoder::new();
         d.feed(input);
-        assert!(d.decode().is_err(), "{:?} decoded as waiting", String::from_utf8_lossy(input));
+        assert!(
+            d.decode().is_err(),
+            "{:?} decoded as waiting",
+            String::from_utf8_lossy(input)
+        );
     }
 }

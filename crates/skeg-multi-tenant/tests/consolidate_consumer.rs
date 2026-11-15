@@ -32,7 +32,14 @@ fn row(id: u64) -> Vec<f32> {
 
 fn insert(t: &RiggingTenant, ids: std::ops::Range<u64>) {
     for id in ids {
-        t.insert(RecordId(id), row(id), true, vec!["t".into()], id.to_le_bytes().to_vec()).unwrap();
+        t.insert(
+            RecordId(id),
+            row(id),
+            true,
+            vec!["t".into()],
+            id.to_le_bytes().to_vec(),
+        )
+        .unwrap();
     }
 }
 
@@ -43,7 +50,9 @@ fn ids(t: &RiggingTenant) -> Vec<u64> {
 }
 
 fn nearest(t: &RiggingTenant, id: u64) -> u64 {
-    let hits = t.query_filtered(&row(id), 1, &|_: &RecordMeta<'_>| true).unwrap();
+    let hits = t
+        .query_filtered(&row(id), 1, &|_: &RecordMeta<'_>| true)
+        .unwrap();
     hits[0].record_id.0
 }
 
@@ -119,16 +128,30 @@ fn a_fold_through_the_multi_tenant_handle_survives_a_new_root() {
     let dir = tempfile::tempdir().unwrap();
     let tenant = SkegTenantId::from_bytes([4; 16]);
     {
-        let handle = MultiTenantRoot::new(dir.path()).with_quota_tracker(Arc::new(QuotaTracker::new())).open_scoped(tenant, DIM as u32).unwrap();
+        let handle = MultiTenantRoot::new(dir.path())
+            .with_quota_tracker(Arc::new(QuotaTracker::new()))
+            .open_scoped(tenant, DIM as u32)
+            .unwrap();
         for id in 0..20 {
-            handle.insert(RecordId(id), row(id), true, vec![], id.to_le_bytes().to_vec()).unwrap();
+            handle
+                .insert(
+                    RecordId(id),
+                    row(id),
+                    true,
+                    vec![],
+                    id.to_le_bytes().to_vec(),
+                )
+                .unwrap();
         }
         handle.flush().unwrap();
         handle.consolidate().unwrap();
         assert_eq!(ids(handle.inner()).len(), 20);
         handle.flush().unwrap();
     }
-    let handle = MultiTenantRoot::new(dir.path()).with_quota_tracker(Arc::new(QuotaTracker::new())).open_scoped(tenant, DIM as u32).unwrap();
+    let handle = MultiTenantRoot::new(dir.path())
+        .with_quota_tracker(Arc::new(QuotaTracker::new()))
+        .open_scoped(tenant, DIM as u32)
+        .unwrap();
     assert_eq!(ids(handle.inner()).len(), 20);
     assert_eq!(nearest(handle.inner(), 11), 11);
 }
@@ -148,11 +171,19 @@ fn recall_after_a_small_fold_over_a_large_base() {
     let (mut hit, mut total) = (0usize, 0usize);
     for q in 0..100u64 {
         let query = row(1_000_000 + q);
-        let mut exact: Vec<(f32, u64)> = all.iter().map(|(id, v)| (v.iter().zip(&query).map(|(a, b)| a * b).sum::<f32>(), *id)).collect();
+        let mut exact: Vec<(f32, u64)> = all
+            .iter()
+            .map(|(id, v)| (v.iter().zip(&query).map(|(a, b)| a * b).sum::<f32>(), *id))
+            .collect();
         exact.sort_by(|a, b| b.0.total_cmp(&a.0));
         let truth: Vec<u64> = exact[..10].iter().map(|e| e.1).collect();
-        let got = t.query_filtered(&query, 10, &|_: &RecordMeta<'_>| true).unwrap();
-        hit += got.iter().filter(|h| truth.contains(&h.record_id.0)).count();
+        let got = t
+            .query_filtered(&query, 10, &|_: &RecordMeta<'_>| true)
+            .unwrap();
+        hit += got
+            .iter()
+            .filter(|h| truth.contains(&h.record_id.0))
+            .count();
         total += 10;
     }
     let recall = hit as f64 / total as f64;
@@ -169,11 +200,24 @@ fn an_insert_and_a_delete_past_a_flush_agree_on_every_read_after_a_reopen() {
     let expected: Vec<u64> = (0..21).filter(|id| *id != 7).collect();
     let reads = |t: &RiggingTenant, what: &str| {
         assert_eq!(ids(t), expected, "{what}: enumeration");
-        assert_eq!(IterVectors::record_count(t), expected.len() as u64, "{what}: count");
+        assert_eq!(
+            IterVectors::record_count(t),
+            expected.len() as u64,
+            "{what}: count"
+        );
         assert_eq!(nearest(t, 20), 20, "{what}: the insert is found");
-        let hits = t.query_filtered(&row(7), 10, &|_: &RecordMeta<'_>| true).unwrap();
-        assert!(hits.iter().all(|h| h.record_id.0 != 7), "{what}: the deleted row is found");
-        assert_eq!(hits.len(), 10, "{what}: the deleted row took a place in the answer");
+        let hits = t
+            .query_filtered(&row(7), 10, &|_: &RecordMeta<'_>| true)
+            .unwrap();
+        assert!(
+            hits.iter().all(|h| h.record_id.0 != 7),
+            "{what}: the deleted row is found"
+        );
+        assert_eq!(
+            hits.len(),
+            10,
+            "{what}: the deleted row took a place in the answer"
+        );
     };
     {
         let t = RiggingTenant::open(dir.path(), tenant, DIM as u32).unwrap();
@@ -204,14 +248,27 @@ fn many_deletes_near_a_query_do_not_cost_it_its_answer() {
     insert(&t, 0..200);
     t.flush().unwrap();
     let query = row(1_000_000);
-    let mut by_distance: Vec<(f32, u64)> = (0..200).map(|id| (row(id).iter().zip(&query).map(|(a, b)| a * b).sum::<f32>(), id)).collect();
+    let mut by_distance: Vec<(f32, u64)> = (0..200)
+        .map(|id| {
+            (
+                row(id).iter().zip(&query).map(|(a, b)| a * b).sum::<f32>(),
+                id,
+            )
+        })
+        .collect();
     by_distance.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (_, id) in &by_distance[..70] {
         assert!(t.delete(RecordId(*id)).unwrap());
     }
     t.flush().unwrap();
     assert_eq!(IterVectors::record_count(&t), 130, "the count");
-    let hits = t.query_filtered(&query, 10, &|_: &RecordMeta<'_>| true).unwrap();
-    assert_eq!(hits.len(), 10, "130 rows are live, and the query found these: {:?}", hits.iter().map(|h| h.record_id.0).collect::<Vec<_>>());
+    let hits = t
+        .query_filtered(&query, 10, &|_: &RecordMeta<'_>| true)
+        .unwrap();
+    assert_eq!(
+        hits.len(),
+        10,
+        "130 rows are live, and the query found these: {:?}",
+        hits.iter().map(|h| h.record_id.0).collect::<Vec<_>>()
+    );
 }
-

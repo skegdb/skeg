@@ -100,7 +100,10 @@ impl SourceFile<'_> {
 fn refused(root: &Path, what: impl std::fmt::Display) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        format!("{} is not a source this build converts: {what}", root.display()),
+        format!(
+            "{} is not a source this build converts: {what}",
+            root.display()
+        ),
     )
 }
 
@@ -141,7 +144,10 @@ fn lock_store(root: &Path, wait: std::time::Duration) -> io::Result<SourceLocks>
     for (name, kind) in dir.entries()? {
         let Some(number) = name.to_str().and_then(|n| n.strip_prefix("shard-")) else {
             if name.as_encoded_bytes().starts_with(b"shard-") {
-                return Err(refused(root, format!("{} is not a shard's name", name.display())));
+                return Err(refused(
+                    root,
+                    format!("{} is not a shard's name", name.display()),
+                ));
             }
             continue;
         };
@@ -164,7 +170,10 @@ fn lock_store(root: &Path, wait: std::time::Duration) -> io::Result<SourceLocks>
     }
     ids.sort_unstable();
     if let Some(gap) = ids.iter().enumerate().find(|(i, id)| i != *id) {
-        return Err(refused(root, format!("its shards stop being numbered in order at shard-{}", gap.0)));
+        return Err(refused(
+            root,
+            format!("its shards stop being numbered in order at shard-{}", gap.0),
+        ));
     }
     // Taken in order and kept in `shards`: a failure returns early and drops
     // the ones already held, releasing them.
@@ -172,16 +181,29 @@ fn lock_store(root: &Path, wait: std::time::Duration) -> io::Result<SourceLocks>
     for id in ids {
         let held = dir
             .subdir(std::ffi::OsStr::new(&format!("shard-{id}")))
-            .map_err(|e| io::Error::new(e.kind(), format!("shard-{id} of {} cannot be opened: {e}", root.display())))?;
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("shard-{id} of {} cannot be opened: {e}", root.display()),
+                )
+            })?;
         let deadline = std::time::Instant::now() + wait;
         let lock = loop {
-            let tried = held.open_beneath(Path::new(LOCK_FILE)).and_then(ExclusiveDirLock::lock_existing);
+            let tried = held
+                .open_beneath(Path::new(LOCK_FILE))
+                .and_then(ExclusiveDirLock::lock_existing);
             #[cfg(test)]
-            if tried.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock) {
+            if tried
+                .as_ref()
+                .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+            {
                 probe(&SHARD_BUSY, root);
             }
             match tried {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
                     std::thread::sleep(LOCK_POLL);
                 }
                 other => break other,
@@ -196,7 +218,10 @@ fn lock_store(root: &Path, wait: std::time::Duration) -> io::Result<SourceLocks>
                 io::ErrorKind::WouldBlock => "is open by another process",
                 _ => "cannot be locked",
             };
-            io::Error::new(e.kind(), format!("shard-{id} of {} {why}: {e}", root.display()))
+            io::Error::new(
+                e.kind(),
+                format!("shard-{id} of {} {why}: {e}", root.display()),
+            )
         })?;
         #[cfg(test)]
         record(root, SourceEvent::Locked(id));
@@ -214,14 +239,18 @@ fn lock_store(root: &Path, wait: std::time::Duration) -> io::Result<SourceLocks>
             // One byte past the encoding: enough to tell a file of the wrong
             // size, never more than that read before it is validated.
             let mut bytes = Vec::new();
-            f.take(crate::layout_manifest::ENCODED_LEN as u64 + 1).read_to_end(&mut bytes)?;
+            f.take(crate::layout_manifest::ENCODED_LEN as u64 + 1)
+                .read_to_end(&mut bytes)?;
             let declared = crate::layout_manifest::LayoutManifest::decode(&bytes, root)?
                 .shard_count()
                 .get();
             if declared != locks.shards.len() {
                 return Err(refused(
                     root,
-                    format!("its LAYOUT declares {declared} shards and it holds {}", locks.shards.len()),
+                    format!(
+                        "its LAYOUT declares {declared} shards and it holds {}",
+                        locks.shards.len()
+                    ),
                 ));
             }
         }
@@ -250,7 +279,9 @@ impl SourceLocks {
             .shards
             .iter()
             .find(|(s, _, _)| *s == id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("shard-{id} is not held")))?;
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("shard-{id} is not held"))
+            })?;
         let path = self.named.join(format!("shard-{id}"));
         let shared = lock.shared_for_dir(&path)?;
         Ok((path, shared))
@@ -259,12 +290,17 @@ impl SourceLocks {
     /// Shard `id`'s directory as held open for locking (not reopened by
     /// name), a handle on its lock (proven to be the one found beneath that
     /// directory), and its path for messages.
-    pub(crate) fn shard_dir(&self, id: usize) -> io::Result<(&Dir, skeg_platform::DirLock, PathBuf)> {
+    pub(crate) fn shard_dir(
+        &self,
+        id: usize,
+    ) -> io::Result<(&Dir, skeg_platform::DirLock, PathBuf)> {
         let (_, dir, lock) = self
             .shards
             .iter()
             .find(|(s, _, _)| *s == id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("shard-{id} is not held")))?;
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("shard-{id} is not held"))
+            })?;
         let shared = lock.shared_beneath(dir)?;
         Ok((dir, shared, self.named.join(format!("shard-{id}"))))
     }
@@ -304,17 +340,20 @@ pub(crate) enum SourceEvent {
 #[cfg(test)]
 pub(crate) type RootProbe = (PathBuf, Box<dyn FnOnce() + Send>);
 #[cfg(test)]
-pub(crate) static ROOT_OPENED: parking_lot::Mutex<Vec<RootProbe>> = parking_lot::Mutex::new(Vec::new());
+pub(crate) static ROOT_OPENED: parking_lot::Mutex<Vec<RootProbe>> =
+    parking_lot::Mutex::new(Vec::new());
 
 /// Test probe: run once by the next read of a source named `path`, right
 /// after its keys are classified and before its values are read.
 #[cfg(test)]
-pub(crate) static CLASSIFIED: parking_lot::Mutex<Vec<RootProbe>> = parking_lot::Mutex::new(Vec::new());
+pub(crate) static CLASSIFIED: parking_lot::Mutex<Vec<RootProbe>> =
+    parking_lot::Mutex::new(Vec::new());
 
 /// Test probe: run once by the next lock of a root named `path` that finds
 /// a shard held, before it waits or gives up.
 #[cfg(test)]
-pub(crate) static SHARD_BUSY: parking_lot::Mutex<Vec<RootProbe>> = parking_lot::Mutex::new(Vec::new());
+pub(crate) static SHARD_BUSY: parking_lot::Mutex<Vec<RootProbe>> =
+    parking_lot::Mutex::new(Vec::new());
 
 /// Set in the child [`alone_in_a_child`] runs a test in.
 #[cfg(test)]
@@ -343,11 +382,16 @@ pub(crate) fn alone_within(test: &str, limit: std::time::Duration) -> bool {
         return false;
     }
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-    child.args([test, "--exact", "--nocapture", "--test-threads=1"]).env(ALONE, "1");
+    child
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env(ALONE, "1");
     let (code, stdout, stderr, _) = crate::test_child::run_within(child, limit);
     println!("{stdout}");
     // The child's panic first: its stdout ends in a listing of its own.
-    assert!(code == 0 && stdout.contains("1 passed"), "{test} in its child:\n{stderr}\n{stdout}");
+    assert!(
+        code == 0 && stdout.contains("1 passed"),
+        "{test} in its child:\n{stderr}\n{stdout}"
+    );
     true
 }
 
@@ -387,11 +431,14 @@ thread_local! {
 /// Sections that turn the record off on every thread: a measure of the
 /// whole process, whose run records from threads it does not own.
 #[cfg(test)]
-static UNRECORDED_EVERYWHERE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static UNRECORDED_EVERYWHERE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
 fn record(root: &Path, event: SourceEvent) {
-    if RECORDING.with(std::cell::Cell::get) && UNRECORDED_EVERYWHERE.load(std::sync::atomic::Ordering::Acquire) == 0 {
+    if RECORDING.with(std::cell::Cell::get)
+        && UNRECORDED_EVERYWHERE.load(std::sync::atomic::Ordering::Acquire) == 0
+    {
         SOURCE_EVENTS.lock().push((root.to_path_buf(), event));
     }
 }
@@ -445,32 +492,37 @@ pub(crate) fn events_of(root: &Path) -> Vec<SourceEvent> {
 }
 
 pub(crate) mod budget;
+mod copy;
 mod declare;
 mod destination;
 mod digest;
-mod copy;
 /// The most converted writes past the shards' admission at once: what a
 /// conversion's flush finds written meanwhile.
 pub(crate) use copy::WRITES_IN_FLIGHT;
+mod classify;
+pub(crate) mod diagnostics;
+pub(crate) mod fold;
+mod kv_stream;
+mod run;
+pub(crate) mod source072;
+pub(crate) mod source_kv;
+pub(crate) mod spill;
 #[cfg(test)]
 pub(crate) mod test_store;
-mod run;
-mod kv_stream;
-pub(crate) mod source_kv;
 mod trace;
 pub(crate) mod writer;
-pub(crate) mod fold;
-pub(crate) mod spill;
-pub(crate) mod diagnostics;
-mod classify;
-pub(crate) mod source072;
 
+pub use budget::{CONVERSION_PROMISE_STEP, CONVERSION_QUERY_CACHE_BYTES, DEFAULT_BUDGET};
 pub use copy::{Carried, Converted, CurrentCarried, PrefixedKeys, RoutedCarried};
 pub use declare::{CheckedFile, DeclareError, DeclareOutcome, DeclareReached, declare, headline};
-pub use destination::{Destination, DestinationError, Reached, check_destination, create_destination};
+pub use destination::{
+    Destination, DestinationError, Reached, check_destination, create_destination,
+};
 pub use digest::{Change, SourceDigest, differences};
-pub use budget::{CONVERSION_PROMISE_STEP, CONVERSION_QUERY_CACHE_BYTES, DEFAULT_BUDGET};
-pub use run::{DestinationState, LISTING_FIRST, LISTING_SECOND, NotDecided, Outcome, Phase, Report, SourceCheck, run, run_with};
+pub use run::{
+    DestinationState, LISTING_FIRST, LISTING_SECOND, NotDecided, Outcome, Phase, Report,
+    SourceCheck, run, run_with,
+};
 
 /// A converted destination preallocates every shard's segments: tests that
 /// make one take turns, so the disk holds one at a time.

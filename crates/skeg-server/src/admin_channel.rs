@@ -29,7 +29,9 @@ impl std::str::FromStr for AdminChannel {
         match s {
             "none" => Ok(Self::None),
             "loopback" => Ok(Self::Loopback),
-            other => Err(format!("unknown admin channel {other:?} (expected none or loopback)")),
+            other => Err(format!(
+                "unknown admin channel {other:?} (expected none or loopback)"
+            )),
         }
     }
 }
@@ -67,7 +69,14 @@ pub const fn operator_granted(
 #[must_use]
 pub fn local_operator(channel: AdminChannel, peer: Option<IpAddr>) -> bool {
     let (known, loopback) = peer_facts(peer);
-    operator_granted(false, false, false, channel == AdminChannel::Loopback, known, loopback)
+    operator_granted(
+        false,
+        false,
+        false,
+        channel == AdminChannel::Loopback,
+        known,
+        loopback,
+    )
 }
 
 #[cfg(test)]
@@ -86,7 +95,11 @@ mod tests {
             (Some("2001:db8::1"), (true, false)),
             (None, (false, false)),
         ] {
-            assert_eq!(peer_facts(peer.map(|p| p.parse().unwrap())), facts, "{peer:?}");
+            assert_eq!(
+                peer_facts(peer.map(|p| p.parse().unwrap())),
+                facts,
+                "{peer:?}"
+            );
         }
     }
 
@@ -96,9 +109,18 @@ mod tests {
     fn every_row_of_the_predicate() {
         for row in 0u8..64 {
             let bit = |i: u8| row & (1 << i) != 0;
-            let (backend, authenticated, admin, enabled, known, local) = (bit(0), bit(1), bit(2), bit(3), bit(4), bit(5));
-            let expected = if backend { authenticated && admin } else { enabled && known && local };
-            assert_eq!(operator_granted(backend, authenticated, admin, enabled, known, local), expected, "row {row:06b}");
+            let (backend, authenticated, admin, enabled, known, local) =
+                (bit(0), bit(1), bit(2), bit(3), bit(4), bit(5));
+            let expected = if backend {
+                authenticated && admin
+            } else {
+                enabled && known && local
+            };
+            assert_eq!(
+                operator_granted(backend, authenticated, admin, enabled, known, local),
+                expected,
+                "row {row:06b}"
+            );
         }
     }
 
@@ -111,9 +133,15 @@ mod tests {
         }
         assert_eq!(AdminChannel::default(), AdminChannel::None);
         let local = Some("127.0.0.1".parse().unwrap());
-        assert!(!local_operator(AdminChannel::None, local), "no implicit local operator");
+        assert!(
+            !local_operator(AdminChannel::None, local),
+            "no implicit local operator"
+        );
         assert!(local_operator(AdminChannel::Loopback, local));
-        assert!(!local_operator(AdminChannel::Loopback, Some("192.0.2.1".parse().unwrap())));
+        assert!(!local_operator(
+            AdminChannel::Loopback,
+            Some("192.0.2.1".parse().unwrap())
+        ));
         assert!(!local_operator(AdminChannel::Loopback, None));
     }
 }

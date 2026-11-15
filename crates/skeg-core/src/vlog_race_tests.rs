@@ -17,7 +17,10 @@ use super::*;
 async fn park<F: Future>(f: Pin<&mut F>) {
     let mut f = f;
     let first = std::future::poll_fn(|cx| Poll::Ready(f.as_mut().poll(cx).is_pending())).await;
-    assert!(first, "fixture: the request did not wait, so nothing overlapped it");
+    assert!(
+        first,
+        "fixture: the request did not wait, so nothing overlapped it"
+    );
 }
 
 /// A store holding `k = A` on disk and nothing of it in the cache.
@@ -32,9 +35,22 @@ async fn cold(dir: &Path) -> VLog {
 /// The live bytes every segment counts, against the records the index
 /// holds: the same copies, released once each.
 fn assert_live_bytes(v: &VLog, keys: &[&[u8]]) {
-    let counted: u64 = v.inner.read_segments.borrow().iter().map(|s| s.live.get()).sum();
-    let held: u64 = keys.iter().filter_map(|k| v.record_size(k)).map(u64::from).sum();
-    assert_eq!(counted, held, "the segments' live bytes against the records held");
+    let counted: u64 = v
+        .inner
+        .read_segments
+        .borrow()
+        .iter()
+        .map(|s| s.live.get())
+        .sum();
+    let held: u64 = keys
+        .iter()
+        .filter_map(|k| v.record_size(k))
+        .map(u64::from)
+        .sum();
+    assert_eq!(
+        counted, held,
+        "the segments' live bytes against the records held"
+    );
 }
 
 enum Then {
@@ -67,12 +83,19 @@ async fn a_read_overtaken_by_a_write(bounded: bool, then: Then) {
         Then::Overwrite => Some(Bytes::from_static(b"B")),
         Then::Delete => None,
     };
-    assert_eq!(v.get(b"k").await.unwrap(), expected, "a later read answered from a superseded copy");
+    assert_eq!(
+        v.get(b"k").await.unwrap(),
+        expected,
+        "a later read answered from a superseded copy"
+    );
     let bounded_now = match v.get_bounded(b"k", 1 << 20).await.unwrap() {
         BoundedGet::Found(b) => Some(b),
         _ => None,
     };
-    assert_eq!(bounded_now, expected, "a later bounded read answered from a superseded copy");
+    assert_eq!(
+        bounded_now, expected,
+        "a later bounded read answered from a superseded copy"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -103,7 +126,9 @@ async fn concurrent_overwrites_of_one_key_are_charged_once() {
     let dir = tempfile::TempDir::new().unwrap();
     let v = VLog::open(dir.path()).await.unwrap();
     v.set(b"k", &[1u8; 1000], Durability::Kernel).await.unwrap();
-    v.set(b"other", &[2u8; 1000], Durability::Kernel).await.unwrap();
+    v.set(b"other", &[2u8; 1000], Durability::Kernel)
+        .await
+        .unwrap();
     {
         let mut a = std::pin::pin!(v.set(b"k", &[3u8; 100], Durability::Kernel));
         let mut b = std::pin::pin!(v.set(b"k", &[4u8; 100], Durability::Kernel));
@@ -112,8 +137,15 @@ async fn concurrent_overwrites_of_one_key_are_charged_once() {
         a.await.unwrap();
         b.await.unwrap();
     }
-    let live: u64 = [&b"k"[..], b"other"].iter().map(|k| u64::from(v.record_size(k).unwrap())).sum();
-    assert_eq!(v.tenant_disk_bytes(0), live, "the counter against what the tenant holds");
+    let live: u64 = [&b"k"[..], b"other"]
+        .iter()
+        .map(|k| u64::from(v.record_size(k).unwrap()))
+        .sum();
+    assert_eq!(
+        v.tenant_disk_bytes(0),
+        live,
+        "the counter against what the tenant holds"
+    );
     assert_live_bytes(&v, &[b"k", b"other"]);
     drained_and_reopened(dir.path(), v, &[b"k", b"other"]).await;
 }
@@ -126,7 +158,9 @@ async fn a_delete_overtaken_by_an_overwrite_releases_the_copy_it_removes() {
     let dir = tempfile::TempDir::new().unwrap();
     let v = VLog::open(dir.path()).await.unwrap();
     v.set(b"k", &[1u8; 1000], Durability::Kernel).await.unwrap();
-    v.set(b"other", &[2u8; 1000], Durability::Kernel).await.unwrap();
+    v.set(b"other", &[2u8; 1000], Durability::Kernel)
+        .await
+        .unwrap();
     {
         let mut del = std::pin::pin!(v.del(b"k", Durability::Kernel));
         let mut set = std::pin::pin!(v.set(b"k", &[3u8; 100], Durability::Kernel));
@@ -136,8 +170,16 @@ async fn a_delete_overtaken_by_an_overwrite_releases_the_copy_it_removes() {
         set.unwrap();
         assert!(deleted.unwrap());
     }
-    let live: u64 = [&b"k"[..], b"other"].iter().filter_map(|k| v.record_size(k)).map(u64::from).sum();
-    assert_eq!(v.tenant_disk_bytes(0), live, "the counter against what the tenant holds");
+    let live: u64 = [&b"k"[..], b"other"]
+        .iter()
+        .filter_map(|k| v.record_size(k))
+        .map(u64::from)
+        .sum();
+    assert_eq!(
+        v.tenant_disk_bytes(0),
+        live,
+        "the counter against what the tenant holds"
+    );
     assert_live_bytes(&v, &[b"k", b"other"]);
     drained_and_reopened(dir.path(), v, &[b"k", b"other"]).await;
 }
@@ -159,8 +201,16 @@ async fn a_batch_overtaken_by_an_overwrite_is_charged_once() {
         batch.await.unwrap();
         set.await.unwrap();
     }
-    let live: u64 = [&b"k"[..], b"j"].iter().filter_map(|k| v.record_size(k)).map(u64::from).sum();
-    assert_eq!(v.tenant_disk_bytes(0), live, "the counter against what the tenant holds");
+    let live: u64 = [&b"k"[..], b"j"]
+        .iter()
+        .filter_map(|k| v.record_size(k))
+        .map(u64::from)
+        .sum();
+    assert_eq!(
+        v.tenant_disk_bytes(0),
+        live,
+        "the counter against what the tenant holds"
+    );
     assert_live_bytes(&v, &[b"k", b"j"]);
     drained_and_reopened(dir.path(), v, &[b"k", b"j"]).await;
 }
@@ -171,7 +221,9 @@ async fn concurrent_deletes_of_one_key_release_it_once() {
     let dir = tempfile::TempDir::new().unwrap();
     let v = VLog::open(dir.path()).await.unwrap();
     v.set(b"k", &[1u8; 1000], Durability::Kernel).await.unwrap();
-    v.set(b"other", &[2u8; 1000], Durability::Kernel).await.unwrap();
+    v.set(b"other", &[2u8; 1000], Durability::Kernel)
+        .await
+        .unwrap();
     {
         let mut a = std::pin::pin!(v.del(b"k", Durability::Kernel));
         let mut b = std::pin::pin!(v.del(b"k", Durability::Kernel));
@@ -182,7 +234,11 @@ async fn concurrent_deletes_of_one_key_release_it_once() {
     }
     assert_eq!(v.record_size(b"k"), None);
     let live = u64::from(v.record_size(b"other").unwrap());
-    assert_eq!(v.tenant_disk_bytes(0), live, "the counter against what the tenant holds");
+    assert_eq!(
+        v.tenant_disk_bytes(0),
+        live,
+        "the counter against what the tenant holds"
+    );
     assert_live_bytes(&v, &[b"other"]);
     drained_and_reopened(dir.path(), v, &[b"k", b"other"]).await;
 }
@@ -190,8 +246,16 @@ async fn concurrent_deletes_of_one_key_release_it_once() {
 /// The tenant's counter, once no request is in flight, against the records
 /// the index holds for `keys` - its only keys.
 fn counter_is_live(v: &VLog, keys: &[&[u8]], when: &str) -> u64 {
-    let live: u64 = keys.iter().filter_map(|k| v.record_size(k)).map(u64::from).sum();
-    assert_eq!(v.tenant_disk_bytes(0), live, "{when}: the counter is not what the tenant holds");
+    let live: u64 = keys
+        .iter()
+        .filter_map(|k| v.record_size(k))
+        .map(u64::from)
+        .sum();
+    assert_eq!(
+        v.tenant_disk_bytes(0),
+        live,
+        "{when}: the counter is not what the tenant holds"
+    );
     live
 }
 
@@ -201,10 +265,20 @@ fn counter_is_live(v: &VLog, keys: &[&[u8]], when: &str) -> u64 {
 async fn admits_exactly_the_room(v: &VLog, live: u64, probe: &[u8], when: &str) {
     const V: usize = 300;
     let limit = live + padded_record_size(probe.len(), V) as u64;
-    let past = v.set_scoped(probe, &[9u8; V + 128], Durability::Kernel, 0, Some(limit)).await;
-    assert!(matches!(past, Err(Error::DiskQuota)), "{when}: a write past the room was admitted: {past:?}");
-    let within = v.set_scoped(probe, &[9u8; V], Durability::Kernel, 0, Some(limit)).await;
-    assert!(within.is_ok(), "{when}: a write within the room was refused: {within:?}");
+    let past = v
+        .set_scoped(probe, &[9u8; V + 128], Durability::Kernel, 0, Some(limit))
+        .await;
+    assert!(
+        matches!(past, Err(Error::DiskQuota)),
+        "{when}: a write past the room was admitted: {past:?}"
+    );
+    let within = v
+        .set_scoped(probe, &[9u8; V], Durability::Kernel, 0, Some(limit))
+        .await;
+    assert!(
+        within.is_ok(),
+        "{when}: a write within the room was refused: {within:?}"
+    );
 }
 
 /// Reopened from `dir`: the counter rebuilt from the records is what the
@@ -236,7 +310,9 @@ async fn drained_and_reopened(dir: &Path, v: VLog, keys: &[&[u8]]) {
 async fn two_keys(dir: &Path) -> VLog {
     let v = VLog::open(dir).await.unwrap();
     v.set(b"k", &[1u8; 1000], Durability::Kernel).await.unwrap();
-    v.set(b"other", &[2u8; 1000], Durability::Kernel).await.unwrap();
+    v.set(b"other", &[2u8; 1000], Durability::Kernel)
+        .await
+        .unwrap();
     v
 }
 
@@ -284,7 +360,11 @@ async fn a_cancelled_delete_leaves_the_counter_on_what_is_held() {
 /// An overwrite, or a batch, whose write fails returns what it reserved, on
 /// the commit path of `model`. The log may refuse writes after the failure:
 /// the room is probed after a reopen.
-async fn a_failed_write_on(model: skeg_platform::durability::DurabilityModel, point: crate::failpoint::CommitFailpoint, batch: bool) {
+async fn a_failed_write_on(
+    model: skeg_platform::durability::DurabilityModel,
+    point: crate::failpoint::CommitFailpoint,
+    batch: bool,
+) {
     use skeg_platform::durability;
     struct ResetModel;
     impl Drop for ResetModel {
@@ -309,8 +389,14 @@ async fn a_failed_write_on(model: skeg_platform::durability::DurabilityModel, po
     };
     let fired = crate::failpoint::fired_at(point, at);
     crate::failpoint::disarm_at(point, at);
-    assert!(fired, "fixture: {point:?} did not fire on the active file under {model:?}");
-    assert!(failed.is_err(), "fixture: the write did not fail under {model:?}: {failed:?}");
+    assert!(
+        fired,
+        "fixture: {point:?} did not fire on the active file under {model:?}"
+    );
+    assert!(
+        failed.is_err(),
+        "fixture: the write did not fail under {model:?}: {failed:?}"
+    );
     counter_is_live(&v, &[b"k", b"other"], "failed");
     drop(v);
     reopened(dir.path(), &[b"k", b"other"]).await;
@@ -319,23 +405,43 @@ async fn a_failed_write_on(model: skeg_platform::durability::DurabilityModel, po
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_per_file_overwrite_leaves_nothing_on_the_counter() {
     use skeg_platform::durability::DurabilityModel;
-    a_failed_write_on(DurabilityModel::PerFile, crate::failpoint::CommitFailpoint::PerFileBatchWrite, false).await;
+    a_failed_write_on(
+        DurabilityModel::PerFile,
+        crate::failpoint::CommitFailpoint::PerFileBatchWrite,
+        false,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_shared_overwrite_leaves_nothing_on_the_counter() {
     use skeg_platform::durability::DurabilityModel;
-    a_failed_write_on(DurabilityModel::DeviceGlobal, crate::failpoint::CommitFailpoint::SharedBatchWrite, false).await;
+    a_failed_write_on(
+        DurabilityModel::DeviceGlobal,
+        crate::failpoint::CommitFailpoint::SharedBatchWrite,
+        false,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_per_file_batch_leaves_nothing_on_the_counter() {
     use skeg_platform::durability::DurabilityModel;
-    a_failed_write_on(DurabilityModel::PerFile, crate::failpoint::CommitFailpoint::PerFileBatchWrite, true).await;
+    a_failed_write_on(
+        DurabilityModel::PerFile,
+        crate::failpoint::CommitFailpoint::PerFileBatchWrite,
+        true,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_shared_batch_leaves_nothing_on_the_counter() {
     use skeg_platform::durability::DurabilityModel;
-    a_failed_write_on(DurabilityModel::DeviceGlobal, crate::failpoint::CommitFailpoint::SharedBatchWrite, true).await;
+    a_failed_write_on(
+        DurabilityModel::DeviceGlobal,
+        crate::failpoint::CommitFailpoint::SharedBatchWrite,
+        true,
+    )
+    .await;
 }

@@ -27,7 +27,10 @@ fn governor(headroom: Headroom) -> Result<Arc<MemoryGovernor>, String> {
 }
 
 fn budget(bytes: u64) -> IngressSettings {
-    IngressSettings { budget_bytes: Some(bytes), ..IngressSettings::default() }
+    IngressSettings {
+        budget_bytes: Some(bytes),
+        ..IngressSettings::default()
+    }
 }
 
 /// 256 MiB of headroom leave 192 after the governor's default reserve of 64.
@@ -37,10 +40,30 @@ async fn a_read_write_bind_refuses_a_budget_the_platform_cannot_give() {
     let bind = |bytes: u64| {
         let memory = governor(Headroom::Known(256 * MIB)).unwrap();
         let path = dir.path().to_path_buf();
-        async move { Server::bind_full_governed("127.0.0.1:0", &path, 1, 0, false, false, DEFAULT_RW_TIER, memory, budget(bytes)).await }
+        async move {
+            Server::bind_full_governed(
+                "127.0.0.1:0",
+                &path,
+                1,
+                0,
+                false,
+                false,
+                DEFAULT_RW_TIER,
+                memory,
+                budget(bytes),
+            )
+            .await
+        }
     };
-    let refused = bind(512 * MIB).await.err().expect("512 MiB does not fit 192").to_string();
-    assert!(refused.contains("memory.ingress_budget_bytes 536870912"), "{refused}");
+    let refused = bind(512 * MIB)
+        .await
+        .err()
+        .expect("512 MiB does not fit 192")
+        .to_string();
+    assert!(
+        refused.contains("memory.ingress_budget_bytes 536870912"),
+        "{refused}"
+    );
     let served = bind(192 * MIB).await.expect("192 MiB fits");
     assert_eq!(served.ingress().cap().bytes(), 192 * MIB);
 }
@@ -48,20 +71,37 @@ async fn a_read_write_bind_refuses_a_budget_the_platform_cannot_give() {
 #[tokio::test]
 async fn a_serving_bind_refuses_a_budget_the_platform_cannot_give() {
     let dir = tempfile::tempdir().unwrap();
-    drop(Server::bind_with_shards("127.0.0.1:0", dir.path(), 1, 0).await.unwrap());
+    drop(
+        Server::bind_with_shards("127.0.0.1:0", dir.path(), 1, 0)
+            .await
+            .unwrap(),
+    );
     let memory = governor(Headroom::Known(256 * MIB)).unwrap();
-    let refused = Server::bind_serve_governed("127.0.0.1:0", dir.path(), DEFAULT_RW_TIER, 0, false, false, memory, budget(512 * MIB))
-        .await
-        .err()
-        .expect("512 MiB does not fit 192")
-        .to_string();
-    assert!(refused.contains("memory.ingress_budget_bytes 536870912"), "{refused}");
+    let refused = Server::bind_serve_governed(
+        "127.0.0.1:0",
+        dir.path(),
+        DEFAULT_RW_TIER,
+        0,
+        false,
+        false,
+        memory,
+        budget(512 * MIB),
+    )
+    .await
+    .err()
+    .expect("512 MiB does not fit 192")
+    .to_string();
+    assert!(
+        refused.contains("memory.ingress_budget_bytes 536870912"),
+        "{refused}"
+    );
 }
 
 /// Too little headroom for the reserve: the governor refuses, naming both.
 #[test]
 fn headroom_under_the_reserve_refuses_the_governor() {
-    let refused = governor(Headroom::Known(32 * MIB)).expect_err("32 MiB does not hold the reserve");
+    let refused =
+        governor(Headroom::Known(32 * MIB)).expect_err("32 MiB does not hold the reserve");
     assert!(refused.contains("memory reserve"), "{refused}");
 }
 
@@ -70,8 +110,8 @@ fn headroom_under_the_reserve_refuses_the_governor() {
 fn with_no_ceiling_known_a_named_budget_stands() {
     for headroom in [Headroom::Unlimited, Headroom::Unknown] {
         let governor = MemoryGovernor::new(Arc::new(Stage(headroom)), None, None).unwrap();
-        let cap = skeg_server::IngressBudget::configured_cap(&governor, budget(512 * MIB), 1 << 20).unwrap();
+        let cap = skeg_server::IngressBudget::configured_cap(&governor, budget(512 * MIB), 1 << 20)
+            .unwrap();
         assert_eq!(cap.bytes(), 512 * MIB, "{headroom:?}");
     }
 }
-

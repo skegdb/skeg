@@ -174,7 +174,11 @@ fn owned<const B: bool>(s: &str) -> String {
 
 /// `b` copied when building, empty bytes (no allocation) otherwise.
 fn copied<const B: bool>(b: &[u8]) -> Bytes {
-    if B { Bytes::copy_from_slice(b) } else { Bytes::new() }
+    if B {
+        Bytes::copy_from_slice(b)
+    } else {
+        Bytes::new()
+    }
 }
 
 fn parse_integer_line(body: &[u8]) -> Result<Option<(i64, usize)>, ParseError> {
@@ -219,10 +223,7 @@ fn parse_bulk<const B: bool>(body: &[u8]) -> ParseResult {
     if &body[end..end + 2] != b"\r\n" {
         return Err(ParseError::Protocol("bulk string missing trailing CRLF"));
     }
-    Ok(Some((
-        Frame::Bulk(copied::<B>(&body[start..end])),
-        end + 2,
-    )))
+    Ok(Some((Frame::Bulk(copied::<B>(&body[start..end])), end + 2)))
 }
 
 #[derive(Clone, Copy)]
@@ -278,12 +279,19 @@ fn header(line: &[u8], kind: AggKind) -> Result<Header, ParseError> {
         return Err(ParseError::AggregateTooLarge(count));
     }
     // Map encodes N key-value pairs as 2N frames on the wire.
-    Ok(Header::Frames(if matches!(kind, AggKind::Map) { count * 2 } else { count }))
+    Ok(Header::Frames(if matches!(kind, AggKind::Map) {
+        count * 2
+    } else {
+        count
+    }))
 }
 
 /// Whether `marker` opens a frame of any kind.
 pub(crate) fn is_marker(marker: u8) -> bool {
-    matches!(marker, b'+' | b'-' | b':' | b'$' | b'_' | b'#' | b',' | b'!' | b'=' | b'(') || AggKind::of(marker).is_some()
+    matches!(
+        marker,
+        b'+' | b'-' | b':' | b'$' | b'_' | b'#' | b',' | b'!' | b'=' | b'('
+    ) || AggKind::of(marker).is_some()
 }
 
 fn parse_aggregate<const B: bool>(body: &[u8], kind: AggKind, depth: usize) -> ParseResult {
@@ -294,7 +302,11 @@ fn parse_aggregate<const B: bool>(body: &[u8], kind: AggKind, depth: usize) -> P
         Header::Null => return Ok(Some((Frame::Null, len_end + 2))),
         Header::Frames(n) => n,
     };
-    let count = if matches!(kind, AggKind::Map) { frame_count / 2 } else { frame_count };
+    let count = if matches!(kind, AggKind::Map) {
+        frame_count / 2
+    } else {
+        frame_count
+    };
     let mut consumed = len_end + 2;
     let mut items = Vec::with_capacity(prealloc(frame_count, body.len() - consumed));
     for _ in 0..frame_count {
@@ -379,7 +391,9 @@ fn parse_blob_error<const B: bool>(body: &[u8]) -> ParseResult {
         return Ok(None);
     }
     if &body[end..end + 2] != b"\r\n" {
-        return Err(ParseError::Protocol("length-prefixed frame missing trailing CRLF"));
+        return Err(ParseError::Protocol(
+            "length-prefixed frame missing trailing CRLF",
+        ));
     }
     let payload = std::str::from_utf8(&body[start..end]).map_err(|_| ParseError::InvalidUtf8)?;
     // Convention: "<CODE> <message>". Empty message if no space.
@@ -414,7 +428,9 @@ fn parse_verbatim<const B: bool>(body: &[u8]) -> ParseResult {
         return Ok(None);
     }
     if &body[end..end + 2] != b"\r\n" {
-        return Err(ParseError::Protocol("length-prefixed frame missing trailing CRLF"));
+        return Err(ParseError::Protocol(
+            "length-prefixed frame missing trailing CRLF",
+        ));
     }
     if body[start + 3] != b':' {
         return Err(ParseError::InvalidVerbatim);
@@ -464,7 +480,10 @@ mod tests {
         assert_eq!(simple(b"+a\rb\r\n"), (Frame::Simple("a\rb".into()), 6));
         assert_eq!(simple(b"+a\r\nb\r\n"), (Frame::Simple("a".into()), 4));
         assert_eq!(parse_frame(b"+a\nb").unwrap(), None, "no pair yet");
-        assert!(parse_frame(b":1\n2\r\n").is_err(), "the integer's line holds a lone LF");
+        assert!(
+            parse_frame(b":1\n2\r\n").is_err(),
+            "the integer's line holds a lone LF"
+        );
     }
 
     #[test]

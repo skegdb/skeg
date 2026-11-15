@@ -9,7 +9,9 @@
 //! from the accepted socket; remote and unknown peers are the predicate's
 //! unit tests (`admin_channel.rs`), a public port is not opened here.
 use bytes::BytesMut;
-use skeg_proto::{ErrCode, FrameParser, HEADER_LEN, Op, decode_err_response, encode_shards, encode_stats};
+use skeg_proto::{
+    ErrCode, FrameParser, HEADER_LEN, Op, decode_err_response, encode_shards, encode_stats,
+};
 use skeg_server::{AdminChannel, AnonymousPolicy, Server, TenantBackend, TenantId};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -32,8 +34,13 @@ struct Conn {
 impl Conn {
     fn new(addr: SocketAddr) -> Self {
         let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        Self { reader: BufReader::new(stream.try_clone().unwrap()), stream }
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        Self {
+            reader: BufReader::new(stream.try_clone().unwrap()),
+            stream,
+        }
     }
 
     fn call(&mut self, args: &[&str]) -> Reply {
@@ -44,14 +51,21 @@ impl Conn {
         self.stream.flush().unwrap();
         let mut text = String::new();
         let error = self.read(&mut text, 0);
-        if error { Reply::Error(text) } else { Reply::Ok(text) }
+        if error {
+            Reply::Error(text)
+        } else {
+            Reply::Ok(text)
+        }
     }
 
     /// One reply, its text appended to `out`; true if it is an error.
     fn read(&mut self, out: &mut String, depth: usize) -> bool {
         assert!(depth < 8, "fixture reply too deep");
         let mut line = String::new();
-        assert!(self.reader.read_line(&mut line).unwrap() > 0, "EOF before reply");
+        assert!(
+            self.reader.read_line(&mut line).unwrap() > 0,
+            "EOF before reply"
+        );
         let body = line.trim_end_matches("\r\n");
         let (marker, rest) = body.split_at(1);
         match marker {
@@ -103,7 +117,11 @@ impl TenantBackend for Backend {
         id == tenant("ops")
     }
     fn anonymous_policy(&self) -> AnonymousPolicy {
-        if self.strict { AnonymousPolicy::Strict } else { AnonymousPolicy::Lenient }
+        if self.strict {
+            AnonymousPolicy::Strict
+        } else {
+            AnonymousPolicy::Lenient
+        }
     }
 }
 
@@ -144,7 +162,10 @@ fn sweep(addr: SocketAddr, profile: Profile, channel: AdminChannel) {
         };
         let strict_anonymous = profile == Profile::Strict && caller == Caller::Anonymous;
         if !strict_anonymous {
-            assert!(matches!(hello, Reply::Ok(_)), "{profile:?} {caller:?}: {hello:?}");
+            assert!(
+                matches!(hello, Reply::Ok(_)),
+                "{profile:?} {caller:?}: {hello:?}"
+            );
         }
         let operator = match profile {
             Profile::Absent => channel == AdminChannel::Loopback,
@@ -153,9 +174,15 @@ fn sweep(addr: SocketAddr, profile: Profile, channel: AdminChannel) {
         for command in ["SKEG.STATS", "SKEG.SHARDS", "SKEG.RECLAIM"] {
             let context = format!("{profile:?}, {channel:?}, {caller:?}, {command}");
             match c.call(&[command]) {
-                Reply::Ok(text) if operator => assert!(holds_figures(command, text.trim()), "{context}: {text}"),
+                Reply::Ok(text) if operator => {
+                    assert!(holds_figures(command, text.trim()), "{context}: {text}")
+                }
                 Reply::Error(text) if !operator => {
-                    let why = if strict_anonymous { "NOAUTH" } else { "admin privileges required" };
+                    let why = if strict_anonymous {
+                        "NOAUTH"
+                    } else {
+                        "admin privileges required"
+                    };
                     assert!(text.contains(why), "{context}: {text}");
                     assert!(!text.contains("n_keys="), "{context}: figures in a refusal");
                 }
@@ -175,7 +202,9 @@ async fn only_the_operator_runs_the_store_wide_commands_on_resp() {
                 .unwrap()
                 .with_admin_channel(channel);
             if profile != Profile::Absent {
-                server = server.with_tenant_backend(Arc::new(Backend { strict: profile == Profile::Strict }));
+                server = server.with_tenant_backend(Arc::new(Backend {
+                    strict: profile == Profile::Strict,
+                }));
             }
             let addr = server.local_addr().unwrap();
             let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -185,7 +214,9 @@ async fn only_the_operator_runs_the_store_wide_commands_on_resp() {
             }));
             let result = tokio::task::spawn_blocking(move || sweep(addr, profile, channel)).await;
             let _ = stop.send(());
-            let _ = tokio::time::timeout(Duration::from_secs(20), task).await.expect("listener drained");
+            let _ = tokio::time::timeout(Duration::from_secs(20), task)
+                .await
+                .expect("listener drained");
             result.expect("scope sweep failed");
         }
     }
@@ -228,13 +259,18 @@ async fn only_the_operator_reads_the_store_wide_figures_on_the_native_wire() {
                     assert_eq!(reply.header.op, Op::Err, "{name} answered with no operator");
                     let error = decode_err_response(&reply.payload).expect("typed error");
                     assert_eq!(error.code, Some(ErrCode::InvalidRequest));
-                    assert!(error.message.contains("admin privileges required"), "{name}: {error:?}");
+                    assert!(
+                        error.message.contains("admin privileges required"),
+                        "{name}: {error:?}"
+                    );
                 }
             }
         })
         .await;
         let _ = stop.send(());
-        let _ = tokio::time::timeout(Duration::from_secs(20), task).await.expect("listener drained");
+        let _ = tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .expect("listener drained");
         result.expect("native scope sweep failed");
     }
 }
@@ -245,14 +281,35 @@ fn admin_channel_with_a_tenant_backend_refuses_to_start() {
     let auth = dir.path().join("auth.kdb");
     std::fs::write(&auth, b"").unwrap();
     for (args, why) in [
-        (vec!["--admin-channel", "loopback", "--tenant-auth", auth.to_str().unwrap()], "--admin-channel is for a server without --tenant-auth"),
-        (vec!["--admin-channel", "none", "--tenant-auth", auth.to_str().unwrap()], "--admin-channel is for a server without --tenant-auth"),
+        (
+            vec![
+                "--admin-channel",
+                "loopback",
+                "--tenant-auth",
+                auth.to_str().unwrap(),
+            ],
+            "--admin-channel is for a server without --tenant-auth",
+        ),
+        (
+            vec![
+                "--admin-channel",
+                "none",
+                "--tenant-auth",
+                auth.to_str().unwrap(),
+            ],
+            "--admin-channel is for a server without --tenant-auth",
+        ),
         (vec!["--admin-channel", "everyone"], "unknown admin channel"),
         (vec!["--admin-channel"], "--admin-channel"),
     ] {
         let out = std::process::Command::new(BIN)
             .args(&args)
-            .args(["--addr", "127.0.0.1:0", "--data-dir", dir.path().join("data").to_str().unwrap()])
+            .args([
+                "--addr",
+                "127.0.0.1:0",
+                "--data-dir",
+                dir.path().join("data").to_str().unwrap(),
+            ])
             .env_remove("SKEG_ADMIN_CHANNEL")
             .output()
             .unwrap();

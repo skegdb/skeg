@@ -125,9 +125,16 @@ async fn refuses_a_damaged_record(path: ReadPath) {
             continue;
         }
         flip_bit(dir.path(), &v, key, damage);
-        assert_eq!(&read(&v, key, path).await.unwrap().unwrap()[..], &value[..], "{what}: bit restored");
+        assert_eq!(
+            &read(&v, key, path).await.unwrap().unwrap()[..],
+            &value[..],
+            "{what}: bit restored"
+        );
     }
-    assert!(let_through.is_empty(), "read past its checks: {let_through:?}");
+    assert!(
+        let_through.is_empty(),
+        "read past its checks: {let_through:?}"
+    );
 }
 
 #[tokio::test]

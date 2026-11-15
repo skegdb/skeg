@@ -14,11 +14,11 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use skeg_vector::{DiskVamanaIndex, QuantKind};
 
-use super::{
-    IdentityCatalogue, LegacyForm, ReopenFailure, VectorBackend, VectorEntry, Vindex, VindexSet, clear_scratch,
-    persist_registry_removing, read_registry,
-};
 use super::registry::VINDEX_REGISTRY;
+use super::{
+    IdentityCatalogue, LegacyForm, ReopenFailure, VectorBackend, VectorEntry, Vindex, VindexSet,
+    clear_scratch, persist_registry_removing, read_registry,
+};
 
 /// Refuse a writable open of a store that holds a vindex this build cannot
 /// write safely: one registered before generations, or whose delta log
@@ -90,14 +90,21 @@ pub(super) fn refuse_stores_needing_conversion(base_dir: &Path) -> std::io::Resu
         intents.iter().any(|(op, n)| {
             n == name
                 && (*op == crate::catalog_intent::Op::Create
-                    || registries.iter().filter(|(r, _)| r.iter().any(|e| e.name == name)).count()
+                    || registries
+                        .iter()
+                        .filter(|(r, _)| r.iter().any(|e| e.name == name))
+                        .count()
                         < registries.len())
         })
     };
     #[cfg(test)]
     PREFLIGHT_REMOVED.lock().push((
         base_dir.to_path_buf(),
-        intents.iter().filter(|(_, n)| removed(n)).map(|(_, n)| n.clone()).collect(),
+        intents
+            .iter()
+            .filter(|(_, n)| removed(n))
+            .map(|(_, n)| n.clone())
+            .collect(),
     ));
     for (entries, sdir) in &registries {
         for entry in entries.clone() {
@@ -286,7 +293,12 @@ pub(super) fn recover_vindexes(
             super::registry::certify_registry(dir)?;
         }
         #[cfg(test)]
-        CERTIFIED.lock().push((dir.to_path_buf(), name.clone(), certifying, skeg_platform::sync_log::mark()));
+        CERTIFIED.lock().push((
+            dir.to_path_buf(),
+            name.clone(),
+            certifying,
+            skeg_platform::sync_log::mark(),
+        ));
         // Whether or not an entry was left: a create a crash cut short
         // before its first registry leaves the directory alone, and the
         // name is being removed everywhere. A removal that fails is not a
@@ -323,7 +335,11 @@ pub(super) fn recover_vindexes(
         // index's bound, from its files, out of what this shard was given.
         let engine = match admitted.as_mut() {
             Some(pool) => {
-                let need = super::reopened_engine_bytes(&entry.name, &vdir, entry.kind.map(|_| open_tier))?;
+                let need = super::reopened_engine_bytes(
+                    &entry.name,
+                    &vdir,
+                    entry.kind.map(|_| open_tier),
+                )?;
                 let promise = pool.split(need).ok_or_else(|| {
                     std::io::Error::other(format!(
                         "shard {shard_id}: vindex '{}' needs {need} bytes past what its reopen was admitted for",
@@ -363,9 +379,22 @@ pub(super) fn recover_vindexes(
                         entry.name
                     )));
                 }
-                Vindex::recovered_within(&entry.name, VectorBackend::Disk(Box::new(idx)), kind, generation, Arc::clone(memory), promise)?
+                Vindex::recovered_within(
+                    &entry.name,
+                    VectorBackend::Disk(Box::new(idx)),
+                    kind,
+                    generation,
+                    Arc::clone(memory),
+                    promise,
+                )?
             }
-            None => Vindex::recovered(&entry.name, VectorBackend::Disk(Box::new(idx)), kind, generation, Arc::clone(memory)),
+            None => Vindex::recovered(
+                &entry.name,
+                VectorBackend::Disk(Box::new(idx)),
+                kind,
+                generation,
+                Arc::clone(memory),
+            ),
         };
         let lock = crate::shard::index_lock::IndexLock::new(&entry.name, vindex);
         set.insert(entry.name, Arc::new(lock));

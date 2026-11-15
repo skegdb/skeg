@@ -185,7 +185,9 @@ impl AdmissionError {
             Self::Ingress(IngressRejected::OverConnectionAllowance { .. }) => Permanent,
             // The governor, reached either through ingress or at the write
             // itself: one classification, written once, for both routes.
-            Self::Ingress(IngressRejected::Governor(m)) | Self::MemoryAtWrite(m) | Self::MemoryAtRead(m) => match m {
+            Self::Ingress(IngressRejected::Governor(m))
+            | Self::MemoryAtWrite(m)
+            | Self::MemoryAtRead(m) => match m {
                 MemoryRejected::NoHeadroom { .. } => Retryable,
                 MemoryRejected::Unknown | MemoryRejected::ArithmeticOverflow { .. } => Permanent,
             },
@@ -1115,7 +1117,10 @@ mod tests {
             "what fills a bounded queue is other traffic, and other traffic ends"
         );
         assert_eq!(e.code(), ErrCode::Backpressure);
-        assert_eq!(e.wire_message(), "BACKPRESSURE [BUSY] vsearch queue is full");
+        assert_eq!(
+            e.wire_message(),
+            "BACKPRESSURE [BUSY] vsearch queue is full"
+        );
     }
 
     #[test]

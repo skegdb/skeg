@@ -17,15 +17,17 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::convert::diagnostics::Undecided;
-use crate::convert::test_store;
 use crate::convert::source072::plan::replay_bridge_tests::{NAME, write_case};
+use crate::convert::test_store;
 
 const CASES: &str = "SKEG_CC2_BRIDGE_CASES";
 const ID: u64 = 1;
 const VERSION: u64 = 2;
 
 fn flag(case: &Value, k: &str) -> bool {
-    case[k].as_bool().unwrap_or_else(|| panic!("{}: no {k}", case["name"]))
+    case[k]
+        .as_bool()
+        .unwrap_or_else(|| panic!("{}: no {k}", case["name"]))
 }
 
 /// The case's store under `root`: every shard the index at `generation`,
@@ -35,7 +37,11 @@ async fn write_store(root: &Path, case: &Value) {
     let shards = case["shards"].as_u64().unwrap() as usize;
     let generation = case["generation"].as_u64().unwrap();
     let own = shard_for(&ID.to_le_bytes(), shards);
-    let placed = if flag(case, "wrong") { (own + 1) % shards } else { own };
+    let placed = if flag(case, "wrong") {
+        (own + 1) % shards
+    } else {
+        own
+    };
     let record = match case["ref"].as_str().unwrap() {
         "delete" => json!(["delete", ID, VERSION]),
         "cleared" => json!(["insert", ID, VERSION, "cleared", 7]),
@@ -44,9 +50,16 @@ async fn write_store(root: &Path, case: &Value) {
     };
     std::fs::create_dir_all(root).unwrap();
     for s in 0..shards {
-        let wal = if s == placed { vec![record.clone()] } else { Vec::new() };
+        let wal = if s == placed {
+            vec![record.clone()]
+        } else {
+            Vec::new()
+        };
         let one = tempfile::TempDir::new().unwrap();
-        write_case(one.path(), &json!({ "generation": generation, "layers": [[]], "wal": wal }));
+        write_case(
+            one.path(),
+            &json!({ "generation": generation, "layers": [[]], "wal": wal }),
+        );
         std::fs::rename(one.path().join("shard-0"), root.join(format!("shard-{s}"))).unwrap();
     }
     // Every shard's log, in segments small enough to scan quickly.
@@ -56,7 +69,10 @@ async fn write_store(root: &Path, case: &Value) {
     let mut puts = vec![Vec::new(); shards];
     for r in case["records"].as_array().unwrap() {
         let hex = r["hex"].as_str().unwrap();
-        let key: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        let key: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
         let at = shard_for(&key, shards);
         let at = match r["placed"].as_str().unwrap() {
             "own" => at,
@@ -68,8 +84,18 @@ async fn write_store(root: &Path, case: &Value) {
     if flag(case, "blob") {
         let tenant: u128 = if flag(case, "foreign") { 9 } else { 0 };
         let blob_generation = case["blob_generation"].as_u64().unwrap();
-        let key = crate::shard::payload_blob_key(tenant, crate::shard::IndexGeneration::new(u128::from(blob_generation)), NAME, ID, VERSION);
-        let bytes = if flag(case, "empty") { Vec::new() } else { b"p".to_vec() };
+        let key = crate::shard::payload_blob_key(
+            tenant,
+            crate::shard::IndexGeneration::new(u128::from(blob_generation)),
+            NAME,
+            ID,
+            VERSION,
+        );
+        let bytes = if flag(case, "empty") {
+            Vec::new()
+        } else {
+            b"p".to_vec()
+        };
         puts[own].push((key, bytes));
     }
     for (s, records) in puts.iter().enumerate() {
@@ -80,12 +106,20 @@ async fn write_store(root: &Path, case: &Value) {
 }
 
 fn kinds_of(report: &crate::convert::diagnostics::Report) -> BTreeMap<String, u64> {
-    Undecided::ALL.iter().filter(|k| report.count(**k) > 0).map(|k| (format!("{k:?}"), report.count(*k))).collect()
+    Undecided::ALL
+        .iter()
+        .filter(|k| report.count(**k) > 0)
+        .map(|k| (format!("{k:?}"), report.count(*k)))
+        .collect()
 }
 
 /// The verdict alone under the case's declaration: its outcome and kinds,
 /// and the counts it made, decided whole or not.
-fn verdict_of(rt: &tokio::runtime::Runtime, locks: &crate::convert::SourceLocks, case: &Value) -> Value {
+fn verdict_of(
+    rt: &tokio::runtime::Runtime,
+    locks: &crate::convert::SourceLocks,
+    case: &Value,
+) -> Value {
     let prefixed = match case["prefixed"].as_str().unwrap() {
         "tenant" => PrefixedKeys::Tenant,
         "anonymous" => PrefixedKeys::Anonymous,
@@ -110,10 +144,14 @@ fn verdict_of(rt: &tokio::runtime::Runtime, locks: &crate::convert::SourceLocks,
             });
             match report {
                 None => json!({ "outcome": "WHOLE", "kinds": {}, "counts": counts }),
-                Some(r) => json!({ "outcome": "INCOMPLETE", "kinds": kinds_of(&r), "counts": counts }),
+                Some(r) => {
+                    json!({ "outcome": "INCOMPLETE", "kinds": kinds_of(&r), "counts": counts })
+                }
             }
         }
-        Err(e) => json!({ "outcome": "ERROR", "kinds": {}, "counts": null, "error": e.to_string() }),
+        Err(e) => {
+            json!({ "outcome": "ERROR", "kinds": {}, "counts": null, "error": e.to_string() })
+        }
     };
     assert_eq!(budget.reserved(), 0, "the verdict kept credit");
     seen
@@ -144,7 +182,10 @@ fn cc2_bridge_cases() {
     let path = std::env::var_os(CASES).expect("SKEG_CC2_BRIDGE_CASES names the cases");
     let cases: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let cases = cases["cases"].as_array().expect("a list of cases");
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     for case in cases {
         println!("CC2-BRIDGE {}", cc2_case(&rt, case));
     }

@@ -125,39 +125,68 @@ fn field(info: &str, field: &str) -> u64 {
 fn query_caches_share_one_process_budget() {
     let dir = tempfile::TempDir::new().unwrap();
     let mib = BUDGET_MIB.to_string();
-    let (_server, addr) = spawn(dir.path(), &[("SKEG_RERANK_CACHE_MB", &mib), ("SKEG_ENTRY_CACHE", "0")]);
+    let (_server, addr) = spawn(
+        dir.path(),
+        &[("SKEG_RERANK_CACHE_MB", &mib), ("SKEG_ENTRY_CACHE", "0")],
+    );
     let s = TcpStream::connect(&addr).expect("connect");
     let mut w = s.try_clone().unwrap();
     let mut r = BufReader::new(s);
     for i in 0..INDEXES {
         let name = format!("q{i}");
-        w.write_all(&command(&[b"SKEG.VINDEX.CREATE", name.as_bytes(), DIM.to_string().as_bytes(), b"KIND", b"tq2", b"BACKEND", b"disk"]))
-            .unwrap();
+        w.write_all(&command(&[
+            b"SKEG.VINDEX.CREATE",
+            name.as_bytes(),
+            DIM.to_string().as_bytes(),
+            b"KIND",
+            b"tq2",
+            b"BACKEND",
+            b"disk",
+        ]))
+        .unwrap();
         reply(&mut r, "create");
         for id in 0..ROWS {
-            w.write_all(&command(&[b"SKEG.VSET", name.as_bytes(), id.to_string().as_bytes(), &vector(id * 7 + i as u64)])).unwrap();
+            w.write_all(&command(&[
+                b"SKEG.VSET",
+                name.as_bytes(),
+                id.to_string().as_bytes(),
+                &vector(id * 7 + i as u64),
+            ]))
+            .unwrap();
         }
         for _ in 0..ROWS {
             reply(&mut r, "vset");
         }
-        w.write_all(&command(&[b"SKEG.VINDEX.CONSOLIDATE", name.as_bytes()])).unwrap();
+        w.write_all(&command(&[b"SKEG.VINDEX.CONSOLIDATE", name.as_bytes()]))
+            .unwrap();
         reply(&mut r, "consolidate");
     }
     for round in 0..200u64 {
         for i in 0..INDEXES {
             let name = format!("q{i}");
-            w.write_all(&command(&[b"SKEG.VSEARCH", name.as_bytes(), b"10", b"64", &vector(1_000_000 + round)])).unwrap();
+            w.write_all(&command(&[
+                b"SKEG.VSEARCH",
+                name.as_bytes(),
+                b"10",
+                b"64",
+                &vector(1_000_000 + round),
+            ]))
+            .unwrap();
             reply(&mut r, "vsearch");
         }
     }
     let mut held = 0;
     for i in 0..INDEXES {
-        w.write_all(&command(&[b"SKEG.VINDEX.INFO", format!("q{i}").as_bytes()])).unwrap();
+        w.write_all(&command(&[b"SKEG.VINDEX.INFO", format!("q{i}").as_bytes()]))
+            .unwrap();
         held += field(&reply(&mut r, "info"), "query_cache_bytes");
     }
     // A budget nothing reached proves nothing: the caches must have filled
     // past half of it.
-    assert!(held > (BUDGET_MIB << 20) / 2, "the caches held only {held} bytes");
+    assert!(
+        held > (BUDGET_MIB << 20) / 2,
+        "the caches held only {held} bytes"
+    );
     assert!(
         held <= BUDGET_MIB << 20,
         "query caches hold {held} bytes over a {}-byte process budget",

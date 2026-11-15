@@ -144,8 +144,7 @@ fn main() {
         "# host: target_os={} target_arch={} cores={}",
         std::env::consts::OS,
         std::env::consts::ARCH,
-        std::thread::available_parallelism()
-            .map_or(0, std::num::NonZero::get)
+        std::thread::available_parallelism().map_or(0, std::num::NonZero::get)
     );
     println!("tier,dim,n,threads,qps,p_avg_us,build_s,corpus_s");
 

@@ -102,9 +102,15 @@ impl SourceKv {
     /// # Errors
     /// Budget refusal, or I/O measuring or opening it.
     #[cfg(test)]
-    pub(crate) async fn open(locks: &SourceLocks, shard: usize, budget: &Budget) -> Result<Self, StreamError> {
+    pub(crate) async fn open(
+        locks: &SourceLocks,
+        shard: usize,
+        budget: &Budget,
+    ) -> Result<Self, StreamError> {
         let parts = SourceParts::measure(locks, shard, budget).await?;
-        parts.open_part(locks, shard, KeyPartition::WHOLE, budget).await
+        parts
+            .open_part(locks, shard, KeyPartition::WHOLE, budget)
+            .await
     }
 
     /// Whether `key` is one this store's partition holds: a key it does not
@@ -127,7 +133,10 @@ impl SourceKv {
     /// The size of the record at `key`, its value within it; `None` when the
     /// shard holds no such key.
     pub(crate) fn record_size(&self, key: &[u8]) -> Option<u32> {
-        debug_assert!(self.part.holds(key), "the size of a key its open partition does not hold");
+        debug_assert!(
+            self.part.holds(key),
+            "the size of a key its open partition does not hold"
+        );
         self.vlog.record_size(key)
     }
 
@@ -135,21 +144,42 @@ impl SourceKv {
     ///
     /// # Errors
     /// Budget refusal, I/O, or a damaged record.
-    pub(crate) fn value(&self, key: &[u8], budget: &Budget) -> Result<Option<SourceValue>, StreamError> {
+    pub(crate) fn value(
+        &self,
+        key: &[u8],
+        budget: &Budget,
+    ) -> Result<Option<SourceValue>, StreamError> {
         if !self.part.holds(key) {
-            return Err(StreamError::Io(io::Error::new(io::ErrorKind::InvalidInput, "a source read of a key its open partition does not hold")));
+            return Err(StreamError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a source read of a key its open partition does not hold",
+            )));
         }
         #[cfg(any(test, feature = "failpoints"))]
         {
             let k = self.at.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let key = format!("shard-{}:value:{k}", self.at.0);
-            crate::fp_at!(crate::failpoint::WriteFailpoint::SourceReadError, &key, Err(StreamError::Io(io::Error::other("failpoint: a source read failed"))));
+            crate::fp_at!(
+                crate::failpoint::WriteFailpoint::SourceReadError,
+                &key,
+                Err(StreamError::Io(io::Error::other(
+                    "failpoint: a source read failed"
+                )))
+            );
         }
-        let Some(size) = self.vlog.record_size(key) else { return Ok(None) };
-        let mut charge = budget.charge("a source value in flight", u64::from(size) * 2).map_err(StreamError::Refused)?;
+        let Some(size) = self.vlog.record_size(key) else {
+            return Ok(None);
+        };
+        let mut charge = budget
+            .charge("a source value in flight", u64::from(size) * 2)
+            .map_err(StreamError::Refused)?;
         // On the caller's thread: a blocking-pool task is freed after it
         // returns, past the credit that covered it.
-        let value = match self.vlog.get_bounded_sync(key, size).map_err(|e| io::Error::other(e.to_string()))? {
+        let value = match self
+            .vlog
+            .get_bounded_sync(key, size)
+            .map_err(|e| io::Error::other(e.to_string()))?
+        {
             BoundedGet::Found(v) => v,
             BoundedGet::Missing => return Ok(None),
             BoundedGet::Oversize { record_bytes } => {
@@ -159,7 +189,9 @@ impl SourceKv {
                 )));
             }
         };
-        charge.resize(value.len() as u64).map_err(StreamError::Refused)?;
+        charge
+            .resize(value.len() as u64)
+            .map_err(StreamError::Refused)?;
         Ok(Some(SourceValue { value, charge }))
     }
 }
@@ -175,10 +207,12 @@ impl Drop for SourceKv {
 
 /// Source opens and the bytes their recoveries read, for a run's report.
 pub(crate) static SOURCE_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub(crate) static SOURCE_BYTES_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static SOURCE_BYTES_READ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 /// The most partitions a source shard was split into.
 #[cfg(test)]
-pub(crate) static SOURCE_PARTITIONS_MOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static SOURCE_PARTITIONS_MOST: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// A source shard measured once, its keys counted by bucket, and split into
 /// the fewest key partitions that open within the budget: whole when the
@@ -199,18 +233,25 @@ impl SourceParts {
     ///
     /// # Errors
     /// Budget refusal, or I/O measuring it.
-    pub(crate) async fn measure(locks: &SourceLocks, shard: usize, budget: &Budget) -> Result<Self, StreamError> {
+    pub(crate) async fn measure(
+        locks: &SourceLocks,
+        shard: usize,
+        budget: &Budget,
+    ) -> Result<Self, StreamError> {
         use skeg_core::vlog::PARTITIONED_BOUND_BYTES;
         // The path, the lock taken for it and the counts by bucket, then the
         // scan's window beside them.
         let fixed = MEASURING_FIXED + PARTITIONED_BOUND_BYTES;
-        let mut measuring = budget.charge("measuring a source shard", fixed).map_err(StreamError::Refused)?;
+        let mut measuring = budget
+            .charge("measuring a source shard", fixed)
+            .map_err(StreamError::Refused)?;
         let (bound, window) = {
             let (dir, _lock, _path) = locks.shard_dir(shard)?;
             let mut refused = None;
             let mut window = fixed;
-            let measured = skeg_core::vlog::open_bound_partitioned(skeg_core::vlog::Root::Dir(dir), &mut |total| {
-                match measuring.resize(total.saturating_add(fixed)) {
+            let measured = skeg_core::vlog::open_bound_partitioned(
+                skeg_core::vlog::Root::Dir(dir),
+                &mut |total| match measuring.resize(total.saturating_add(fixed)) {
                     Ok(()) => {
                         window = window.max(measuring.bytes());
                         std::ops::ControlFlow::Continue(())
@@ -219,8 +260,8 @@ impl SourceParts {
                         refused = Some(r);
                         std::ops::ControlFlow::Break(())
                     }
-                }
-            });
+                },
+            );
             let bound = match (measured, refused) {
                 (Ok(b), _) => b,
                 (Err(_), Some(r)) => return Err(StreamError::Refused(r)),
@@ -229,13 +270,20 @@ impl SourceParts {
             (bound, window)
         };
         // The scan's window went with the measure; the counts stay.
-        measuring.resize(PARTITIONED_BOUND_BYTES).expect("a charge shrinks");
+        measuring
+            .resize(PARTITIONED_BOUND_BYTES)
+            .expect("a charge shrinks");
         let of = partitions(&bound, budget);
         #[cfg(test)]
         if let Ok(of) = of {
             SOURCE_PARTITIONS_MOST.fetch_max(u64::from(of), std::sync::atomic::Ordering::Relaxed);
         }
-        Ok(Self { bound, of, window, counts: measuring })
+        Ok(Self {
+            bound,
+            of,
+            window,
+            counts: measuring,
+        })
     }
 
     /// How many partitions the shard opens in, one at a time.
@@ -250,30 +298,56 @@ impl SourceParts {
     ///
     /// # Errors
     /// As [`Self::count`]; budget refusal, or I/O opening it.
-    pub(crate) async fn open(&self, locks: &SourceLocks, shard: usize, part: u16, budget: &Budget) -> Result<SourceKv, StreamError> {
+    pub(crate) async fn open(
+        &self,
+        locks: &SourceLocks,
+        shard: usize,
+        part: u16,
+        budget: &Budget,
+    ) -> Result<SourceKv, StreamError> {
         let of = self.count()?;
-        let part = KeyPartition::new(part, of).ok_or_else(|| StreamError::Io(io::Error::other(format!("no partition {part} of {of}"))))?;
+        let part = KeyPartition::new(part, of).ok_or_else(|| {
+            StreamError::Io(io::Error::other(format!("no partition {part} of {of}")))
+        })?;
         self.open_part(locks, shard, part, budget).await
     }
 
-    async fn open_part(&self, locks: &SourceLocks, shard: usize, part: KeyPartition, budget: &Budget) -> Result<SourceKv, StreamError> {
+    async fn open_part(
+        &self,
+        locks: &SourceLocks,
+        shard: usize,
+        part: KeyPartition,
+        budget: &Budget,
+    ) -> Result<SourceKv, StreamError> {
         #[cfg(test)]
         let watching = watched::Opening::begin();
         // The path and the lock, until the open's charge is taken.
-        let fixed = budget.charge("a source shard's directory and lock", MEASURING_FIXED).map_err(StreamError::Refused)?;
+        let fixed = budget
+            .charge("a source shard's directory and lock", MEASURING_FIXED)
+            .map_err(StreamError::Refused)?;
         let (dir, lock, path) = locks.shard_dir(shard)?;
         let (index, opening) = match open_bytes(&self.bound.of(part)) {
             Some(b) => b,
-            None => return Err(StreamError::Refused(super::budget::Refusal::Overflow { what: "a source shard's key index".into() })),
+            None => {
+                return Err(StreamError::Refused(super::budget::Refusal::Overflow {
+                    what: "a source shard's key index".into(),
+                }));
+            }
         };
-        let mut charge = budget.charge("a source shard's key index and its recovery", opening).map_err(StreamError::Refused)?;
-        let admitted = self.window.max(charge.bytes() + fixed.bytes() + self.counts.bytes());
+        let mut charge = budget
+            .charge("a source shard's key index and its recovery", opening)
+            .map_err(StreamError::Refused)?;
+        let admitted = self
+            .window
+            .max(charge.bytes() + fixed.bytes() + self.counts.bytes());
         drop(fixed);
         let (tenants, refused) = budget.held_table("a source shard's table of tenants");
-        let vlog = VLog::open_read_only_part(dir, &path, lock, tenants, &self.bound, part).await.map_err(|e| match refused.lock().take() {
-            Some(r) => StreamError::Refused(r),
-            None => StreamError::Io(io::Error::other(format!("{}: {e}", path.display()))),
-        })?;
+        let vlog = VLog::open_read_only_part(dir, &path, lock, tenants, &self.bound, part)
+            .await
+            .map_err(|e| match refused.lock().take() {
+                Some(r) => StreamError::Refused(r),
+                None => StreamError::Io(io::Error::other(format!("{}: {e}", path.display()))),
+            })?;
         SOURCE_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         SOURCE_BYTES_READ.fetch_add(self.bound.read_bytes, std::sync::atomic::Ordering::Relaxed);
         vlog.set_cache_budget(1);
@@ -301,9 +375,13 @@ impl SourceParts {
 /// bucket alone does not fit, refused by name.
 fn partitions(bound: &PartitionedBound, budget: &Budget) -> Result<u16, super::budget::Refusal> {
     use super::budget::Refusal;
-    let overflow = || Refusal::Overflow { what: "a source shard's key index".into() };
+    let overflow = || Refusal::Overflow {
+        what: "a source shard's key index".into(),
+    };
     let largest = |of: u16| -> Option<u64> {
-        (0..of).try_fold(0u64, |most, p| Some(most.max(open_bytes(&bound.of(KeyPartition::new(p, of)?))?.1)))
+        (0..of).try_fold(0u64, |most, p| {
+            Some(most.max(open_bytes(&bound.of(KeyPartition::new(p, of)?))?.1))
+        })
     };
     let (cap, reserved) = (budget.cap(), budget.reserved());
     let free = cap.saturating_sub(reserved);
@@ -318,7 +396,8 @@ fn partitions(bound: &PartitionedBound, budget: &Budget) -> Result<u16, super::b
         }
         if usize::from(of) == KEY_BUCKETS {
             return Err(Refusal::Exceeds {
-                what: "a source shard's largest key partition, twice over for the work beside it".into(),
+                what: "a source shard's largest key partition, twice over for the work beside it"
+                    .into(),
                 requested: most.saturating_mul(2),
                 reserved,
                 cap,
@@ -376,44 +455,70 @@ mod credit_tests {
         if std::env::var_os(CHILD).is_none() {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
-                .env(CHILD, "1").output().unwrap();
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
             println!("{}", String::from_utf8_lossy(&out.stdout));
-            assert!(out.status.success(), "source open bookkeeping escaped credit\n{}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "source open bookkeeping escaped credit\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             return;
         }
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let root = tempfile::TempDir::new().unwrap();
         crate::convert::test_store::write(root.path(), 1, &[]);
         rt.block_on(async {
             let log = VLog::open(&root.path().join("shard-0")).await.unwrap();
-            log.set(b"key", b"value", skeg_core::Durability::Kernel).await.unwrap();
+            log.set(b"key", b"value", skeg_core::Durability::Kernel)
+                .await
+                .unwrap();
             log.flush().await.unwrap();
         });
         let locks = crate::convert::lock_reopened(root.path()).unwrap();
         let budget = Budget::new(1 << 30).unwrap();
         let governor = budget.governor();
-        let seen = crate::convert::unrecorded(|| rt.block_on(async {
-            crate::counting_allocator::deficit_trace::arm();
-            let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
-            let kv = SourceKv::open(&locks, 0, &budget).await.unwrap();
-            drop(kv);
-            watch.finish()
-        }));
+        let seen = crate::convert::unrecorded(|| {
+            rt.block_on(async {
+                crate::counting_allocator::deficit_trace::arm();
+                let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
+                let kv = SourceKv::open(&locks, 0, &budget).await.unwrap();
+                drop(kv);
+                watch.finish()
+            })
+        });
         crate::counting_allocator::deficit_trace::print();
-        println!("SOURCE-OPEN deficit={} reserved={}", seen.deficit, budget.reserved());
+        println!(
+            "SOURCE-OPEN deficit={} reserved={}",
+            seen.deficit,
+            budget.reserved()
+        );
         assert_eq!(budget.reserved(), 0);
         assert_eq!(seen.deficit, 0, "source open bookkeeping escaped credit");
     }
 
     /// A source of `tenants` tenants, one key each, locked; its directory
     /// with it.
-    fn source_of_tenants(rt: &tokio::runtime::Runtime, tenants: u128) -> (tempfile::TempDir, crate::convert::SourceLocks) {
+    fn source_of_tenants(
+        rt: &tokio::runtime::Runtime,
+        tenants: u128,
+    ) -> (tempfile::TempDir, crate::convert::SourceLocks) {
         let root = tempfile::TempDir::new().unwrap();
         crate::convert::test_store::write(root.path(), 1, &[]);
         rt.block_on(async {
             let log = VLog::open(&root.path().join("shard-0")).await.unwrap();
             for t in 0..tenants {
-                log.set(&skeg_core::keyspace::stored(t + 1, b"k"), b"v", skeg_core::Durability::Relaxed).await.unwrap();
+                log.set(
+                    &skeg_core::keyspace::stored(t + 1, b"k"),
+                    b"v",
+                    skeg_core::Durability::Relaxed,
+                )
+                .await
+                .unwrap();
             }
             log.flush().await.unwrap();
         });
@@ -427,23 +532,35 @@ mod credit_tests {
     /// measuring it held, nothing more.
     #[test]
     fn a_source_shard_s_tenant_table_past_the_budget_is_a_budget_refusal() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let (root, locks) = source_of_tenants(&rt, 15_000);
         let mut window = 0;
-        let bound = skeg_core::vlog::open_bound_within(skeg_core::vlog::Root::Path(&root.path().join("shard-0")), &mut |total| {
-            window = window.max(total);
-            std::ops::ControlFlow::Continue(())
-        })
+        let bound = skeg_core::vlog::open_bound_within(
+            skeg_core::vlog::Root::Path(&root.path().join("shard-0")),
+            &mut |total| {
+                window = window.max(total);
+                std::ops::ControlFlow::Continue(())
+            },
+        )
         .unwrap();
         let (_, opening) = open_bytes(&bound).unwrap();
         let measuring = MEASURING_FIXED + window;
         // 15 000 tenants grow a table from 16 384 buckets to 32 768, both at
         // once, of 33 B and more each.
-        assert!(measuring < (16_384 + 32_768) * 33, "the fixture's room of {measuring} B holds its table");
+        assert!(
+            measuring < (16_384 + 32_768) * 33,
+            "the fixture's room of {measuring} B holds its table"
+        );
         let budget = Budget::new(opening + measuring).unwrap();
         match rt.block_on(SourceKv::open(&locks, 0, &budget)) {
             Ok(_) => panic!("opened with no room for its table of tenants"),
-            Err(StreamError::Refused(r)) => assert!(r.to_string().contains("table of tenants"), "refused for another reason: {r}"),
+            Err(StreamError::Refused(r)) => assert!(
+                r.to_string().contains("table of tenants"),
+                "refused for another reason: {r}"
+            ),
             Err(StreamError::Io(e)) => panic!("a storage error for a table past the budget: {e}"),
         }
         assert_eq!(budget.reserved(), 0, "a refused open left credit held");
@@ -456,20 +573,30 @@ mod credit_tests {
     #[test]
     fn a_measure_s_window_is_freed_when_the_measure_returns() {
         use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let (root, _locks) = source_of_tenants(&rt, 300);
         let dir = root.path().join("shard-0");
         let mut window = 0;
         let before = live_bytes();
         reset_peak();
-        let bound = skeg_core::vlog::open_bound_within(skeg_core::vlog::Root::Path(&dir), &mut |total| {
-            window = window.max(total);
-            std::ops::ControlFlow::Continue(())
-        });
+        let bound =
+            skeg_core::vlog::open_bound_within(skeg_core::vlog::Root::Path(&dir), &mut |total| {
+                window = window.max(total);
+                std::ops::ControlFlow::Continue(())
+            });
         let (peak, after) = (peak_bytes() - before, live_bytes() - before);
         bound.unwrap();
-        assert!(window > MEASURING_FIXED && peak > MEASURING_FIXED as isize, "the measure held no window ({window} asked, {peak} allocated): the test proves nothing");
-        assert!(after <= MEASURING_FIXED as isize, "the measure kept {after} B past its return, its charge back at {MEASURING_FIXED}");
+        assert!(
+            window > MEASURING_FIXED && peak > MEASURING_FIXED as isize,
+            "the measure held no window ({window} asked, {peak} allocated): the test proves nothing"
+        );
+        assert!(
+            after <= MEASURING_FIXED as isize,
+            "the measure kept {after} B past its return, its charge back at {MEASURING_FIXED}"
+        );
     }
 
     /// The measure's scan window and the open's own charge are never held
@@ -480,40 +607,72 @@ mod credit_tests {
     #[test]
     fn a_source_shard_opens_within_the_larger_of_its_measure_and_its_open() {
         use skeg_core::vlog::PARTITIONED_BOUND_BYTES as COUNTS;
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let (root, locks) = source_of_tenants(&rt, 300);
         let mut window = 0;
-        let bound = skeg_core::vlog::open_bound_partitioned(skeg_core::vlog::Root::Path(&root.path().join("shard-0")), &mut |total| {
-            window = window.max(total);
-            std::ops::ControlFlow::Continue(())
-        })
+        let bound = skeg_core::vlog::open_bound_partitioned(
+            skeg_core::vlog::Root::Path(&root.path().join("shard-0")),
+            &mut |total| {
+                window = window.max(total);
+                std::ops::ControlFlow::Continue(())
+            },
+        )
         .unwrap();
         let (_, opening) = open_bytes(&bound.of(KeyPartition::WHOLE)).unwrap();
-        assert!(window > 0 && opening > 0, "the fixture measures and opens something");
+        assert!(
+            window > 0 && opening > 0,
+            "the fixture measures and opens something"
+        );
         let roomy = Budget::new(1 << 30).unwrap();
         let kv = rt.block_on(SourceKv::open(&locks, 0, &roomy)).unwrap();
         let table = kv.vlog.tenant_table().1;
-        assert_eq!(kv.admitted(), (MEASURING_FIXED + COUNTS + window).max(opening + MEASURING_FIXED + COUNTS) + table);
+        assert_eq!(
+            kv.admitted(),
+            (MEASURING_FIXED + COUNTS + window).max(opening + MEASURING_FIXED + COUNTS) + table
+        );
         let admitted = kv.admitted();
         drop(kv);
-        assert!(admitted + table < MEASURING_FIXED + COUNTS + window + opening, "the fixture's window and open are each more than its table twice");
+        assert!(
+            admitted + table < MEASURING_FIXED + COUNTS + window + opening,
+            "the fixture's window and open are each more than its table twice"
+        );
         let exact = Budget::new(admitted + table).unwrap();
         drop(rt.block_on(SourceKv::open(&locks, 0, &exact)).unwrap());
         assert_eq!(exact.reserved(), 0);
     }
 
     /// A source of `keys` anonymous keys, locked; its directory with it.
-    fn source_of_keys(rt: &tokio::runtime::Runtime, keys: u64) -> (tempfile::TempDir, crate::convert::SourceLocks) {
+    fn source_of_keys(
+        rt: &tokio::runtime::Runtime,
+        keys: u64,
+    ) -> (tempfile::TempDir, crate::convert::SourceLocks) {
         let root = tempfile::TempDir::new().unwrap();
         crate::convert::test_store::write(root.path(), 1, &[]);
         rt.block_on(async {
             let log = VLog::open(&root.path().join("shard-0")).await.unwrap();
             for i in 0..keys {
-                log.set(format!("key-{i:08}").as_bytes(), &[(i % 251) as u8; 24], skeg_core::Durability::Relaxed).await.unwrap();
+                log.set(
+                    format!("key-{i:08}").as_bytes(),
+                    &[(i % 251) as u8; 24],
+                    skeg_core::Durability::Relaxed,
+                )
+                .await
+                .unwrap();
             }
             log.write_snapshot().await.unwrap();
-            log.set(b"key-00000003", b"overwritten", skeg_core::Durability::Relaxed).await.unwrap();
-            log.del(b"key-00000004", skeg_core::Durability::Relaxed).await.unwrap();
+            log.set(
+                b"key-00000003",
+                b"overwritten",
+                skeg_core::Durability::Relaxed,
+            )
+            .await
+            .unwrap();
+            log.del(b"key-00000004", skeg_core::Durability::Relaxed)
+                .await
+                .unwrap();
             log.flush().await.unwrap();
         });
         let locks = crate::convert::lock_reopened(root.path()).unwrap();
@@ -526,10 +685,15 @@ mod credit_tests {
     /// hold is an error to read there, never absent; nothing stays held.
     #[test]
     fn a_shard_past_what_is_free_opens_a_partition_at_a_time() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let (_root, locks) = source_of_keys(&rt, 20_000);
         let roomy = Budget::new(1 << 30).unwrap();
-        let whole = rt.block_on(SourceParts::measure(&locks, 0, &roomy)).unwrap();
+        let whole = rt
+            .block_on(SourceParts::measure(&locks, 0, &roomy))
+            .unwrap();
         assert_eq!(whole.count().unwrap(), 1);
         let (_, peak) = open_bytes(&whole.bound.of(KeyPartition::WHOLE)).unwrap();
         let mut expected = std::collections::BTreeMap::new();
@@ -537,32 +701,61 @@ mod credit_tests {
         kv.for_each_key(|k| {
             expected.insert(k.to_vec(), ());
         });
-        let expected: std::collections::BTreeMap<Vec<u8>, Vec<u8>> =
-            expected.into_keys().map(|k| { let v = kv.value(&k, &roomy).unwrap().unwrap().bytes().to_vec(); (k, v) }).collect();
+        let expected: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = expected
+            .into_keys()
+            .map(|k| {
+                let v = kv.value(&k, &roomy).unwrap().unwrap().bytes().to_vec();
+                (k, v)
+            })
+            .collect();
         drop(kv);
         drop(whole);
-        assert_eq!(expected.get(&b"key-00000003"[..]).map(Vec::as_slice), Some(&b"overwritten"[..]));
+        assert_eq!(
+            expected.get(&b"key-00000003"[..]).map(Vec::as_slice),
+            Some(&b"overwritten"[..])
+        );
         assert!(!expected.contains_key(&b"key-00000004"[..]) && expected.len() == 19_999);
         // Room for the measure and for less than the whole open.
         let tight = Budget::new(peak * 3 / 4).unwrap();
-        let parts = rt.block_on(SourceParts::measure(&locks, 0, &tight)).unwrap();
+        let parts = rt
+            .block_on(SourceParts::measure(&locks, 0, &tight))
+            .unwrap();
         let of = parts.count().unwrap();
-        assert!(of > 1, "{of} partitions for an open of {peak} B under {} B", tight.cap());
+        assert!(
+            of > 1,
+            "{of} partitions for an open of {peak} B under {} B",
+            tight.cap()
+        );
         let mut union = std::collections::BTreeMap::new();
         for p in 0..of {
             let kv = rt.block_on(parts.open(&locks, 0, p, &tight)).unwrap();
-            let (_, opening) = open_bytes(&parts.bound.of(KeyPartition::new(p, of).unwrap())).unwrap();
-            assert!(opening <= (tight.cap() - skeg_core::vlog::PARTITIONED_BOUND_BYTES) / 2, "partition {p} opens at {opening} B");
+            let (_, opening) =
+                open_bytes(&parts.bound.of(KeyPartition::new(p, of).unwrap())).unwrap();
+            assert!(
+                opening <= (tight.cap() - skeg_core::vlog::PARTITIONED_BOUND_BYTES) / 2,
+                "partition {p} opens at {opening} B"
+            );
             let mut keys = Vec::new();
             kv.for_each_key(|k| keys.push(k.to_vec()));
             for k in keys {
-                let v = kv.value(&k, &tight).unwrap().expect("a listed key has a value").bytes().to_vec();
+                let v = kv
+                    .value(&k, &tight)
+                    .unwrap()
+                    .expect("a listed key has a value")
+                    .bytes()
+                    .to_vec();
                 assert!(union.insert(k, v).is_none(), "a key in two partitions");
             }
-            let outside = expected.keys().find(|k| !kv.holds(k)).expect("a key of another partition");
+            let outside = expected
+                .keys()
+                .find(|k| !kv.holds(k))
+                .expect("a key of another partition");
             match kv.value(outside, &tight) {
                 Err(StreamError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::InvalidInput),
-                other => panic!("a key outside the partition read as {:?}", other.map(|v| v.is_some())),
+                other => panic!(
+                    "a key outside the partition read as {:?}",
+                    other.map(|v| v.is_some())
+                ),
             }
         }
         assert_eq!(union, expected);
@@ -581,37 +774,70 @@ mod credit_tests {
     #[test]
     fn a_partition_refused_at_either_charge_leaves_only_the_counts_held() {
         use std::sync::atomic::Ordering::{Acquire, Release};
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let (_root, locks) = source_of_keys(&rt, 20_000);
         let roomy = Budget::new(1 << 30).unwrap();
-        let whole = rt.block_on(SourceParts::measure(&locks, 0, &roomy)).unwrap();
+        let whole = rt
+            .block_on(SourceParts::measure(&locks, 0, &roomy))
+            .unwrap();
         let (_, peak) = open_bytes(&whole.bound.of(KeyPartition::WHOLE)).unwrap();
         drop(whole);
         let budget = Budget::new(peak * 3 / 4).unwrap();
-        let parts = rt.block_on(SourceParts::measure(&locks, 0, &budget)).unwrap();
-        assert!(parts.count().unwrap() > 1, "the shard opens whole: the switch is not reached");
+        let parts = rt
+            .block_on(SourceParts::measure(&locks, 0, &budget))
+            .unwrap();
+        assert!(
+            parts.count().unwrap() > 1,
+            "the shard opens whole: the switch is not reached"
+        );
         let counts = budget.reserved();
         drop(rt.block_on(parts.open(&locks, 0, 0, &budget)).unwrap());
-        assert_eq!(budget.reserved(), counts, "the first partition left credit held");
+        assert_eq!(
+            budget.reserved(),
+            counts,
+            "the first partition left credit held"
+        );
         let mut refused = Vec::new();
         for k in 0.. {
-            budget.asks().refuse.store(budget.asks().seen.load(Acquire) + k, Release);
+            budget
+                .asks()
+                .refuse
+                .store(budget.asks().seen.load(Acquire) + k, Release);
             match rt.block_on(parts.open(&locks, 0, 1, &budget)) {
                 Ok(kv) => {
                     drop(kv);
                     break;
                 }
                 Err(StreamError::Refused(r)) => {
-                    assert_eq!(budget.reserved(), counts, "a refused partition left credit held, at ask {k}");
+                    assert_eq!(
+                        budget.reserved(),
+                        counts,
+                        "a refused partition left credit held, at ask {k}"
+                    );
                     refused.push(r.to_string());
                 }
                 Err(StreamError::Io(e)) => panic!("a storage error at ask {k}: {e}"),
             }
         }
         budget.asks().refuse.store(u64::MAX, Release);
-        assert_eq!(refused.len(), 2, "refused at other than the open's two charges: {refused:?}");
-        assert!(refused[0].contains("a source shard's directory and lock"), "first refusal: {}", refused[0]);
-        assert!(refused[1].contains("a source shard's key index and its recovery"), "second refusal: {}", refused[1]);
+        assert_eq!(
+            refused.len(),
+            2,
+            "refused at other than the open's two charges: {refused:?}"
+        );
+        assert!(
+            refused[0].contains("a source shard's directory and lock"),
+            "first refusal: {}",
+            refused[0]
+        );
+        assert!(
+            refused[1].contains("a source shard's key index and its recovery"),
+            "second refusal: {}",
+            refused[1]
+        );
         drop(parts);
         assert_eq!(budget.reserved(), 0);
     }
@@ -620,11 +846,25 @@ mod credit_tests {
     /// refusal that names the partition when even a bucket alone does not.
     #[test]
     fn a_shard_is_split_into_the_fewest_partitions_that_fit_or_refused_by_name() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let (_root, locks) = source_of_keys(&rt, 20_000);
         let roomy = Budget::new(1 << 30).unwrap();
-        let parts = rt.block_on(SourceParts::measure(&locks, 0, &roomy)).unwrap();
-        let largest = |of: u16| (0..of).map(|p| open_bytes(&parts.bound.of(KeyPartition::new(p, of).unwrap())).unwrap().1).max().unwrap();
+        let parts = rt
+            .block_on(SourceParts::measure(&locks, 0, &roomy))
+            .unwrap();
+        let largest = |of: u16| {
+            (0..of)
+                .map(|p| {
+                    open_bytes(&parts.bound.of(KeyPartition::new(p, of).unwrap()))
+                        .unwrap()
+                        .1
+                })
+                .max()
+                .unwrap()
+        };
         let (one, two, four) = (largest(1), largest(2), largest(4));
         assert!(one > two && two > four, "{one} {two} {four}");
         // Free: exactly twice the largest of four, short of twice two's.
@@ -645,16 +885,29 @@ mod credit_tests {
     /// index's, and both go with it.
     #[test]
     fn a_source_shard_holds_credit_for_its_tenant_table() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let (root, locks) = source_of_tenants(&rt, 300);
         let bound = skeg_core::vlog::open_bound(&root.path().join("shard-0")).unwrap();
         let (index, _) = open_bytes(&bound).unwrap();
         let budget = Budget::new(1 << 30).unwrap();
-        let kv = rt.block_on(SourceKv::open(&locks, 0, &budget)).map_err(|_| "the open failed").unwrap();
+        let kv = rt
+            .block_on(SourceKv::open(&locks, 0, &budget))
+            .map_err(|_| "the open failed")
+            .unwrap();
         let (room, credit) = kv.vlog.tenant_table();
         assert!(room >= 300, "room for {room} tenants");
-        assert!(credit >= 32 * room as u64, "{credit} B of credit for a table with room for {room} tenants");
-        assert_eq!(budget.reserved(), index + credit, "index {index} B, table {credit} B");
+        assert!(
+            credit >= 32 * room as u64,
+            "{credit} B of credit for a table with room for {room} tenants"
+        );
+        assert_eq!(
+            budget.reserved(),
+            index + credit,
+            "index {index} B, table {credit} B"
+        );
         drop(kv);
         assert_eq!(budget.reserved(), 0, "the credit outlived the store");
     }
@@ -685,7 +938,13 @@ pub(crate) mod watched {
 
     pub(crate) fn reset() {
         OPENS.store(0, Ordering::Release);
-        for (c, v) in [(&OPEN_OVER, i64::MIN), (&HELD_OVER, i64::MIN), (&HELD_MOST, 0), (&LEFT_MOST, i64::MIN), (&LIVE_MOST, 0)] {
+        for (c, v) in [
+            (&OPEN_OVER, i64::MIN),
+            (&HELD_OVER, i64::MIN),
+            (&HELD_MOST, 0),
+            (&LEFT_MOST, i64::MIN),
+            (&LIVE_MOST, 0),
+        ] {
             c.store(v, Ordering::Release);
         }
     }
@@ -702,7 +961,11 @@ pub(crate) mod watched {
             let outer = alloc::process_peak_bytes();
             let mark = alloc::source_opening();
             alloc::process_reset_peak();
-            Self { mark, outer, done: false }
+            Self {
+                mark,
+                outer,
+                done: false,
+            }
         }
 
         /// Opened, admitted for `admitted` at most at once and `held` once open.
@@ -717,7 +980,10 @@ pub(crate) mod watched {
             OPENS.fetch_add(1, Ordering::AcqRel);
             let live = LIVE.fetch_add(1, Ordering::AcqRel) + 1;
             LIVE_MOST.fetch_max(live, Ordering::AcqRel);
-            Opened { resident, closing: std::sync::atomic::AtomicIsize::new(0) }
+            Opened {
+                resident,
+                closing: std::sync::atomic::AtomicIsize::new(0),
+            }
         }
     }
 
@@ -740,7 +1006,8 @@ pub(crate) mod watched {
 
     impl Opened {
         pub(crate) fn closing(&self) {
-            self.closing.store(alloc::process_live_bytes(), Ordering::Release);
+            self.closing
+                .store(alloc::process_live_bytes(), Ordering::Release);
         }
     }
 

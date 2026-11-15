@@ -49,7 +49,11 @@ impl Drop for Credit {
         #[cfg(all(any(test, feature = "failpoints"), not(loom)))]
         if let Some(mut log) = probe::logging(&self.governor) {
             let before = self.governor.used.fetch_sub(self.bytes, Ordering::AcqRel);
-            log.push(probe::Event::Release { credit: self.id, bytes: self.bytes, used: before - self.bytes });
+            log.push(probe::Event::Release {
+                credit: self.id,
+                bytes: self.bytes,
+                used: before - self.bytes,
+            });
             return;
         }
         // Only reserved bytes are ever returned, so this cannot underflow.
@@ -90,17 +94,29 @@ impl QueryCacheGovernor {
             let used = this.used.load(Ordering::Acquire);
             let next = used.checked_add(bytes).filter(|&n| n <= this.limit);
             let id = probe::next_id();
-            log.push(probe::Event::Reserve { credit: id, bytes, used: next.unwrap_or(used), granted: next.is_some() });
+            log.push(probe::Event::Reserve {
+                credit: id,
+                bytes,
+                used: next.unwrap_or(used),
+                granted: next.is_some(),
+            });
             // The log's lock orders every reservation and release of this
             // governor while it is armed.
             this.used.store(next?, Ordering::Release);
-            return Some(Credit { governor: Arc::clone(governor), bytes, id });
+            return Some(Credit {
+                governor: Arc::clone(governor),
+                bytes,
+                id,
+            });
         }
         let this = &**governor;
         let mut used = this.used.load(Ordering::Acquire);
         loop {
             let next = used.checked_add(bytes).filter(|&n| n <= this.limit)?;
-            match this.used.compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Acquire) {
+            match this
+                .used
+                .compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Acquire)
+            {
                 Ok(_) => {
                     return Some(Credit {
                         governor: Arc::clone(governor),
@@ -183,12 +199,27 @@ pub mod probe {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum Event {
         /// `used` is the governor's total after it, or unchanged if refused.
-        Reserve { credit: u64, bytes: u64, used: u64, granted: bool },
-        Release { credit: u64, bytes: u64, used: u64 },
+        Reserve {
+            credit: u64,
+            bytes: u64,
+            used: u64,
+            granted: bool,
+        },
+        Release {
+            credit: u64,
+            bytes: u64,
+            used: u64,
+        },
         /// What a granted credit is for.
-        Label { credit: u64, what: String },
+        Label {
+            credit: u64,
+            what: String,
+        },
         /// A point in the caller's run, with the governor's total then.
-        Mark { what: String, used: u64 },
+        Mark {
+            what: String,
+            used: u64,
+        },
     }
 
     static ARMED: AtomicBool = AtomicBool::new(false);
@@ -200,11 +231,14 @@ pub mod probe {
     }
 
     fn lock() -> MutexGuard<'static, Vec<Event>> {
-        LOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        LOG.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The log, when it is armed and `governor` is the process's.
-    pub(super) fn logging(governor: &Arc<QueryCacheGovernor>) -> Option<MutexGuard<'static, Vec<Event>>> {
+    pub(super) fn logging(
+        governor: &Arc<QueryCacheGovernor>,
+    ) -> Option<MutexGuard<'static, Vec<Event>>> {
         if !ARMED.load(Ordering::Acquire) || !Arc::ptr_eq(governor, super::process_query_cache()) {
             return None;
         }
@@ -225,7 +259,10 @@ pub mod probe {
 
     pub fn label(credit: &super::Credit, what: impl Into<String>) {
         if ARMED.load(Ordering::Acquire) {
-            lock().push(Event::Label { credit: credit.id, what: what.into() });
+            lock().push(Event::Label {
+                credit: credit.id,
+                what: what.into(),
+            });
         }
     }
 
@@ -237,7 +274,10 @@ pub mod probe {
         if ARMED.load(Ordering::Acquire) {
             let mut log = lock();
             let used = super::process_query_cache().stats().used;
-            log.push(Event::Mark { what: what.into(), used });
+            log.push(Event::Mark {
+                what: what.into(),
+                used,
+            });
         }
     }
 }
@@ -250,7 +290,10 @@ mod tests {
     fn credit_fits_the_limit_exactly_and_returns_on_drop() {
         let g = QueryCacheGovernor::new(100);
         let a = QueryCacheGovernor::try_reserve(&g, 60).expect("fits");
-        assert!(QueryCacheGovernor::try_reserve(&g, 41).is_none(), "one byte over");
+        assert!(
+            QueryCacheGovernor::try_reserve(&g, 41).is_none(),
+            "one byte over"
+        );
         let b = QueryCacheGovernor::try_reserve(&g, 40).expect("exactly the rest");
         assert_eq!(g.stats().used, 100);
         drop(a);

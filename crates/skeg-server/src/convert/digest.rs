@@ -59,7 +59,8 @@ pub struct SourceDigest {
 #[cfg(test)]
 type StatProbe = ((u64, u64), PathBuf, Box<dyn FnOnce() + Send>);
 #[cfg(test)]
-static BETWEEN_STAT_AND_OPEN: parking_lot::Mutex<Vec<StatProbe>> = parking_lot::Mutex::new(Vec::new());
+static BETWEEN_STAT_AND_OPEN: parking_lot::Mutex<Vec<StatProbe>> =
+    parking_lot::Mutex::new(Vec::new());
 
 /// An armed probe; disarmed when dropped, if it has not run.
 #[cfg(test)]
@@ -69,14 +70,19 @@ pub(crate) struct Armed((u64, u64), PathBuf);
 #[cfg(test)]
 impl Drop for Armed {
     fn drop(&mut self) {
-        BETWEEN_STAT_AND_OPEN.lock().retain(|(id, p, _)| (*id, p) != (self.0, &self.1));
+        BETWEEN_STAT_AND_OPEN
+            .lock()
+            .retain(|(id, p, _)| (*id, p) != (self.0, &self.1));
     }
 }
 
 #[cfg(test)]
 impl Armed {
     pub(crate) fn is_armed(&self) -> bool {
-        BETWEEN_STAT_AND_OPEN.lock().iter().any(|(id, p, _)| (*id, p) == (self.0, &self.1))
+        BETWEEN_STAT_AND_OPEN
+            .lock()
+            .iter()
+            .any(|(id, p, _)| (*id, p) == (self.0, &self.1))
     }
 }
 
@@ -90,7 +96,9 @@ pub(crate) fn arm_between_stat_and_open(
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::metadata(root).unwrap();
     let id = (m.dev(), m.ino());
-    BETWEEN_STAT_AND_OPEN.lock().push((id, file.to_path_buf(), Box::new(probe)));
+    BETWEEN_STAT_AND_OPEN
+        .lock()
+        .push((id, file.to_path_buf(), Box::new(probe)));
     Armed(id, file.to_path_buf())
 }
 
@@ -173,13 +181,19 @@ impl SourceLocks {
                 }
                 Kind::File => {
                     #[cfg(test)]
-                    super::record(&self.named, super::SourceEvent::Opened(path.iter().collect::<PathBuf>()));
+                    super::record(
+                        &self.named,
+                        super::SourceEvent::Opened(path.iter().collect::<PathBuf>()),
+                    );
                     #[cfg(test)]
                     {
-                        let (here, root): (PathBuf, _) = (path.iter().collect(), self.root.identity()?);
+                        let (here, root): (PathBuf, _) =
+                            (path.iter().collect(), self.root.identity()?);
                         let probe = {
                             let mut probes = BETWEEN_STAT_AND_OPEN.lock();
-                            let i = probes.iter().position(|(id, p, _)| (*id, p) == (root, &here));
+                            let i = probes
+                                .iter()
+                                .position(|(id, p, _)| (*id, p) == (root, &here));
                             i.map(|i| probes.remove(i).2)
                         };
                         if let Some(probe) = probe {
@@ -230,8 +244,10 @@ pub enum Change {
 pub fn differences(first: &[u8], second: &[u8]) -> io::Result<Vec<(PathBuf, Change)>> {
     use std::collections::BTreeMap;
     // Components compared as bytes, one by one: the listing's own order.
-    let (a, b): (BTreeMap<_, _>, BTreeMap<_, _>) =
-        (records(first)?.into_iter().collect(), records(second)?.into_iter().collect());
+    let (a, b): (BTreeMap<_, _>, BTreeMap<_, _>) = (
+        records(first)?.into_iter().collect(),
+        records(second)?.into_iter().collect(),
+    );
     let mut paths: Vec<&Vec<&[u8]>> = a.keys().chain(b.keys()).collect();
     paths.sort();
     paths.dedup();
@@ -244,8 +260,18 @@ pub fn differences(first: &[u8], second: &[u8]) -> io::Result<Vec<(PathBuf, Chan
                 (Some(_), None) => Change::Removed,
                 (None, _) => Change::Added,
             };
-            let named: PathBuf = path.iter().map(|c| std::ffi::OsStr::from_bytes(c)).collect();
-            Some((if named.as_os_str().is_empty() { PathBuf::from(".") } else { named }, change))
+            let named: PathBuf = path
+                .iter()
+                .map(|c| std::ffi::OsStr::from_bytes(c))
+                .collect();
+            Some((
+                if named.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    named
+                },
+                change,
+            ))
         })
         .collect())
 }
@@ -258,9 +284,16 @@ fn records(listing: &[u8]) -> io::Result<Vec<Record<'_>>> {
     struct Cursor<'a>(&'a [u8], usize);
     impl<'a> Cursor<'a> {
         fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
-            let end = self.1.checked_add(n).filter(|&e| e <= self.0.len()).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "not a whole version-1 source listing")
-            })?;
+            let end = self
+                .1
+                .checked_add(n)
+                .filter(|&e| e <= self.0.len())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "not a whole version-1 source listing",
+                    )
+                })?;
             let taken = &self.0[self.1..end];
             self.1 = end;
             Ok(taken)
@@ -271,7 +304,12 @@ fn records(listing: &[u8]) -> io::Result<Vec<Record<'_>>> {
     }
     // mode, uid, gid, size, mtime, ctime, link count.
     const METADATA: usize = 4 + 4 + 4 + 8 + (8 + 4) + (8 + 4) + 8;
-    let bad = || io::Error::new(io::ErrorKind::InvalidData, "not a whole version-1 source listing");
+    let bad = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a whole version-1 source listing",
+        )
+    };
     let mut c = Cursor(listing, 0);
     if c.take(4)? != b"SKDG" || c.u32()? != VERSION as usize {
         return Err(bad());

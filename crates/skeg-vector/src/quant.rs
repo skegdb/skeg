@@ -411,7 +411,6 @@ impl QueryCode {
     pub fn is_tq1_hybrid(&self) -> bool {
         matches!(self, Self::TurboQuant1Hybrid { .. })
     }
-
 }
 
 /// Which proxy the 1-bit `TurboQuant` tier uses during the graph walk. Both modes
@@ -2390,7 +2389,11 @@ mod tests {
             let planes = vec![0xFFu8; b as usize * bytes];
             let code = vec![0xFFu8; bytes];
             let bits = 8 * bytes as u64;
-            assert_eq!(tq1_bitplane_score(&planes, b, bytes, &code), (7 * bits, bits as u32), "{bytes} bytes");
+            assert_eq!(
+                tq1_bitplane_score(&planes, b, bytes, &code),
+                (7 * bits, bits as u32),
+                "{bytes} bytes"
+            );
         }
     }
 
@@ -2404,7 +2407,11 @@ mod tests {
             let set = QuantizedVectors::build(&data, dim, QuantKind::Binary);
             let q = set.quantize_query(&data[..dim]);
             assert_eq!(set.proxy(0, &q), 0, "dim {dim}, same vector");
-            assert_eq!(set.proxy(1, &q), -i32::try_from(dim).unwrap(), "dim {dim}, opposite vector");
+            assert_eq!(
+                set.proxy(1, &q),
+                -i32::try_from(dim).unwrap(),
+                "dim {dim}, opposite vector"
+            );
         }
     }
 
@@ -2517,7 +2524,10 @@ mod tests {
             );
         }
         for kind in [QuantKind::F32, QuantKind::Int8, QuantKind::Binary] {
-            assert_eq!(kind.required_dim_multiple().map(std::num::NonZero::get), Some(1));
+            assert_eq!(
+                kind.required_dim_multiple().map(std::num::NonZero::get),
+                Some(1)
+            );
         }
     }
 

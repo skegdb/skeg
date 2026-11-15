@@ -102,7 +102,12 @@ pub struct BackupOptions {
 
 impl Default for BackupOptions {
     fn default() -> Self {
-        Self { ttl: Duration::from_secs(600), retention_limit: u64::MAX, max_chunk_bytes: 1 << 20, begin_deadline: None }
+        Self {
+            ttl: Duration::from_secs(600),
+            retention_limit: u64::MAX,
+            max_chunk_bytes: 1 << 20,
+            begin_deadline: None,
+        }
     }
 }
 
@@ -122,7 +127,11 @@ impl Default for BackupLimits {
     // Fixed defaults; the server's configuration sets them once it exposes
     // hot copies.
     fn default() -> Self {
-        Self { max_leases: 4, retention_bytes: 256 << 30, chunk_bytes: 64 << 20 }
+        Self {
+            max_leases: 4,
+            retention_bytes: 256 << 30,
+            chunk_bytes: 64 << 20,
+        }
     }
 }
 
@@ -208,7 +217,9 @@ impl Pins {
     }
 
     fn pinned(&self, segment: u16, now: Instant) -> bool {
-        self.sessions.values().any(|s| s.pins(now) && s.files.iter().any(|f| f.0 == segment))
+        self.sessions
+            .values()
+            .any(|s| s.pins(now) && s.files.iter().any(|f| f.0 == segment))
     }
 
     /// A compaction's decision on `segment`: true if it is retired, false if a
@@ -250,26 +261,58 @@ impl Pins {
 
     /// The bytes of every file held at `now`, with `extra` as if held too.
     fn aggregate(&self, now: Instant, extra: &[(u16, (u64, u64))]) -> u64 {
-        let held: BTreeSet<(u64, u64)> = self.sessions.values().filter(|s| s.pins(now)).flat_map(|s| s.files.iter().map(|f| f.1)).chain(extra.iter().map(|f| f.1)).collect();
+        let held: BTreeSet<(u64, u64)> = self
+            .sessions
+            .values()
+            .filter(|s| s.pins(now))
+            .flat_map(|s| s.files.iter().map(|f| f.1))
+            .chain(extra.iter().map(|f| f.1))
+            .collect();
         (held.len() as u64).saturating_mul(self.segment_bytes)
     }
 
     /// Admit a lease of `files`, or refuse it and register nothing.
-    pub(crate) fn begin(&mut self, files: Vec<(u16, (u64, u64))>, options: &BackupOptions, now: Instant) -> Result<u64, BackupError> {
+    pub(crate) fn begin(
+        &mut self,
+        files: Vec<(u16, (u64, u64))>,
+        options: &BackupOptions,
+        now: Instant,
+    ) -> Result<u64, BackupError> {
         let deadline = deadline(now, options.ttl)?;
         if self.sessions.values().filter(|s| s.admits(now)).count() >= self.limits.max_leases {
-            return Err(BackupError::Busy(format!("{} leases at once", self.limits.max_leases)));
+            return Err(BackupError::Busy(format!(
+                "{} leases at once",
+                self.limits.max_leases
+            )));
         }
         let own = (files.len() as u64).saturating_mul(self.segment_bytes);
         if own > options.retention_limit {
-            return Err(BackupError::RetentionExceeded { needed: own, limit: options.retention_limit });
+            return Err(BackupError::RetentionExceeded {
+                needed: own,
+                limit: options.retention_limit,
+            });
         }
         let aggregate = self.aggregate(now, &files);
         if aggregate > self.limits.retention_bytes {
-            return Err(BackupError::RetentionExceeded { needed: aggregate, limit: self.limits.retention_bytes });
+            return Err(BackupError::RetentionExceeded {
+                needed: aggregate,
+                limit: self.limits.retention_bytes,
+            });
         }
         self.next_session += 1;
-        self.sessions.insert(self.next_session, Session { files, deadline, retention_limit: options.retention_limit, live: true, sealed: false, held: true, in_flight: 0, chunks: 0 });
+        self.sessions.insert(
+            self.next_session,
+            Session {
+                files,
+                deadline,
+                retention_limit: options.retention_limit,
+                live: true,
+                sealed: false,
+                held: true,
+                in_flight: 0,
+                chunks: 0,
+            },
+        );
         Ok(self.next_session)
     }
 
@@ -298,7 +341,10 @@ impl Pins {
         self.live(session, now)?;
         let charged = self.chunk_bytes.saturating_add(bytes);
         if charged > self.limits.chunk_bytes {
-            return Err(BackupError::Busy(format!("{charged} bytes of live chunks past {}", self.limits.chunk_bytes)));
+            return Err(BackupError::Busy(format!(
+                "{charged} bytes of live chunks past {}",
+                self.limits.chunk_bytes
+            )));
         }
         self.chunk_bytes = charged;
         let s = self.sessions.get_mut(&session).expect("admitted above");
@@ -309,13 +355,19 @@ impl Pins {
 
     fn chunk_dropped(&mut self, session: u64, bytes: u64) {
         self.chunk_bytes -= bytes;
-        let s = self.sessions.get_mut(&session).expect("a chunk outlives no record");
+        let s = self
+            .sessions
+            .get_mut(&session)
+            .expect("a chunk outlives no record");
         s.chunks -= 1;
         self.forget(session);
     }
 
     fn work_done(&mut self, session: u64) {
-        self.sessions.get_mut(&session).expect("work outlives no record").in_flight -= 1;
+        self.sessions
+            .get_mut(&session)
+            .expect("work outlives no record")
+            .in_flight -= 1;
     }
 
     /// Sealed if live, with nothing in flight: from here it admits nothing
@@ -323,7 +375,10 @@ impl Pins {
     fn seal(&mut self, session: u64, now: Instant) -> Result<(), BackupError> {
         let s = self.live(session, now)?;
         if s.in_flight > 0 {
-            return Err(BackupError::Busy(format!("{} reads or digests in flight", s.in_flight)));
+            return Err(BackupError::Busy(format!(
+                "{} reads or digests in flight",
+                s.in_flight
+            )));
         }
         let s = self.sessions.get_mut(&session).expect("checked above");
         (s.sealed, s.live) = (true, false);
@@ -333,24 +388,37 @@ impl Pins {
     fn renew(&mut self, session: u64, ttl: Duration, now: Instant) -> Result<Instant, BackupError> {
         self.live(session, now)?;
         let deadline = deadline(now, ttl)?;
-        self.sessions.get_mut(&session).expect("checked above").deadline = deadline;
+        self.sessions
+            .get_mut(&session)
+            .expect("checked above")
+            .deadline = deadline;
         Ok(deadline)
     }
 
     /// The lease admits nothing more and pins nothing of its own.
     fn close(&mut self, session: u64) {
-        self.sessions.get_mut(&session).expect("a lease outlives no record").live = false;
+        self.sessions
+            .get_mut(&session)
+            .expect("a lease outlives no record")
+            .live = false;
     }
 
     /// The lease is gone: its record goes with its last chunk.
     fn dropped(&mut self, session: u64) {
-        let s = self.sessions.get_mut(&session).expect("a lease outlives no record");
+        let s = self
+            .sessions
+            .get_mut(&session)
+            .expect("a lease outlives no record");
         (s.live, s.held) = (false, false);
         self.forget(session);
     }
 
     fn forget(&mut self, session: u64) {
-        if self.sessions.get(&session).is_some_and(|s| !s.held && s.chunks == 0) {
+        if self
+            .sessions
+            .get(&session)
+            .is_some_and(|s| !s.held && s.chunks == 0)
+        {
             self.sessions.remove(&session);
         }
     }
@@ -371,7 +439,8 @@ fn deadline(now: Instant, ttl: Duration) -> Result<Instant, BackupError> {
     if ttl.is_zero() {
         return Err(BackupError::InvalidRequest("a TTL of zero".into()));
     }
-    now.checked_add(ttl).ok_or_else(|| BackupError::InvalidRequest(format!("a TTL of {ttl:?} overflows the clock")))
+    now.checked_add(ttl)
+        .ok_or_else(|| BackupError::InvalidRequest(format!("a TTL of {ttl:?} overflows the clock")))
 }
 
 /// A segment of one cut: the store's opening, the session, the segment's id,
@@ -401,7 +470,10 @@ impl InventoryEntry {
     /// The entry as a manifest's trusted inventory names it.
     #[must_use]
     pub fn spec(&self) -> manifest::ObjectSpec {
-        manifest::ObjectSpec { object: self.object, prefix_len: self.prefix_len }
+        manifest::ObjectSpec {
+            object: self.object,
+            prefix_len: self.prefix_len,
+        }
     }
 }
 
@@ -431,7 +503,10 @@ pub struct InventoryPage {
 /// What a page of `entries` is charged: the entries and their paths.
 #[must_use]
 pub fn page_bytes(entries: &[InventoryEntry]) -> u64 {
-    entries.iter().map(|e| (std::mem::size_of::<InventoryEntry>() + e.path.as_os_str().len()) as u64).sum()
+    entries
+        .iter()
+        .map(|e| (std::mem::size_of::<InventoryEntry>() + e.path.as_os_str().len()) as u64)
+        .sum()
 }
 
 /// A cut of a `VLog` and the pins that keep its segments on disk while it is
@@ -519,7 +594,11 @@ pub(crate) fn incarnation() -> std::io::Result<[u8; 16]> {
 /// flushes the drive's cache; elsewhere the barrier is not promoted past the
 /// kernel's.
 pub(crate) fn effective_class() -> manifest::Durability {
-    if cfg!(target_os = "macos") { manifest::Durability::Power } else { manifest::Durability::Kernel }
+    if cfg!(target_os = "macos") {
+        manifest::Durability::Power
+    } else {
+        manifest::Durability::Kernel
+    }
 }
 
 /// Bytes of one object read under a lease. It keeps the cut's segments
@@ -538,7 +617,10 @@ impl AsRef<[u8]> for BackupChunk {
 
 impl std::fmt::Debug for BackupLease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BackupLease").field("session", &self.session).field("inventory", &self.inventory).finish_non_exhaustive()
+        f.debug_struct("BackupLease")
+            .field("session", &self.session)
+            .field("inventory", &self.inventory)
+            .finish_non_exhaustive()
     }
 }
 
@@ -549,9 +631,23 @@ impl Drop for BackupLease {
 }
 
 impl BackupLease {
-    pub(crate) fn new(context: manifest::Context, inventory: Vec<InventoryEntry>, files: Vec<Arc<skeg_platform::PlatformFile>>, max_chunk_bytes: usize, pins: Arc<Mutex<Pins>>) -> Self {
+    pub(crate) fn new(
+        context: manifest::Context,
+        inventory: Vec<InventoryEntry>,
+        files: Vec<Arc<skeg_platform::PlatformFile>>,
+        max_chunk_bytes: usize,
+        pins: Arc<Mutex<Pins>>,
+    ) -> Self {
         let attested = std::cell::RefCell::new(vec![None; inventory.len()]);
-        Self { session: context.session, context, inventory, files, max_chunk_bytes, pins, attested }
+        Self {
+            session: context.session,
+            context,
+            inventory,
+            files,
+            max_chunk_bytes,
+            pins,
+            attested,
+        }
     }
 
     /// Who cut this, and how durably: the descriptor a consumer checks the
@@ -585,20 +681,41 @@ impl BackupLease {
     /// [`BackupError::InvalidRequest`] for a limit of zero or past
     /// [`MAX_PAGE_ENTRIES`], or another lease's cursor; `Busy` past the
     /// owner's memory; `LeaseClosed`, `LeaseExpired`, `Sealed`.
-    pub fn inventory_page(&self, cursor: Option<InventoryCursor>, limit: usize) -> Result<InventoryPage, BackupError> {
+    pub fn inventory_page(
+        &self,
+        cursor: Option<InventoryCursor>,
+        limit: usize,
+    ) -> Result<InventoryPage, BackupError> {
         if limit == 0 || limit > MAX_PAGE_ENTRIES {
-            return Err(BackupError::InvalidRequest(format!("a page of {limit} entries, of 1..={MAX_PAGE_ENTRIES}")));
+            return Err(BackupError::InvalidRequest(format!(
+                "a page of {limit} entries, of 1..={MAX_PAGE_ENTRIES}"
+            )));
         }
         let start = match cursor {
             None => 0,
-            Some(c) if (c.opening, c.session) == (self.context.opening, self.session) => self.inventory.partition_point(|e| e.object.segment <= c.after),
-            Some(c) => return Err(BackupError::InvalidRequest(format!("a cursor of session {} under session {}", c.session, self.session))),
+            Some(c) if (c.opening, c.session) == (self.context.opening, self.session) => self
+                .inventory
+                .partition_point(|e| e.object.segment <= c.after),
+            Some(c) => {
+                return Err(BackupError::InvalidRequest(format!(
+                    "a cursor of session {} under session {}",
+                    c.session, self.session
+                )));
+            }
         };
         let end = (start + limit).min(self.inventory.len());
         let slice = &self.inventory[start..end];
         let (charge, _work) = self.admit(page_bytes(slice))?;
-        let next = (end < self.inventory.len()).then(|| InventoryCursor { opening: self.context.opening, session: self.session, after: slice[slice.len() - 1].object.segment });
-        Ok(InventoryPage { entries: slice.to_vec(), next, _charge: charge })
+        let next = (end < self.inventory.len()).then(|| InventoryCursor {
+            opening: self.context.opening,
+            session: self.session,
+            after: slice[slice.len() - 1].object.segment,
+        });
+        Ok(InventoryPage {
+            entries: slice.to_vec(),
+            next,
+            _charge: charge,
+        })
     }
 
     /// At most `max_bytes` of `object` from `offset`, from the file the cut
@@ -611,13 +728,23 @@ impl BackupLease {
     /// [`BackupError::InvalidRequest`] for an object not of this cut, a
     /// `max_bytes` of zero or past the lease's chunk size, or an offset past
     /// the prefix; I/O reading.
-    pub async fn read(&self, object: ObjectId, offset: u64, max_bytes: usize) -> Result<BackupChunk, BackupError> {
+    pub async fn read(
+        &self,
+        object: ObjectId,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<BackupChunk, BackupError> {
         let at = self.position(object)?;
         let prefix = self.inventory[at].prefix_len;
         if max_bytes == 0 || max_bytes > self.max_chunk_bytes || offset > prefix {
-            return Err(BackupError::InvalidRequest(format!("{max_bytes} bytes (of at most {}) at {offset} of a prefix of {prefix}", self.max_chunk_bytes)));
+            return Err(BackupError::InvalidRequest(format!(
+                "{max_bytes} bytes (of at most {}) at {offset} of a prefix of {prefix}",
+                self.max_chunk_bytes
+            )));
         }
-        let n = usize::try_from(prefix - offset).unwrap_or(usize::MAX).min(max_bytes);
+        let n = usize::try_from(prefix - offset)
+            .unwrap_or(usize::MAX)
+            .min(max_bytes);
         let bytes = (n as u64).max(1);
         // Admitted against the deadline and the owner's memory with no await
         // since the check, so a Close or an expiry is wholly before or after.
@@ -626,17 +753,45 @@ impl BackupLease {
         // pinned until the job is over, and then the chunk holds it.
         let (charge, work) = self.admit(bytes)?;
         let file = self.files[at].clone();
-        let data = if n == 0 { Vec::new() } else { file.pread_holding(offset, n, Some(Box::new((charge.clone(), work)))).await? };
-        Ok(BackupChunk { bytes: data, _charge: charge })
+        let data = if n == 0 {
+            Vec::new()
+        } else {
+            file.pread_holding(offset, n, Some(Box::new((charge.clone(), work))))
+                .await?
+        };
+        Ok(BackupChunk {
+            bytes: data,
+            _charge: charge,
+        })
     }
 
     fn admit(&self, bytes: u64) -> Result<(Arc<Charge>, Arc<Work>), BackupError> {
-        self.pins.lock().admit(self.session, bytes, Instant::now())?;
-        Ok((Arc::new(Charge { pins: self.pins.clone(), session: self.session, bytes }), Arc::new(Work { pins: self.pins.clone(), session: self.session })))
+        self.pins
+            .lock()
+            .admit(self.session, bytes, Instant::now())?;
+        Ok((
+            Arc::new(Charge {
+                pins: self.pins.clone(),
+                session: self.session,
+                bytes,
+            }),
+            Arc::new(Work {
+                pins: self.pins.clone(),
+                session: self.session,
+            }),
+        ))
     }
 
     fn position(&self, object: ObjectId) -> Result<usize, BackupError> {
-        self.inventory.iter().position(|e| e.object == object).ok_or_else(|| BackupError::InvalidRequest(format!("{object:?} is not an object of session {}", self.session)))
+        self.inventory
+            .iter()
+            .position(|e| e.object == object)
+            .ok_or_else(|| {
+                BackupError::InvalidRequest(format!(
+                    "{object:?} is not an object of session {}",
+                    self.session
+                ))
+            })
     }
 
     /// The producer's attestation of `object`: SHA-256 of its prefix, read
@@ -650,7 +805,12 @@ impl BackupLease {
         use sha2::Digest;
         let at = self.position(object)?;
         let prefix_len = self.inventory[at].prefix_len;
-        let attest = |sha256| ObjectAttestation { version: ATTESTATION_VERSION, object, prefix_len, sha256 };
+        let attest = |sha256| ObjectAttestation {
+            version: ATTESTATION_VERSION,
+            object,
+            prefix_len,
+            sha256,
+        };
         if let Some(sha) = self.attested.borrow()[at] {
             self.pins.lock().live(self.session, Instant::now())?;
             return Ok(attest(sha));
@@ -660,10 +820,17 @@ impl BackupLease {
         let mut h = sha2::Sha256::new();
         let mut offset = 0u64;
         while offset < prefix_len {
-            let n = usize::try_from(prefix_len - offset).unwrap_or(usize::MAX).min(DIGEST_BLOCK);
-            let block = file.pread_holding(offset, n, Some(Box::new((charge.clone(), work.clone())))).await?;
+            let n = usize::try_from(prefix_len - offset)
+                .unwrap_or(usize::MAX)
+                .min(DIGEST_BLOCK);
+            let block = file
+                .pread_holding(offset, n, Some(Box::new((charge.clone(), work.clone()))))
+                .await?;
             if block.len() != n {
-                return Err(BackupError::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("{} of {n} bytes at {offset} of {object:?}", block.len()))));
+                return Err(BackupError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("{} of {n} bytes at {offset} of {object:?}", block.len()),
+                )));
             }
             h.update(&block);
             offset += n as u64;
@@ -688,16 +855,34 @@ impl BackupLease {
         pins.live(self.session, Instant::now())?;
         let missing = attested.iter().filter(|a| a.is_none()).count();
         if missing > 0 {
-            return Err(BackupError::InvalidRequest(format!("{missing} objects not attested")));
+            return Err(BackupError::InvalidRequest(format!(
+                "{missing} objects not attested"
+            )));
         }
-        let attestations: Vec<_> = self.inventory.iter().zip(attested.iter()).map(|(e, sha)| ObjectAttestation { version: ATTESTATION_VERSION, object: e.object, prefix_len: e.prefix_len, sha256: sha.expect("all attested") }).collect();
+        let attestations: Vec<_> = self
+            .inventory
+            .iter()
+            .zip(attested.iter())
+            .map(|(e, sha)| ObjectAttestation {
+                version: ATTESTATION_VERSION,
+                object: e.object,
+                prefix_len: e.prefix_len,
+                sha256: sha.expect("all attested"),
+            })
+            .collect();
         let specs: Vec<_> = self.inventory.iter().map(InventoryEntry::spec).collect();
         // Checked against the cut's own inventory before the lease is sealed:
         // a refusal leaves it live.
-        let binding = manifest::Manifest::new(self.context, &specs, &attestations).map_err(|e| BackupError::InvalidRequest(format!("the cut's manifest: {e:?}")))?.binding();
+        let binding = manifest::Manifest::new(self.context, &specs, &attestations)
+            .map_err(|e| BackupError::InvalidRequest(format!("the cut's manifest: {e:?}")))?
+            .binding();
         pins.seal(self.session, Instant::now())?;
         drop(pins);
-        Ok(ExportReceipt { context: self.context, attestations, binding })
+        Ok(ExportReceipt {
+            context: self.context,
+            attestations,
+            binding,
+        })
     }
 
     /// A new deadline `ttl` from now, for a lease neither closed nor

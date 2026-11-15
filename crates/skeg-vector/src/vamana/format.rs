@@ -363,7 +363,8 @@ pub(super) fn read_f32_rows_sequential(
 /// fails one store's writes and nothing else's.
 #[cfg(any(test, feature = "failpoints"))]
 fn tier_cache_write_refused(path: &Path) -> bool {
-    std::env::var_os("SKEG_TEST_FAIL_TIER_CACHE_UNDER").is_some_and(|dir| path.starts_with(Path::new(&dir)))
+    std::env::var_os("SKEG_TEST_FAIL_TIER_CACHE_UNDER")
+        .is_some_and(|dir| path.starts_with(Path::new(&dir)))
 }
 
 #[cfg(test)]

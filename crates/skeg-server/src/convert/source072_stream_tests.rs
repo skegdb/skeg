@@ -7,19 +7,29 @@
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::convert::fold::Fact;
 use crate::convert::budget::Budget;
-use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
+use crate::convert::fold::Fact;
 use crate::convert::test_store;
 use crate::convert::test_store::Rng;
+use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
 
 const DIM: u32 = 4;
 
 /// A store of one index, one shard, its base of `rows` rows.
 fn store(rows: u64) -> tempfile::TempDir {
     let d = tempfile::TempDir::new().unwrap();
-    let shard: Vec<(u64, Vec<f32>)> = (0..rows).map(|i| (i * 3 + 1, vec![i as f32; DIM as usize])).collect();
-    test_store::write(d.path(), 1, &[test_store::Index { name: "docs", dim: DIM, shards: vec![shard] }]);
+    let shard: Vec<(u64, Vec<f32>)> = (0..rows)
+        .map(|i| (i * 3 + 1, vec![i as f32; DIM as usize]))
+        .collect();
+    test_store::write(
+        d.path(),
+        1,
+        &[test_store::Index {
+            name: "docs",
+            dim: DIM,
+            shards: vec![shard],
+        }],
+    );
     d
 }
 
@@ -32,8 +42,17 @@ fn decoded(root: &Path) -> Result<(Vec<u64>, Vec<u64>), Defect> {
     let dir = seg_dir();
     let read = |name: &str| std::fs::read(root.join(&dir).join(name)).ok();
     let (Some(graph), Some(vectors)) = (read(GRAPH), read(VECTORS)) else {
-        let missing = if read(GRAPH).is_none() { GRAPH } else { VECTORS };
-        return Err(defect(&dir.join(missing), None, DefectKind::MissingFile, "a segment always has it"));
+        let missing = if read(GRAPH).is_none() {
+            GRAPH
+        } else {
+            VECTORS
+        };
+        return Err(defect(
+            &dir.join(missing),
+            None,
+            DefectKind::MissingFile,
+            "a segment always has it",
+        ));
     };
     let base = decode_base(&dir.join(GRAPH), &graph, &dir.join(VECTORS), &vectors)?;
     let base = with_versions(base, &dir.join(VERSIONS), read(VERSIONS).as_deref())?;
@@ -46,12 +65,27 @@ fn streamed(root: &Path) -> Result<(Vec<u64>, Vec<u64>), Defect> {
     let mut defects = Defects::default();
     let mut rows = Vec::new();
     let budget = Budget::new(1 << 20).unwrap();
-    let shape = segment_facts(&locks, &seg_dir(), None, &budget, 64, &mut defects, |id, row, f| {
-        let Fact::Row { run: None, row: r, version } = f else { panic!("{f:?}") };
-        assert_eq!(r, row);
-        rows.push((id, version));
-        Ok(())
-    })
+    let shape = segment_facts(
+        &locks,
+        &seg_dir(),
+        None,
+        &budget,
+        64,
+        &mut defects,
+        |id, row, f| {
+            let Fact::Row {
+                run: None,
+                row: r,
+                version,
+            } = f
+            else {
+                panic!("{f:?}")
+            };
+            assert_eq!(r, row);
+            rows.push((id, version));
+            Ok(())
+        },
+    )
     .unwrap();
     if let Some(s) = shape {
         assert!(defects.is_empty());
@@ -78,32 +112,80 @@ fn patch(p: &Path, at: usize, bytes: &[u8]) {
 fn a_segment_streams_as_it_decodes_intact_and_damaged() {
     let cases: Vec<(&str, Box<dyn Fn(&Path)>)> = vec![
         ("intact", Box::new(|_: &Path| {})),
-        ("versions", Box::new(|r: &Path| {
-            let v: Vec<u8> = (0..300u64).flat_map(|i| (i * 7 % 13).to_le_bytes()).collect();
-            std::fs::write(file(r, VERSIONS), v).unwrap();
-        })),
-        ("versions too short", Box::new(|r: &Path| std::fs::write(file(r, VERSIONS), vec![0u8; 300 * 8 - 1]).unwrap())),
-        ("graph magic", Box::new(|r: &Path| patch(&file(r, GRAPH), 0, b"XXXX"))),
-        ("vectors version", Box::new(|r: &Path| patch(&file(r, VECTORS), 4, &2u32.to_le_bytes()))),
-        ("dim zero", Box::new(|r: &Path| patch(&file(r, GRAPH), 12, &0u32.to_le_bytes()))),
-        ("dims disagree", Box::new(|r: &Path| patch(&file(r, VECTORS), 12, &(DIM + 1).to_le_bytes()))),
-        ("counts disagree", Box::new(|r: &Path| patch(&file(r, VECTORS), 8, &299u32.to_le_bytes()))),
-        ("graph short", Box::new(|r: &Path| {
-            let p = file(r, GRAPH);
-            let len = std::fs::metadata(&p).unwrap().len();
-            std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(len - 1).unwrap();
-        })),
-        ("vectors long", Box::new(|r: &Path| {
-            let p = file(r, VECTORS);
-            let mut b = std::fs::read(&p).unwrap();
-            b.push(0);
-            std::fs::write(&p, b).unwrap();
-        })),
-        ("graph header cut", Box::new(|r: &Path| {
-            std::fs::OpenOptions::new().write(true).open(file(r, GRAPH)).unwrap().set_len(10).unwrap();
-        })),
-        ("vectors missing", Box::new(|r: &Path| std::fs::remove_file(file(r, VECTORS)).unwrap())),
-        ("graph missing", Box::new(|r: &Path| std::fs::remove_file(file(r, GRAPH)).unwrap())),
+        (
+            "versions",
+            Box::new(|r: &Path| {
+                let v: Vec<u8> = (0..300u64)
+                    .flat_map(|i| (i * 7 % 13).to_le_bytes())
+                    .collect();
+                std::fs::write(file(r, VERSIONS), v).unwrap();
+            }),
+        ),
+        (
+            "versions too short",
+            Box::new(|r: &Path| std::fs::write(file(r, VERSIONS), vec![0u8; 300 * 8 - 1]).unwrap()),
+        ),
+        (
+            "graph magic",
+            Box::new(|r: &Path| patch(&file(r, GRAPH), 0, b"XXXX")),
+        ),
+        (
+            "vectors version",
+            Box::new(|r: &Path| patch(&file(r, VECTORS), 4, &2u32.to_le_bytes())),
+        ),
+        (
+            "dim zero",
+            Box::new(|r: &Path| patch(&file(r, GRAPH), 12, &0u32.to_le_bytes())),
+        ),
+        (
+            "dims disagree",
+            Box::new(|r: &Path| patch(&file(r, VECTORS), 12, &(DIM + 1).to_le_bytes())),
+        ),
+        (
+            "counts disagree",
+            Box::new(|r: &Path| patch(&file(r, VECTORS), 8, &299u32.to_le_bytes())),
+        ),
+        (
+            "graph short",
+            Box::new(|r: &Path| {
+                let p = file(r, GRAPH);
+                let len = std::fs::metadata(&p).unwrap().len();
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&p)
+                    .unwrap()
+                    .set_len(len - 1)
+                    .unwrap();
+            }),
+        ),
+        (
+            "vectors long",
+            Box::new(|r: &Path| {
+                let p = file(r, VECTORS);
+                let mut b = std::fs::read(&p).unwrap();
+                b.push(0);
+                std::fs::write(&p, b).unwrap();
+            }),
+        ),
+        (
+            "graph header cut",
+            Box::new(|r: &Path| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(file(r, GRAPH))
+                    .unwrap()
+                    .set_len(10)
+                    .unwrap();
+            }),
+        ),
+        (
+            "vectors missing",
+            Box::new(|r: &Path| std::fs::remove_file(file(r, VECTORS)).unwrap()),
+        ),
+        (
+            "graph missing",
+            Box::new(|r: &Path| std::fs::remove_file(file(r, GRAPH)).unwrap()),
+        ),
     ];
     for (what, damage) in cases {
         let d = store(300);
@@ -117,9 +199,19 @@ fn a_segment_streams_as_it_decodes_intact_and_damaged() {
 fn a_duplicate_id_streams_as_two_rows_for_the_grouping_to_refuse() {
     let d = store(10);
     // Row 4 takes row 2's id.
-    let id = u64::from_le_bytes(std::fs::read(file(d.path(), GRAPH)).unwrap()[64 + 2 * 8..64 + 3 * 8].try_into().unwrap());
+    let id = u64::from_le_bytes(
+        std::fs::read(file(d.path(), GRAPH)).unwrap()[64 + 2 * 8..64 + 3 * 8]
+            .try_into()
+            .unwrap(),
+    );
     patch(&file(d.path(), GRAPH), 64 + 4 * 8, &id.to_le_bytes());
-    assert!(matches!(decoded(d.path()), Err(Defect { kind: DefectKind::DuplicateBaseId, .. })));
+    assert!(matches!(
+        decoded(d.path()),
+        Err(Defect {
+            kind: DefectKind::DuplicateBaseId,
+            ..
+        })
+    ));
     let (ids, _) = streamed(d.path()).unwrap();
     assert_eq!(ids.iter().filter(|i| **i == id).count(), 2);
 }
@@ -168,7 +260,15 @@ fn facts_of(wal: &Wal) -> Vec<(u64, u64, Fact)> {
         .iter()
         .enumerate()
         .map(|(i, r)| match &r.op {
-            WalOp::Insert { id, .. } => (*id, i as u64, Fact::Insert { offset: r.offset, version: r.version, payload: r.payload_ref }),
+            WalOp::Insert { id, .. } => (
+                *id,
+                i as u64,
+                Fact::Insert {
+                    offset: r.offset,
+                    version: r.version,
+                    payload: r.payload_ref,
+                },
+            ),
             WalOp::Delete { id } => (*id, i as u64, Fact::Delete { version: r.version }),
         })
         .collect()
@@ -182,10 +282,18 @@ fn stream_log(bytes: &[u8]) -> Streamed {
     std::fs::write(&p, bytes).unwrap();
     let mut facts = Vec::new();
     let budget = Budget::new(1 << 20).unwrap();
-    let shape = log_facts(Path::new("delta.log"), std::fs::File::open(&p).unwrap(), bytes.len() as u64, DIM, &budget, 16, |id, i, f| {
-        facts.push((id, i, f));
-        Ok(())
-    })
+    let shape = log_facts(
+        Path::new("delta.log"),
+        std::fs::File::open(&p).unwrap(),
+        bytes.len() as u64,
+        DIM,
+        &budget,
+        16,
+        |id, i, f| {
+            facts.push((id, i, f));
+            Ok(())
+        },
+    )
     .unwrap();
     shape.map(|s| {
         assert_eq!(s.records, facts.len() as u64);
@@ -208,7 +316,12 @@ fn a_log_streams_as_it_decodes_whole_cut_and_damaged() {
             // Whole, then cut at every length.
             for cut in 0..=log.len() {
                 let bytes = &log[..cut];
-                assert_eq!(stream_log(bytes), decode_log(bytes), "{format:?} cut at {cut} of {}", log.len());
+                assert_eq!(
+                    stream_log(bytes),
+                    decode_log(bytes),
+                    "{format:?} cut at {cut} of {}",
+                    log.len()
+                );
                 checked += 1;
             }
             // One byte changed anywhere: a checksum, an op, a tag, a header.
@@ -217,7 +330,11 @@ fn a_log_streams_as_it_decodes_whole_cut_and_damaged() {
                     let mut bytes = log.clone();
                     let at = rng.below(bytes.len() as u64) as usize;
                     bytes[at] ^= 1 << rng.below(8);
-                    assert_eq!(stream_log(&bytes), decode_log(&bytes), "{format:?} bit flipped at {at}");
+                    assert_eq!(
+                        stream_log(&bytes),
+                        decode_log(&bytes),
+                        "{format:?} bit flipped at {at}"
+                    );
                     checked += 1;
                 }
             }
@@ -231,7 +348,16 @@ fn a_log_whose_header_is_neither_is_refused_as_the_decoder_refuses_it() {
     for bytes in [&b"SKWL\x09rest"[..], &b"SKWL"[..], &[7u8, 0, 0][..]] {
         let (s, d) = (stream_log(bytes), decode_log(bytes));
         assert_eq!(s, d);
-        assert!(matches!(s, Err(Defect { kind: DefectKind::WalBadHeader, .. })), "{s:?}");
+        assert!(
+            matches!(
+                s,
+                Err(Defect {
+                    kind: DefectKind::WalBadHeader,
+                    ..
+                })
+            ),
+            "{s:?}"
+        );
     }
 }
 
@@ -257,7 +383,10 @@ impl std::io::Read for Failing {
             }
             return Err(std::io::Error::other("injected EIO"));
         }
-        let n = buf.len().min(self.bytes.len() - self.at).min(self.fail_at.saturating_sub(self.at).max(1));
+        let n = buf
+            .len()
+            .min(self.bytes.len() - self.at)
+            .min(self.fail_at.saturating_sub(self.at).max(1));
         if n == 0 {
             return Ok(0);
         }
@@ -267,12 +396,25 @@ impl std::io::Read for Failing {
     }
 }
 
-fn log_with(budget: &Budget, r: impl std::io::Read, total: u64, dim: u32) -> (Result<Result<LogShape, Defect>, StreamError>, usize) {
+fn log_with(
+    budget: &Budget,
+    r: impl std::io::Read,
+    total: u64,
+    dim: u32,
+) -> (Result<Result<LogShape, Defect>, StreamError>, usize) {
     let mut n = 0;
-    let got = log_facts(Path::new("delta.log"), r, total, dim, budget, WINDOW, |_, _, _| {
-        n += 1;
-        Ok(())
-    });
+    let got = log_facts(
+        Path::new("delta.log"),
+        r,
+        total,
+        dim,
+        budget,
+        WINDOW,
+        |_, _, _| {
+            n += 1;
+            Ok(())
+        },
+    );
     (got, n)
 }
 
@@ -297,7 +439,11 @@ fn an_empty_log_of_a_huge_dim_allocates_no_record() {
         let held = peak_bytes() - before;
         assert!(matches!(got, Ok(Ok(_))), "{what}: {got:?}");
         assert!(held <= 4 * WINDOW as isize, "{what}: {held} B allocated");
-        assert!(b.peak() <= 2 * WINDOW as u64, "{what}: {} B charged", b.peak());
+        assert!(
+            b.peak() <= 2 * WINDOW as u64,
+            "{what}: {} B charged",
+            b.peak()
+        );
         assert_eq!(b.reserved(), 0, "{what}: credit kept");
     }
 }
@@ -312,10 +458,18 @@ fn an_insert_that_does_not_fit_is_refused_before_its_buffer_exists() {
     log.extend(std::iter::repeat_n(0u8, 64)); // as far as the stream reads before refusing
     let before = live_bytes();
     reset_peak();
-    let (got, _) = log_with(&b, &log[..], (WAL_V2_HEADER.len() + 9 + 4 * dim as usize + 4) as u64, dim as u32);
+    let (got, _) = log_with(
+        &b,
+        &log[..],
+        (WAL_V2_HEADER.len() + 9 + 4 * dim as usize + 4) as u64,
+        dim as u32,
+    );
     let held = peak_bytes() - before;
     assert!(matches!(got, Err(StreamError::Refused(_))), "{got:?}");
-    assert!(held <= 4 * WINDOW as isize, "{held} B allocated before the refusal");
+    assert!(
+        held <= 4 * WINDOW as isize,
+        "{held} B allocated before the refusal"
+    );
     assert_eq!(b.reserved(), 0, "credit kept after the refusal");
 }
 
@@ -332,14 +486,37 @@ fn a_read_that_fails_after_valid_records_is_an_error_never_a_torn_tail() {
     let log = encode_log(&mut rng, WalFormat::V3, 6);
     let b = Budget::new(1 << 20).unwrap();
     for fail_at in [2, WAL_V3_HEADER.len() + 3, log.len() / 2, log.len() - 2] {
-        let r = Failing { bytes: log.clone(), at: 0, fail_at, interrupt: false };
+        let r = Failing {
+            bytes: log.clone(),
+            at: 0,
+            fail_at,
+            interrupt: false,
+        };
         let (got, _) = log_with(&b, r, log.len() as u64, DIM);
-        assert!(matches!(got, Err(StreamError::Io(_))), "failing at {fail_at}: {got:?}");
+        assert!(
+            matches!(got, Err(StreamError::Io(_))),
+            "failing at {fail_at}: {got:?}"
+        );
         assert_eq!(b.reserved(), 0, "failing at {fail_at}: credit kept");
         // An interruption is retried: the same log reads whole.
-        let r = Failing { bytes: log.clone(), at: 0, fail_at, interrupt: true };
+        let r = Failing {
+            bytes: log.clone(),
+            at: 0,
+            fail_at,
+            interrupt: true,
+        };
         let (got, n) = log_with(&b, r, log.len() as u64, DIM);
-        assert!(matches!(got, Ok(Ok(LogShape { records: 6, torn_tail: None, .. }))), "interrupted at {fail_at}: {got:?}");
+        assert!(
+            matches!(
+                got,
+                Ok(Ok(LogShape {
+                    records: 6,
+                    torn_tail: None,
+                    ..
+                }))
+            ),
+            "interrupted at {fail_at}: {got:?}"
+        );
         assert_eq!(n, 6);
     }
     // Shorter than its length when opened: changed, not torn.
@@ -353,10 +530,22 @@ fn a_callback_that_fails_after_a_prefix_stops_the_log_and_keeps_no_credit() {
     let log = encode_log(&mut rng, WalFormat::V2, 6);
     let b = Budget::new(1 << 20).unwrap();
     let mut seen = 0;
-    let got = log_facts(Path::new("delta.log"), &log[..], log.len() as u64, DIM, &b, WINDOW, |_, _, _| {
-        seen += 1;
-        if seen == 3 { Err(StreamError::Io(std::io::Error::other("the sort failed"))) } else { Ok(()) }
-    });
+    let got = log_facts(
+        Path::new("delta.log"),
+        &log[..],
+        log.len() as u64,
+        DIM,
+        &b,
+        WINDOW,
+        |_, _, _| {
+            seen += 1;
+            if seen == 3 {
+                Err(StreamError::Io(std::io::Error::other("the sort failed")))
+            } else {
+                Ok(())
+            }
+        },
+    );
     assert!(matches!(got, Err(StreamError::Io(_))), "{got:?}");
     assert_eq!(seen, 3, "records read past the failure");
     assert_eq!(b.reserved(), 0);
@@ -370,14 +559,34 @@ fn a_segment_charges_its_windows_and_releases_them() {
     let locks = crate::convert::lock_source(d.path()).unwrap();
     // Two windows needed, one available.
     let b = Budget::new(WINDOW as u64 + 1).unwrap();
-    let got = segment_facts(&locks, &seg_dir(), None, &b, WINDOW, &mut Defects::default(), |_, _, _| Ok(()));
+    let got = segment_facts(
+        &locks,
+        &seg_dir(),
+        None,
+        &b,
+        WINDOW,
+        &mut Defects::default(),
+        |_, _, _| Ok(()),
+    );
     assert!(matches!(got, Err(StreamError::Refused(_))), "{got:?}");
     let b = Budget::new(1 << 20).unwrap();
     let mut n = 0;
-    let got = segment_facts(&locks, &seg_dir(), None, &b, WINDOW, &mut Defects::default(), |_, _, _| {
-        n += 1;
-        if n == 10 { Err(StreamError::Io(std::io::Error::other("the sort failed"))) } else { Ok(()) }
-    });
+    let got = segment_facts(
+        &locks,
+        &seg_dir(),
+        None,
+        &b,
+        WINDOW,
+        &mut Defects::default(),
+        |_, _, _| {
+            n += 1;
+            if n == 10 {
+                Err(StreamError::Io(std::io::Error::other("the sort failed")))
+            } else {
+                Ok(())
+            }
+        },
+    );
     assert!(matches!(got, Err(StreamError::Io(_))), "{got:?}");
     assert_eq!(b.reserved(), 0);
     assert_eq!(b.peak(), 2 * WINDOW as u64);
@@ -419,9 +628,15 @@ fn a_growing_record_buffer_holds_no_more_than_its_credit() {
     reset_peak();
     let (got, n) = log_with(&b, &log[..], log.len() as u64, dim as u32);
     let held = u64::try_from(peak_bytes() - before).unwrap();
-    assert!(matches!(got, Ok(Ok(LogShape { records: 3, .. }))), "{got:?}");
+    assert!(
+        matches!(got, Ok(Ok(LogShape { records: 3, .. }))),
+        "{got:?}"
+    );
     assert_eq!(n, 3);
-    assert!(held <= cap, "the allocator gave {held} B on a credit of {cap} B");
+    assert!(
+        held <= cap,
+        "the allocator gave {held} B on a credit of {cap} B"
+    );
 }
 
 /// A defect found is kept on the budget, its slot and strings inside its
@@ -435,21 +650,45 @@ fn a_defect_found_is_kept_on_the_budget_or_refused() {
     let b = Budget::new(1 << 20).unwrap();
     let mut defects = Defects::default();
     let before = live_bytes();
-    let got = crate::convert::unrecorded(|| segment_facts(&locks, &seg_dir(), None, &b, WINDOW, &mut defects, |_, _, _| Ok(())));
+    let got = crate::convert::unrecorded(|| {
+        segment_facts(
+            &locks,
+            &seg_dir(),
+            None,
+            &b,
+            WINDOW,
+            &mut defects,
+            |_, _, _| Ok(()),
+        )
+    });
     let kept = u64::try_from(live_bytes() - before).unwrap();
     assert!(matches!(got, Ok(None)), "{got:?}");
     assert_eq!(defects.len(), 1);
     assert_eq!(defects[0].kind, DefectKind::MissingFile);
-    assert!(kept > 0 && kept <= b.reserved(), "{kept} B kept on a charge of {} B", b.reserved());
+    assert!(
+        kept > 0 && kept <= b.reserved(),
+        "{kept} B kept on a charge of {} B",
+        b.reserved()
+    );
     defects.clear();
     assert!(defects.is_empty());
     assert_eq!(b.reserved(), 0);
 
     let b = Budget::new(1).unwrap();
     let mut defects = Defects::default();
-    let got = segment_facts(&locks, &seg_dir(), None, &b, WINDOW, &mut defects, |_, _, _| Ok(()));
+    let got = segment_facts(
+        &locks,
+        &seg_dir(),
+        None,
+        &b,
+        WINDOW,
+        &mut defects,
+        |_, _, _| Ok(()),
+    );
     match got {
-        Err(StreamError::Refused(r)) => assert!(r.to_string().contains("a replay's defects"), "{r}"),
+        Err(StreamError::Refused(r)) => {
+            assert!(r.to_string().contains("a replay's defects"), "{r}")
+        }
         other => panic!("{other:?}"),
     }
     assert!(defects.is_empty());

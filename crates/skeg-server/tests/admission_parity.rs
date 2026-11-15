@@ -426,9 +426,7 @@ impl Condition {
             Self::ClassFullMidFrame => Some(skeg_telemetry::Counter::IngressRefusedGrowth),
             Self::MemoryRefusedAtVset => Some(skeg_telemetry::Counter::MemoryRefused),
             Self::QuotaRefusedAtVset => Some(skeg_telemetry::Counter::QuotaRefused),
-            Self::BackendUnclassified => {
-                Some(skeg_telemetry::Counter::BackendRefusalUnclassified)
-            }
+            Self::BackendUnclassified => Some(skeg_telemetry::Counter::BackendRefusalUnclassified),
             Self::OverConnectionAllowance
             | Self::RequestTooLarge
             | Self::DimMismatch

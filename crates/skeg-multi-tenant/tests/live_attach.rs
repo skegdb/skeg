@@ -130,8 +130,14 @@ fn dispatch(frame: Frame, records: &[MockRecord], expected_index: &str) -> Frame
             Some(Frame::Bulk(b)) if b.as_ref() == expected_index.as_bytes() => Frame::Map(vec![
                 (Frame::Simple("dim".into()), Frame::Integer(i64::from(DIM))),
                 (Frame::Simple("kind".into()), Frame::Simple("f32".into())),
-                (Frame::Simple("backend".into()), Frame::Simple("flat".into())),
-                (Frame::Simple("count".into()), Frame::Integer(records.len() as i64)),
+                (
+                    Frame::Simple("backend".into()),
+                    Frame::Simple("flat".into()),
+                ),
+                (
+                    Frame::Simple("count".into()),
+                    Frame::Integer(records.len() as i64),
+                ),
             ]),
             _ => Frame::Error("ERR vindex not found".into()),
         },

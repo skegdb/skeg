@@ -53,8 +53,14 @@ pub(crate) enum Admit<S: Copy + Eq> {
 impl<S: Copy + Eq> Queue<S> {
     pub(crate) fn admit(queue: &Arc<Self>, source: S, may_wait: bool) -> Admit<S> {
         match queue.enter(source, may_wait) {
-            Entry::Run => Admit::Run(Slot { queue: Arc::clone(queue) }),
-            Entry::Wait(ticket) => Admit::Wait(WaitTurn { queue: Arc::clone(queue), ticket, finished: false }),
+            Entry::Run => Admit::Run(Slot {
+                queue: Arc::clone(queue),
+            }),
+            Entry::Wait(ticket) => Admit::Wait(WaitTurn {
+                queue: Arc::clone(queue),
+                ticket,
+                finished: false,
+            }),
             refused => Admit::Refused(refused),
         }
     }
@@ -74,7 +80,9 @@ impl<S: Copy + Eq> std::future::Future for WaitTurn<S> {
             Poll::Ready(turn) => turn,
         };
         self.finished = true;
-        Poll::Ready((turn == Turn::Run).then(|| Slot { queue: Arc::clone(&self.queue) }))
+        Poll::Ready((turn == Turn::Run).then(|| Slot {
+            queue: Arc::clone(&self.queue),
+        }))
     }
 }
 
@@ -189,7 +197,11 @@ impl<S: Copy + Eq> State<S> {
 
     /// `ticket` out of the ring, if it is queued there.
     fn unqueue(&mut self, ticket: Ticket) -> bool {
-        let Some(i) = self.ring.iter().position(|(_, line)| line.contains(&ticket)) else {
+        let Some(i) = self
+            .ring
+            .iter()
+            .position(|(_, line)| line.contains(&ticket))
+        else {
             return false;
         };
         let line = &mut self.ring[i].1;
@@ -204,12 +216,26 @@ impl<S: Copy + Eq> State<S> {
 
 impl<S: Copy + Eq> Queue<S> {
     pub(crate) fn new(caps: Caps) -> Self {
-        let state = State { free: caps.slots, queued: 0, ring: VecDeque::new(), granted: Vec::new(), wakers: Vec::new(), next: 0, closed: false, counts: Counts::default() };
-        Self { caps, state: Mutex::new(state) }
+        let state = State {
+            free: caps.slots,
+            queued: 0,
+            ring: VecDeque::new(),
+            granted: Vec::new(),
+            wakers: Vec::new(),
+            next: 0,
+            closed: false,
+            counts: Counts::default(),
+        };
+        Self {
+            caps,
+            state: Mutex::new(state),
+        }
     }
 
     fn lock(&self) -> impl std::ops::DerefMut<Target = State<S>> + '_ {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// A login from `source` arriving. `may_wait` false: it runs now or is busy.
@@ -310,7 +336,10 @@ impl<S: Copy + Eq> Queue<S> {
     /// ticket is returned and who is woken, or back to the free slots.
     pub(crate) fn release(&self) -> Option<Ticket> {
         let s = self.lock();
-        debug_assert!(s.free + s.granted.len() < self.caps.slots, "a slot released that was not running");
+        debug_assert!(
+            s.free + s.granted.len() < self.caps.slots,
+            "a slot released that was not running"
+        );
         Self::hand_over(s)
     }
 
@@ -342,7 +371,14 @@ impl<S: Copy + Eq> Queue<S> {
     pub(crate) fn counts(&self) -> Counts {
         let s = self.lock();
         let granted = s.granted.len();
-        Counts { waiters: s.queued, running: self.caps.slots - s.free - granted, granted, free: s.free, sources: s.ring.len(), ..s.counts }
+        Counts {
+            waiters: s.queued,
+            running: self.caps.slots - s.free - granted,
+            granted,
+            free: s.free,
+            sources: s.ring.len(),
+            ..s.counts
+        }
     }
 }
 
@@ -350,7 +386,11 @@ impl<S: Copy + Eq> Queue<S> {
 mod tests {
     use super::*;
 
-    const ONE: Caps = Caps { slots: 1, waiters: 8, per_source: 4 };
+    const ONE: Caps = Caps {
+        slots: 1,
+        waiters: 8,
+        per_source: 4,
+    };
 
     fn wait(e: Entry) -> Ticket {
         match e {
@@ -362,9 +402,16 @@ mod tests {
     /// Slots, waiters and sources add up, whatever happened.
     fn balanced<S: Copy + Eq>(q: &Queue<S>, caps: Caps) {
         let c = q.counts();
-        assert_eq!(c.running + c.granted + c.free, caps.slots, "slots lost or made: {c:?}");
+        assert_eq!(
+            c.running + c.granted + c.free,
+            caps.slots,
+            "slots lost or made: {c:?}"
+        );
         assert!(c.waiters <= caps.waiters, "{c:?}");
-        assert!(c.free == 0 || c.waiters == 0, "a free slot beside a waiter: {c:?}");
+        assert!(
+            c.free == 0 || c.waiters == 0,
+            "a free slot beside a waiter: {c:?}"
+        );
     }
 
     #[test]
@@ -397,10 +444,18 @@ mod tests {
     /// arriving does not starve another.
     #[test]
     fn sources_take_turns_and_each_keeps_its_order() {
-        let caps = Caps { slots: 1, waiters: 16, per_source: 8 };
+        let caps = Caps {
+            slots: 1,
+            waiters: 16,
+            per_source: 8,
+        };
         let q = Queue::new(caps);
         assert_eq!(q.enter('a', true), Entry::Run);
-        let (a1, a2, a3) = (wait(q.enter('a', true)), wait(q.enter('a', true)), wait(q.enter('a', true)));
+        let (a1, a2, a3) = (
+            wait(q.enter('a', true)),
+            wait(q.enter('a', true)),
+            wait(q.enter('a', true)),
+        );
         let b1 = wait(q.enter('b', true));
         let mut order = Vec::new();
         let next = |q: &Queue<char>, order: &mut Vec<Ticket>| {
@@ -428,8 +483,15 @@ mod tests {
         assert_eq!(q.enter('a', true), Entry::Run);
         let t = wait(q.enter('b', true));
         assert_eq!(q.release(), Some(t));
-        assert!(matches!(q.enter('c', true), Entry::Wait(_)), "a newcomer took a granted slot");
-        assert_eq!(q.enter('d', false), Entry::Busy, "an immediate try took a granted slot");
+        assert!(
+            matches!(q.enter('c', true), Entry::Wait(_)),
+            "a newcomer took a granted slot"
+        );
+        assert_eq!(
+            q.enter('d', false),
+            Entry::Busy,
+            "an immediate try took a granted slot"
+        );
         balanced(&q, ONE);
     }
 
@@ -446,7 +508,11 @@ mod tests {
 
     #[test]
     fn the_caps_refuse_and_count() {
-        let caps = Caps { slots: 1, waiters: 3, per_source: 2 };
+        let caps = Caps {
+            slots: 1,
+            waiters: 3,
+            per_source: 2,
+        };
         let q = Queue::new(caps);
         assert_eq!(q.enter('a', true), Entry::Run);
         wait(q.enter('a', true));
@@ -517,7 +583,11 @@ mod tests {
 
     #[test]
     fn close_refuses_the_waiters_and_the_newcomers() {
-        let q = Queue::new(Caps { slots: 1, waiters: 8, per_source: 4 });
+        let q = Queue::new(Caps {
+            slots: 1,
+            waiters: 8,
+            per_source: 4,
+        });
         assert_eq!(q.enter('a', true), Entry::Run);
         let (t1, t2) = (wait(q.enter('b', true)), wait(q.enter('c', true)));
         let mut refused = q.close();
@@ -534,9 +604,16 @@ mod tests {
 
     #[test]
     fn several_slots_run_side_by_side() {
-        let caps = Caps { slots: 2, waiters: 4, per_source: 4 };
+        let caps = Caps {
+            slots: 2,
+            waiters: 4,
+            per_source: 4,
+        };
         let q = Queue::new(caps);
-        assert_eq!((q.enter('a', true), q.enter('a', true)), (Entry::Run, Entry::Run));
+        assert_eq!(
+            (q.enter('a', true), q.enter('a', true)),
+            (Entry::Run, Entry::Run)
+        );
         let t = wait(q.enter('b', true));
         assert_eq!(q.release(), Some(t));
         assert_eq!(q.take(t), Turn::Run);
@@ -560,8 +637,14 @@ mod tests {
     fn woken(c: &Count) -> usize {
         c.0.load(std::sync::atomic::Ordering::SeqCst)
     }
-    fn poll<S: Copy + Eq>(w: &mut WaitTurn<S>, k: &std::task::Waker) -> std::task::Poll<Option<Slot<S>>> {
-        std::future::Future::poll(std::pin::Pin::new(w), &mut std::task::Context::from_waker(k))
+    fn poll<S: Copy + Eq>(
+        w: &mut WaitTurn<S>,
+        k: &std::task::Waker,
+    ) -> std::task::Poll<Option<Slot<S>>> {
+        std::future::Future::poll(
+            std::pin::Pin::new(w),
+            &mut std::task::Context::from_waker(k),
+        )
     }
     fn admitted<S: Copy + Eq>(a: Admit<S>) -> Slot<S> {
         match a {
@@ -595,7 +678,9 @@ mod tests {
         assert_eq!(woken(&c), 0);
         drop(slot);
         assert_eq!(woken(&c), 1, "the waiter was not woken");
-        let std::task::Poll::Ready(Some(slot)) = poll(&mut w, &k) else { panic!("the turn was not handed over") };
+        let std::task::Poll::Ready(Some(slot)) = poll(&mut w, &k) else {
+            panic!("the turn was not handed over")
+        };
         assert_eq!(q.counts().running, 1);
         drop((w, slot));
         assert_eq!(q.counts().free, 1);
@@ -627,7 +712,10 @@ mod tests {
         drop(slot);
         drop(first);
         assert_eq!(woken(&c2), 1, "the next waiter was not woken");
-        assert!(matches!(poll(&mut second, &k2), std::task::Poll::Ready(Some(_))));
+        assert!(matches!(
+            poll(&mut second, &k2),
+            std::task::Poll::Ready(Some(_))
+        ));
         assert_eq!(q.counts().free, 1);
     }
 
@@ -642,10 +730,16 @@ mod tests {
         let mut w = waiting(Queue::admit(&q, 'c', true));
         let (_, k) = waker();
         drop(slot);
-        let std::task::Poll::Ready(Some(slot)) = poll(&mut w, &k) else { panic!() };
+        let std::task::Poll::Ready(Some(slot)) = poll(&mut w, &k) else {
+            panic!()
+        };
         drop(w);
         let c = q.counts();
-        assert_eq!((c.running, c.cancelled), (1, 1), "a finished wait cancelled its slot");
+        assert_eq!(
+            (c.running, c.cancelled),
+            (1, 1),
+            "a finished wait cancelled its slot"
+        );
         drop(slot);
     }
 
@@ -659,7 +753,10 @@ mod tests {
         q.close();
         assert_eq!(woken(&c), 1);
         assert!(matches!(poll(&mut w, &k), std::task::Poll::Ready(None)));
-        assert!(matches!(Queue::admit(&q, 'c', true), Admit::Refused(Entry::Closed)));
+        assert!(matches!(
+            Queue::admit(&q, 'c', true),
+            Admit::Refused(Entry::Closed)
+        ));
         drop(slot);
         assert_eq!(q.counts().free, 1);
     }
@@ -684,7 +781,10 @@ mod tests {
             f();
             let _ = tx.send(());
         });
-        assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(), "{what}: a waker was dropped under the lock");
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
+            "{what}: a waker was dropped under the lock"
+        );
     }
 
     #[test]
@@ -694,7 +794,13 @@ mod tests {
             let q = Arc::new(Queue::new(ONE));
             let slot = admitted(Queue::admit(&q, 'a', true));
             let mut w = waiting(Queue::admit(&q, 'b', true));
-            assert!(poll(&mut w, &std::task::Waker::from(std::sync::Arc::new(Reenter(q.clone())))).is_pending());
+            assert!(
+                poll(
+                    &mut w,
+                    &std::task::Waker::from(std::sync::Arc::new(Reenter(q.clone())))
+                )
+                .is_pending()
+            );
             drop(w);
             drop(slot);
         });
@@ -703,7 +809,13 @@ mod tests {
             let q = Arc::new(Queue::new(ONE));
             let slot = admitted(Queue::admit(&q, 'a', true));
             let mut w = waiting(Queue::admit(&q, 'b', true));
-            assert!(poll(&mut w, &std::task::Waker::from(std::sync::Arc::new(Reenter(q.clone())))).is_pending());
+            assert!(
+                poll(
+                    &mut w,
+                    &std::task::Waker::from(std::sync::Arc::new(Reenter(q.clone())))
+                )
+                .is_pending()
+            );
             let (_, k) = waker();
             assert!(poll(&mut w, &k).is_pending());
             drop((w, slot));
@@ -717,7 +829,10 @@ mod tests {
             assert!(poll(&mut w, &k).is_pending());
             drop(k);
             q.close();
-            assert!(matches!(poll(&mut w, &waker().1), std::task::Poll::Ready(None)));
+            assert!(matches!(
+                poll(&mut w, &waker().1),
+                std::task::Poll::Ready(None)
+            ));
             drop(slot);
         });
         // Woken and dropped by a hand-over.
@@ -754,7 +869,23 @@ mod tests {
         for i in 0..3 {
             alphabet.extend([Op::Cancel(i), Op::Take(i)]);
         }
-        let configs = [Caps { slots: 1, waiters: 2, per_source: 1 }, Caps { slots: 2, waiters: 2, per_source: 2 }, Caps { slots: 1, waiters: 3, per_source: 2 }];
+        let configs = [
+            Caps {
+                slots: 1,
+                waiters: 2,
+                per_source: 1,
+            },
+            Caps {
+                slots: 2,
+                waiters: 2,
+                per_source: 2,
+            },
+            Caps {
+                slots: 1,
+                waiters: 3,
+                per_source: 2,
+            },
+        ];
         let mut sequences = 0u64;
         for caps in configs {
             let n = alphabet.len();
@@ -766,11 +897,19 @@ mod tests {
                 let mut queued: Vec<(Ticket, u8)> = Vec::new();
                 let mut granted: Vec<Ticket> = Vec::new();
                 let mut running = 0usize;
-                let grant = |t: Option<Ticket>, queued: &mut Vec<(Ticket, u8)>, granted: &mut Vec<Ticket>| {
+                let grant = |t: Option<Ticket>,
+                             queued: &mut Vec<(Ticket, u8)>,
+                             granted: &mut Vec<Ticket>| {
                     if let Some(t) = t {
-                        let i = queued.iter().position(|(q, _)| *q == t).unwrap_or_else(|| panic!("{ops:?}: granted a ticket not queued"));
+                        let i = queued
+                            .iter()
+                            .position(|(q, _)| *q == t)
+                            .unwrap_or_else(|| panic!("{ops:?}: granted a ticket not queued"));
                         let source = queued[i].1;
-                        assert!(queued[..i].iter().all(|(_, s)| *s != source), "{ops:?}: a source served out of its order");
+                        assert!(
+                            queued[..i].iter().all(|(_, s)| *s != source),
+                            "{ops:?}: a source served out of its order"
+                        );
                         queued.remove(i);
                         granted.push(t);
                     }
@@ -784,12 +923,22 @@ mod tests {
                                 running += 1;
                             }
                             Entry::Wait(t) => {
-                                assert!(w && before.free == 0 && before.waiters < caps.waiters, "{ops:?}: queued wrongly");
+                                assert!(
+                                    w && before.free == 0 && before.waiters < caps.waiters,
+                                    "{ops:?}: queued wrongly"
+                                );
                                 issued.push(t);
                                 queued.push((t, s));
                             }
-                            Entry::FullGlobal => assert_eq!(before.waiters, caps.waiters, "{ops:?}: global refusal under the cap"),
-                            Entry::FullSource => assert_eq!(queued.iter().filter(|(_, x)| *x == s).count(), caps.per_source, "{ops:?}: source refusal under its cap"),
+                            Entry::FullGlobal => assert_eq!(
+                                before.waiters, caps.waiters,
+                                "{ops:?}: global refusal under the cap"
+                            ),
+                            Entry::FullSource => assert_eq!(
+                                queued.iter().filter(|(_, x)| *x == s).count(),
+                                caps.per_source,
+                                "{ops:?}: source refusal under its cap"
+                            ),
                             Entry::Busy => assert!(!w && before.free == 0, "{ops:?}: busy wrongly"),
                             Entry::Closed => {}
                         },
@@ -805,7 +954,10 @@ mod tests {
                                 queued.retain(|(q, _)| *q != t);
                                 granted.retain(|g| *g != t);
                                 let next = q.cancel(t);
-                                assert!(next.is_none() || was_granted, "{ops:?}: a cancel passed on a slot it did not hold");
+                                assert!(
+                                    next.is_none() || was_granted,
+                                    "{ops:?}: a cancel passed on a slot it did not hold"
+                                );
                                 grant(next, &mut queued, &mut granted);
                             }
                         }
@@ -835,12 +987,26 @@ mod tests {
                         }
                     }
                     let c = q.counts();
-                    assert_eq!((c.running, c.granted, c.waiters), (running, granted.len(), queued.len()), "{ops:?}: counts differ from the model");
-                    assert_eq!(c.running + c.granted + c.free, caps.slots, "{ops:?}: slots lost or made");
-                    assert!(c.free == 0 || c.waiters == 0, "{ops:?}: a free slot beside a waiter");
+                    assert_eq!(
+                        (c.running, c.granted, c.waiters),
+                        (running, granted.len(), queued.len()),
+                        "{ops:?}: counts differ from the model"
+                    );
+                    assert_eq!(
+                        c.running + c.granted + c.free,
+                        caps.slots,
+                        "{ops:?}: slots lost or made"
+                    );
+                    assert!(
+                        c.free == 0 || c.waiters == 0,
+                        "{ops:?}: a free slot beside a waiter"
+                    );
                     assert!(c.waiters <= caps.waiters, "{ops:?}");
                     for s in 0..3 {
-                        assert!(queued.iter().filter(|(_, x)| *x == s).count() <= caps.per_source, "{ops:?}: source cap");
+                        assert!(
+                            queued.iter().filter(|(_, x)| *x == s).count() <= caps.per_source,
+                            "{ops:?}: source cap"
+                        );
                     }
                 }
             }
@@ -851,11 +1017,21 @@ mod tests {
     /// Many sources each under their own cap: the global cap still holds.
     #[test]
     fn many_sources_stay_under_the_global_cap() {
-        let caps = Caps { slots: 1, waiters: 5, per_source: 2 };
+        let caps = Caps {
+            slots: 1,
+            waiters: 5,
+            per_source: 2,
+        };
         let q = Queue::new(caps);
         assert_eq!(q.enter(0u8, true), Entry::Run);
         let entries: Vec<Entry> = (1u8..=10).map(|s| q.enter(s, true)).collect();
-        assert_eq!(entries.iter().filter(|e| matches!(e, Entry::Wait(_))).count(), 5);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| matches!(e, Entry::Wait(_)))
+                .count(),
+            5
+        );
         assert_eq!(q.counts().waiters, 5);
         balanced(&q, caps);
     }

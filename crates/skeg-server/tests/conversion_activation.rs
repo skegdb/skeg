@@ -48,11 +48,20 @@ async fn a_store_converted_with_external_auth_serves_only_with_that_file() {
     std::os::unix::fs::symlink(&auth, &alias).unwrap();
 
     let data = tempfile::TempDir::new().unwrap();
-    converted(data.path(), Declared::External(auth.clone()), Declared::External(quotas.clone()));
+    converted(
+        data.path(),
+        Declared::External(auth.clone()),
+        Declared::External(quotas.clone()),
+    );
 
-    let server = Server::bind_with_shards("127.0.0.1:0", data.path(), 2, 0).await.unwrap();
+    let server = Server::bind_with_shards("127.0.0.1:0", data.path(), 2, 0)
+        .await
+        .unwrap();
     let e = serve_once(server).await.unwrap_err();
-    assert!(e.to_string().contains("--tenant-auth"), "no authentication: {e}");
+    assert!(
+        e.to_string().contains("--tenant-auth"),
+        "no authentication: {e}"
+    );
 
     let server = Server::bind_with_shards("127.0.0.1:0", data.path(), 2, 0)
         .await
@@ -63,15 +72,23 @@ async fn a_store_converted_with_external_auth_serves_only_with_that_file() {
 
     // The authentication file by another name - a link - is not opened at
     // all: its lock would be another file than the real name's.
-    assert!(AuthStoreBackend::open(&alias, true, None).is_err(), "credentials through a link");
+    assert!(
+        AuthStoreBackend::open(&alias, true, None).is_err(),
+        "credentials through a link"
+    );
     std::os::unix::fs::symlink(&quotas, secrets.path().join("alias.kdb.quotas")).unwrap();
-    assert!(AuthStoreBackend::open(&alias, true, None).is_err(), "credentials and quotas through links");
+    assert!(
+        AuthStoreBackend::open(&alias, true, None).is_err(),
+        "credentials and quotas through links"
+    );
 
     let server = Server::bind_with_shards("127.0.0.1:0", data.path(), 2, 0)
         .await
         .unwrap()
         .with_tenant_backend(AuthStoreBackend::open(&auth, true, None).unwrap());
-    serve_once(server).await.expect("the declared files, by their own names");
+    serve_once(server)
+        .await
+        .expect("the declared files, by their own names");
 }
 
 /// The file compared is the file the server read, not whatever the path
@@ -83,7 +100,11 @@ async fn a_file_replaced_after_it_was_read_does_not_pass_for_the_declared_one() 
     let (auth, quotas) = auth_files(secrets.path(), "auth.kdb");
     let (other, other_quotas) = auth_files(secrets.path(), "other.kdb");
     let data = tempfile::TempDir::new().unwrap();
-    converted(data.path(), Declared::External(auth.clone()), Declared::External(quotas.clone()));
+    converted(
+        data.path(),
+        Declared::External(auth.clone()),
+        Declared::External(quotas.clone()),
+    );
 
     // Read from one file, then the declared path atomically names another.
     let backend = AuthStoreBackend::open(&other, true, None).unwrap();
@@ -107,7 +128,9 @@ async fn a_file_replaced_after_it_was_read_does_not_pass_for_the_declared_one() 
         .await
         .unwrap()
         .with_tenant_backend(AuthStoreBackend::open(&auth, true, None).unwrap());
-    serve_once(server).await.expect("the replaced file, read at start");
+    serve_once(server)
+        .await
+        .expect("the replaced file, read at start");
 }
 
 /// The identity compared is only as good as the descriptor that keeps it:
@@ -119,14 +142,20 @@ fn the_backend_holds_the_files_it_read() {
     use std::os::unix::fs::MetadataExt;
     let secrets = tempfile::TempDir::new().unwrap();
     let (auth, quotas) = auth_files(secrets.path(), "auth.kdb");
-    let before = [std::fs::metadata(&auth).unwrap(), std::fs::metadata(&quotas).unwrap()]
-        .map(|m| (m.dev(), m.ino()));
+    let before = [
+        std::fs::metadata(&auth).unwrap(),
+        std::fs::metadata(&quotas).unwrap(),
+    ]
+    .map(|m| (m.dev(), m.ino()));
     let backend = AuthStoreBackend::open(&auth, true, None).unwrap();
     std::fs::remove_file(&auth).unwrap();
     std::fs::remove_file(&quotas).unwrap();
     let loaded = backend.loaded_files().expect("the files read");
     for (file, was) in [loaded.auth, loaded.quotas].into_iter().zip(before) {
-        let m = file.expect("held").metadata().expect("a descriptor still open");
+        let m = file
+            .expect("held")
+            .metadata()
+            .expect("a descriptor still open");
         assert_eq!((m.dev(), m.ino()), was, "the same file");
         assert_eq!(m.nlink(), 0, "unlinked, and still held");
     }
@@ -140,7 +169,11 @@ async fn a_declared_file_recreated_after_the_read_is_another_file() {
     let secrets = tempfile::TempDir::new().unwrap();
     let (auth, quotas) = auth_files(secrets.path(), "auth.kdb");
     let data = tempfile::TempDir::new().unwrap();
-    converted(data.path(), Declared::External(auth.clone()), Declared::External(quotas.clone()));
+    converted(
+        data.path(),
+        Declared::External(auth.clone()),
+        Declared::External(quotas.clone()),
+    );
     let backend = AuthStoreBackend::open(&auth, true, None).unwrap();
     let server = Server::bind_with_shards("127.0.0.1:0", data.path(), 2, 0)
         .await
@@ -157,7 +190,9 @@ async fn a_declared_file_recreated_after_the_read_is_another_file() {
 async fn a_store_converted_with_nothing_declared_external_serves_as_declared() {
     let data = tempfile::TempDir::new().unwrap();
     converted(data.path(), Declared::None, Declared::None);
-    let server = Server::bind_with_shards("127.0.0.1:0", data.path(), 2, 0).await.unwrap();
+    let server = Server::bind_with_shards("127.0.0.1:0", data.path(), 2, 0)
+        .await
+        .unwrap();
     serve_once(server).await.expect("declared none");
 }
 

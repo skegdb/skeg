@@ -53,7 +53,8 @@ impl KeyPartition {
     /// is below it.
     #[must_use]
     pub fn new(part: u16, of: u16) -> Option<Self> {
-        (of.is_power_of_two() && usize::from(of) <= KEY_BUCKETS && part < of).then_some(Self { part, of })
+        (of.is_power_of_two() && usize::from(of) <= KEY_BUCKETS && part < of)
+            .then_some(Self { part, of })
     }
 
     #[must_use]
@@ -88,7 +89,9 @@ impl KeyPartition {
             .iter()
             .enumerate()
             .filter(|(b, _)| self.holds_bucket(*b))
-            .fold((0u64, 0u64), |(k, kb), (_, (n, bytes))| (k.saturating_add(*n), kb.saturating_add(*bytes)))
+            .fold((0u64, 0u64), |(k, kb), (_, (n, bytes))| {
+                (k.saturating_add(*n), kb.saturating_add(*bytes))
+            })
     }
 }
 
@@ -101,7 +104,9 @@ mod tests {
         for of in [1u16, 2, 4, 64, 256] {
             for k in 0..2_000u32 {
                 let key = k.to_le_bytes();
-                let held = (0..of).filter(|p| KeyPartition::new(*p, of).unwrap().holds(&key)).count();
+                let held = (0..of)
+                    .filter(|p| KeyPartition::new(*p, of).unwrap().holds(&key))
+                    .count();
                 assert_eq!(held, 1, "key {k} in {held} of {of}");
             }
         }

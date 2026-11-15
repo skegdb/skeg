@@ -234,7 +234,10 @@ fn assert_inventory_unchanged(root: &Path, before: &[(PathBuf, Option<Vec<u8>>)]
             changed.push(format!("-{}", path.display()));
         }
     }
-    assert!(changed.is_empty(), "a refused mutation changed persistent data: {changed:?}");
+    assert!(
+        changed.is_empty(),
+        "a refused mutation changed persistent data: {changed:?}"
+    );
 }
 
 async fn refused_reshard(shards: usize) {

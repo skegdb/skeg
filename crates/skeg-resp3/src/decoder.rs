@@ -214,11 +214,19 @@ impl FrameDecoder {
                 // A scalar is read whole, or refused, on its first line; only
                 // a length-prefixed one can still be waiting for its payload,
                 // and its header, read without error, says how long it is.
-                None => if let Some((_, n)) = check_frame(rest, depth)? { return Ok(Some(n)) } else {
-                    let payload = std::str::from_utf8(&rest[1..cr]).ok().and_then(|l| l.parse::<usize>().ok());
-                    let payload = payload.ok_or(ParseError::Protocol("frame length out of step with its header"))?;
-                    self.whole = Some(cr + 2 + payload + 2);
-                },
+                None => {
+                    if let Some((_, n)) = check_frame(rest, depth)? {
+                        return Ok(Some(n));
+                    } else {
+                        let payload = std::str::from_utf8(&rest[1..cr])
+                            .ok()
+                            .and_then(|l| l.parse::<usize>().ok());
+                        let payload = payload.ok_or(ParseError::Protocol(
+                            "frame length out of step with its header",
+                        ))?;
+                        self.whole = Some(cr + 2 + payload + 2);
+                    }
+                }
                 Some(header) => match header? {
                     Header::Null | Header::Frames(0) => return Ok(Some(cr + 2)),
                     Header::Frames(n) => {
@@ -228,7 +236,8 @@ impl FrameDecoder {
                         }
                         // At most 2 * MAX_AGGREGATE_LEN, and depth was checked
                         // against MAX_NESTING_DEPTH: no growth, no truncation.
-                        self.owed.push(u32::try_from(n).expect("an aggregate's frames fit in u32"));
+                        self.owed
+                            .push(u32::try_from(n).expect("an aggregate's frames fit in u32"));
                     }
                 },
             }
@@ -240,7 +249,9 @@ impl FrameDecoder {
         let whole = self.whole.take().expect("a scalar's length is known");
         match check_frame(&self.buf[self.at..self.at + whole], self.owed.len())? {
             Some((_, n)) if n == whole => Ok(Some(n)),
-            _ => Err(ParseError::Protocol("frame length out of step with its header")),
+            _ => Err(ParseError::Protocol(
+                "frame length out of step with its header",
+            )),
         }
     }
 
@@ -254,7 +265,9 @@ impl FrameDecoder {
                 let _ = self.buf.split_to(n);
                 Ok(Some(frame))
             }
-            _ => Err(ParseError::Protocol("frame length out of step with its header")),
+            _ => Err(ParseError::Protocol(
+                "frame length out of step with its header",
+            )),
         }
     }
 }
@@ -297,7 +310,11 @@ mod tests {
 
     fn assert_linear(what: &str, input: &[u8], frames: usize, work: u64) {
         let bound = PER_UNIT * (input.len() + frames) as u64;
-        assert!(work <= bound, "{what}: work {work} for {} bytes and {frames} frames, bound {bound}", input.len());
+        assert!(
+            work <= bound,
+            "{what}: work {work} for {} bytes and {frames} frames, bound {bound}",
+            input.len()
+        );
     }
 
     /// A line whose CRLF arrives last, fed a byte at a time.
@@ -430,9 +447,16 @@ mod tests {
                 assert_eq!(frames.len(), 1, "{which} at {}", n * k);
                 assert_linear(which, &input, 1 + n * k, work);
                 per_byte.push(work as f64 / input.len() as f64);
-                eprintln!("work {which} size {} bytes {} work {work}", n * k, input.len());
+                eprintln!(
+                    "work {which} size {} bytes {} work {work}",
+                    n * k,
+                    input.len()
+                );
             }
-            assert!(per_byte[3] <= per_byte[0] * 1.5 + 1.0, "{which}: work per byte {per_byte:?}");
+            assert!(
+                per_byte[3] <= per_byte[0] * 1.5 + 1.0,
+                "{which}: work per byte {per_byte:?}"
+            );
         }
     }
 
@@ -449,8 +473,14 @@ mod tests {
             let (frames, work) = fed_in_pieces_by(restarting(), &input, piece);
             assert_eq!(frames.len(), 1, "{which}");
             let bound = PER_UNIT * (input.len() + 1 + n * 8) as u64;
-            eprintln!("rescan {which} bytes {} work {work} bound {bound}", input.len());
-            assert!(work > bound, "{which}: a rescan cost {work}, within {bound}");
+            eprintln!(
+                "rescan {which} bytes {} work {work} bound {bound}",
+                input.len()
+            );
+            assert!(
+                work > bound,
+                "{which}: a rescan cost {work}, within {bound}"
+            );
         }
     }
 
@@ -471,8 +501,20 @@ mod tests {
                     frames.push(f);
                     at += n;
                 }
-                Ok(None) => return Outcome { frames, error: None, left: input.len() - at },
-                Err(e) => return Outcome { frames, error: Some(e), left: input.len() - at },
+                Ok(None) => {
+                    return Outcome {
+                        frames,
+                        error: None,
+                        left: input.len() - at,
+                    };
+                }
+                Err(e) => {
+                    return Outcome {
+                        frames,
+                        error: Some(e),
+                        left: input.len() - at,
+                    };
+                }
             }
         }
     }
@@ -489,11 +531,21 @@ mod tests {
                 match d.decode() {
                     Ok(Some(f)) => frames.push(f),
                     Ok(None) => break,
-                    Err(e) => return Outcome { frames, error: Some(e), left: d.buffered() + input.len() - from },
+                    Err(e) => {
+                        return Outcome {
+                            frames,
+                            error: Some(e),
+                            left: d.buffered() + input.len() - from,
+                        };
+                    }
                 }
             }
         }
-        Outcome { frames, error: None, left: d.buffered() }
+        Outcome {
+            frames,
+            error: None,
+            left: d.buffered(),
+        }
     }
 
     fn corpus() -> Vec<Vec<u8>> {
@@ -598,7 +650,11 @@ mod tests {
         assert_eq!(d.stack_bytes(), STACK_BYTES, "open at depth {depth}");
         d.feed(b"*1\r\n");
         assert_eq!(d.decode().unwrap(), None);
-        assert_eq!((d.owed.len(), d.stack_bytes()), (STACK, STACK_BYTES), "the deepest nesting, no growth");
+        assert_eq!(
+            (d.owed.len(), d.stack_bytes()),
+            (STACK, STACK_BYTES),
+            "the deepest nesting, no growth"
+        );
         d.feed(b":1\r\n");
         assert_eq!(d.decode(), Err(ParseError::NestingTooDeep(STACK)));
         drop(d);
@@ -619,7 +675,11 @@ mod tests {
         *d.buf_mut() = BytesMut::with_capacity(4096);
         d.feed(b"+OK\r\n");
         assert_eq!(d.decode().unwrap(), Some(Frame::Simple("OK".into())));
-        assert_eq!(d.stack_bytes(), 0, "freed when an incomplete frame is forgotten");
+        assert_eq!(
+            d.stack_bytes(),
+            0,
+            "freed when an incomplete frame is forgotten"
+        );
     }
 
     /// Checking an element copies none of its payload, and says what
@@ -628,15 +688,34 @@ mod tests {
     fn checking_an_element_copies_nothing_and_agrees_with_parsing_it() {
         use crate::parser::check_frame;
         let empty = |f: &Frame| match f {
-            Frame::Simple(s) | Frame::Error(s) | Frame::BigNumber(s) => s.is_empty() && s.capacity() == 0,
+            Frame::Simple(s) | Frame::Error(s) | Frame::BigNumber(s) => {
+                s.is_empty() && s.capacity() == 0
+            }
             Frame::Bulk(b) | Frame::Verbatim { data: b, .. } => b.is_empty(),
             Frame::BlobError { code, message } => code.capacity() == 0 && message.capacity() == 0,
             _ => true,
         };
         let scalars: &[&[u8]] = &[
-            b"+hello\r\n", b"-ERR x\r\n", b":7\r\n", b"$5\r\nhello\r\n", b"$-1\r\n", b"_\r\n", b"#t\r\n",
-            b",1.5\r\n", b"!5\r\nERR x\r\n", b"=8\r\ntxt:abcd\r\n", b"(123\r\n", b"$5\r\nhel", b"+hel",
-            b"$5\r\nhelloXY", b"=3\r\nabc\r\n", b"(1x\r\n", b"#x\r\n", b"_x\r\n", b"$67108865\r\n", b"+\xff\r\n",
+            b"+hello\r\n",
+            b"-ERR x\r\n",
+            b":7\r\n",
+            b"$5\r\nhello\r\n",
+            b"$-1\r\n",
+            b"_\r\n",
+            b"#t\r\n",
+            b",1.5\r\n",
+            b"!5\r\nERR x\r\n",
+            b"=8\r\ntxt:abcd\r\n",
+            b"(123\r\n",
+            b"$5\r\nhel",
+            b"+hel",
+            b"$5\r\nhelloXY",
+            b"=3\r\nabc\r\n",
+            b"(1x\r\n",
+            b"#x\r\n",
+            b"_x\r\n",
+            b"$67108865\r\n",
+            b"+\xff\r\n",
         ];
         for input in scalars {
             let show = String::from_utf8_lossy(input);

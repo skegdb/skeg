@@ -10,8 +10,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
 use std::sync::Mutex;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use skeg_vector::failpoint::{BuildStage, stages};
@@ -30,8 +30,10 @@ fn deleting_staged_rows_does_not_release_the_outstanding_flush() {
     let first = index.flush_begin().unwrap().expect("first flush");
     index.delete(100).unwrap();
     index.insert(200, &wave(200)).unwrap();
-    assert!(index.flush_begin().unwrap().is_none(),
-        "an empty row buffer was mistaken for no outstanding flush job");
+    assert!(
+        index.flush_begin().unwrap().is_none(),
+        "an empty row buffer was mistaken for no outstanding flush job"
+    );
     // Dropping the job releases the reservation; the next begin returns
     // its rows.
     drop(first);
@@ -48,12 +50,17 @@ fn a_merge_of_replaced_runs_is_refused_before_publication() {
     let mut index = make(&dir, 0..64, wave);
     index.set_auto_flush(false);
     for batch in [100..110, 200..210] {
-        for id in batch { index.insert(id, &wave(id)).unwrap(); }
+        for id in batch {
+            index.insert(id, &wave(id)).unwrap();
+        }
         let job = index.flush_begin().unwrap().unwrap();
         let built = job.build(&dir).unwrap();
         index.flush_finish(built).unwrap().expect_clean();
     }
-    let job = index.merge_runs_begin().unwrap().expect("two runs to merge");
+    let job = index
+        .merge_runs_begin()
+        .unwrap()
+        .expect("two runs to merge");
     let built = job.build(&dir).unwrap();
     assert_eq!(
         index.consolidate().err().map(|e| e.kind()),
@@ -82,7 +89,9 @@ fn a_failed_staging_creation_leaves_flush_retryable() {
     let first = index.flush_begin();
     std::fs::rename(&parked, &dir).unwrap();
     assert!(first.is_err(), "missing parent must fail staging creation");
-    let job = index.flush_begin().unwrap()
+    let job = index
+        .flush_begin()
+        .unwrap()
         .expect("failed begin left a phantom flush in flight");
     let built = job.build(&dir).unwrap();
     index.flush_finish(built).unwrap().expect_clean();
@@ -93,28 +102,43 @@ fn a_failed_staging_creation_leaves_flush_retryable() {
 }
 
 fn wave(id: u64) -> Vec<f32> {
-    (0..DIM).map(|j| ((id as usize * 8 + j) % 97) as f32 / 97.0 + 0.01).collect()
+    (0..DIM)
+        .map(|j| ((id as usize * 8 + j) % 97) as f32 / 97.0 + 0.01)
+        .collect()
 }
 
 fn other(id: u64) -> Vec<f32> {
-    (0..DIM).map(|j| ((id as usize * 31 + j * 7) % 89) as f32 / 89.0 - 0.5).collect()
+    (0..DIM)
+        .map(|j| ((id as usize * 31 + j * 7) % 89) as f32 / 89.0 - 0.5)
+        .collect()
 }
 
 fn make(dir: &Path, ids: impl Iterator<Item = u64>, f: fn(u64) -> Vec<f32>) -> DiskVamanaIndex {
     let ids: Vec<u64> = ids.collect();
     let vectors: Vec<f32> = ids.iter().flat_map(|&i| f(i)).collect();
-    VamanaIndex::build(vectors, ids, DIM, &VamanaConfig::default()).save(dir).unwrap();
+    VamanaIndex::build(vectors, ids, DIM, &VamanaConfig::default())
+        .save(dir)
+        .unwrap();
     DiskVamanaIndex::open(dir).unwrap()
 }
 
 /// The index at `dir` serves exactly `want`: these ids, these vectors.
 fn serves(dir: &Path, want: &BTreeMap<u64, Vec<f32>>, what: &str) {
-    let idx = DiskVamanaIndex::open(dir).unwrap_or_else(|e| panic!("{what}: the index does not open: {e}"));
+    let idx = DiskVamanaIndex::open(dir)
+        .unwrap_or_else(|e| panic!("{what}: the index does not open: {e}"));
     let mut got = idx.live_ids();
     got.sort_unstable();
-    assert_eq!(got, want.keys().copied().collect::<Vec<_>>(), "{what}: the ids served");
+    assert_eq!(
+        got,
+        want.keys().copied().collect::<Vec<_>>(),
+        "{what}: the ids served"
+    );
     for (id, v) in want {
-        assert_eq!(idx.get(*id).unwrap().as_ref(), Some(v), "{what}: the vector of {id}");
+        assert_eq!(
+            idx.get(*id).unwrap().as_ref(),
+            Some(v),
+            "{what}: the vector of {id}"
+        );
     }
 }
 
@@ -128,7 +152,10 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
             if p.is_dir() {
                 stack.push(p);
             } else {
-                out.insert(p.strip_prefix(dir).unwrap().to_path_buf(), std::fs::read(&p).unwrap());
+                out.insert(
+                    p.strip_prefix(dir).unwrap().to_path_buf(),
+                    std::fs::read(&p).unwrap(),
+                );
             }
         }
     }
@@ -144,7 +171,11 @@ fn hold(
     stage: BuildStage,
     thread: &'static str,
     then: impl Fn() + Send + Sync + 'static,
-) -> (stages::Registered, mpsc::Receiver<PathBuf>, mpsc::Sender<()>) {
+) -> (
+    stages::Registered,
+    mpsc::Receiver<PathBuf>,
+    mpsc::Sender<()>,
+) {
     let (reached_tx, reached_rx) = mpsc::channel();
     let (go_tx, go_rx) = mpsc::channel::<()>();
     let reached_tx = Mutex::new(Some(reached_tx));
@@ -153,9 +184,15 @@ fn hold(
         if s != stage || std::thread::current().name() != Some(thread) {
             return;
         }
-        let Some(tx) = reached_tx.lock().unwrap().take() else { return };
+        let Some(tx) = reached_tx.lock().unwrap().take() else {
+            return;
+        };
         tx.send(path.to_path_buf()).unwrap();
-        go_rx.lock().unwrap().recv_timeout(WAIT).expect("the test never released the held build");
+        go_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(WAIT)
+            .expect("the test never released the held build");
         then();
     });
     (hook, reached_rx, go_tx)
@@ -180,8 +217,13 @@ fn an_inline_consolidate_leaves_a_held_builds_staging_alone() {
     let job = idx.consolidate_begin().unwrap().expect("a delta to fold");
     let (_hook, reached, go) = hold(&dir, BuildStage::StagingPrepared, "held-build", || {});
     let d = dir.clone();
-    let build = std::thread::Builder::new().name("held-build".into()).spawn(move || job.build(&d)).unwrap();
-    let held = reached.recv_timeout(WAIT).expect("the build never prepared its staging");
+    let build = std::thread::Builder::new()
+        .name("held-build".into())
+        .spawn(move || job.build(&d))
+        .unwrap();
+    let held = reached
+        .recv_timeout(WAIT)
+        .expect("the build never prepared its staging");
 
     for i in 200..210 {
         idx.insert(i, &other(i)).unwrap();
@@ -191,7 +233,10 @@ fn an_inline_consolidate_leaves_a_held_builds_staging_alone() {
     go.send(()).unwrap();
     let built = build.join().unwrap();
 
-    assert!(intact, "the inline consolidate deleted or wrote into the staging a running build held");
+    assert!(
+        intact,
+        "the inline consolidate deleted or wrote into the staging a running build held"
+    );
     if let Ok(b) = built {
         let _ = idx.consolidate_finish(b);
     }
@@ -199,7 +244,11 @@ fn an_inline_consolidate_leaves_a_held_builds_staging_alone() {
     drop(idx);
     let mut want = with(0..64, wave);
     want.extend(with((100..110).chain(200..210), other));
-    serves(&dir, &want, "after the inline consolidate and the held build");
+    serves(
+        &dir,
+        &want,
+        "after the inline consolidate and the held build",
+    );
 }
 
 /// An inline consolidate while a background consolidate of the same index is
@@ -246,8 +295,13 @@ fn a_build_of_a_dropped_index_does_not_touch_the_recreated_one() {
     let job = old.consolidate_begin().unwrap().expect("a delta to fold");
     let (_hook, reached, go) = hold(&dir, BuildStage::StagingPrepared, "old-build", || {});
     let d = dir.clone();
-    let build = std::thread::Builder::new().name("old-build".into()).spawn(move || job.build(&d)).unwrap();
-    reached.recv_timeout(WAIT).expect("the old build never prepared its staging");
+    let build = std::thread::Builder::new()
+        .name("old-build".into())
+        .spawn(move || job.build(&d))
+        .unwrap();
+    reached
+        .recv_timeout(WAIT)
+        .expect("the old build never prepared its staging");
 
     // DROP, then CREATE under the same name: other ids, other vectors.
     std::fs::remove_dir_all(&dir).unwrap();
@@ -260,7 +314,11 @@ fn a_build_of_a_dropped_index_does_not_touch_the_recreated_one() {
         let _ = old.consolidate_finish(b);
     }
     drop(old);
-    assert_eq!(snapshot(&dir), recreated, "the old incarnation's build changed the new incarnation's files");
+    assert_eq!(
+        snapshot(&dir),
+        recreated,
+        "the old incarnation's build changed the new incarnation's files"
+    );
     serves(&dir, &with(1000..1064, other), "the recreated index");
 }
 
@@ -284,7 +342,9 @@ fn a_failed_old_build_cleans_up_only_its_own_staging() {
         .name("old-build".into())
         .spawn(move || job.build(&d).map(|_| ()))
         .unwrap();
-    reached.recv_timeout(WAIT).expect("the old build never prepared its staging");
+    reached
+        .recv_timeout(WAIT)
+        .expect("the old build never prepared its staging");
 
     std::fs::remove_dir_all(&dir).unwrap();
     let mut new = make(&dir, 1000..1064, other);
@@ -302,7 +362,11 @@ fn a_failed_old_build_cleans_up_only_its_own_staging() {
         Some(std::io::ErrorKind::NotFound),
         "the old build must fail on its vanished staging, not write elsewhere: {old_result:?}"
     );
-    assert_eq!(snapshot(&dir), staged, "the old build's writes or cleanup changed the new build's files");
+    assert_eq!(
+        snapshot(&dir),
+        staged,
+        "the old build's writes or cleanup changed the new build's files"
+    );
     new.consolidate_finish(new_built).unwrap().expect_clean();
     drop(new);
     drop(old);
@@ -341,7 +405,11 @@ fn a_flush_of_a_dropped_index_does_not_touch_a_live_run_of_the_recreated_one() {
         let _ = old.flush_finish(b);
     }
     drop(old);
-    assert_eq!(snapshot(&dir), recreated, "the old flush changed the recreated index's files");
+    assert_eq!(
+        snapshot(&dir),
+        recreated,
+        "the old flush changed the recreated index's files"
+    );
     let mut want = with(1000..1064, other);
     want.extend(with(2000..2010, other));
     serves(&dir, &want, "the recreated index with its flushed run");
@@ -370,7 +438,10 @@ fn a_run_is_never_published_over_an_existing_directory() {
         "published over an existing directory: {:?}",
         out.as_ref().map(|_| ())
     );
-    assert!(squatter.is_dir() && std::fs::read_dir(&squatter).unwrap().next().is_none(), "the existing directory was replaced");
+    assert!(
+        squatter.is_dir() && std::fs::read_dir(&squatter).unwrap().next().is_none(),
+        "the existing directory was replaced"
+    );
     drop(idx);
     std::fs::remove_dir(&squatter).unwrap();
     let mut want = with(0..64, wave);
@@ -399,8 +470,14 @@ fn a_failed_merge_begin_leaves_the_merge_retryable() {
     std::fs::rename(&dir, &parked).unwrap();
     let first = idx.merge_runs_begin();
     std::fs::rename(&parked, &dir).unwrap();
-    assert!(first.is_err(), "a missing directory must fail the staging creation");
-    let job = idx.merge_runs_begin().unwrap().expect("the failed begin left the merge unavailable");
+    assert!(
+        first.is_err(),
+        "a missing directory must fail the staging creation"
+    );
+    let job = idx
+        .merge_runs_begin()
+        .unwrap()
+        .expect("the failed begin left the merge unavailable");
     let built = job.build(&dir).unwrap();
     idx.merge_runs_finish(built).unwrap().expect_clean();
     drop(idx);

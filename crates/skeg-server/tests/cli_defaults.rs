@@ -264,7 +264,14 @@ fn the_default_address_follows_the_protocol() {
         log.contains("127.0.0.1:6381"),
         "SKEG_ADDR and SKEG_RESP3_ADDR agreeing; it printed:\n{log}"
     );
-    refused(&[], &[("SKEG_RESP3_ADDR", "127.0.0.1:6380"), ("SKEG_ADDR", "127.0.0.1:6381")], &["SKEG_ADDR", "SKEG_RESP3_ADDR"]);
+    refused(
+        &[],
+        &[
+            ("SKEG_RESP3_ADDR", "127.0.0.1:6380"),
+            ("SKEG_ADDR", "127.0.0.1:6381"),
+        ],
+        &["SKEG_ADDR", "SKEG_RESP3_ADDR"],
+    );
     let (ok, help) = run(&["--help"]);
     assert!(ok);
     assert!(
@@ -368,7 +375,11 @@ fn a_metrics_port_that_cannot_bind_stops_the_server() {
 /// a socket: serve mode over an empty directory would otherwise log
 /// "serve mode" and then refuse the layout, so that line is the tell.
 fn refused(args: &[&str], env: &[(&str, &str)], names: &[&str]) {
-    let mode: &[&str] = if args.contains(&"--mode") { &[] } else { &["--mode", "serve"] };
+    let mode: &[&str] = if args.contains(&"--mode") {
+        &[]
+    } else {
+        &["--mode", "serve"]
+    };
     let (ok, log) = run_env(&[mode, args].concat(), env);
     assert!(
         !ok,
@@ -976,7 +987,10 @@ fn a_closed_stdout_does_not_stop_the_server() {
             guard.child.try_wait().expect("wait").is_none(),
             "the server exited instead of serving with a closed stdout"
         );
-        let bound = std::fs::read_to_string(&file).ok().filter(|t| t.ends_with('\n')).map(|_| listen_file(&file));
+        let bound = std::fs::read_to_string(&file)
+            .ok()
+            .filter(|t| t.ends_with('\n'))
+            .map(|_| listen_file(&file));
         match bound.map(|(host, port)| TcpStream::connect((host.as_str(), port))) {
             Some(Ok(mut stream)) => break resp(&mut stream, &["PING"]),
             None => std::thread::sleep(Duration::from_millis(100)),
@@ -1108,7 +1122,9 @@ fn the_next_command_logs_in_on_the_connection_it_then_uses() {
     let auth_path = dir.path().join("auth.kdb");
     let mut store = AuthStore::open(&auth_path).expect("open the auth store");
     let hash = hash_password_with(b"pw", Argon2Params::default()).expect("hash");
-    store.upsert("u", TenantId::from_name("acme"), hash).unwrap();
+    store
+        .upsert("u", TenantId::from_name("acme"), hash)
+        .unwrap();
     store.save().expect("save the auth store");
 
     let (_guard, lines) = summary_at(

@@ -32,7 +32,8 @@ pub(crate) const SUMMARY_LINE_BYTES: usize = 128;
 /// The diagnostics' charge, taken before anything is made and handed to the
 /// report: list slots for examples and summary, every example buffer and
 /// summary line at its limit.
-pub(crate) const DIAGNOSTICS_BYTES: u64 = ((EXAMPLES + SUMMARY_LINES) * std::mem::size_of::<String>()
+pub(crate) const DIAGNOSTICS_BYTES: u64 = ((EXAMPLES + SUMMARY_LINES)
+    * std::mem::size_of::<String>()
     + EXAMPLES * EXAMPLE_BYTES
     + SUMMARY_LINES * SUMMARY_LINE_BYTES) as u64;
 
@@ -162,7 +163,11 @@ impl Bounded<'_> {
     fn line(limit: usize, render: impl FnOnce(&mut dyn fmt::Write) -> fmt::Result) -> String {
         let mut text = String::with_capacity(limit);
         // A render cut short has said what fits: an error here is the cut.
-        let _ = render(&mut Bounded { text: &mut text, limit, full: false });
+        let _ = render(&mut Bounded {
+            text: &mut text,
+            limit,
+            full: false,
+        });
         text
     }
 }
@@ -232,9 +237,17 @@ impl Diagnostics {
     ///
     /// # Errors
     /// The count would pass `u64::MAX`; nothing changes.
-    pub(crate) fn record(&mut self, kind: Undecided, render: impl FnOnce(&mut dyn fmt::Write) -> fmt::Result) -> Result<(), Refusal> {
-        let overflow = || Refusal::Overflow { what: "a count of undecided records".into() };
-        let count = self.counts[kind as usize].checked_add(1).ok_or_else(overflow)?;
+    pub(crate) fn record(
+        &mut self,
+        kind: Undecided,
+        render: impl FnOnce(&mut dyn fmt::Write) -> fmt::Result,
+    ) -> Result<(), Refusal> {
+        let overflow = || Refusal::Overflow {
+            what: "a count of undecided records".into(),
+        };
+        let count = self.counts[kind as usize]
+            .checked_add(1)
+            .ok_or_else(overflow)?;
         let total = self.total.checked_add(1).ok_or_else(overflow)?;
         self.counts[kind as usize] = count;
         self.total = total;
@@ -271,19 +284,36 @@ impl Diagnostics {
     /// copied - and the charge they and its summary are inside.
     pub(crate) fn into_report(self) -> Report {
         let omitted = self.omitted();
-        let Self { mut examples, counts, total, _charge } = self;
+        let Self {
+            mut examples,
+            counts,
+            total,
+            _charge,
+        } = self;
         let shown = examples.len();
         if omitted > 0 {
-            examples.push(Bounded::line(SUMMARY_LINE_BYTES, |w| write!(w, "and {omitted} more")));
+            examples.push(Bounded::line(SUMMARY_LINE_BYTES, |w| {
+                write!(w, "and {omitted} more")
+            }));
         }
         for k in Undecided::ALL {
             let n = counts[k as usize];
             if n > 0 {
-                examples.push(Bounded::line(SUMMARY_LINE_BYTES, |w| write!(w, "{}: {n}", k.name())));
+                examples.push(Bounded::line(SUMMARY_LINE_BYTES, |w| {
+                    write!(w, "{}: {n}", k.name())
+                }));
             }
         }
-        examples.push(Bounded::line(SUMMARY_LINE_BYTES, |w| write!(w, "undecided in all: {total}")));
-        Report { lines: examples, shown, counts, total, _charge }
+        examples.push(Bounded::line(SUMMARY_LINE_BYTES, |w| {
+            write!(w, "undecided in all: {total}")
+        }));
+        Report {
+            lines: examples,
+            shown,
+            counts,
+            total,
+            _charge,
+        }
     }
 
     #[cfg(test)]
@@ -323,11 +353,25 @@ impl Report {
     /// Examples, per-kind counts and total, moved out of the report and its
     /// charge: what a run hands back as it ends.
     pub(crate) fn into_not_decided(self) -> NotDecided {
-        let Self { mut lines, shown, counts, total, _charge } = self;
+        let Self {
+            mut lines,
+            shown,
+            counts,
+            total,
+            _charge,
+        } = self;
         drop(_charge);
         lines.truncate(shown);
-        let kinds = Undecided::ALL.iter().filter(|k| counts[**k as usize] > 0).map(|k| (k.name(), counts[*k as usize])).collect();
-        NotDecided { examples: lines, kinds, total }
+        let kinds = Undecided::ALL
+            .iter()
+            .filter(|k| counts[**k as usize] > 0)
+            .map(|k| (k.name(), counts[*k as usize]))
+            .collect();
+        NotDecided {
+            examples: lines,
+            kinds,
+            total,
+        }
     }
 
     #[cfg(test)]

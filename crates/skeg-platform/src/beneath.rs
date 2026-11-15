@@ -120,14 +120,22 @@ impl Dir {
         // SAFETY: valid descriptor, NUL-terminated name, a buffer of the
         // length given.
         let n = unsafe {
-            libc::readlinkat(self.0.as_raw_fd(), c.as_ptr(), buf.as_mut_ptr().cast(), buf.len())
+            libc::readlinkat(
+                self.0.as_raw_fd(),
+                c.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
         };
         if n < 0 {
             return Err(io::Error::last_os_error());
         }
         let n = n as usize;
         if n == buf.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "a link target longer than PATH_MAX"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a link target longer than PATH_MAX",
+            ));
         }
         buf.truncate(n);
         Ok(buf)
@@ -151,7 +159,11 @@ impl Dir {
     ///
     /// The open's error.
     pub fn parent(&self) -> io::Result<Self> {
-        Ok(Self(openat(&self.0, b"..", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)?))
+        Ok(Self(openat(
+            &self.0,
+            b"..",
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )?))
     }
 
     /// Create the directory `name` beneath this one.
@@ -304,12 +316,19 @@ impl Dir {
     /// # Errors
     ///
     /// Any error reading the directory or examining an entry, or `f`'s.
-    pub fn for_each_entry(&self, mut f: impl FnMut(&[u8], Kind) -> io::Result<()>) -> io::Result<()> {
+    pub fn for_each_entry(
+        &self,
+        mut f: impl FnMut(&[u8], Kind) -> io::Result<()>,
+    ) -> io::Result<()> {
         // Each enumeration opens the directory afresh, relative to the one
         // held: a new open file description, so a position of its own. A
         // duplicate of the held descriptor would share one position among
         // every enumeration, and two at once would move each other.
-        let own = openat(&self.0, b".", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)?;
+        let own = openat(
+            &self.0,
+            b".",
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )?;
         let fd = std::os::unix::io::IntoRawFd::into_raw_fd(own);
         // SAFETY: `fd` is a valid, owned directory descriptor; on success the
         // stream owns it and `closedir` below closes both.
@@ -329,7 +348,11 @@ impl Dir {
             let entry = unsafe { libc::readdir(stream) };
             if entry.is_null() {
                 let e = io::Error::last_os_error();
-                break if e.raw_os_error() == Some(0) { Ok(()) } else { Err(e) };
+                break if e.raw_os_error() == Some(0) {
+                    Ok(())
+                } else {
+                    Err(e)
+                };
             }
             // SAFETY: `d_name` is a NUL-terminated string inside the entry,
             // read before the next call on the stream.
@@ -421,14 +444,21 @@ struct Armed((u64, u64));
 #[cfg(test)]
 impl Drop for Armed {
     fn drop(&mut self) {
-        AFTER_AN_ENTRY.lock().unwrap().retain(|(id, _)| *id != self.0);
+        AFTER_AN_ENTRY
+            .lock()
+            .unwrap()
+            .retain(|(id, _)| *id != self.0);
     }
 }
 
 #[cfg(test)]
 impl Armed {
     fn is_armed(&self) -> bool {
-        AFTER_AN_ENTRY.lock().unwrap().iter().any(|(id, _)| *id == self.0)
+        AFTER_AN_ENTRY
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == self.0)
     }
 }
 
@@ -485,7 +515,9 @@ pub mod sync_log {
     pub(crate) fn record(f: &File) {
         use std::os::unix::fs::MetadataExt;
         if let Ok(m) = f.metadata() {
-            LOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((m.dev(), m.ino()));
+            LOG.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((m.dev(), m.ino()));
         }
     }
 
@@ -494,7 +526,9 @@ pub mod sync_log {
     /// take entries from tests running beside it.
     #[must_use]
     pub fn mark() -> usize {
-        LOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
+        LOG.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     /// The syncs recorded since `mark` of the resources in `ids`, in the
@@ -536,7 +570,8 @@ fn kind_at(dir: &File, name: &[u8]) -> io::Result<Kind> {
 /// `stat` of `name` in `dir` without following it; of `dir` itself for an
 /// empty name.
 fn stat_at(dir: &File, name: &[u8]) -> io::Result<Stat> {
-    let c = CString::new(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in a name"))?;
+    let c = CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in a name"))?;
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
     let rc = if name.is_empty() {
         // SAFETY: valid descriptor and a buffer `fstat` fills on success.
@@ -544,7 +579,14 @@ fn stat_at(dir: &File, name: &[u8]) -> io::Result<Stat> {
     } else {
         // SAFETY: valid descriptor, NUL-terminated name, and a buffer
         // `fstatat` fills entirely on success.
-        unsafe { libc::fstatat(dir.as_raw_fd(), c.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) }
+        unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                c.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        }
     };
     if rc != 0 {
         return Err(io::Error::last_os_error());
@@ -587,7 +629,8 @@ fn errno_location() -> *mut libc::c_int {
 }
 
 fn openat(dir: &File, name: &[u8], flags: libc::c_int) -> io::Result<File> {
-    let name = CString::new(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in a name"))?;
+    let name = CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in a name"))?;
     // SAFETY: `dir` is an open descriptor, `name` a NUL-terminated string
     // that outlives the call; `openat` returns a new descriptor we own, or -1.
     let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
@@ -614,7 +657,12 @@ mod tests {
     fn a_plain_path_opens() {
         let d = tree();
         let mut s = String::new();
-        Dir::open(d.path()).unwrap().open_beneath(Path::new("a/b/f")).unwrap().read_to_string(&mut s).unwrap();
+        Dir::open(d.path())
+            .unwrap()
+            .open_beneath(Path::new("a/b/f"))
+            .unwrap()
+            .read_to_string(&mut s)
+            .unwrap();
         assert_eq!(s, "inside");
     }
 
@@ -628,7 +676,10 @@ mod tests {
         std::os::unix::fs::symlink(d.path().join("a/b/f"), d.path().join("a/b/link")).unwrap();
         let dir = Dir::open(d.path()).unwrap();
         for rel in ["alias/b/f", "out/f", "a/b/link"] {
-            assert!(dir.open_beneath(Path::new(rel)).is_err(), "{rel} went through a link");
+            assert!(
+                dir.open_beneath(Path::new(rel)).is_err(),
+                "{rel} went through a link"
+            );
         }
     }
 
@@ -637,7 +688,12 @@ mod tests {
         let d = tree();
         let dir = Dir::open(d.path()).unwrap();
         let abs = d.path().join("a/b/f");
-        for rel in [abs.as_path(), Path::new("a/../a/b/f"), Path::new("./a/b/f"), Path::new("")] {
+        for rel in [
+            abs.as_path(),
+            Path::new("a/../a/b/f"),
+            Path::new("./a/b/f"),
+            Path::new(""),
+        ] {
             assert_eq!(
                 dir.open_beneath(rel).unwrap_err().kind(),
                 io::ErrorKind::InvalidInput,
@@ -654,7 +710,10 @@ mod tests {
         let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
         // SAFETY: a valid NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-        let e = Dir::open(d.path()).unwrap().open_beneath(Path::new("a/fifo")).unwrap_err();
+        let e = Dir::open(d.path())
+            .unwrap()
+            .open_beneath(Path::new("a/fifo"))
+            .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
     }
 
@@ -675,9 +734,16 @@ mod tests {
         if refused.is_err() {
             // Release the opener blocked on the FIFO before failing.
             use std::os::unix::fs::OpenOptionsExt;
-            let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo);
         }
-        assert_eq!(refused, Ok(true), "a FIFO root blocked the open or was taken");
+        assert_eq!(
+            refused,
+            Ok(true),
+            "a FIFO root blocked the open or was taken"
+        );
         // A root named through a link to a directory is still a root.
         std::fs::create_dir(d.path().join("real")).unwrap();
         std::os::unix::fs::symlink(d.path().join("real"), d.path().join("alias")).unwrap();
@@ -694,7 +760,11 @@ mod tests {
         let mut seen = 0;
         let got = dir.for_each_entry(|_, _| {
             seen += 1;
-            if seen == 2 { Err(io::Error::other("enough")) } else { Ok(()) }
+            if seen == 2 {
+                Err(io::Error::other("enough"))
+            } else {
+                Ok(())
+            }
         });
         assert_eq!(got.unwrap_err().to_string(), "enough");
         assert_eq!(seen, 2, "entries visited past the error");
@@ -767,7 +837,10 @@ mod tests {
         const N: usize = 3000;
         let d = many(N);
         let dir = std::sync::Arc::new(Dir::open(d.path()).unwrap());
-        let (inner, seen) = (dir.clone(), std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let (inner, seen) = (
+            dir.clone(),
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        );
         let record = seen.clone();
         let armed = arm_after_an_entry(&dir, move || {
             record.lock().unwrap().extend(names(&inner));
@@ -777,7 +850,10 @@ mod tests {
         names(&Dir::open(other.path()).unwrap());
         assert!(armed.is_armed(), "an unrelated enumeration took the probe");
         let outer = names(&dir);
-        assert!(!armed.is_armed(), "the probe did not run in the listing it was armed for");
+        assert!(
+            !armed.is_armed(),
+            "the probe did not run in the listing it was armed for"
+        );
         let inner = seen.lock().unwrap().clone();
         for (which, got) in [("parked", &outer), ("run through", &inner)] {
             let mut unique = got.clone();
@@ -807,7 +883,8 @@ mod tests {
             })
             .collect();
         for t in threads {
-            t.join().expect("an enumeration saw a partial or repeated listing");
+            t.join()
+                .expect("an enumeration saw a partial or repeated listing");
         }
     }
 
@@ -827,9 +904,15 @@ mod tests {
         std::os::unix::fs::symlink(outside.path().join("target"), d.path().join("link")).unwrap();
         std::fs::write(d.path().join("next"), b"next").unwrap();
         dir.rename_replacing(&o("next"), &o("link")).unwrap();
-        assert_eq!(std::fs::read(outside.path().join("target")).unwrap(), b"untouched");
+        assert_eq!(
+            std::fs::read(outside.path().join("target")).unwrap(),
+            b"untouched"
+        );
         assert_eq!(std::fs::read(d.path().join("link")).unwrap(), b"next");
-        assert!(dir.rename_replacing(&o("a/b"), &o("c")).is_err(), "a name, not a path");
+        assert!(
+            dir.rename_replacing(&o("a/b"), &o("c")).is_err(),
+            "a name, not a path"
+        );
     }
 
     #[test]
@@ -855,9 +938,15 @@ mod tests {
         let dir = Dir::open(d.path()).unwrap();
         let name = std::ffi::OsString::from("f");
         drop(dir.create_new(&name).unwrap());
-        assert_eq!(dir.create_new(&name).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            dir.create_new(&name).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
         std::os::unix::fs::symlink(d.path().join("f"), d.path().join("l")).unwrap();
-        assert!(dir.create_new(&std::ffi::OsString::from("l")).is_err(), "a link in its place");
+        assert!(
+            dir.create_new(&std::ffi::OsString::from("l")).is_err(),
+            "a link in its place"
+        );
     }
 
     #[test]
@@ -867,6 +956,9 @@ mod tests {
         std::os::unix::fs::symlink(d.path().join("a/b"), d.path().join("alias")).unwrap();
         let via_alias = Dir::open(&d.path().join("alias")).unwrap();
         let a = Dir::open(&d.path().join("a")).unwrap();
-        assert_eq!(via_alias.parent().unwrap().identity().unwrap(), a.identity().unwrap());
+        assert_eq!(
+            via_alias.parent().unwrap().identity().unwrap(),
+            a.identity().unwrap()
+        );
     }
 }

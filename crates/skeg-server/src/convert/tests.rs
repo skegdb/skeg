@@ -15,7 +15,9 @@ async fn made(dir: &Path) {
     let s = ShardSet::open(dir, SHARDS).unwrap();
     s.vindex_create("docs", 4, 1, 1).await.unwrap();
     for id in 0..30u64 {
-        s.vset("docs", id, vec![1.0, id as f32, 0.5, 0.25], 0, None, None).await.unwrap();
+        s.vset("docs", id, vec![1.0, id as f32, 0.5, 0.25], 0, None, None)
+            .await
+            .unwrap();
     }
     s.shutdown().await.unwrap();
     // A store closed in this process can hold its lock a moment longer, a
@@ -34,7 +36,11 @@ fn digest(p: &Path) -> (u64, u64) {
     use std::hash::Hasher;
     use std::io::Read;
     let mut f = std::fs::File::open(p).unwrap();
-    let (mut h, mut len, mut buf) = (std::collections::hash_map::DefaultHasher::new(), 0u64, vec![0u8; 1 << 20]);
+    let (mut h, mut len, mut buf) = (
+        std::collections::hash_map::DefaultHasher::new(),
+        0u64,
+        vec![0u8; 1 << 20],
+    );
     loop {
         let n = f.read(&mut buf).unwrap();
         if n == 0 {
@@ -76,7 +82,11 @@ pub(crate) fn acquire_eventually(dir: &Path) -> skeg_platform::DirLock {
         match skeg_platform::DirLock::acquire_exclusive(dir) {
             Ok(l) => return l,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                assert!(std::time::Instant::now() < deadline, "{} never released: {e}", dir.display());
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{} never released: {e}",
+                    dir.display()
+                );
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             Err(e) => panic!("{}: {e}", dir.display()),
@@ -96,7 +106,10 @@ fn shard(root: &Path, id: usize) -> PathBuf {
 /// blocking on one.
 fn trapped_source(root: &Path, shards: usize) {
     let fifo = |p: &Path| {
-        let made = std::process::Command::new("mkfifo").arg(p).status().unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(p)
+            .status()
+            .unwrap();
         assert!(made.success(), "mkfifo {}", p.display());
     };
     // No LAYOUT, as in a store from before the manifest: it is read after the
@@ -105,7 +118,12 @@ fn trapped_source(root: &Path, shards: usize) {
         let s = shard(root, id);
         std::fs::create_dir_all(s.join("vindex-docs")).unwrap();
         std::fs::write(s.join(skeg_platform::LOCK_FILE), b"").unwrap();
-        for f in ["vindexes.registry", "0000000000.seg", "index.snapshot", "vindex-docs/delta.log"] {
+        for f in [
+            "vindexes.registry",
+            "0000000000.seg",
+            "index.snapshot",
+            "vindex-docs/delta.log",
+        ] {
             fifo(&s.join(f));
         }
     }
@@ -122,7 +140,9 @@ fn within<T: Send + 'static>(root: &Path, f: impl FnOnce() -> T + Send + 'static
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
-    if let Ok(v) = rx.recv_timeout(std::time::Duration::from_secs(5)) { v } else {
+    if let Ok(v) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        v
+    } else {
         release_fifos(root);
         panic!("the source was read: an open of one of its files blocked");
     }
@@ -161,7 +181,10 @@ fn locking_reads_nothing_and_a_failure_midway_releases_what_it_took() {
     // And with every shard free: all locked, still nothing read.
     let root = d.path().to_path_buf();
     let locks = within(d.path(), move || lock_source(&root)).expect("every shard locked");
-    assert_eq!(locks.shards().collect::<Vec<_>>(), (0..SHARDS).collect::<Vec<_>>());
+    assert_eq!(
+        locks.shards().collect::<Vec<_>>(),
+        (0..SHARDS).collect::<Vec<_>>()
+    );
 }
 
 /// Two properties of one failure: a lock that cannot be had midway leaves no
@@ -199,7 +222,11 @@ async fn a_shard_without_its_lock_file_is_refused_and_nothing_is_created() {
 
     let e = lock_source(d.path()).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
-    assert_eq!(files(d.path()), untouched, "a lock file was created or the source changed");
+    assert_eq!(
+        files(d.path()),
+        untouched,
+        "a lock file was created or the source changed"
+    );
     for id in 0..2 {
         drop(acquire_eventually(&shard(d.path(), id)));
     }
@@ -210,18 +237,35 @@ async fn every_file_is_opened_after_the_last_lock() {
     let d = tempfile::TempDir::new().unwrap();
     made(d.path()).await;
     let locks = lock_source(d.path()).unwrap();
-    assert_eq!(locks.shards().collect::<Vec<_>>(), (0..SHARDS).collect::<Vec<_>>());
+    assert_eq!(
+        locks.shards().collect::<Vec<_>>(),
+        (0..SHARDS).collect::<Vec<_>>()
+    );
     for id in 0..SHARDS {
         // Another process cannot open the source now.
         assert!(skeg_platform::DirLock::acquire_exclusive(&shard(d.path(), id)).is_err());
-        drop(locks.open(&Path::new(&format!("shard-{id}")).join("vindexes.registry")).unwrap());
+        drop(
+            locks
+                .open(&Path::new(&format!("shard-{id}")).join("vindexes.registry"))
+                .unwrap(),
+        );
     }
     let events = events_of(d.path());
-    let last_lock = events.iter().rposition(|e| matches!(e, SourceEvent::Locked(_))).unwrap();
-    let first_open = events.iter().position(|e| matches!(e, SourceEvent::Opened(_))).unwrap();
+    let last_lock = events
+        .iter()
+        .rposition(|e| matches!(e, SourceEvent::Locked(_)))
+        .unwrap();
+    let first_open = events
+        .iter()
+        .position(|e| matches!(e, SourceEvent::Opened(_)))
+        .unwrap();
     assert_eq!(last_lock, SHARDS - 1, "{events:?}");
     assert!(first_open > last_lock, "{events:?}");
-    assert_eq!(events[first_open], SourceEvent::Opened("LAYOUT".into()), "the layout, first");
+    assert_eq!(
+        events[first_open],
+        SourceEvent::Opened("LAYOUT".into()),
+        "the layout, first"
+    );
 }
 
 #[tokio::test]
@@ -233,9 +277,15 @@ async fn only_the_source_is_opened_and_never_through_a_link() {
     let link = shard(d.path(), 0).join("link");
     std::os::unix::fs::symlink(outside.path().join("secret"), &link).unwrap();
     let locks = lock_source(d.path()).unwrap();
-    assert!(locks.open(&outside.path().join("secret")).is_err(), "an absolute path outside");
+    assert!(
+        locks.open(&outside.path().join("secret")).is_err(),
+        "an absolute path outside"
+    );
     assert!(locks.open(Path::new("shard-0/link")).is_err(), "a link");
-    assert!(locks.open(Path::new("shard-0/../../x")).is_err(), "a path climbing out");
+    assert!(
+        locks.open(Path::new("shard-0/../../x")).is_err(),
+        "a path climbing out"
+    );
 }
 
 #[tokio::test]
@@ -254,25 +304,48 @@ fn every_entry_named_like_a_shard_is_a_shard_or_a_refusal() {
     // (what the entry is, how it is made, what the refusal names)
     type Shape = (&'static str, fn(&Path), &'static str);
     let shapes: [Shape; 5] = [
-        ("a link", |root| {
-            let other = root.join("other");
-            std::fs::create_dir(&other).unwrap();
-            std::fs::write(other.join(skeg_platform::LOCK_FILE), b"").unwrap();
-            std::os::unix::fs::symlink(&other, shard(root, 1)).unwrap();
-        }, "shard-1 is not a directory"),
-        ("a file", |root| std::fs::write(shard(root, 1), b"").unwrap(), "shard-1 is not a directory"),
-        ("a fifo", |root| {
-            let made = std::process::Command::new("mkfifo").arg(shard(root, 1)).status().unwrap();
-            assert!(made.success());
-        }, "shard-1 is not a directory"),
-        ("another spelling", |root| {
-            std::fs::create_dir(root.join("shard-01")).unwrap();
-            std::fs::write(root.join("shard-01").join(skeg_platform::LOCK_FILE), b"").unwrap();
-        }, "shard-01 is not a shard's name"),
-        ("a gap", |root| {
-            std::fs::create_dir(shard(root, 2)).unwrap();
-            std::fs::write(shard(root, 2).join(skeg_platform::LOCK_FILE), b"").unwrap();
-        }, "numbered in order"),
+        (
+            "a link",
+            |root| {
+                let other = root.join("other");
+                std::fs::create_dir(&other).unwrap();
+                std::fs::write(other.join(skeg_platform::LOCK_FILE), b"").unwrap();
+                std::os::unix::fs::symlink(&other, shard(root, 1)).unwrap();
+            },
+            "shard-1 is not a directory",
+        ),
+        (
+            "a file",
+            |root| std::fs::write(shard(root, 1), b"").unwrap(),
+            "shard-1 is not a directory",
+        ),
+        (
+            "a fifo",
+            |root| {
+                let made = std::process::Command::new("mkfifo")
+                    .arg(shard(root, 1))
+                    .status()
+                    .unwrap();
+                assert!(made.success());
+            },
+            "shard-1 is not a directory",
+        ),
+        (
+            "another spelling",
+            |root| {
+                std::fs::create_dir(root.join("shard-01")).unwrap();
+                std::fs::write(root.join("shard-01").join(skeg_platform::LOCK_FILE), b"").unwrap();
+            },
+            "shard-01 is not a shard's name",
+        ),
+        (
+            "a gap",
+            |root| {
+                std::fs::create_dir(shard(root, 2)).unwrap();
+                std::fs::write(shard(root, 2).join(skeg_platform::LOCK_FILE), b"").unwrap();
+            },
+            "numbered in order",
+        ),
     ];
     for (shape, make, says) in shapes {
         let d = tempfile::TempDir::new().unwrap();
@@ -303,8 +376,14 @@ async fn a_link_inside_the_source_is_not_a_way_in() {
     made(d.path()).await;
     std::os::unix::fs::symlink(shard(d.path(), 0), d.path().join("alias")).unwrap();
     let locks = lock_source(d.path()).unwrap();
-    assert!(locks.open(Path::new("alias/vindexes.registry")).is_err(), "through an inner link");
-    assert!(locks.open(Path::new("shard-0/vindexes.registry")).is_ok(), "the plain path");
+    assert!(
+        locks.open(Path::new("alias/vindexes.registry")).is_err(),
+        "through an inner link"
+    );
+    assert!(
+        locks.open(Path::new("shard-0/vindexes.registry")).is_ok(),
+        "the plain path"
+    );
 }
 
 /// What is enumerated is what is locked and read: the directory the source's
@@ -335,7 +414,11 @@ fn the_shards_enumerated_are_those_of_the_root_held() {
     ));
     match lock_source(&alias) {
         Ok(locks) => {
-            assert_eq!(locks.shards().collect::<Vec<_>>(), vec![0, 1], "the shards of the root held");
+            assert_eq!(
+                locks.shards().collect::<Vec<_>>(),
+                vec![0, 1],
+                "the shards of the root held"
+            );
             for id in 0..2 {
                 assert!(
                     skeg_platform::DirLock::acquire_exclusive(&shard(&a, id)).is_err(),
@@ -354,5 +437,9 @@ fn acquire_eventually_waits_only_for_a_held_lock() {
     let t = std::time::Instant::now();
     let r = std::panic::catch_unwind(|| acquire_eventually(&d.path().join("missing")));
     assert!(r.is_err(), "a missing path was locked");
-    assert!(t.elapsed() < std::time::Duration::from_millis(500), "a missing path was retried for {:?}", t.elapsed());
+    assert!(
+        t.elapsed() < std::time::Duration::from_millis(500),
+        "a missing path was retried for {:?}",
+        t.elapsed()
+    );
 }

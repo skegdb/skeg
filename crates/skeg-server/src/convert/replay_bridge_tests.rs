@@ -42,7 +42,10 @@ fn segment(dir: &Path, dim: u32, rows: &[(u64, u64, Vec<u32>)]) {
         }
     }
     std::fs::write(dir.join("vectors.bin"), v).unwrap();
-    let versions: Vec<u8> = rows.iter().flat_map(|(_, version, _)| version.to_le_bytes()).collect();
+    let versions: Vec<u8> = rows
+        .iter()
+        .flat_map(|(_, version, _)| version.to_le_bytes())
+        .collect();
     std::fs::write(dir.join("versions.bin"), versions).unwrap();
 }
 
@@ -90,7 +93,12 @@ pub(crate) fn current_index(index: &Path, case: &Value) {
     std::fs::create_dir_all(index).unwrap();
     std::fs::write(index.join("CURRENT"), b"1\n").unwrap();
     let rows = |layer: &Value| -> Vec<(u64, u64, Vec<u32>)> {
-        layer.as_array().unwrap().iter().map(|r| (u(&r[0]), u(&r[1]), vector(&r[2]))).collect()
+        layer
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (u(&r[0]), u(&r[1]), vector(&r[2])))
+            .collect()
     };
     let layers = case["layers"].as_array().unwrap();
     segment(&index.join("g1"), dim, &rows(&layers[0]));
@@ -153,13 +161,21 @@ fn replay_case(case: &Value) -> Value {
     write_case(&root, case);
     let locks = crate::convert::lock_source(&root).unwrap();
     let budget = Budget::new(1 << 30).unwrap();
-    let plan = plan_vectors(&locks, &budget).unwrap_or_else(|e| panic!("{}: the plan: {e:?}", case["name"]));
-    let mut defects: Vec<Value> = plan.defects.iter().map(|d| json!(format!("{:?}", d.kind))).collect();
+    let plan = plan_vectors(&locks, &budget)
+        .unwrap_or_else(|e| panic!("{}: the plan: {e:?}", case["name"]));
+    let mut defects: Vec<Value> = plan
+        .defects
+        .iter()
+        .map(|d| json!(format!("{:?}", d.kind)))
+        .collect();
     let mut ids = serde_json::Map::new();
     let before = crate::convert::spill::events();
     if let [ix] = plan.indexes.as_slice() {
         let scratch = tempfile::TempDir::new().unwrap();
-        let memory = ReplayMemory { sort: case["sort"].as_u64().unwrap_or(16 << 20), window: 64 << 10 };
+        let memory = ReplayMemory {
+            sort: case["sort"].as_u64().unwrap_or(16 << 20),
+            window: 64 << 10,
+        };
         let mut found = super::super::stream::Defects::default();
         let mut files = VectorFiles::new(&locks, ix);
         let mut row = [0u8; 4];

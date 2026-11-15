@@ -824,8 +824,12 @@ impl Counter {
             Self::PasswordWaitRefusedSource => "skeg_password_wait_refused_source_total",
             Self::PasswordWaitRefusedNoWait => "skeg_password_wait_refused_no_wait_total",
             Self::PayloadFoldRefusedWriteRoom => "skeg_payload_fold_refused_write_room_total",
-            Self::PayloadFoldRefusedCandidateCredit => "skeg_payload_fold_refused_candidate_credit_total",
-            Self::PayloadFoldRefusedCandidateGrowth => "skeg_payload_fold_refused_candidate_growth_total",
+            Self::PayloadFoldRefusedCandidateCredit => {
+                "skeg_payload_fold_refused_candidate_credit_total"
+            }
+            Self::PayloadFoldRefusedCandidateGrowth => {
+                "skeg_payload_fold_refused_candidate_growth_total"
+            }
             Self::PayloadFoldRefusedStale => "skeg_payload_fold_refused_stale_total",
             Self::PayloadFoldRefusedUnreadable => "skeg_payload_fold_refused_unreadable_total",
         }

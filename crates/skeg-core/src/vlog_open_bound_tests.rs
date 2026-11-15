@@ -10,14 +10,26 @@ use super::*;
 async fn store(dir: &Path, before: u64, after: u64) {
     let v = VLog::open(dir).await.unwrap();
     for i in 0..before {
-        v.set(format!("k{i:06}").as_bytes(), &[7u8; 40], Durability::Relaxed).await.unwrap();
+        v.set(
+            format!("k{i:06}").as_bytes(),
+            &[7u8; 40],
+            Durability::Relaxed,
+        )
+        .await
+        .unwrap();
     }
     if before > 0 {
         v.write_snapshot().await.unwrap();
     }
     for i in 0..after {
         // Overwrites and new keys: a tail counts each record.
-        v.set(format!("k{:06}", i * 3).as_bytes(), &[9u8; 40], Durability::Relaxed).await.unwrap();
+        v.set(
+            format!("k{:06}", i * 3).as_bytes(),
+            &[9u8; 40],
+            Durability::Relaxed,
+        )
+        .await
+        .unwrap();
     }
     v.flush().await.unwrap();
 }
@@ -35,7 +47,10 @@ async fn the_bound_covers_the_index_from_a_snapshot_and_its_tail() {
     let b = open_bound(d.path()).unwrap();
     let (keys, key_bytes) = held(d.path()).await;
     assert!(b.from_snapshot, "{b:?}");
-    assert!(b.keys >= keys && b.key_bytes >= key_bytes, "{b:?} for {keys} keys of {key_bytes} bytes");
+    assert!(
+        b.keys >= keys && b.key_bytes >= key_bytes,
+        "{b:?} for {keys} keys of {key_bytes} bytes"
+    );
     // At most every record written - not a segment's preallocated length
     // divided by anything.
     assert!(b.keys <= 700, "{b:?}");
@@ -47,7 +62,9 @@ async fn without_a_usable_snapshot_the_bound_is_the_full_scan() {
         let d = tempfile::TempDir::new().unwrap();
         store(d.path(), 300, 50).await;
         let snap = snapshot::snapshot_path(d.path());
-        if damage == "absent" { std::fs::remove_file(&snap).unwrap() } else {
+        if damage == "absent" {
+            std::fs::remove_file(&snap).unwrap()
+        } else {
             let mut bytes = std::fs::read(&snap).unwrap();
             let at = bytes.len() / 2;
             bytes[at] ^= 0xff;
@@ -56,7 +73,10 @@ async fn without_a_usable_snapshot_the_bound_is_the_full_scan() {
         let b = open_bound(d.path()).unwrap();
         let (keys, key_bytes) = held(d.path()).await;
         assert!(!b.from_snapshot, "{damage}: {b:?}");
-        assert!(b.keys >= keys && b.key_bytes >= key_bytes, "{damage}: {b:?}");
+        assert!(
+            b.keys >= keys && b.key_bytes >= key_bytes,
+            "{damage}: {b:?}"
+        );
         // Every record of every segment, and no more: 350 written.
         assert!(b.keys <= 350, "{damage}: {b:?}");
     }
@@ -77,9 +97,14 @@ async fn a_bounded_read_on_the_calling_thread_agrees_with_the_runtime_s() {
             (BoundedGet::Found(a), BoundedGet::Found(b)) => assert_eq!(a, b),
             (a, b) => panic!("{a:?} against {b:?}"),
         }
-        assert!(matches!(v.get_bounded_sync(&k, size - 1).unwrap(), BoundedGet::Oversize { record_bytes } if record_bytes == size));
+        assert!(
+            matches!(v.get_bounded_sync(&k, size - 1).unwrap(), BoundedGet::Oversize { record_bytes } if record_bytes == size)
+        );
     }
-    assert!(matches!(v.get_bounded_sync(b"absent", 1 << 20).unwrap(), BoundedGet::Missing));
+    assert!(matches!(
+        v.get_bounded_sync(b"absent", 1 << 20).unwrap(),
+        BoundedGet::Missing
+    ));
 }
 
 /// A record past the scan's chunk: the scan asks for its window - the size
@@ -92,8 +117,12 @@ async fn a_record_past_the_chunk_is_asked_for_before_its_window_is_allocated() {
     use std::ops::ControlFlow;
     let d = tempfile::TempDir::new().unwrap();
     let v = VLog::open(d.path()).await.unwrap();
-    v.set(b"small", &[1u8; 100], Durability::Kernel).await.unwrap();
-    v.set(b"large", &vec![2u8; 2 << 20], Durability::Kernel).await.unwrap();
+    v.set(b"small", &[1u8; 100], Durability::Kernel)
+        .await
+        .unwrap();
+    v.set(b"large", &vec![2u8; 2 << 20], Durability::Kernel)
+        .await
+        .unwrap();
     v.flush().await.unwrap();
     drop(v);
     let pf = PlatformFile::open_read_only(&segment_path(d.path(), 0)).unwrap();
@@ -107,7 +136,11 @@ async fn a_record_past_the_chunk_is_asked_for_before_its_window_is_allocated() {
             0,
             |want| {
                 asked.push(want);
-                if allow || want <= crate::segment::SCAN_WINDOW { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+                if allow || want <= crate::segment::SCAN_WINDOW {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(())
+                }
             },
             |_, _| ControlFlow::Continue(()),
         )
@@ -116,14 +149,30 @@ async fn a_record_past_the_chunk_is_asked_for_before_its_window_is_allocated() {
         // The first chunk is asked for too, before the wide record's window;
         // after it, the window is let go and the next chunk asked again.
         let chunk = crate::segment::SCAN_WINDOW;
-        let expected = if allow { vec![chunk, wide, chunk] } else { vec![chunk, wide] };
+        let expected = if allow {
+            vec![chunk, wide, chunk]
+        } else {
+            vec![chunk, wide]
+        };
         assert_eq!(asked, expected, "allow {allow}");
         if allow {
-            assert!(!matches!(stop, crate::segment::ScanStop::WindowRefused { .. }), "{stop:?}");
-            assert!(held as usize <= wide + 4096, "held {held} for a window of {wide}");
+            assert!(
+                !matches!(stop, crate::segment::ScanStop::WindowRefused { .. }),
+                "{stop:?}"
+            );
+            assert!(
+                held as usize <= wide + 4096,
+                "held {held} for a window of {wide}"
+            );
         } else {
-            assert_eq!(stop, crate::segment::ScanStop::WindowRefused { window: wide });
-            assert!((held as usize) < crate::segment::SCAN_WINDOW + 4096, "held {held} before the window was allowed");
+            assert_eq!(
+                stop,
+                crate::segment::ScanStop::WindowRefused { window: wide }
+            );
+            assert!(
+                (held as usize) < crate::segment::SCAN_WINDOW + 4096,
+                "held {held} before the window was allowed"
+            );
         }
     }
 }
@@ -139,17 +188,32 @@ fn the_zero_check_holds_no_more_than_the_range_it_reads() {
     let mut bytes = vec![0u8; 3 << 20];
     std::fs::write(&path, &bytes).unwrap();
     let pf = PlatformFile::open_read_only(&path).unwrap();
-    for (from, to) in [(0u64, 0u64), (3000, 3000), (0, 100), (1000, 3000), (0, 3 << 20)] {
+    for (from, to) in [
+        (0u64, 0u64),
+        (3000, 3000),
+        (0, 100),
+        (1000, 3000),
+        (0, 3 << 20),
+    ] {
         let before = live_bytes();
         reset_peak();
-        assert!(crate::verify::zeros(&pf, from, to).unwrap(), "[{from}, {to})");
+        assert!(
+            crate::verify::zeros(&pf, from, to).unwrap(),
+            "[{from}, {to})"
+        );
         let held = (peak_bytes() - before) as u64;
-        assert!(held <= (to - from).min(crate::segment::ZERO_CHECK as u64), "[{from}, {to}): {held} B held");
+        assert!(
+            held <= (to - from).min(crate::segment::ZERO_CHECK as u64),
+            "[{from}, {to}): {held} B held"
+        );
     }
     bytes[(5 << 19) + 3] = 1;
     std::fs::write(&path, &bytes).unwrap();
     let pf = PlatformFile::open_read_only(&path).unwrap();
-    assert!(!crate::verify::zeros(&pf, 0, 3 << 20).unwrap(), "a byte past the first window was skipped");
+    assert!(
+        !crate::verify::zeros(&pf, 0, 3 << 20).unwrap(),
+        "a byte past the first window was skipped"
+    );
 }
 
 /// A scan's window is no wider than what is left of the file: nothing asked
@@ -187,9 +251,17 @@ fn a_scan_window_is_no_wider_than_what_is_left_of_the_file() {
         assert_eq!(stop, crate::segment::ScanStop::EndOfFile, "{name}");
         assert_eq!(end, content.len() as u64, "{name}");
         assert_eq!(seen, usize::from(name == "one"), "{name}");
-        let expected: Vec<usize> = if content.is_empty() { Vec::new() } else { vec![content.len()] };
+        let expected: Vec<usize> = if content.is_empty() {
+            Vec::new()
+        } else {
+            vec![content.len()]
+        };
         assert_eq!(asked, expected, "{name}");
-        assert!(held <= content.len(), "{name}: {held} B held for a file of {}", content.len());
+        assert!(
+            held <= content.len(),
+            "{name}: {held} B held for a file of {}",
+            content.len()
+        );
     }
 }
 
@@ -197,21 +269,52 @@ fn a_scan_window_is_no_wider_than_what_is_left_of_the_file() {
 /// its ceiling, and nothing before the first; versions of one key add none.
 #[test]
 fn the_winners_cache_grows_with_the_records_offered() {
-    let entry = |i: u32| IndexEntry { fingerprint: 0, segment_id: 0, _pad: 0, offset: i * 128, size: 128 };
-    for (ceiling, records, slots) in [(RECOVERY_META_SLOTS, 0u32, 0usize), (RECOVERY_META_SLOTS, 1, 64), (RECOVERY_META_SLOTS, 100, 128), (64, 100, 64), (0, 100, 0)] {
+    let entry = |i: u32| IndexEntry {
+        fingerprint: 0,
+        segment_id: 0,
+        _pad: 0,
+        offset: i * 128,
+        size: 128,
+    };
+    for (ceiling, records, slots) in [
+        (RECOVERY_META_SLOTS, 0u32, 0usize),
+        (RECOVERY_META_SLOTS, 1, 64),
+        (RECOVERY_META_SLOTS, 100, 128),
+        (64, 100, 64),
+        (0, 100, 0),
+    ] {
         let mut w = RecoveryWinners::new(ceiling);
         for i in 0..records {
-            w.offer(format!("k{i}").as_bytes(), entry(i), 1, RecordKind::Scalar, &[]).unwrap();
+            w.offer(
+                format!("k{i}").as_bytes(),
+                entry(i),
+                1,
+                RecordKind::Scalar,
+                &[],
+            )
+            .unwrap();
         }
-        assert_eq!(w.meta.slots.len(), slots, "ceiling {ceiling}, {records} records");
-        assert_eq!(w.meta.slots.len(), recovery_cache_slots(u64::from(records), ceiling));
+        assert_eq!(
+            w.meta.slots.len(),
+            slots,
+            "ceiling {ceiling}, {records} records"
+        );
+        assert_eq!(
+            w.meta.slots.len(),
+            recovery_cache_slots(u64::from(records), ceiling)
+        );
     }
     // The held version's time comes from the cache: no segment is read.
     let mut w = RecoveryWinners::new(RECOVERY_META_SLOTS);
     for (i, ts) in [(0u32, 1u64), (1, 2), (2, 3)] {
-        w.offer(b"k0", entry(i), ts, RecordKind::Scalar, &[]).unwrap();
+        w.offer(b"k0", entry(i), ts, RecordKind::Scalar, &[])
+            .unwrap();
     }
-    assert_eq!(w.meta.slots.len(), recovery_cache_slots(1, RECOVERY_META_SLOTS), "a second version grew the cache");
+    assert_eq!(
+        w.meta.slots.len(),
+        recovery_cache_slots(1, RECOVERY_META_SLOTS),
+        "a second version grew the cache"
+    );
 }
 
 /// A store with no segment is opened without a scan: no window, no cache -
@@ -222,13 +325,21 @@ async fn an_empty_store_opens_with_no_recovery_scratch() {
     let d = tempfile::TempDir::new().unwrap();
     let b = open_bound(d.path()).unwrap();
     assert_eq!((b.keys, b.key_bytes, b.scratch), (0, 0, 0), "{b:?}");
-    assert_eq!(b, empty_open_bound(), "a store not there yet opens as an empty one");
+    assert_eq!(
+        b,
+        empty_open_bound(),
+        "a store not there yet opens as an empty one"
+    );
     let before = live_bytes();
     reset_peak();
     let v = VLog::open(d.path()).await.unwrap();
     let held = (peak_bytes() - before) as u64;
     drop(v);
-    assert!(held <= b.resident, "the open held {held} B past a bound of {} B resident", b.resident);
+    assert!(
+        held <= b.resident,
+        "the open held {held} B past a bound of {} B resident",
+        b.resident
+    );
 }
 
 /// The full scan's scratch, by what it holds at once: a record copied out
@@ -242,11 +353,16 @@ async fn the_full_scan_scratch_is_its_widest_buffer_its_cache_and_a_record() {
     std::fs::remove_file(snapshot::snapshot_path(d.path())).unwrap();
     let b = open_bound(d.path()).unwrap();
     assert!(!b.from_snapshot);
-    let cache = (recovery_cache_slots(b.keys, RECOVERY_META_SLOTS) * std::mem::size_of::<(u64, u64, RecordKind)>()) as u64;
+    let cache = (recovery_cache_slots(b.keys, RECOVERY_META_SLOTS)
+        * std::mem::size_of::<(u64, u64, RecordKind)>()) as u64;
     let window = crate::segment::SCAN_WINDOW as u64;
     let copied = 7 + 40;
     let reread = padded_record_size(7, 40) as u64;
-    assert_eq!(b.scratch, copied + (window + reread).max(crate::segment::ZERO_CHECK as u64) + cache, "{b:?}");
+    assert_eq!(
+        b.scratch,
+        copied + (window + reread).max(crate::segment::ZERO_CHECK as u64) + cache,
+        "{b:?}"
+    );
 }
 
 /// A cache sized to a few keys still spreads aligned positions: consecutive
@@ -256,8 +372,14 @@ fn a_small_cache_spreads_aligned_positions_too() {
     for slots in [64usize, 128, 1 << 12] {
         let mut cache = RecordMetaCache::with_ceiling(slots);
         cache.grow_for(slots as u64);
-        let cells: std::collections::HashSet<usize> = (0..slots as u32).map(|i| cache.slot_of(record_position(0, i * 128))).collect();
-        assert!(cells.len() > slots / 2, "{slots} aligned positions reached {} of {slots} cells", cells.len());
+        let cells: std::collections::HashSet<usize> = (0..slots as u32)
+            .map(|i| cache.slot_of(record_position(0, i * 128)))
+            .collect();
+        assert!(
+            cells.len() > slots / 2,
+            "{slots} aligned positions reached {} of {slots} cells",
+            cells.len()
+        );
     }
 }
 
@@ -269,14 +391,36 @@ fn a_small_cache_spreads_aligned_positions_too() {
 fn the_bound_holds_what_the_batch_gate_holds() {
     use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
     use crate::record::Record;
-    let header = |members: u32, key: usize| (RecordKind::BatchBegin, vec![b'h'; key], members.to_le_bytes().to_vec());
+    let header = |members: u32, key: usize| {
+        (
+            RecordKind::BatchBegin,
+            vec![b'h'; key],
+            members.to_le_bytes().to_vec(),
+        )
+    };
     let member = |value: usize| (RecordKind::Scalar, b"member".to_vec(), vec![7u8; value]);
     let shapes: Vec<(&str, Vec<(RecordKind, Vec<u8>, Vec<u8>)>)> = vec![
         ("plain", (0..5).map(|_| member(3 << 20)).collect()),
-        ("one batch", std::iter::once(header(4, 8)).chain((0..4).map(|_| member(2 << 20))).collect()),
+        (
+            "one batch",
+            std::iter::once(header(4, 8))
+                .chain((0..4).map(|_| member(2 << 20)))
+                .collect(),
+        ),
         // Four members of a batch of six, then another header - a wide one.
-        ("cut, then another", std::iter::once(header(6, 8)).chain((0..4).map(|_| member(4 << 20))).chain([header(2, 10 << 20), member(1 << 20), member(1 << 20)]).collect()),
-        ("many small", std::iter::once(header(300, 8)).chain((0..300).map(|_| member(2048))).collect()),
+        (
+            "cut, then another",
+            std::iter::once(header(6, 8))
+                .chain((0..4).map(|_| member(4 << 20)))
+                .chain([header(2, 10 << 20), member(1 << 20), member(1 << 20)])
+                .collect(),
+        ),
+        (
+            "many small",
+            std::iter::once(header(300, 8))
+                .chain((0..300).map(|_| member(2048)))
+                .collect(),
+        ),
     ];
     for (name, records) in shapes {
         let mut gate = BatchGate::default();
@@ -287,11 +431,19 @@ fn the_bound_holds_what_the_batch_gate_holds() {
         for (offset, (kind, key, value)) in records.iter().enumerate() {
             bound = bound.max(held.feed(*kind, key.len(), value));
             // As the scan does: the record copied out of its window, then fed.
-            let rec = Record { ts: 1, kind: *kind, key: key.clone(), value: value.clone() };
+            let rec = Record {
+                ts: 1,
+                kind: *kind,
+                key: key.clone(),
+                value: value.clone(),
+            };
             gate.feed(offset as u64, rec, |_, r| drop(r));
         }
         let measured = (peak_bytes() - before) as u64;
-        assert!(measured <= bound, "{name}: the gate held {measured} B, the bound counts {bound} B");
+        assert!(
+            measured <= bound,
+            "{name}: the gate held {measured} B, the bound counts {bound} B"
+        );
     }
 }
 
@@ -315,7 +467,10 @@ async fn a_cut_batch_followed_by_another_is_in_the_bound_from_a_snapshot_and_wit
                 v.write_snapshot().await.unwrap();
             }
             let keys: Vec<Vec<u8>> = (0..4).map(|i| format!("member-{i}").into_bytes()).collect();
-            let pairs: Vec<(&[u8], &[u8])> = keys.iter().map(|k| (k.as_slice(), member.as_slice())).collect();
+            let pairs: Vec<(&[u8], &[u8])> = keys
+                .iter()
+                .map(|k| (k.as_slice(), member.as_slice()))
+                .collect();
             v.set_many(&pairs, Durability::Kernel).await.unwrap();
             v.flush().await.unwrap();
         }
@@ -323,24 +478,42 @@ async fn a_cut_batch_followed_by_another_is_in_the_bound_from_a_snapshot_and_wit
         // the first batch is cut after three.
         let seg = segment_path(d.path(), 0);
         let bytes = std::fs::read(&seg).unwrap();
-        let at = bytes.windows(8).position(|w| w == b"member-3").unwrap() - crate::record::HEADER_SIZE;
+        let at =
+            bytes.windows(8).position(|w| w == b"member-3").unwrap() - crate::record::HEADER_SIZE;
         let mut tail = encode_record(b"h", &wide_value, RecordKind::BatchBegin, 1 << 40);
         for i in 0..2 {
-            tail.extend(encode_record(format!("other-{i}").as_bytes(), b"v", RecordKind::Scalar, (1 << 40) + 1 + i));
+            tail.extend(encode_record(
+                format!("other-{i}").as_bytes(),
+                b"v",
+                RecordKind::Scalar,
+                (1 << 40) + 1 + i,
+            ));
         }
         // What is left of the old member, zeros: the log ends there.
         let old = padded_record_size(8, member.len());
         tail.resize(tail.len().max(old), 0);
-        std::fs::OpenOptions::new().write(true).open(&seg).unwrap().write_all_at(&tail, at as u64).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&seg)
+            .unwrap()
+            .write_all_at(&tail, at as u64)
+            .unwrap();
         // Held at once when the new header is copied: three members, the
         // gate's four slots, the header's copy, and the window it is in.
         let slots = 4 * std::mem::size_of::<(u64, crate::record::Record)>() as u64;
         let header = 1 + wide_value.len() as u64;
-        let held = 3 * (8 + member.len() as u64) + slots + header + padded_record_size(1, wide_value.len()) as u64;
+        let held = 3 * (8 + member.len() as u64)
+            + slots
+            + header
+            + padded_record_size(1, wide_value.len()) as u64;
         let b = open_bound(d.path()).unwrap();
         assert_eq!(b.from_snapshot, snapshot, "{b:?}");
         assert!(held > 24 << 20, "the fixture holds {held} B");
-        assert!(b.scratch >= held, "snapshot {snapshot}: a scratch of {} B for {held} B held by the gate", b.scratch);
+        assert!(
+            b.scratch >= held,
+            "snapshot {snapshot}: a scratch of {} B for {held} B held by the gate",
+            b.scratch
+        );
     }
 }
 
@@ -362,20 +535,38 @@ async fn a_store_with_a_one_byte_cache_holds_it_inside_the_resident_allowance() 
     let opened = global_peak_bytes() - before;
     for round in 0..3u8 {
         for i in 0..KEYS {
-            v.set(format!("k{i:04}").as_bytes(), &vec![round; VALUE], Durability::Relaxed).await.unwrap();
+            v.set(
+                format!("k{i:04}").as_bytes(),
+                &vec![round; VALUE],
+                Durability::Relaxed,
+            )
+            .await
+            .unwrap();
         }
     }
     v.flush().await.unwrap();
     for i in 0..KEYS {
-        assert_eq!(v.get(format!("k{i:04}").as_bytes()).await.unwrap().map(|b| b.len()), Some(VALUE));
+        assert_eq!(
+            v.get(format!("k{i:04}").as_bytes())
+                .await
+                .unwrap()
+                .map(|b| b.len()),
+            Some(VALUE)
+        );
     }
     let held = (global_live_bytes() - before) as u64;
     let (cached, _, keys, budget) = v.cache_stats();
     let allowance = OPEN_FIXED + OPEN_PER_SEGMENT * v.segment_count() as u64;
-    println!("RESIDENT opened={opened} held={held} allowance={allowance} segments={} keys={keys}", v.segment_count());
+    println!(
+        "RESIDENT opened={opened} held={held} allowance={allowance} segments={} keys={keys}",
+        v.segment_count()
+    );
     drop(v);
     assert_eq!((cached, budget), (0, 1), "the cache keeps nothing");
-    assert!(held <= allowance, "the store held {held} B past an allowance of {allowance} B");
+    assert!(
+        held <= allowance,
+        "the store held {held} B past an allowance of {allowance} B"
+    );
 }
 
 /// What one store with a one-byte cache holds once written, flushed and read
@@ -391,7 +582,9 @@ async fn held_by(max_seg: u64, keys: usize, tenants: usize, value: usize) -> (u6
         k
     };
     let before = global_live_bytes();
-    let v = VLog::open_with_max_segment(d.path(), max_seg).await.unwrap();
+    let v = VLog::open_with_max_segment(d.path(), max_seg)
+        .await
+        .unwrap();
     v.set_cache_budget(1);
     for i in 0..keys {
         v.set(&key(i), &written, Durability::Relaxed).await.unwrap();
@@ -427,8 +620,14 @@ async fn a_store_s_resident_bytes_by_what_grows_them() {
         per(rotated, unrotated, segments - 1),
     );
     assert_eq!(one, 1);
-    assert!(fixed <= OPEN_FIXED, "one store's fixed part {fixed} B past {OPEN_FIXED} B");
-    assert!(per(rotated, unrotated, segments - 1) <= OPEN_PER_SEGMENT as f64, "a segment's growth past {OPEN_PER_SEGMENT} B");
+    assert!(
+        fixed <= OPEN_FIXED,
+        "one store's fixed part {fixed} B past {OPEN_FIXED} B"
+    );
+    assert!(
+        per(rotated, unrotated, segments - 1) <= OPEN_PER_SEGMENT as f64,
+        "a segment's growth past {OPEN_PER_SEGMENT} B"
+    );
 }
 
 /// The credits a store's rotations hold cover, under `model`, the most the
@@ -445,7 +644,9 @@ async fn rotations_cover_every_write_s_peak(model: skeg_platform::DurabilityMode
     held_by(MAX_SEGMENT_SIZE, 1025, 257, 8 << 10).await;
     let d = tempfile::TempDir::new().unwrap();
     let value = vec![7u8; 8 << 10];
-    let v = VLog::open_with_max_segment(d.path(), 64 << 10).await.unwrap();
+    let v = VLog::open_with_max_segment(d.path(), 64 << 10)
+        .await
+        .unwrap();
     v.set_cache_budget(1);
     v.set(b"k", &value, Durability::Relaxed).await.unwrap();
     let credits = std::sync::Arc::new(Credits::default());
@@ -459,32 +660,56 @@ async fn rotations_cover_every_write_s_peak(model: skeg_platform::DurabilityMode
         reset_global_peak();
         credits.reset_most();
         v.set(b"k", &value, Durability::Relaxed).await.unwrap();
-        writes.push((global_peak_bytes() - start, before, credits.most() as isize, v.segment_count() > segments));
+        writes.push((
+            global_peak_bytes() - start,
+            before,
+            credits.most() as isize,
+            v.segment_count() > segments,
+        ));
     }
     let first = writes.iter().position(|w| w.3).expect("a rotation");
     assert!(first >= 2, "{first} writes before the first rotation");
-    let own = writes[..first].iter().map(|&(peak, before, _, _)| peak - before).max().unwrap();
+    let own = writes[..first]
+        .iter()
+        .map(|&(peak, before, _, _)| peak - before)
+        .max()
+        .unwrap();
     let mut least = isize::MAX;
     for (i, &(peak, _, most, rotated)) in writes.iter().enumerate() {
         least = least.min(most + own - peak);
-        assert!(peak <= most + own, "{model:?} write {i} (rotated: {rotated}): peaked {peak} B, credits {most} B and its own {own} B");
+        assert!(
+            peak <= most + own,
+            "{model:?} write {i} (rotated: {rotated}): peaked {peak} B, credits {most} B and its own {own} B"
+        );
     }
-    let past_own = writes.iter().filter(|w| w.3).map(|&(peak, before, _, _)| peak - before - own).max().unwrap();
+    let past_own = writes
+        .iter()
+        .filter(|w| w.3)
+        .map(|&(peak, before, _, _)| peak - before - own)
+        .max()
+        .unwrap();
     let rotations = v.segment_count() - at_start;
-    println!("PEAKS {model:?} rotations={rotations} own={own} held={} least_margin={least} rotation_past_own={past_own}", credits.held());
+    println!(
+        "PEAKS {model:?} rotations={rotations} own={own} held={} least_margin={least} rotation_past_own={past_own}",
+        credits.held()
+    );
     assert!(rotations >= 20, "{rotations} rotations");
 }
 
 /// A store's hold for a test: every credit it hands out counted by `credits`,
 /// those for the runtime kept by `credits` itself.
-fn asking(credits: &std::sync::Arc<Credits>) -> impl FnMut(u64, Keeper) -> std::io::Result<Box<dyn Send>> + 'static {
+fn asking(
+    credits: &std::sync::Arc<Credits>,
+) -> impl FnMut(u64, Keeper) -> std::io::Result<Box<dyn Send>> + 'static {
     let credits = std::sync::Arc::clone(credits);
     move |bytes, keeper| {
         let credit = credits.hold(bytes);
         match keeper {
             Keeper::Store => Ok(credit),
             Keeper::Runtime => {
-                credits.for_runtime.fetch_add(bytes, std::sync::atomic::Ordering::SeqCst);
+                credits
+                    .for_runtime
+                    .fetch_add(bytes, std::sync::atomic::Ordering::SeqCst);
                 credits.kept.lock().unwrap().push(credit);
                 Ok(Box::new(()))
             }
@@ -525,7 +750,8 @@ impl Credits {
     /// From here on, each release records what it left; room made first.
     fn watch(&self) {
         self.releases.lock().unwrap().reserve(1024);
-        self.watching.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.watching
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn releases(&self) -> Vec<(isize, u64, u64, u64)> {
@@ -550,7 +776,8 @@ impl Credits {
     }
 
     fn reset_most(&self) {
-        self.most.store(self.held(), std::sync::atomic::Ordering::SeqCst);
+        self.most
+            .store(self.held(), std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -565,9 +792,18 @@ impl Drop for Credit {
         }
         if self.0.watching.load(SeqCst) {
             // Its own box is freed right after: not what it covered.
-            let live = crate::counting_allocator::global_live_bytes() - std::mem::size_of::<Self>() as isize;
-            let after = (self.0.by_store(), self.0.for_runtime.load(SeqCst), self.0.committers());
-            self.0.releases.lock().unwrap().push((live, after.0, after.1, after.2));
+            let live = crate::counting_allocator::global_live_bytes()
+                - std::mem::size_of::<Self>() as isize;
+            let after = (
+                self.0.by_store(),
+                self.0.for_runtime.load(SeqCst),
+                self.0.committers(),
+            );
+            self.0
+                .releases
+                .lock()
+                .unwrap()
+                .push((live, after.0, after.1, after.2));
         }
     }
 }
@@ -599,7 +835,10 @@ async fn a_failed_preparation_leaves_the_list_s_growth_paid() {
         v.set(b"k", &value, Durability::Relaxed).await.unwrap();
     }
     assert!(full(&v), "the list never filled");
-    let (capacity, held) = (v.inner.read_segments.borrow().capacity(), credits.by_store());
+    let (capacity, held) = (
+        v.inner.read_segments.borrow().capacity(),
+        credits.by_store(),
+    );
     arm_reclaim_at(ReclaimFailpoint::RotationSync, 0);
     let mut failed = false;
     for _ in 0..20 {
@@ -614,7 +853,10 @@ async fn a_failed_preparation_leaves_the_list_s_growth_paid() {
     assert!(grown > 0, "the failed rotation did not grow the list");
     let paid = credits.by_store() - held;
     let owed = (grown * std::mem::size_of::<ReadSegment>()) as u64;
-    assert!(paid >= owed, "the list grew by {owed} B and {paid} B of credit stayed after its rotation failed");
+    assert!(
+        paid >= owed,
+        "the list grew by {owed} B and {paid} B of credit stayed after its rotation failed"
+    );
 }
 
 /// A write abandoned while its rotation's preparation is parked leaves the
@@ -649,10 +891,18 @@ async fn an_abandoned_preparation_keeps_its_credit_while_it_runs() {
     // The write is gone; its preparation is parked at the gate.
     let parked = credits.by_store();
     drop(gate);
-    assert!(parked >= held + SEGMENT_STORE, "the preparation runs on {} B of credit, past the {held} B held before it", parked - held);
+    assert!(
+        parked >= held + SEGMENT_STORE,
+        "the preparation runs on {} B of credit, past the {held} B held before it",
+        parked - held
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while credits.by_store() > parked - SEGMENT_STORE {
-        assert!(std::time::Instant::now() < deadline, "the preparation's credit stayed after it ended: {} B", credits.by_store());
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the preparation's credit stayed after it ended: {} B",
+            credits.by_store()
+        );
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
@@ -686,7 +936,8 @@ async fn credits_outlive_what_they_cover(model: skeg_platform::DurabilityModel) 
     drop(v);
     credits.watch();
     drop(gate);
-    while credits.committers() > 0 || device_global && detach_gate::counts().1 < detached + attached {
+    while credits.committers() > 0 || device_global && detach_gate::counts().1 < detached + attached
+    {
         tokio::task::yield_now().await;
         std::thread::yield_now();
     }
@@ -706,7 +957,10 @@ async fn credits_outlive_what_they_cover(model: skeg_platform::DurabilityModel) 
     if device_global {
         let (files, room) = detach_gate::table();
         assert_eq!(files, 0, "files left in the shared committer");
-        assert!(room == 0 || credits.by_store() > 0, "the shared committer's empty table keeps room for {room} files on no credit");
+        assert!(
+            room == 0 || credits.by_store() > 0,
+            "the shared committer's empty table keeps room for {room} files on no credit"
+        );
     }
 }
 
@@ -764,24 +1018,45 @@ struct HoldGone(std::sync::Arc<std::sync::atomic::AtomicIsize>);
 
 impl Drop for HoldGone {
     fn drop(&mut self) {
-        self.0.store(crate::counting_allocator::live_bytes(), std::sync::atomic::Ordering::SeqCst);
+        self.0.store(
+            crate::counting_allocator::live_bytes(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
 }
 
 type Probed = std::sync::Arc<std::sync::Mutex<TableProbe>>;
 
 /// A held shared disk and what its hold sees; `gone` set when the hold goes.
-fn probed_disk(refuse_at: usize) -> (SharedTenantDisk, Probed, std::sync::Arc<std::sync::atomic::AtomicIsize>) {
+fn probed_disk(
+    refuse_at: usize,
+) -> (
+    SharedTenantDisk,
+    Probed,
+    std::sync::Arc<std::sync::atomic::AtomicIsize>,
+) {
     use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
-    let probe = std::sync::Arc::new(std::sync::Mutex::new(TableProbe { credit: 0, asks: 0, refuse_at, growing: None, growths: Vec::with_capacity(64) }));
+    let probe = std::sync::Arc::new(std::sync::Mutex::new(TableProbe {
+        credit: 0,
+        asks: 0,
+        refuse_at,
+        growing: None,
+        growths: Vec::with_capacity(64),
+    }));
     let gone = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(isize::MIN));
-    let (seen, guard) = (std::sync::Arc::clone(&probe), HoldGone(std::sync::Arc::clone(&gone)));
+    let (seen, guard) = (
+        std::sync::Arc::clone(&probe),
+        HoldGone(std::sync::Arc::clone(&gone)),
+    );
     let disk = new_shared_disk_held(Box::new(move |total| {
         let _guard = &guard;
         let mut t = seen.lock().unwrap();
         t.asks += 1;
         if t.asks >= t.refuse_at {
-            return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "the test's table hold refuses"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                "the test's table hold refuses",
+            ));
         }
         if total > t.credit {
             let old = t.credit;
@@ -792,7 +1067,13 @@ fn probed_disk(refuse_at: usize) -> (SharedTenantDisk, Probed, std::sync::Arc<st
             let (peak, live) = (peak_bytes(), live_bytes());
             t.credit = total;
             if let Some((old, asked, mark)) = t.growing.take() {
-                t.growths.push(Growth { old, asked, peak: peak - mark, net: live - mark, settled: total });
+                t.growths.push(Growth {
+                    old,
+                    asked,
+                    peak: peak - mark,
+                    net: live - mark,
+                    settled: total,
+                });
             }
         }
         Ok(())
@@ -804,13 +1085,27 @@ fn probed_disk(refuse_at: usize) -> (SharedTenantDisk, Probed, std::sync::Arc<st
 /// the old one, at its peak, and the credit left covers the table left.
 fn check_growths(probe: &Probed, at_least: usize) {
     let t = probe.lock().unwrap();
-    assert!(t.growths.len() >= at_least, "{} growths reached the hold, at least {at_least} expected: {t:?}", t.growths.len());
-    assert_eq!(t.growths[0].old, 0, "the first growth was not from nothing: {:?}", t.growths[0]);
+    assert!(
+        t.growths.len() >= at_least,
+        "{} growths reached the hold, at least {at_least} expected: {t:?}",
+        t.growths.len()
+    );
+    assert_eq!(
+        t.growths[0].old, 0,
+        "the first growth was not from nothing: {:?}",
+        t.growths[0]
+    );
     for g in &t.growths {
         assert!(g.peak > 0, "a growth that allocated nothing: {g:?}");
-        assert!(g.peak as u64 <= g.asked - g.old, "the new table past what was asked beside the old one: {g:?}");
+        assert!(
+            g.peak as u64 <= g.asked - g.old,
+            "the new table past what was asked beside the old one: {g:?}"
+        );
         let (paid, grew) = ((g.settled - g.old) as isize, g.net);
-        assert!(grew <= paid && paid - grew <= 16, "the credit left does not follow the table left: {g:?}");
+        assert!(
+            grew <= paid && paid - grew <= 16,
+            "the credit left does not follow the table left: {g:?}"
+        );
     }
 }
 
@@ -827,7 +1122,9 @@ async fn recovery_pays_for_the_tenant_table_as_it_grows() {
         v.flush().await.unwrap();
     }
     let (disk, probe, _) = probed_disk(usize::MAX);
-    let v = VLog::open_read_only_with_shared_disk(d.path(), disk.clone()).await.unwrap();
+    let v = VLog::open_read_only_with_shared_disk(d.path(), disk.clone())
+        .await
+        .unwrap();
     check_growths(&probe, 8);
     let (room, credit) = disk.lock().table();
     assert!(room >= 300, "room for {room} tenants");
@@ -843,7 +1140,9 @@ async fn a_new_tenant_past_the_hold_is_refused_before_it_is_counted() {
     let d = tempfile::TempDir::new().unwrap();
     // Two asks for each of the first two growths: the third refused.
     let (disk, probe, _) = probed_disk(5);
-    let v = VLog::open_with_shared_disk(d.path(), disk.clone()).await.unwrap();
+    let v = VLog::open_with_shared_disk(d.path(), disk.clone())
+        .await
+        .unwrap();
     let mut refused = None;
     for t in 0..64 {
         if let Err(e) = v.set(&owned(t), b"v", Durability::Relaxed).await {
@@ -852,14 +1151,27 @@ async fn a_new_tenant_past_the_hold_is_refused_before_it_is_counted() {
         }
     }
     let (t, e) = refused.expect("no write was refused although the hold refuses");
-    assert!(matches!(&e, Error::Io(io) if io.kind() == std::io::ErrorKind::OutOfMemory), "tenant {t}: {e}");
-    assert_eq!(v.tenant_disk_bytes(1 + t as u128), 0, "the refused tenant was counted");
-    assert_eq!(v.get(&owned(t)).await.unwrap(), None, "the refused write landed");
+    assert!(
+        matches!(&e, Error::Io(io) if io.kind() == std::io::ErrorKind::OutOfMemory),
+        "tenant {t}: {e}"
+    );
+    assert_eq!(
+        v.tenant_disk_bytes(1 + t as u128),
+        0,
+        "the refused tenant was counted"
+    );
+    assert_eq!(
+        v.get(&owned(t)).await.unwrap(),
+        None,
+        "the refused write landed"
+    );
     check_growths(&probe, 2);
     let (room, credit) = disk.lock().table();
     assert_eq!(room, t, "the refused growth moved the table");
     assert_eq!(credit, probe.lock().unwrap().credit);
-    v.set(&owned(0), b"again", Durability::Relaxed).await.unwrap();
+    v.set(&owned(0), b"again", Durability::Relaxed)
+        .await
+        .unwrap();
 }
 
 /// A tenant's entry going at zero gives nothing of the table back: the
@@ -870,7 +1182,9 @@ async fn tenants_leaving_give_nothing_of_the_table_back() {
     use crate::counting_allocator::live_bytes;
     let d = tempfile::TempDir::new().unwrap();
     let (disk, probe, gone) = probed_disk(usize::MAX);
-    let v = VLog::open_with_shared_disk(d.path(), disk.clone()).await.unwrap();
+    let v = VLog::open_with_shared_disk(d.path(), disk.clone())
+        .await
+        .unwrap();
     for t in 0..300 {
         v.set(&owned(t), b"v", Durability::Relaxed).await.unwrap();
     }
@@ -883,14 +1197,29 @@ async fn tenants_leaving_give_nothing_of_the_table_back() {
         v.del(&owned(t), Durability::Relaxed).await.unwrap();
         assert_eq!(v.tenant_disk_bytes(1 + t as u128), 0, "tenant {t} stayed");
     }
-    assert_eq!(probe.lock().unwrap().asks, asks, "a tenant leaving asked its hold for something");
-    assert_eq!(disk.lock().table().1, credit, "the table's credit moved with its entries");
+    assert_eq!(
+        probe.lock().unwrap().asks,
+        asks,
+        "a tenant leaving asked its hold for something"
+    );
+    assert_eq!(
+        disk.lock().table().1,
+        credit,
+        "the table's credit moved with its entries"
+    );
     assert!(disk.lock().table().0 >= 300, "the table shrank");
     drop(v);
-    assert_eq!(gone.load(std::sync::atomic::Ordering::SeqCst), isize::MIN, "the hold went while its table is there");
+    assert_eq!(
+        gone.load(std::sync::atomic::Ordering::SeqCst),
+        isize::MIN,
+        "the hold went while its table is there"
+    );
     drop(disk);
     let left = gone.load(std::sync::atomic::Ordering::SeqCst) - live_bytes();
-    assert!(left < credit as isize / 2, "{left} B still live when the hold went, of a table of {credit} B: it went before the table");
+    assert!(
+        left < credit as isize / 2,
+        "{left} B still live when the hold went, of a table of {credit} B: it went before the table"
+    );
 }
 
 /// A write that grew the table and then failed, or was abandoned, takes its
@@ -903,14 +1232,18 @@ async fn a_failed_or_abandoned_write_leaves_its_table_growth_paid() {
     use crate::failpoint::{ReclaimFailpoint, arm_reclaim_at, disarm_reclaim_at, rotation_gate};
     let d = tempfile::TempDir::new().unwrap();
     let (disk, probe, _) = probed_disk(usize::MAX);
-    let v = VLog::open_shared_mode(d.path(), 64 << 10, disk.clone(), false, None).await.unwrap();
+    let v = VLog::open_shared_mode(d.path(), 64 << 10, disk.clone(), false, None)
+        .await
+        .unwrap();
     // Every write past the first rotates.
     let value = vec![9u8; 40 << 10];
     let mut next = 0;
     let room = |disk: &SharedTenantDisk, used: usize| disk.lock().table().0 - used;
     let fill = async |next: &mut usize| {
         while *next == 0 || room(&disk, *next) > 0 {
-            v.set(&owned(*next), &value, Durability::Relaxed).await.unwrap();
+            v.set(&owned(*next), &value, Durability::Relaxed)
+                .await
+                .unwrap();
             *next += 1;
         }
     };
@@ -920,11 +1253,24 @@ async fn a_failed_or_abandoned_write_leaves_its_table_growth_paid() {
     arm_reclaim_at(ReclaimFailpoint::RotationSync, 0);
     let failed = v.set(&owned(next), &value, Durability::Relaxed).await;
     disarm_reclaim_at(ReclaimFailpoint::RotationSync, 0);
-    assert!(failed.is_err(), "the rotation failpoint did not fail the write");
+    assert!(
+        failed.is_err(),
+        "the rotation failpoint did not fail the write"
+    );
     let after = disk.lock().table();
-    assert!(after.0 > before.0, "the failed write did not grow the table: {before:?} {after:?}");
-    assert_eq!(v.tenant_disk_bytes(1 + next as u128), 0, "the failed write's tenant stayed");
-    assert!(after.1 > before.1, "the grown table's credit went with the failed write: {before:?} {after:?}");
+    assert!(
+        after.0 > before.0,
+        "the failed write did not grow the table: {before:?} {after:?}"
+    );
+    assert_eq!(
+        v.tenant_disk_bytes(1 + next as u128),
+        0,
+        "the failed write's tenant stayed"
+    );
+    assert!(
+        after.1 > before.1,
+        "the grown table's credit went with the failed write: {before:?} {after:?}"
+    );
     check_growths(&probe, 2);
     fill(&mut next).await;
     // The tenant that grows it next is abandoned at its rotation.
@@ -944,7 +1290,17 @@ async fn a_failed_or_abandoned_write_leaves_its_table_growth_paid() {
     }
     let after = disk.lock().table();
     drop(gate);
-    assert!(after.0 > before.0, "the abandoned write did not grow the table: {before:?} {after:?}");
-    assert_eq!(v.tenant_disk_bytes(1 + next as u128), 0, "the abandoned write's tenant stayed");
-    assert!(after.1 > before.1, "the grown table's credit went with the abandoned write: {before:?} {after:?}");
+    assert!(
+        after.0 > before.0,
+        "the abandoned write did not grow the table: {before:?} {after:?}"
+    );
+    assert_eq!(
+        v.tenant_disk_bytes(1 + next as u128),
+        0,
+        "the abandoned write's tenant stayed"
+    );
+    assert!(
+        after.1 > before.1,
+        "the grown table's credit went with the abandoned write: {before:?} {after:?}"
+    );
 }

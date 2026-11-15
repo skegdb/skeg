@@ -91,7 +91,11 @@ fn main() {
         "scale test: glove {n} x {PAD}, {} queries, k={K}",
         queries.len()
     );
-    let dir: PathBuf = std::env::var("SKEG_STUDY_DIR").map_or_else(|_| std::env::temp_dir().join("skeg_tq1_study"), PathBuf::from)
+    let dir: PathBuf = std::env::var("SKEG_STUDY_DIR")
+        .map_or_else(
+            |_| std::env::temp_dir().join("skeg_tq1_study"),
+            PathBuf::from,
+        )
         .join(format!("glove_n{n}"));
     let idx = build(&dir, &corpus, n);
 

@@ -59,7 +59,13 @@ pub fn decode(bytes: &[u8]) -> Result<Value, String> {
     }
     let mut budget = Budget::default();
     let mut de = serde_json::Deserializer::from_slice(bytes);
-    let value = Node { budget: &mut budget, depth: 1, entry: false }.deserialize(&mut de).map_err(|e| e.to_string())?;
+    let value = Node {
+        budget: &mut budget,
+        depth: 1,
+        entry: false,
+    }
+    .deserialize(&mut de)
+    .map_err(|e| e.to_string())?;
     de.end().map_err(|e| e.to_string())?;
     Ok(value)
 }
@@ -125,18 +131,28 @@ impl<'de> Visitor<'de> for Node<'_> {
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
         let mut out = Vec::new();
-        while let Some(v) = a.next_element_seed(Node { budget: &mut *self.budget, depth: self.depth + 1, entry: true })? {
+        while let Some(v) = a.next_element_seed(Node {
+            budget: &mut *self.budget,
+            depth: self.depth + 1,
+            entry: true,
+        })? {
             out.push(v);
         }
         Ok(out.into())
     }
     fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
         let mut out = Map::new();
-        while let Some(k) = a.next_key_seed(Key { budget: &mut *self.budget })? {
+        while let Some(k) = a.next_key_seed(Key {
+            budget: &mut *self.budget,
+        })? {
             if out.contains_key(&k) {
                 return Err(A::Error::custom(format!("{k} given twice")));
             }
-            let v = a.next_value_seed(Node { budget: &mut *self.budget, depth: self.depth + 1, entry: false })?;
+            let v = a.next_value_seed(Node {
+                budget: &mut *self.budget,
+                depth: self.depth + 1,
+                entry: false,
+            })?;
             out.insert(k, v);
         }
         Ok(out.into())
@@ -149,7 +165,12 @@ mod tests {
 
     /// `n` nested arrays around a scalar, or empty at the bottom.
     fn arrays(n: usize, leaf: bool) -> String {
-        format!("{}{}{}", "[".repeat(n), if leaf { "1" } else { "" }, "]".repeat(n))
+        format!(
+            "{}{}{}",
+            "[".repeat(n),
+            if leaf { "1" } else { "" },
+            "]".repeat(n)
+        )
     }
 
     /// `n` nested objects around a scalar, or empty at the bottom.
@@ -166,10 +187,23 @@ mod tests {
     #[test]
     fn depth_is_bounded_at_the_limit_for_every_node() {
         for shape in [arrays as fn(usize, bool) -> String, objects] {
-            assert!(decode(shape(MAX_DEPTH - 1, true).as_bytes()).is_ok(), "31 and a scalar");
-            assert!(decode(shape(MAX_DEPTH, false).as_bytes()).is_ok(), "32, empty");
-            for refused in [shape(MAX_DEPTH, true), shape(MAX_DEPTH + 1, false), shape(MAX_DEPTH + 1, true)] {
-                assert!(decode(refused.as_bytes()).unwrap_err().contains("deeper"), "{refused}");
+            assert!(
+                decode(shape(MAX_DEPTH - 1, true).as_bytes()).is_ok(),
+                "31 and a scalar"
+            );
+            assert!(
+                decode(shape(MAX_DEPTH, false).as_bytes()).is_ok(),
+                "32, empty"
+            );
+            for refused in [
+                shape(MAX_DEPTH, true),
+                shape(MAX_DEPTH + 1, false),
+                shape(MAX_DEPTH + 1, true),
+            ] {
+                assert!(
+                    decode(refused.as_bytes()).unwrap_err().contains("deeper"),
+                    "{refused}"
+                );
             }
         }
     }
@@ -180,8 +214,17 @@ mod tests {
     fn json_and_yaml_agree_at_every_limit() {
         use crate::document::{Format, decode as yaml};
         let list = |n: usize| format!("[{}]", vec!["0"; n].join(","));
-        let members = |n: usize| format!("{{{}}}", (0..n).map(|i| format!("\"k{i}\": 0")).collect::<Vec<_>>().join(","));
-        let nested_lists = |outer: usize, inner: usize| format!("[{}]", vec![list(inner); outer].join(","));
+        let members = |n: usize| {
+            format!(
+                "{{{}}}",
+                (0..n)
+                    .map(|i| format!("\"k{i}\": 0"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
+        let nested_lists =
+            |outer: usize, inner: usize| format!("[{}]", vec![list(inner); outer].join(","));
         let mut cases = Vec::new();
         for n in [MAX_DEPTH - 1, MAX_DEPTH, MAX_DEPTH + 1] {
             for leaf in [true, false] {
@@ -214,7 +257,9 @@ mod tests {
         // and n for the alias's copy: 2 + 3n.
         let n = (MAX_ENTRIES - 2) / 3;
         assert!(yaml(&anchored(n), Format::Yaml).is_ok());
-        let e = yaml(&anchored(n + 1), Format::Yaml).err().expect("past the entries");
+        let e = yaml(&anchored(n + 1), Format::Yaml)
+            .err()
+            .expect("past the entries");
         assert!(e.contains("limit"), "{e}");
     }
 
@@ -222,10 +267,26 @@ mod tests {
     fn entries_are_bounded_at_the_limit() {
         let list = |n: usize| format!("[{}]", vec!["0"; n].join(","));
         assert!(decode(list(MAX_ENTRIES).as_bytes()).is_ok());
-        assert!(decode(list(MAX_ENTRIES + 1).as_bytes()).unwrap_err().contains("entries"));
-        let members = |n: usize| format!("{{{}}}", (0..n).map(|i| format!("\"k{i}\":0")).collect::<Vec<_>>().join(","));
+        assert!(
+            decode(list(MAX_ENTRIES + 1).as_bytes())
+                .unwrap_err()
+                .contains("entries")
+        );
+        let members = |n: usize| {
+            format!(
+                "{{{}}}",
+                (0..n)
+                    .map(|i| format!("\"k{i}\":0"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
         assert!(decode(members(MAX_ENTRIES).as_bytes()).is_ok());
-        assert!(decode(members(MAX_ENTRIES + 1).as_bytes()).unwrap_err().contains("entries"));
+        assert!(
+            decode(members(MAX_ENTRIES + 1).as_bytes())
+                .unwrap_err()
+                .contains("entries")
+        );
     }
 
     /// The budget refuses at its limits without charging the refused one.
@@ -234,11 +295,17 @@ mod tests {
     /// value), so nodes stay within 2 * `MAX_ENTRIES` + 1.
     #[test]
     fn nodes_are_bounded_at_the_limit() {
-        let mut b = Budget { nodes: MAX_NODES - 1, entries: 0 };
+        let mut b = Budget {
+            nodes: MAX_NODES - 1,
+            entries: 0,
+        };
         assert!(b.node().is_ok());
         assert!(b.node().is_err());
         assert_eq!(b.nodes, MAX_NODES, "a refused node was charged");
-        let mut e = Budget { nodes: 0, entries: MAX_ENTRIES };
+        let mut e = Budget {
+            nodes: 0,
+            entries: MAX_ENTRIES,
+        };
         assert!(e.entry().is_err());
         assert_eq!(e.entries, MAX_ENTRIES);
         const { assert!(2 * MAX_ENTRIES < MAX_NODES) };
@@ -246,8 +313,16 @@ mod tests {
 
     #[test]
     fn a_key_given_twice_is_refused_at_any_depth() {
-        assert!(decode(br#"{"a":1,"a":2}"#).unwrap_err().contains("a given twice"));
-        assert!(decode(br#"{"m":{"b":[{"c":1,"c":1}]}}"#).unwrap_err().contains("c given twice"));
+        assert!(
+            decode(br#"{"a":1,"a":2}"#)
+                .unwrap_err()
+                .contains("a given twice")
+        );
+        assert!(
+            decode(br#"{"m":{"b":[{"c":1,"c":1}]}}"#)
+                .unwrap_err()
+                .contains("c given twice")
+        );
     }
 
     /// Equivalent JSON is the same document: whitespace, key order, escapes
@@ -255,14 +330,27 @@ mod tests {
     #[test]
     fn equivalent_json_reads_the_same() {
         let a = decode(br#"{"a":1,"b":"x"}"#).unwrap();
-        for text in [&b"{\n  \"b\": \"x\",\n  \"a\": 1\n}"[..], br#"{"b":"x","a":1}"#, br#"{ "a" : 1 , "b" : "x" }"#] {
-            assert_eq!(decode(text).unwrap(), a, "{}", String::from_utf8_lossy(text));
+        for text in [
+            &b"{\n  \"b\": \"x\",\n  \"a\": 1\n}"[..],
+            br#"{"b":"x","a":1}"#,
+            br#"{ "a" : 1 , "b" : "x" }"#,
+        ] {
+            assert_eq!(
+                decode(text).unwrap(),
+                a,
+                "{}",
+                String::from_utf8_lossy(text)
+            );
         }
     }
 
     #[test]
     fn bytes_are_bounded_and_trailing_input_refused() {
-        assert!(decode(&vec![b' '; MAX_BYTES + 1]).unwrap_err().contains("bytes"));
+        assert!(
+            decode(&vec![b' '; MAX_BYTES + 1])
+                .unwrap_err()
+                .contains("bytes")
+        );
         assert!(decode(b"{} {}").is_err());
     }
 }

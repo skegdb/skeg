@@ -106,7 +106,9 @@ fn auth_failures() -> &'static Mutex<HashMap<IpAddr, AuthFail>> {
 /// True if `ip` has hit `AUTH_FAIL_MAX` failures inside the current window.
 fn auth_is_blocked(ip: IpAddr) -> bool {
     let now = Instant::now();
-    let map = auth_failures().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let map = auth_failures()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     map.get(&ip).is_some_and(|r| {
         now.duration_since(r.window_start) < AUTH_FAIL_WINDOW && r.count >= AUTH_FAIL_MAX
     })
@@ -117,7 +119,9 @@ fn auth_is_blocked(ip: IpAddr) -> bool {
 /// cannot grow without bound.
 fn auth_record_failure(ip: IpAddr) {
     let now = Instant::now();
-    let mut map = auth_failures().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut map = auth_failures()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     map.retain(|_, r| now.duration_since(r.window_start) < AUTH_FAIL_WINDOW);
     let entry = map.entry(ip).or_insert(AuthFail {
         count: 0,
@@ -175,15 +179,18 @@ fn scope_vindex_or_reject(tenant: TenantId, raw_name: &str) -> Result<String, Fr
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
     if !ok {
-        return Err(Frame::Error(
-            format!("ERR VINDEX name: 1-{} bytes, [A-Za-z0-9._-] only, no '..'", crate::shard::MAX_VINDEX_NAME),
-        ));
+        return Err(Frame::Error(format!(
+            "ERR VINDEX name: 1-{} bytes, [A-Za-z0-9._-] only, no '..'",
+            crate::shard::MAX_VINDEX_NAME
+        )));
     }
     // The limit is the scoped name's: a tenant's prefix takes from it.
     let scoped = scoped_vindex_name(tenant, raw_name);
     if scoped.len() > crate::shard::MAX_VINDEX_NAME {
         let most = crate::shard::MAX_VINDEX_NAME - (scoped.len() - raw_name.len());
-        return Err(Frame::Error(format!("ERR VINDEX name: at most {most} bytes for an authenticated tenant")));
+        return Err(Frame::Error(format!(
+            "ERR VINDEX name: at most {most} bytes for an authenticated tenant"
+        )));
     }
     Ok(scoped)
 }
@@ -213,7 +220,10 @@ impl ScopedKey {
 /// The stored form of `key` for `tenant`. The owner is in the key, whatever
 /// tenants are bound: the anonymous subject's `T ‖ k` is never T's `k`.
 fn scope_key(tenant: TenantId, key: &Bytes) -> ScopedKey {
-    ScopedKey { bytes: Bytes::from(skeg_core::keyspace::stored(tenant_u128(tenant), key)), tenant }
+    ScopedKey {
+        bytes: Bytes::from(skeg_core::keyspace::stored(tenant_u128(tenant), key)),
+        tenant,
+    }
 }
 
 /// How much spare decoder capacity to reserve before the next socket read.
@@ -373,15 +383,18 @@ fn frame_bound(frame: &Frame) -> Option<usize> {
         Frame::Integer(_) => 20,
         Frame::Bulk(b) => b.len(),
         Frame::Null => 0,
-        Frame::Array(items) | Frame::Set(items) | Frame::Push(items) => {
-            items.iter().try_fold(0usize, |sum, f| sum.checked_add(frame_bound(f)?))?
+        Frame::Array(items) | Frame::Set(items) | Frame::Push(items) => items
+            .iter()
+            .try_fold(0usize, |sum, f| sum.checked_add(frame_bound(f)?))?,
+        Frame::BlobError { code, message } => {
+            code.len().checked_add(message.len())?.checked_add(1)?
         }
-        Frame::BlobError { code, message } => code.len().checked_add(message.len())?.checked_add(1)?,
         Frame::Boolean(_) => 1,
         Frame::Double(_) => 32,
-        Frame::Map(pairs) => pairs
-            .iter()
-            .try_fold(0usize, |sum, (k, v)| sum.checked_add(frame_bound(k)?)?.checked_add(frame_bound(v)?))?,
+        Frame::Map(pairs) => pairs.iter().try_fold(0usize, |sum, (k, v)| {
+            sum.checked_add(frame_bound(k)?)?
+                .checked_add(frame_bound(v)?)
+        })?,
         Frame::Verbatim { data, .. } => data.len().checked_add(4)?,
         Frame::BigNumber(s) => s.len(),
     };
@@ -449,7 +462,8 @@ async fn flush_reply(
 /// Test probe: the listener key of every connection whose pipelined command
 /// has its reply ready, pushed once per command as its task ends.
 #[cfg(test)]
-pub(crate) static REPLY_READY: parking_lot::Mutex<Vec<Arc<str>>> = parking_lot::Mutex::new(Vec::new());
+pub(crate) static REPLY_READY: parking_lot::Mutex<Vec<Arc<str>>> =
+    parking_lot::Mutex::new(Vec::new());
 
 /// A reply that owns what it answers with: the frame, whose payloads carry
 /// their own credit, and the credit of its containers. Dropped frame first,
@@ -523,7 +537,9 @@ async fn flush_answer(
     other_capacity: usize,
 ) -> bool {
     let admitted = frame_bound(&reply.frame).and_then(|bound| {
-        let want = other_capacity.checked_add(out.capacity())?.checked_add(bound)?;
+        let want = other_capacity
+            .checked_add(out.capacity())?
+            .checked_add(bound)?;
         Some(budget.grow_to(want).map(|()| bound))
     });
     match admitted {
@@ -531,7 +547,11 @@ async fn flush_answer(
             let mut encoded = BytesMut::with_capacity(bound);
             let reserved = encoded.capacity();
             encode_frame(&reply.frame, version, &mut encoded);
-            debug_assert_eq!(encoded.capacity(), reserved, "the encoding outgrew its bound");
+            debug_assert_eq!(
+                encoded.capacity(),
+                reserved,
+                "the encoding outgrew its bound"
+            );
             let ok = stream.write_all(&encoded).await.is_ok();
             drop(encoded);
             drop(reply);
@@ -621,15 +641,34 @@ pub async fn handle_connection_resp3(
                 // The hold bound first, so it is dropped after the reply.
                 let (_hold, resp) = match h.await {
                     Ok(done) => (Some(done.hold), done.value),
-                    Err(_) => (None, Answered::Plain(Frame::Error("ERR internal task failure".into()))),
+                    Err(_) => (
+                        None,
+                        Answered::Plain(Frame::Error("ERR internal task failure".into())),
+                    ),
                 };
                 let held = decoder.capacity().saturating_add(reply_reserved as usize);
                 ok = match resp {
                     Answered::Plain(frame) => {
-                        flush_reply(&mut stream, &mut out, &frame, state.version, &mut budget, held).await
+                        flush_reply(
+                            &mut stream,
+                            &mut out,
+                            &frame,
+                            state.version,
+                            &mut budget,
+                            held,
+                        )
+                        .await
                     }
                     Answered::Payload(reply) => {
-                        flush_answer(&mut stream, &mut out, reply, state.version, &mut budget, held).await
+                        flush_answer(
+                            &mut stream,
+                            &mut out,
+                            reply,
+                            state.version,
+                            &mut budget,
+                            held,
+                        )
+                        .await
                     }
                 };
             }
@@ -678,7 +717,11 @@ pub async fn handle_connection_resp3(
                             #[cfg(test)]
                             let ready = Arc::clone(&fp_key);
                             let work = async move {
-                                let value = crate::shard::holding(hold.clone(), exec_pipelined(cmd, t, sh, be)).await;
+                                let value = crate::shard::holding(
+                                    hold.clone(),
+                                    exec_pipelined(cmd, t, sh, be),
+                                )
+                                .await;
                                 #[cfg(test)]
                                 REPLY_READY.lock().push(ready);
                                 crate::shard::Held { value, hold }
@@ -691,7 +734,15 @@ pub async fn handle_connection_resp3(
                             );
                             let msg = crate::admission::AdmissionError::from(e).wire_message();
                             let hold = budget.token();
-                            (tokio::spawn(async move { crate::shard::Held { value: Answered::Plain(Frame::Error(msg)), hold } }), 0)
+                            (
+                                tokio::spawn(async move {
+                                    crate::shard::Held {
+                                        value: Answered::Plain(Frame::Error(msg)),
+                                        hold,
+                                    }
+                                }),
+                                0,
+                            )
                         }
                     };
                     inflight.push_back(handle);
@@ -736,7 +787,10 @@ pub async fn handle_connection_resp3(
                                             &mut authenticated,
                                             &shards,
                                             tenant_backend.as_ref(),
-                                            Peer { ip: peer.map(|p| p.ip()), admin_channel },
+                                            Peer {
+                                                ip: peer.map(|p| p.ip()),
+                                                admin_channel,
+                                            },
                                             None,
                                         )
                                         .await
@@ -757,8 +811,14 @@ pub async fn handle_connection_resp3(
                                         &mut authenticated,
                                         &shards,
                                         tenant_backend.as_ref(),
-                                        Peer { ip: peer.map(|p| p.ip()), admin_channel },
-                                        Some(&mut ReadAdmission::new(&mut budget, held).with_work(work)),
+                                        Peer {
+                                            ip: peer.map(|p| p.ip()),
+                                            admin_channel,
+                                        },
+                                        Some(
+                                            &mut ReadAdmission::new(&mut budget, held)
+                                                .with_work(work),
+                                        ),
                                     )
                                     .await
                                 }
@@ -1411,13 +1471,21 @@ pub(crate) struct Peer {
 #[cfg(test)]
 impl Peer {
     /// No address, no channel: never the operator without a backend.
-    pub(crate) const UNKNOWN: Self = Self { ip: None, admin_channel: crate::AdminChannel::None };
+    pub(crate) const UNKNOWN: Self = Self {
+        ip: None,
+        admin_channel: crate::AdminChannel::None,
+    };
 }
 
 /// Whether the caller is the operator of the store-wide commands: a backend's
 /// verified admin, or - with no backend - a loopback peer of a server that
 /// opted into that channel. Nothing the command carries takes part.
-fn is_operator(tenant: TenantId, authenticated: bool, backend: Option<&Arc<dyn TenantBackend>>, peer: Peer) -> bool {
+fn is_operator(
+    tenant: TenantId,
+    authenticated: bool,
+    backend: Option<&Arc<dyn TenantBackend>>,
+    peer: Peer,
+) -> bool {
     let (known, loopback) = crate::admin_channel::peer_facts(peer.ip);
     crate::admin_channel::operator_granted(
         backend.is_some(),
@@ -1526,7 +1594,16 @@ async fn dispatch_command(
     };
     owned_by(
         admit,
-        run_command(cmd, state, tenant, authenticated, shards, tenant_backend, peer, read_admission),
+        run_command(
+            cmd,
+            state,
+            tenant,
+            authenticated,
+            shards,
+            tenant_backend,
+            peer,
+            read_admission,
+        ),
     )
     .await
 }
@@ -1535,7 +1612,10 @@ async fn dispatch_command(
 /// it sends, beside the hold already in force: the tenant's admitted work
 /// ends when the last of them is done - a write published, or dropped
 /// unserved - not when the caller's future goes.
-async fn owned_by<F: std::future::Future>(admit: Option<crate::tenant::AdmitGuard>, work: F) -> F::Output {
+async fn owned_by<F: std::future::Future>(
+    admit: Option<crate::tenant::AdmitGuard>,
+    work: F,
+) -> F::Output {
     let Some(admit) = admit else {
         return work.await;
     };
@@ -1555,7 +1635,10 @@ async fn run_command(
     read_admission: Option<&mut ReadAdmission<'_>>,
 ) -> Frame {
     let peer_ip = peer.ip;
-    let caller = Caller { tenant: *tenant, verified: *authenticated };
+    let caller = Caller {
+        tenant: *tenant,
+        verified: *authenticated,
+    };
     match cmd {
         Command::Hello(args) => {
             // Verify credentials when AUTH is supplied. When AUTH is
@@ -1578,8 +1661,12 @@ async fn run_command(
                         // after does not sign the connection in. The deadline
                         // ends with the first sign-in: a later login is the
                         // session's, under no deadline.
-                        let pre_auth = crate::auth_admission::current_pre_auth().filter(|p| !p.signed_in());
-                        if pre_auth.as_ref().is_some_and(|p| !p.in_time(tokio::time::Instant::now())) {
+                        let pre_auth =
+                            crate::auth_admission::current_pre_auth().filter(|p| !p.signed_in());
+                        if pre_auth
+                            .as_ref()
+                            .is_some_and(|p| !p.in_time(tokio::time::Instant::now()))
+                        {
                             return Frame::Error(PRE_AUTH_EXPIRED.into());
                         }
                         let verified = crate::auth_admission::verify(
@@ -1593,7 +1680,9 @@ async fn run_command(
                         .await;
                         match verified {
                             Err(message) => return Frame::Error(message.into()),
-                            Ok((Some(_), at)) if pre_auth.as_ref().is_some_and(|p| !p.in_time(at)) => {
+                            Ok((Some(_), at))
+                                if pre_auth.as_ref().is_some_and(|p| !p.in_time(at)) =>
+                            {
                                 return Frame::Error(PRE_AUTH_EXPIRED.into());
                             }
                             Ok((Some(tid), _)) => {
@@ -1637,24 +1726,25 @@ async fn run_command(
                 // No backend verifies credentials: an AUTH accepted here would
                 // mean nothing was checked. Refused before the HELLO applies,
                 // so the session is as it was.
-                return Frame::Error("ERR HELLO AUTH is not available on a server started without --tenant-auth".into());
+                return Frame::Error(
+                    "ERR HELLO AUTH is not available on a server started without --tenant-auth"
+                        .into(),
+                );
             }
             state.apply_hello_with(
                 &args,
                 SKEG_VERSION,
-                Some(server_capabilities(shards, tenant_backend.map(|b| &**b), *tenant)),
+                Some(server_capabilities(
+                    shards,
+                    tenant_backend.map(|b| &**b),
+                    *tenant,
+                )),
             )
         }
         Command::Ping(msg) => handle_ping(msg),
         Command::Echo(msg) => handle_echo(msg),
         Command::Get { key } => {
-            kv_get(
-                std::slice::from_ref(&key),
-                shards,
-                *tenant,
-                read_admission,
-            )
-            .await
+            kv_get(std::slice::from_ref(&key), shards, *tenant, read_admission).await
         }
         Command::Set { key, value } => kv_set(&[key, value], shards, *tenant, tenant_backend).await,
         Command::Append { key, value } => {
@@ -1662,34 +1752,14 @@ async fn run_command(
         }
         Command::Del { keys } => kv_del(&keys, shards, *tenant).await,
         Command::Exists { keys } => kv_exists(&keys, shards, *tenant).await,
-        Command::Mget { keys } => {
-            kv_mget(&keys, shards, *tenant, read_admission).await
-        }
+        Command::Mget { keys } => kv_mget(&keys, shards, *tenant, read_admission).await,
         Command::Mset { pairs } => {
             let args: Vec<Bytes> = pairs.into_iter().flat_map(|(k, v)| [k, v]).collect();
             kv_mset(&args, shards, *tenant, tenant_backend).await
         }
-        Command::Incr { key } => {
-            kv_incr_by(
-                std::slice::from_ref(&key),
-                shards,
-                1,
-                *tenant,
-            )
-            .await
-        }
-        Command::Decr { key } => {
-            kv_incr_by(
-                std::slice::from_ref(&key),
-                shards,
-                -1,
-                *tenant,
-            )
-            .await
-        }
-        Command::IncrBy { key, delta } => {
-            kv_incrby_apply(&key, delta, shards, *tenant).await
-        }
+        Command::Incr { key } => kv_incr_by(std::slice::from_ref(&key), shards, 1, *tenant).await,
+        Command::Decr { key } => kv_incr_by(std::slice::from_ref(&key), shards, -1, *tenant).await,
+        Command::IncrBy { key, delta } => kv_incrby_apply(&key, delta, shards, *tenant).await,
         Command::DecrBy { key, delta } => {
             // DECRBY semantics: subtract delta. Negating without underflow
             // check would silently wrap on i64::MIN; reject explicitly.
@@ -1706,7 +1776,9 @@ async fn run_command(
             typed_err("DENIED", "admin privileges required")
         }
         Command::SkegStats => skeg_stats(shards).await,
-        Command::SkegCapabilities => server_capabilities(shards, tenant_backend.map(|b| &**b), *tenant),
+        Command::SkegCapabilities => {
+            server_capabilities(shards, tenant_backend.map(|b| &**b), *tenant)
+        }
         Command::SkegShards => skeg_shards(shards).await,
         Command::SkegWhoami => skeg_whoami(*tenant, tenant_backend.is_some()),
         Command::SkegAuth { args } => skeg_auth(&args),
@@ -1738,7 +1810,11 @@ async fn run_command(
         }
         // Serve mode: refused before the backend is called, whatever backend
         // is mounted - a custom one included, whose effects nobody here sees.
-        Command::SkegTenantDelete { .. } | Command::SkegQuotaSet { .. } | Command::SkegQosSet { .. } if shards.is_read_only() => {
+        Command::SkegTenantDelete { .. }
+        | Command::SkegQuotaSet { .. }
+        | Command::SkegQosSet { .. }
+            if shards.is_read_only() =>
+        {
             serve_refuses_credentials()
         }
         Command::SkegTenantDelete { args } => {
@@ -1927,12 +2003,11 @@ struct VindexCreateSpec {
 /// a value that does not parse, `L` on a flat index, `L` of zero.
 fn parse_vindex_create(args: &[Bytes]) -> Result<VindexCreateSpec, Frame> {
     let keyword_at = |i: usize| {
-        args.get(i)
-            .is_some_and(|a| {
-                skeg_resp3::VINDEX_CREATE_KEYWORDS
-                    .iter()
-                    .any(|k| a.eq_ignore_ascii_case(k.as_bytes()))
-            })
+        args.get(i).is_some_and(|a| {
+            skeg_resp3::VINDEX_CREATE_KEYWORDS
+                .iter()
+                .any(|k| a.eq_ignore_ascii_case(k.as_bytes()))
+        })
     };
     let keyword_form = args.len() > 4 || keyword_at(2);
     if args.len() < 3 {
@@ -2319,10 +2394,11 @@ async fn tenant_delete_within(
     drain: std::time::Duration,
 ) -> Frame {
     use crate::tenant::QuotaAdminError as E;
-    let (backend, target) = match admin_target_by(&args[0], caller, ctx, |b, name| b.tenant_id_of(name)) {
-        Ok(t) => t,
-        Err(e) => return e,
-    };
+    let (backend, target) =
+        match admin_target_by(&args[0], caller, ctx, |b, name| b.tenant_id_of(name)) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
     if target == caller.tenant {
         // Its own command, admitted, would be waited on.
         return Frame::Error("ERR an admin cannot delete its own tenant".into());
@@ -2340,14 +2416,20 @@ async fn tenant_delete_within(
         #[cfg(any(test, feature = "failpoints"))]
         crate::failpoint::note_removal_waiting(Arc::as_ptr(backend) as *const () as usize);
         if tokio::time::Instant::now() >= deadline {
-            return removal_reply(&removal, Err(format!(
-                "ERR tenant revoked, {running} of its commands still running after {drain:?}: data not erased, retry"
-            )));
+            return removal_reply(
+                &removal,
+                Err(format!(
+                    "ERR tenant revoked, {running} of its commands still running after {drain:?}: data not erased, retry"
+                )),
+            );
         }
         // Polled; a notify on the last guard's drop if removals become frequent.
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    let erased = match shards.erase_tenant(tenant_u128(target), DEFAULT_DURABILITY).await {
+    let erased = match shards
+        .erase_tenant(tenant_u128(target), DEFAULT_DURABILITY)
+        .await
+    {
         Ok(counts) => Ok(counts),
         Err(e) => Err(match shard_error(&e, caller.tenant) {
             Frame::Error(m) => m,
@@ -2360,7 +2442,10 @@ async fn tenant_delete_within(
 /// A removal's reply once the identity part is decided, from what came after
 /// it (the wait, the erase). The identity outcome leads: a revocation not yet
 /// durable, or a quota row left, is said whatever failed next.
-fn removal_reply(removal: &Result<u64, crate::tenant::QuotaAdminError>, then: Result<(u64, u64), String>) -> Frame {
+fn removal_reply(
+    removal: &Result<u64, crate::tenant::QuotaAdminError>,
+    then: Result<(u64, u64), String>,
+) -> Frame {
     match (removal, then) {
         (Ok(logins), Ok((vindexes, keys))) => Frame::Array(vec![
             Frame::Integer(vindexes as i64),
@@ -2368,7 +2453,10 @@ fn removal_reply(removal: &Result<u64, crate::tenant::QuotaAdminError>, then: Re
             Frame::Integer(*logins as i64),
         ]),
         (Ok(_), Err(later)) => Frame::Error(later),
-        (Err(e), Ok(_)) => Frame::Error(format!("{}; the tenant's data is erased", quota_error(e, "identity removal"))),
+        (Err(e), Ok(_)) => Frame::Error(format!(
+            "{}; the tenant's data is erased",
+            quota_error(e, "identity removal")
+        )),
         (Err(e), Err(later)) => Frame::Error(format!(
             "{}; then: {}",
             quota_error(e, "identity removal"),
@@ -2960,7 +3048,10 @@ struct Caller {
 #[cfg(test)]
 impl Caller {
     fn signed_in(tenant: TenantId) -> Self {
-        Self { tenant, verified: true }
+        Self {
+            tenant,
+            verified: true,
+        }
     }
 }
 
@@ -2996,7 +3087,10 @@ fn admin_target_by<'a>(
 
 /// A credentials or quota mutation in serve mode.
 fn serve_refuses_credentials() -> Frame {
-    Frame::Error("ERR server is in serve mode (read-only): credentials and quotas are not changed".to_owned())
+    Frame::Error(
+        "ERR server is in serve mode (read-only): credentials and quotas are not changed"
+            .to_owned(),
+    )
 }
 
 /// `SKEG.QUOTA.SET tenant max_vectors max_disk_bytes`. Admin only: sets a
@@ -3032,10 +3126,19 @@ fn quota_error(e: &crate::tenant::QuotaAdminError, what: &str) -> String {
     match e {
         E::Unsupported => format!("ERR backend does not support {what}"),
         E::NotSaved(why) => format!("ERR {what} failed, nothing changed: {why}"),
-        E::NotDurable(why) => format!("NOTDURABLE {what} applied but not yet durable, retry to make it so: {why}"),
-        E::LimitsLeft { why, durable: true } => format!("ERR logins removed, quota row left, retry to remove it: {why}"),
-        E::LimitsLeft { why, durable: false } => {
-            format!("NOTDURABLE logins removed but not yet durable, quota row left, retry to finish: {why}")
+        E::NotDurable(why) => {
+            format!("NOTDURABLE {what} applied but not yet durable, retry to make it so: {why}")
+        }
+        E::LimitsLeft { why, durable: true } => {
+            format!("ERR logins removed, quota row left, retry to remove it: {why}")
+        }
+        E::LimitsLeft {
+            why,
+            durable: false,
+        } => {
+            format!(
+                "NOTDURABLE logins removed but not yet durable, quota row left, retry to finish: {why}"
+            )
         }
     }
 }
@@ -3186,13 +3289,17 @@ async fn skeg_vsearch_answer(args: &[Bytes], shards: &ShardSet, tenant: TenantId
             i += 1;
         } else if args[i].eq_ignore_ascii_case(b"EXPLAIN") {
             if explain {
-                return Answered::Plain(Frame::Error("ERR SKEG.VSEARCH EXPLAIN given twice".into()));
+                return Answered::Plain(Frame::Error(
+                    "ERR SKEG.VSEARCH EXPLAIN given twice".into(),
+                ));
             }
             explain = true;
             i += 1;
         } else if args[i].eq_ignore_ascii_case(b"FILTER") {
             let Some(expr) = args.get(i + 1) else {
-                return Answered::Plain(Frame::Error("ERR SKEG.VSEARCH FILTER needs an expression".into()));
+                return Answered::Plain(Frame::Error(
+                    "ERR SKEG.VSEARCH FILTER needs an expression".into(),
+                ));
             };
             let expr = match parse_utf8_arg(expr, "filter") {
                 Ok(s) => s,
@@ -3269,15 +3376,21 @@ async fn skeg_vsearch_answer(args: &[Bytes], shards: &ShardSet, tenant: TenantId
             Some(Ok(held)) => held,
             Some(Err(e)) => {
                 return Answered::Plain(shard_error(
-                    &crate::shard::ShardError::Admission(crate::admission::AdmissionError::MemoryAtRead(e)),
+                    &crate::shard::ShardError::Admission(
+                        crate::admission::AdmissionError::MemoryAtRead(e),
+                    ),
                     tenant,
                 ));
             }
             None => {
                 return Answered::Plain(shard_error(
-                    &crate::shard::ShardError::Admission(crate::admission::AdmissionError::MemoryAtRead(
-                        crate::memory::MemoryRejected::ArithmeticOverflow { requested: u64::MAX },
-                    )),
+                    &crate::shard::ShardError::Admission(
+                        crate::admission::AdmissionError::MemoryAtRead(
+                            crate::memory::MemoryRejected::ArithmeticOverflow {
+                                requested: u64::MAX,
+                            },
+                        ),
+                    ),
                     tenant,
                 ));
             }
@@ -3315,7 +3428,10 @@ async fn skeg_vsearch_answer(args: &[Bytes], shards: &ShardSet, tenant: TenantId
         None => hits,
     };
     if want_payload {
-        Answered::Payload(Reply { frame, overhead: answer.overhead.take() })
+        Answered::Payload(Reply {
+            frame,
+            overhead: answer.overhead.take(),
+        })
     } else {
         Answered::Plain(frame)
     }
@@ -3697,8 +3813,14 @@ async fn skeg_vindex_info(name: &[u8], shards: &ShardSet, tenant: TenantId) -> F
         (key("bytes_disk"), row.bytes_disk.map_or(Frame::Null, int)),
         (key("bytes_ram"), int(row.bytes_ram)),
         (key("bytes_mapped"), int(row.bytes_mapped)),
-        (key("graph_backing"), key(backing(row.graph_heap, row.graph_mapped))),
-        (key("codes_backing"), key(backing(row.codes_heap, row.codes_mapped))),
+        (
+            key("graph_backing"),
+            key(backing(row.graph_heap, row.graph_mapped)),
+        ),
+        (
+            key("codes_backing"),
+            key(backing(row.codes_heap, row.codes_mapped)),
+        ),
         (key("query_cache_bytes"), int(row.query_cache_heap)),
         (key("query_cache_budget"), int(row.query_cache_budget)),
         (key("created_at"), optional_ms(row.created_ms)),
@@ -3746,10 +3868,12 @@ async fn skeg_vindex_list(shards: &ShardSet, tenant: TenantId) -> Frame {
             for row in rows {
                 let (name, dim, kind, backend, n_vectors) =
                     (row.name, row.dim, row.kind, row.backend, row.n_vectors);
-                let visible_name: &str = if let Some(p) = prefix.as_deref() { match name.strip_prefix(p) {
-                    Some(rest) => rest,
-                    None => continue, // belongs to another tenant
-                } } else {
+                let visible_name: &str = if let Some(p) = prefix.as_deref() {
+                    match name.strip_prefix(p) {
+                        Some(rest) => rest,
+                        None => continue, // belongs to another tenant
+                    }
+                } else {
                     if name.contains("::") {
                         continue; // tenant-scoped name, hidden from ZERO
                     }
@@ -4030,7 +4154,11 @@ fn shard_error(e: &crate::shard::ShardError, tenant: TenantId) -> Frame {
             Frame::Error(format!(
                 "ERR [INDEX_FAULT] storage error: vindex '{public}' predates index generations: its \
                  copies cannot be certified as one index; {}",
-                if *convertible { crate::shard::convert_remedy!() } else { crate::shard::legacy_remedy!() }
+                if *convertible {
+                    crate::shard::convert_remedy!()
+                } else {
+                    crate::shard::legacy_remedy!()
+                }
             ))
         }
         crate::shard::ShardError::IndexNeedsConversion { index, form } => {
@@ -4066,12 +4194,7 @@ fn shard_error(e: &crate::shard::ShardError, tenant: TenantId) -> Frame {
 /// and the dispatcher has folded the sign for `DECRBY`. The legacy
 /// `kv_incrby_arg` path that re-parsed the integer is gone now that
 /// `skeg-resp3` carries the typed `delta: i64`.
-async fn kv_incrby_apply(
-    key: &Bytes,
-    delta: i64,
-    shards: &ShardSet,
-    tenant: TenantId,
-) -> Frame {
+async fn kv_incrby_apply(key: &Bytes, delta: i64, shards: &ShardSet, tenant: TenantId) -> Frame {
     let k = scope_key(tenant, key);
     incr_apply(k.as_bytes(), delta, shards, k.accounting_tenant()).await
 }
@@ -4259,7 +4382,10 @@ async fn read_holding(
     owner: u128,
     bytes: Vec<Bytes>,
     sizes: Vec<u32>,
-) -> ((Vec<Bytes>, Vec<u32>), Result<Vec<BoundedGet>, crate::shard::ShardError>) {
+) -> (
+    (Vec<Bytes>, Vec<u32>),
+    Result<Vec<BoundedGet>, crate::shard::ShardError>,
+) {
     let tenant = shards.tenant(owner);
     let read = tenant.mget_bounded(&bytes, &sizes);
     let r = match work {
@@ -4495,16 +4621,15 @@ async fn kv_append(
     }
 }
 
-async fn kv_del(
-    args: &[Bytes],
-    shards: &ShardSet,
-    tenant: TenantId,
-) -> Frame {
+async fn kv_del(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Frame {
     if args.is_empty() {
         return Frame::Error("ERR wrong number of arguments for 'DEL'".into());
     }
     // Every key before the first delete: a reserved one refuses them all.
-    if args.iter().any(|key| crate::shard::is_reserved_key(scope_key(tenant, key).as_bytes())) {
+    if args
+        .iter()
+        .any(|key| crate::shard::is_reserved_key(scope_key(tenant, key).as_bytes()))
+    {
         return shard_error(&crate::shard::reserved_key_refused(), tenant);
     }
     let mut count: i64 = 0;
@@ -4519,11 +4644,7 @@ async fn kv_del(
     Frame::Integer(count)
 }
 
-async fn kv_exists(
-    args: &[Bytes],
-    shards: &ShardSet,
-    tenant: TenantId,
-) -> Frame {
+async fn kv_exists(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Frame {
     if args.is_empty() {
         return Frame::Error("ERR wrong number of arguments for 'EXISTS'".into());
     }
@@ -4604,12 +4725,7 @@ async fn kv_mset(
     }
 }
 
-async fn kv_incr_by(
-    args: &[Bytes],
-    shards: &ShardSet,
-    sign: i64,
-    tenant: TenantId,
-) -> Frame {
+async fn kv_incr_by(args: &[Bytes], shards: &ShardSet, sign: i64, tenant: TenantId) -> Frame {
     if args.len() != 1 {
         return Frame::Error("ERR wrong number of arguments for 'INCR/DECR'".into());
     }
@@ -4620,10 +4736,18 @@ async fn kv_incr_by(
 async fn incr_apply(key: &Bytes, delta: i64, shards: &ShardSet, tenant: u128) -> Frame {
     use skeg_core::counter::Refused;
     // A KV error names no index, so no tenant is needed to descope one.
-    match shards.tenant(tenant).incr_by(key, delta, DEFAULT_DURABILITY).await {
+    match shards
+        .tenant(tenant)
+        .incr_by(key, delta, DEFAULT_DURABILITY)
+        .await
+    {
         Ok(Ok(new)) => Frame::Integer(new),
-        Ok(Err(Refused::NotInteger)) => typed_err("NOT_INTEGER", "value is not an integer or out of range"),
-        Ok(Err(Refused::Overflow)) => typed_err("INTEGER_OVERFLOW", "increment or decrement would overflow"),
+        Ok(Err(Refused::NotInteger)) => {
+            typed_err("NOT_INTEGER", "value is not an integer or out of range")
+        }
+        Ok(Err(Refused::Overflow)) => {
+            typed_err("INTEGER_OVERFLOW", "increment or decrement would overflow")
+        }
         Err(e) => shard_error(&e, TenantId::ZERO),
     }
 }
@@ -4732,7 +4856,11 @@ mod tests {
         let to = super::read_capacity(buf.len(), buf.capacity(), 400 * k);
         assert_eq!(to, 400 * k);
         super::grow_for_read(&mut buf, to);
-        assert_eq!(buf.capacity(), to, "the buffer grew past the ceiling it was charged for");
+        assert_eq!(
+            buf.capacity(),
+            to,
+            "the buffer grew past the ceiling it was charged for"
+        );
     }
 
     /// Room enough for a read is used before asking for more: near its
@@ -4741,11 +4869,26 @@ mod tests {
     fn a_read_uses_the_room_it_has_before_asking_for_more() {
         let k = 1024;
         assert_eq!(super::read_capacity(300 * k, 400 * k, 512 * k), 400 * k);
-        assert_eq!(super::read_capacity(0, 4096, 512 * k), 4096, "an idle connection stays small");
-        assert_eq!(super::read_capacity(300 * k, 300 * k, 400 * k), 400 * k, "growth stops at the ceiling");
-        assert!(super::read_capacity(400 * k, 400 * k, 400 * k) > 400 * k, "full at the ceiling: the frame does not fit");
+        assert_eq!(
+            super::read_capacity(0, 4096, 512 * k),
+            4096,
+            "an idle connection stays small"
+        );
+        assert_eq!(
+            super::read_capacity(300 * k, 300 * k, 400 * k),
+            400 * k,
+            "growth stops at the ceiling"
+        );
+        assert!(
+            super::read_capacity(400 * k, 400 * k, 400 * k) > 400 * k,
+            "full at the ceiling: the frame does not fit"
+        );
         let near = super::read_capacity(400 * k - 100, 400 * k, 400 * k);
-        assert_eq!(near, 400 * k, "the last bytes under the ceiling are read in place");
+        assert_eq!(
+            near,
+            400 * k,
+            "the last bytes under the ceiling are read in place"
+        );
     }
 
     /// A buffer grown to its ceiling is charged within the allowance, the
@@ -4755,7 +4898,10 @@ mod tests {
         for allowance in [1u64 << 20, 2 << 20, 5_636_096, 130 << 20] {
             let ceiling = super::read_ceiling(allowance, 0);
             let charged = crate::ingress::charge_for(ceiling);
-            assert!(charged <= allowance, "allowance {allowance}: {charged} charged at the ceiling");
+            assert!(
+                charged <= allowance,
+                "allowance {allowance}: {charged} charged at the ceiling"
+            );
         }
     }
 
@@ -4773,7 +4919,10 @@ mod tests {
             }
             len += 1024.min(capacity - len);
         }
-        assert!(copied <= 2 * total, "{copied} bytes copied for a {total}-byte frame");
+        assert!(
+            copied <= 2 * total,
+            "{copied} bytes copied for a {total}-byte frame"
+        );
     }
 
     /// The per-connection ceiling tracks the two caps it is built from - a
@@ -5281,8 +5430,14 @@ mod tests {
         let prefix = scoped_vindex_name(tenant, "").len();
         assert!(scope_vindex_or_reject(TenantId::ZERO, &"n".repeat(max)).is_ok());
         assert!(scope_vindex_or_reject(TenantId::ZERO, &"n".repeat(max + 1)).is_err());
-        assert_eq!(scope_vindex_or_reject(tenant, &"n".repeat(max - prefix)).unwrap().len(), max);
-        let Err(Frame::Error(e)) = scope_vindex_or_reject(tenant, &"n".repeat(max - prefix + 1)) else {
+        assert_eq!(
+            scope_vindex_or_reject(tenant, &"n".repeat(max - prefix))
+                .unwrap()
+                .len(),
+            max
+        );
+        let Err(Frame::Error(e)) = scope_vindex_or_reject(tenant, &"n".repeat(max - prefix + 1))
+        else {
             panic!("a scoped name past the limit was accepted")
         };
         assert!(e.contains(&format!("at most {}", max - prefix)), "{e}");
@@ -6548,8 +6703,7 @@ mod tests {
             .count();
         let registered = walkdir(root).into_iter().any(|p| {
             p.file_name().is_some_and(|f| f == "vindexes.registry")
-                && std::fs::read(&p)
-                    .is_ok_and(|b| b.windows(4).any(|w| w == b"docs"))
+                && std::fs::read(&p).is_ok_and(|b| b.windows(4).any(|w| w == b"docs"))
         });
         (dirs, registered)
     }
@@ -6963,13 +7117,7 @@ mod tests {
         let _ = kv_set(&args(&["k1", "v1"]), &shards, TenantId::ZERO, None).await;
         let _ = kv_set(&args(&["k3", "v3"]), &shards, TenantId::ZERO, None).await;
 
-        let resp = kv_mget(
-            &args(&["k1", "k2", "k3"]),
-            &shards,
-            TenantId::ZERO,
-            None,
-        )
-        .await;
+        let resp = kv_mget(&args(&["k1", "k2", "k3"]), &shards, TenantId::ZERO, None).await;
         match resp {
             Frame::Array(items) => {
                 assert_eq!(items.len(), 3);
@@ -7012,9 +7160,16 @@ mod tests {
         let shards = ShardSet::open(dir.path(), 4).unwrap();
         // Two keys that route apart, found rather than hard-coded: by their
         // stored form, which is what routes.
-        let on = |k: &str| crate::shard::shard_for(&skeg_core::keyspace::stored(0, k.as_bytes()), 4);
-        let a = (0u32..10_000).map(|i| format!("lga{i}")).find(|k| on(k) == 0).expect("a key on shard 0");
-        let b = (0u32..10_000).map(|i| format!("lgb{i}")).find(|k| on(k) == 1).expect("a key on shard 1");
+        let on =
+            |k: &str| crate::shard::shard_for(&skeg_core::keyspace::stored(0, k.as_bytes()), 4);
+        let a = (0u32..10_000)
+            .map(|i| format!("lga{i}"))
+            .find(|k| on(k) == 0)
+            .expect("a key on shard 0");
+        let b = (0u32..10_000)
+            .map(|i| format!("lgb{i}"))
+            .find(|k| on(k) == 1)
+            .expect("a key on shard 1");
 
         let (counts, _guard) = crate::admission::capture::counting();
         let before = skeg_telemetry::counter_value(skeg_telemetry::Counter::CrossSlotRefused);
@@ -7284,7 +7439,10 @@ mod tests {
             "{r:?}"
         );
         let kept = kv_get(&args(&["big"]), &shards, TenantId::ZERO, None).await;
-        assert!(matches!(kept, Frame::Bulk(ref b) if b.as_ref() == max.as_bytes()), "{kept:?}");
+        assert!(
+            matches!(kept, Frame::Bulk(ref b) if b.as_ref() == max.as_bytes()),
+            "{kept:?}"
+        );
     }
 
     #[tokio::test]
@@ -7369,7 +7527,9 @@ mod tests {
                 .collect()
         };
         let slots = |frame: Frame| -> Vec<Option<String>> {
-            let Frame::Array(items) = frame else { panic!("expected Array, got {frame:?}") };
+            let Frame::Array(items) = frame else {
+                panic!("expected Array, got {frame:?}")
+            };
             items
                 .into_iter()
                 .map(|item| match item {
@@ -7385,12 +7545,28 @@ mod tests {
                 slots.sort();
                 slots
             };
-            assert_eq!(sorted(got.clone()), sorted(want.clone()), "{who}: values under this tenant's keys");
+            assert_eq!(
+                sorted(got.clone()),
+                sorted(want.clone()),
+                "{who}: values under this tenant's keys"
+            );
             assert_eq!(got, want, "{who}: in the order asked");
         };
-        check("alice", slots(kv_mget(&args(&asked), &shards, alice, None).await), expect("alice", &|_| true));
-        check("bob", slots(kv_mget(&args(&asked), &shards, bob, None).await), expect("bob", &|i| i % 2 == 0));
-        check("anonymous", slots(kv_mget(&args(&asked), &shards, TenantId::ZERO, None).await), vec![None; ask.len()]);
+        check(
+            "alice",
+            slots(kv_mget(&args(&asked), &shards, alice, None).await),
+            expect("alice", &|_| true),
+        );
+        check(
+            "bob",
+            slots(kv_mget(&args(&asked), &shards, bob, None).await),
+            expect("bob", &|i| i % 2 == 0),
+        );
+        check(
+            "anonymous",
+            slots(kv_mget(&args(&asked), &shards, TenantId::ZERO, None).await),
+            vec![None; ask.len()],
+        );
     }
 
     #[tokio::test]
@@ -7679,7 +7855,8 @@ mod tests {
 
         {
             let shards = ShardSet::open(dir.path(), 1).unwrap();
-            let created = skeg_vindex_create(&args(&["idx", "8", "int8", "disk"]), &shards, t).await;
+            let created =
+                skeg_vindex_create(&args(&["idx", "8", "int8", "disk"]), &shards, t).await;
             assert!(matches!(&created, Frame::Simple(s) if s == "OK"));
             for (id, who) in [("1", "user=bob"), ("2", "user=alice")] {
                 let set = skeg_vset(
@@ -8757,7 +8934,16 @@ mod tests {
                     let dim = dim.to_string();
                     let persistence = if on_disk { "durable" } else { "ephemeral" };
                     let created = skeg_vindex_create(
-                        &args(&[&name, &dim, "KIND", kind, "BACKEND", home, "PERSISTENCE", persistence]),
+                        &args(&[
+                            &name,
+                            &dim,
+                            "KIND",
+                            kind,
+                            "BACKEND",
+                            home,
+                            "PERSISTENCE",
+                            persistence,
+                        ]),
                         shards,
                         tenant,
                     )
@@ -8774,7 +8960,16 @@ mod tests {
                 let odd = (multiple + 1).to_string();
                 let persistence = if on_disk { "durable" } else { "ephemeral" };
                 let refused = skeg_vindex_create(
-                    &args(&["odd", &odd, "KIND", kind, "BACKEND", home, "PERSISTENCE", persistence]),
+                    &args(&[
+                        "odd",
+                        &odd,
+                        "KIND",
+                        kind,
+                        "BACKEND",
+                        home,
+                        "PERSISTENCE",
+                        persistence,
+                    ]),
                     &shards,
                     tenant,
                 )
@@ -8995,15 +9190,41 @@ mod tests {
         let table: Vec<(E, &str)> = vec![
             (E::NotFound { index: ix() }, "NOT_FOUND"),
             (E::AlreadyExists(ix()), "EXISTS"),
-            (E::DimMismatch { index: ix(), expected: 4, got: 3 }, "DIM_MISMATCH"),
+            (
+                E::DimMismatch {
+                    index: ix(),
+                    expected: 4,
+                    got: 3,
+                },
+                "DIM_MISMATCH",
+            ),
             (E::InvalidRequest("bad".into()), "INVALID"),
             (E::IndexUnreadable { index: ix() }, "INDEX_FAULT"),
             (E::IndexStateUnknown { index: ix() }, "INDEX_FAULT"),
-            (E::IndexIncomplete { index: ix(), held: 1, of: 2 }, "INDEX_FAULT"),
+            (
+                E::IndexIncomplete {
+                    index: ix(),
+                    held: 1,
+                    of: 2,
+                },
+                "INDEX_FAULT",
+            ),
             (E::ShardsDisagree { index: ix() }, "INDEX_FAULT"),
             (E::IndexInconsistent { index: ix() }, "INDEX_FAULT"),
-            (E::IndexPredatesGenerations { index: ix(), convertible: false }, "INDEX_FAULT"),
-            (E::IndexNeedsConversion { index: ix(), form: crate::shard::LegacyForm::Of07 }, "NEEDS_CONVERSION"),
+            (
+                E::IndexPredatesGenerations {
+                    index: ix(),
+                    convertible: false,
+                },
+                "INDEX_FAULT",
+            ),
+            (
+                E::IndexNeedsConversion {
+                    index: ix(),
+                    form: crate::shard::LegacyForm::Of07,
+                },
+                "NEEDS_CONVERSION",
+            ),
             (E::Storage("disk".into()), "STORAGE"),
             (E::Unavailable, "STORAGE"),
             (E::Busy, "BUSY"),
@@ -9012,22 +9233,36 @@ mod tests {
             let Frame::Error(line) = shard_error(&e, TenantId::ZERO) else {
                 panic!("{e:?}: an error line");
             };
-            let word = if code == "BUSY" { "BACKPRESSURE" } else { "ERR" };
-            assert!(line.starts_with(&format!("{word} [{code}] ")), "{e:?}: {line}");
+            let word = if code == "BUSY" {
+                "BACKPRESSURE"
+            } else {
+                "ERR"
+            };
+            assert!(
+                line.starts_with(&format!("{word} [{code}] ")),
+                "{e:?}: {line}"
+            );
         }
         // CROSSSLOT names itself and a backend's line passes as written.
         let cross = crate::admission::AdmissionError::CrossSlot.wire_message();
-        assert!(cross.starts_with("CROSSSLOT ") && !cross.contains('['), "{cross}");
+        assert!(
+            cross.starts_with("CROSSSLOT ") && !cross.contains('['),
+            "{cross}"
+        );
         let backend = crate::admission::AdmissionError::Backend {
             message: "RATELIMITED tenant request rate exceeded".into(),
         };
-        assert_eq!(backend.wire_message(), "RATELIMITED tenant request rate exceeded");
+        assert_eq!(
+            backend.wire_message(),
+            "RATELIMITED tenant request rate exceeded"
+        );
     }
 
     /// A command the parser refuses is `ERR [SYNTAX] ...`.
     #[test]
     fn a_parse_refusal_is_syntax() {
-        let reply = Refusal::Parse(skeg_resp3::CommandError::WrongArity { command: "GET" }).into_frame();
+        let reply =
+            Refusal::Parse(skeg_resp3::CommandError::WrongArity { command: "GET" }).into_frame();
         assert!(
             matches!(reply, Frame::Error(ref e) if e == "ERR [SYNTAX] wrong number of arguments for 'GET'"),
             "{reply:?}"
@@ -9050,9 +9285,13 @@ mod tests {
 
         let name = "n".repeat(at("index_name_max_bytes"));
         let made = skeg_vindex_create(&args(&[&name, "4", "int8", "disk"]), &shards, tenant).await;
-        assert!(matches!(made, Frame::Simple(ref s) if s == "OK"), "{made:?}");
+        assert!(
+            matches!(made, Frame::Simple(ref s) if s == "OK"),
+            "{made:?}"
+        );
         let past = format!("{name}n");
-        let refused = skeg_vindex_create(&args(&[&past, "4", "int8", "disk"]), &shards, tenant).await;
+        let refused =
+            skeg_vindex_create(&args(&[&past, "4", "int8", "disk"]), &shards, tenant).await;
         assert!(matches!(refused, Frame::Error(_)), "{refused:?}");
 
         let v = vec_arg(&[1.0, 0.0, 0.0, 0.0]);
@@ -9070,7 +9309,10 @@ mod tests {
         let ok = vset(at("payload_max_bytes")).await;
         assert!(matches!(ok, Frame::Simple(ref s) if s == "OK"), "{ok:?}");
         let over = vset(at("payload_max_bytes") + 1).await;
-        assert!(matches!(over, Frame::Error(ref e) if e.contains("payload bytes")), "{over:?}");
+        assert!(
+            matches!(over, Frame::Error(ref e) if e.contains("payload bytes")),
+            "{over:?}"
+        );
 
         // Exactly the item cap is one array of answers, one per item.
         let mut items = vec![Bytes::from(name.clone())];
@@ -9099,9 +9341,15 @@ mod tests {
             ]
         };
         let exact = skeg_vmset(&two(0), &shards, tenant, None).await;
-        assert!(matches!(exact, Frame::Array(ref a) if a.len() == 2), "{exact:?}");
+        assert!(
+            matches!(exact, Frame::Array(ref a) if a.len() == 2),
+            "{exact:?}"
+        );
         let over = skeg_vmset(&two(4), &shards, tenant, None).await;
-        assert!(matches!(over, Frame::Error(ref e) if e.contains("vector bytes")), "{over:?}");
+        assert!(
+            matches!(over, Frame::Error(ref e) if e.contains("vector bytes")),
+            "{over:?}"
+        );
     }
 
     /// One error for a whole `SKEG.VMSET` applies none of its items, and the
@@ -9113,12 +9361,27 @@ mod tests {
         let t = TenantId::ZERO;
         let old = vec_arg(&[1.0, 0.0, 0.0, 0.0]);
         let new = vec_arg(&[0.0, 1.0, 0.0, 0.0]);
-        let item = |id: &'static str, v: &Bytes, payload: Bytes| [Bytes::from_static(id.as_bytes()), v.clone(), payload];
+        let item = |id: &'static str, v: &Bytes, payload: Bytes| {
+            [Bytes::from_static(id.as_bytes()), v.clone(), payload]
+        };
         {
             let shards = ShardSet::open(dir.path(), 2).unwrap();
             let made = skeg_vindex_create(&args(&["docs", "4", "int8", "disk"]), &shards, t).await;
-            assert!(matches!(made, Frame::Simple(ref s) if s == "OK"), "{made:?}");
-            let set = skeg_vset(&[Bytes::from_static(b"docs"), Bytes::from_static(b"1"), old.clone()], &shards, t, None).await;
+            assert!(
+                matches!(made, Frame::Simple(ref s) if s == "OK"),
+                "{made:?}"
+            );
+            let set = skeg_vset(
+                &[
+                    Bytes::from_static(b"docs"),
+                    Bytes::from_static(b"1"),
+                    old.clone(),
+                ],
+                &shards,
+                t,
+                None,
+            )
+            .await;
             assert!(matches!(set, Frame::Simple(ref s) if s == "OK"), "{set:?}");
 
             // Each batch overwrites row 1 and adds row 2, and is refused whole.
@@ -9126,13 +9389,37 @@ mod tests {
             let too_big = Bytes::from(vec![b'p'; MAX_PAYLOAD_BYTES + 1]);
             let wide = Bytes::from(vec![0u8; MAX_VMSET_BYTES]);
             let refused: Vec<(&str, Vec<Bytes>)> = vec![
-                ("arity", [name.clone()].into_iter().chain(item("1", &new, Bytes::new())).chain([Bytes::from_static(b"2")]).collect()),
-                ("payload", [name.clone()].into_iter().chain(item("1", &new, Bytes::new())).chain(item("2", &new, too_big)).collect()),
-                ("vector bytes", [name.clone()].into_iter().chain(item("1", &new, Bytes::new())).chain(item("2", &wide, Bytes::new())).collect()),
+                (
+                    "arity",
+                    [name.clone()]
+                        .into_iter()
+                        .chain(item("1", &new, Bytes::new()))
+                        .chain([Bytes::from_static(b"2")])
+                        .collect(),
+                ),
+                (
+                    "payload",
+                    [name.clone()]
+                        .into_iter()
+                        .chain(item("1", &new, Bytes::new()))
+                        .chain(item("2", &new, too_big))
+                        .collect(),
+                ),
+                (
+                    "vector bytes",
+                    [name.clone()]
+                        .into_iter()
+                        .chain(item("1", &new, Bytes::new()))
+                        .chain(item("2", &wide, Bytes::new()))
+                        .collect(),
+                ),
             ];
             for (what, batch) in refused {
                 let reply = skeg_vmset(&batch, &shards, t, None).await;
-                assert!(matches!(reply, Frame::Error(_)), "{what}: one error for the whole batch, got {reply:?}");
+                assert!(
+                    matches!(reply, Frame::Error(_)),
+                    "{what}: one error for the whole batch, got {reply:?}"
+                );
             }
 
             // A mixed batch: row 3 is written, the short vector is refused alone.
@@ -9144,20 +9431,41 @@ mod tests {
             let Frame::Array(answers) = skeg_vmset(&mixed, &shards, t, None).await else {
                 panic!("a mixed batch answers per item");
             };
-            assert!(matches!(answers[0], Frame::Simple(ref s) if s == "OK"), "{answers:?}");
-            assert!(matches!(answers[1], Frame::Error(ref e) if e.starts_with("ERR [DIM_MISMATCH] ")), "{answers:?}");
+            assert!(
+                matches!(answers[0], Frame::Simple(ref s) if s == "OK"),
+                "{answers:?}"
+            );
+            assert!(
+                matches!(answers[1], Frame::Error(ref e) if e.starts_with("ERR [DIM_MISMATCH] ")),
+                "{answers:?}"
+            );
             shards.shutdown().await.unwrap();
         }
         let shards = ShardSet::open(dir.path(), 2).unwrap();
         let get = |id: &'static str| {
-            let a = [Bytes::from_static(b"docs"), Bytes::from_static(id.as_bytes())];
+            let a = [
+                Bytes::from_static(b"docs"),
+                Bytes::from_static(id.as_bytes()),
+            ];
             let shards = &shards;
             async move { skeg_vget(&a, shards, t).await }
         };
-        assert!(matches!(get("1").await, Frame::Bulk(ref b) if *b == old), "row 1 keeps its vector");
-        assert!(matches!(get("2").await, Frame::Null), "row 2 was never written");
-        assert!(matches!(get("3").await, Frame::Bulk(ref b) if *b == new), "the item that succeeded stays");
-        assert!(matches!(get("4").await, Frame::Null), "the refused item is absent");
+        assert!(
+            matches!(get("1").await, Frame::Bulk(ref b) if *b == old),
+            "row 1 keeps its vector"
+        );
+        assert!(
+            matches!(get("2").await, Frame::Null),
+            "row 2 was never written"
+        );
+        assert!(
+            matches!(get("3").await, Frame::Bulk(ref b) if *b == new),
+            "the item that succeeded stays"
+        );
+        assert!(
+            matches!(get("4").await, Frame::Null),
+            "the refused item is absent"
+        );
         shards.shutdown().await.unwrap();
     }
 
@@ -9168,13 +9476,21 @@ mod tests {
         let (_dir, shards) = fresh_shards().await;
         let tenant = TenantId::from_bytes([7; 16]);
         let caps = caps_map(&capabilities_as(&shards, None, tenant).await);
-        let most = usize::try_from(int(&caps_map(&caps["limits"])["index_name_max_bytes"])).unwrap();
-        assert_eq!(most, crate::shard::MAX_VINDEX_NAME - scoped_vindex_name(tenant, "").len());
+        let most =
+            usize::try_from(int(&caps_map(&caps["limits"])["index_name_max_bytes"])).unwrap();
+        assert_eq!(
+            most,
+            crate::shard::MAX_VINDEX_NAME - scoped_vindex_name(tenant, "").len()
+        );
         let name = "t".repeat(most);
         let made = skeg_vindex_create(&args(&[&name, "4", "int8", "disk"]), &shards, tenant).await;
-        assert!(matches!(made, Frame::Simple(ref s) if s == "OK"), "{made:?}");
+        assert!(
+            matches!(made, Frame::Simple(ref s) if s == "OK"),
+            "{made:?}"
+        );
         let past = format!("{name}t");
-        let refused = skeg_vindex_create(&args(&[&past, "4", "int8", "disk"]), &shards, tenant).await;
+        let refused =
+            skeg_vindex_create(&args(&[&past, "4", "int8", "disk"]), &shards, tenant).await;
         assert!(
             matches!(refused, Frame::Error(ref e) if e.contains(&format!("at most {most} bytes"))),
             "{refused:?}"
@@ -9680,25 +9996,44 @@ mod tests {
         shards.vindex_create("rowdocs", 4, 4, 1).await.unwrap();
         let vec = [1.0f32, 0.0, 0.5, 2.0];
         let set = |id: &'static str, payload: Option<&'static [u8]>| {
-            let mut a = vec![Bytes::from_static(b"rowdocs"), Bytes::from_static(id.as_bytes()), vec_arg(&vec)];
+            let mut a = vec![
+                Bytes::from_static(b"rowdocs"),
+                Bytes::from_static(id.as_bytes()),
+                vec_arg(&vec),
+            ];
             if let Some(p) = payload {
                 a.push(Bytes::from_static(b"PAYLOAD"));
                 a.push(Bytes::from_static(p));
             }
             a
         };
-        assert_eq!(skeg_vset(&set("1", Some(b"lang=it")), &shards, tenant, None).await, Frame::Simple("OK".into()));
-        assert_eq!(skeg_vset(&set("2", Some(b"")), &shards, tenant, None).await, Frame::Simple("OK".into()));
-        assert_eq!(skeg_vset(&set("3", None), &shards, tenant, None).await, Frame::Simple("OK".into()));
+        assert_eq!(
+            skeg_vset(&set("1", Some(b"lang=it")), &shards, tenant, None).await,
+            Frame::Simple("OK".into())
+        );
+        assert_eq!(
+            skeg_vset(&set("2", Some(b"")), &shards, tenant, None).await,
+            Frame::Simple("OK".into())
+        );
+        assert_eq!(
+            skeg_vset(&set("3", None), &shards, tenant, None).await,
+            Frame::Simple("OK".into())
+        );
         let incarnation = match skeg_vindex_info(b"rowdocs", &shards, tenant).await {
             Frame::Map(fields) => fields
                 .into_iter()
-                .find(|(k, _)| matches!(k, Frame::Bulk(b) if &b[..] == b"incarnation") || matches!(k, Frame::Simple(s) if s == "incarnation"))
+                .find(|(k, _)| {
+                    matches!(k, Frame::Bulk(b) if &b[..] == b"incarnation")
+                        || matches!(k, Frame::Simple(s) if s == "incarnation")
+                })
                 .map(|(_, v)| v)
                 .expect("INFO names the incarnation"),
             other => panic!("INFO: {other:?}"),
         };
-        assert!(matches!(incarnation, Frame::Bulk(ref b) if b.len() == 32), "{incarnation:?}");
+        assert!(
+            matches!(incarnation, Frame::Bulk(ref b) if b.len() == 32),
+            "{incarnation:?}"
+        );
 
         let row = |id: &str, word: &str| args(&["rowdocs", id, word]);
         let raw = vec_arg(&vec);
@@ -9707,7 +10042,9 @@ mod tests {
         };
         assert_eq!(one[0], Frame::Bulk(raw.clone()));
         assert_eq!(one[1], Frame::Bulk(Bytes::from_static(b"lang=it")));
-        assert!(matches!(one[2], Frame::Bulk(ref v) if std::str::from_utf8(v).unwrap().parse::<u64>().unwrap() > 0));
+        assert!(
+            matches!(one[2], Frame::Bulk(ref v) if std::str::from_utf8(v).unwrap().parse::<u64>().unwrap() > 0)
+        );
         assert_eq!(one[3], incarnation);
         assert_eq!(one.len(), 4);
 
@@ -9724,12 +10061,23 @@ mod tests {
         // No live row: three Nulls and the incarnation.
         assert_eq!(
             skeg_vget(&row("9", "WITHPAYLOAD"), &shards, tenant).await,
-            Frame::Array(vec![Frame::Null, Frame::Null, Frame::Null, incarnation.clone()])
+            Frame::Array(vec![
+                Frame::Null,
+                Frame::Null,
+                Frame::Null,
+                incarnation.clone()
+            ])
         );
 
         // The plain form is the vector alone, as before.
-        assert_eq!(skeg_vget(&args(&["rowdocs", "1"]), &shards, tenant).await, Frame::Bulk(raw));
-        assert_eq!(skeg_vget(&args(&["rowdocs", "9"]), &shards, tenant).await, Frame::Null);
+        assert_eq!(
+            skeg_vget(&args(&["rowdocs", "1"]), &shards, tenant).await,
+            Frame::Bulk(raw)
+        );
+        assert_eq!(
+            skeg_vget(&args(&["rowdocs", "9"]), &shards, tenant).await,
+            Frame::Null
+        );
     }
 
     /// A WITHPAYLOAD read of `docs` `id` whose first two re-checks see an
@@ -9769,20 +10117,30 @@ mod tests {
         let mut reader = tokio::spawn({
             let shards = shards.clone();
             async move {
-                let a = [Bytes::from_static(name.as_bytes()), Bytes::from(id.to_string()), Bytes::from_static(b"WITHPAYLOAD")];
+                let a = [
+                    Bytes::from_static(name.as_bytes()),
+                    Bytes::from(id.to_string()),
+                    Bytes::from_static(b"WITHPAYLOAD"),
+                ];
                 skeg_vget(&a, &shards, tenant).await
             }
         });
         for attempt in 1..=2u8 {
-            search_reached_or_ended(SearchFailpoint::RowReadBeforeRecheck, name, &mut reader).await.unwrap();
+            search_reached_or_ended(SearchFailpoint::RowReadBeforeRecheck, name, &mut reader)
+                .await
+                .unwrap();
             arm_search_gate_at(SearchFailpoint::PayloadReadHolds, &key);
             write(f32::from(attempt)).await;
             release_search_gate_at(SearchFailpoint::RowReadBeforeRecheck, name);
-            search_reached_or_ended(SearchFailpoint::PayloadReadHolds, &key, &mut reader).await.unwrap();
+            search_reached_or_ended(SearchFailpoint::PayloadReadHolds, &key, &mut reader)
+                .await
+                .unwrap();
             arm_search_gate_at(SearchFailpoint::RowReadBeforeRecheck, name);
             release_search_gate_at(SearchFailpoint::PayloadReadHolds, &key);
         }
-        search_reached_or_ended(SearchFailpoint::RowReadBeforeRecheck, name, &mut reader).await.unwrap();
+        search_reached_or_ended(SearchFailpoint::RowReadBeforeRecheck, name, &mut reader)
+            .await
+            .unwrap();
         last.await;
         release_search_gate_at(SearchFailpoint::RowReadBeforeRecheck, name);
         reader.await.unwrap()
@@ -9795,9 +10153,12 @@ mod tests {
         let (dir, shards) = explain_fixture_named("disk", name).await;
         let reply = third_recheck_sees(&shards, name, 7_200_001, async {
             assert!(shards.control_handle().evict(0, name).await.unwrap());
-            let graph = walkdir_find(&dir.path().join("shard-0").join(format!("vindex-{name}")), "graph.vmn")
-                .or_else(|| walkdir_find(dir.path(), "graph.vmn"))
-                .expect("a base graph on disk");
+            let graph = walkdir_find(
+                &dir.path().join("shard-0").join(format!("vindex-{name}")),
+                "graph.vmn",
+            )
+            .or_else(|| walkdir_find(dir.path(), "graph.vmn"))
+            .expect("a base graph on disk");
             std::fs::write(&graph, b"not a graph").unwrap();
         })
         .await;
@@ -9830,7 +10191,9 @@ mod tests {
         .await;
         assert_eq!(
             reply,
-            Frame::Error("BACKPRESSURE [BUSY] the row changed during each of 3 reads; retry".into())
+            Frame::Error(
+                "BACKPRESSURE [BUSY] the row changed during each of 3 reads; retry".into()
+            )
         );
         assert_eq!(
             Frame::Error(crate::admission::AdmissionError::Busy.wire_message()),
@@ -9849,9 +10212,13 @@ mod tests {
             Frame::Bulk(Bytes::from(format!("{:032x}", u128::MAX))),
         ]);
         assert!(frame_upper_bound(&worst) <= vget_row_reply_upper_bound());
-        let cmd = Command::SkegVget { args: args(&["d", "1", "WITHPAYLOAD"]) };
+        let cmd = Command::SkegVget {
+            args: args(&["d", "1", "WITHPAYLOAD"]),
+        };
         assert_eq!(reply_upper_bound(&cmd), Some(vget_row_reply_upper_bound()));
-        let plain = Command::SkegVget { args: args(&["d", "1"]) };
+        let plain = Command::SkegVget {
+            args: args(&["d", "1"]),
+        };
         assert_eq!(reply_upper_bound(&plain), Some(vget_reply_upper_bound()));
     }
 
@@ -10154,7 +10521,10 @@ mod tests {
              of vindex 'docs'"
         );
         let Frame::Error(legacy) = shard_error(
-            &crate::shard::ShardError::IndexPredatesGenerations { index: scoped.clone(), convertible: false },
+            &crate::shard::ShardError::IndexPredatesGenerations {
+                index: scoped.clone(),
+                convertible: false,
+            },
             tenant,
         ) else {
             panic!("an error frame");
@@ -10166,7 +10536,10 @@ mod tests {
              rows from their source into a new store"
         );
         let Frame::Error(of07) = shard_error(
-            &crate::shard::ShardError::IndexPredatesGenerations { index: scoped.clone(), convertible: true },
+            &crate::shard::ShardError::IndexPredatesGenerations {
+                index: scoped.clone(),
+                convertible: true,
+            },
             tenant,
         ) else {
             panic!("an error frame");
@@ -10196,9 +10569,13 @@ mod tests {
                  source into a new store",
             ),
         ] {
-            let Frame::Error(got) =
-                shard_error(&crate::shard::ShardError::IndexNeedsConversion { index: scoped.clone(), form }, tenant)
-            else {
+            let Frame::Error(got) = shard_error(
+                &crate::shard::ShardError::IndexNeedsConversion {
+                    index: scoped.clone(),
+                    form,
+                },
+                tenant,
+            ) else {
                 panic!("an error frame");
             };
             assert_eq!(got, line, "{form:?}");
@@ -10354,11 +10731,22 @@ mod tests {
         let _ = kv_set(&args(&["b", "2"]), &shards, TenantId::ZERO, None).await;
         let mut reserved = b"\0vpdocs".to_vec();
         reserved.extend_from_slice(&7u64.to_le_bytes());
-        let keys = [Bytes::from_static(b"a"), Bytes::from(reserved), Bytes::from_static(b"b")];
+        let keys = [
+            Bytes::from_static(b"a"),
+            Bytes::from(reserved),
+            Bytes::from_static(b"b"),
+        ];
         let f = kv_del(&keys, &shards, TenantId::ZERO).await;
-        assert!(matches!(&f, Frame::Error(e) if e.contains("reserved")), "{f:?}");
-        assert!(matches!(kv_get(&args(&["a"]), &shards, TenantId::ZERO, None).await, Frame::Bulk(ref v) if &v[..] == b"1"));
-        assert!(matches!(kv_get(&args(&["b"]), &shards, TenantId::ZERO, None).await, Frame::Bulk(ref v) if &v[..] == b"2"));
+        assert!(
+            matches!(&f, Frame::Error(e) if e.contains("reserved")),
+            "{f:?}"
+        );
+        assert!(
+            matches!(kv_get(&args(&["a"]), &shards, TenantId::ZERO, None).await, Frame::Bulk(ref v) if &v[..] == b"1")
+        );
+        assert!(
+            matches!(kv_get(&args(&["b"]), &shards, TenantId::ZERO, None).await, Frame::Bulk(ref v) if &v[..] == b"2")
+        );
         shards.shutdown().await.unwrap();
     }
 }
@@ -10633,12 +11021,20 @@ mod command_qos_tests {
             mutations: AtomicUsize::new(0),
         });
         let backend: Arc<dyn TenantBackend> = observed.clone();
-        let reply = skeg_qos_set(&args(&["acme", "1", "2", "3"]), Caller::signed_in(id()), Some(&backend));
+        let reply = skeg_qos_set(
+            &args(&["acme", "1", "2", "3"]),
+            Caller::signed_in(id()),
+            Some(&backend),
+        );
         assert!(
             matches!(&reply, Frame::Error(message) if message.contains("support")),
             "unavailable QoS SET returned success: {reply:?}"
         );
-        assert_eq!(observed.mutations.load(Ordering::SeqCst), 0, "the mutator of a backend without QoS was called");
+        assert_eq!(
+            observed.mutations.load(Ordering::SeqCst),
+            0,
+            "the mutator of a backend without QoS was called"
+        );
     }
     #[tokio::test]
     async fn ordinary_tenant_does_not_reach_the_qos_mutator() {
@@ -10715,7 +11111,11 @@ mod command_qos_tests {
         fn qos(&self, _: TenantId) -> crate::TenantQos {
             self.stored.lock().unwrap().unwrap_or_default()
         }
-        fn set_qos(&self, _: TenantId, qos: crate::TenantQos) -> Result<(), crate::QuotaAdminError> {
+        fn set_qos(
+            &self,
+            _: TenantId,
+            qos: crate::TenantQos,
+        ) -> Result<(), crate::QuotaAdminError> {
             self.mutations.fetch_add(1, Ordering::SeqCst);
             *self.stored.lock().unwrap() = Some(qos);
             Ok(())
@@ -10728,7 +11128,14 @@ mod command_qos_tests {
             mutations: AtomicUsize::new(0),
         });
         let backend: Arc<dyn TenantBackend> = observed.clone();
-        assert!(matches!(skeg_qos_set(&args(&["acme", "1", "*", "3"]), Caller::signed_in(id()), Some(&backend)), Frame::Simple(_)));
+        assert!(matches!(
+            skeg_qos_set(
+                &args(&["acme", "1", "*", "3"]),
+                Caller::signed_in(id()),
+                Some(&backend)
+            ),
+            Frame::Simple(_)
+        ));
         assert_eq!(observed.mutations.load(Ordering::SeqCst), 1);
         let bulk = |s: &str| Frame::Bulk(Bytes::copy_from_slice(s.as_bytes()));
         assert_eq!(
@@ -10758,31 +11165,61 @@ mod command_scope_tests {
         }
     }
     fn local(channel: crate::AdminChannel) -> Peer {
-        Peer { ip: Some("127.0.0.1".parse().unwrap()), admin_channel: channel }
+        Peer {
+            ip: Some("127.0.0.1".parse().unwrap()),
+            admin_channel: channel,
+        }
     }
 
     #[test]
     fn a_backend_admin_must_be_authenticated() {
         let backend: Arc<dyn TenantBackend> = Arc::new(Backend);
-        assert!(!is_operator(admin(), false, Some(&backend), Peer::UNKNOWN), "admin id, not authenticated");
+        assert!(
+            !is_operator(admin(), false, Some(&backend), Peer::UNKNOWN),
+            "admin id, not authenticated"
+        );
         assert!(is_operator(admin(), true, Some(&backend), Peer::UNKNOWN));
         assert!(
-            !is_operator(TenantId::ZERO, true, Some(&backend), local(crate::AdminChannel::Loopback)),
+            !is_operator(
+                TenantId::ZERO,
+                true,
+                Some(&backend),
+                local(crate::AdminChannel::Loopback)
+            ),
             "the local channel does not stand in for the backend's admin"
         );
     }
 
     #[test]
     fn an_unknown_or_remote_peer_is_not_the_local_operator() {
-        for ip in [None, Some("192.0.2.1"), Some("2001:db8::1"), Some("::ffff:192.0.2.1")] {
-            let peer = Peer { ip: ip.map(|p| p.parse().unwrap()), admin_channel: crate::AdminChannel::Loopback };
+        for ip in [
+            None,
+            Some("192.0.2.1"),
+            Some("2001:db8::1"),
+            Some("::ffff:192.0.2.1"),
+        ] {
+            let peer = Peer {
+                ip: ip.map(|p| p.parse().unwrap()),
+                admin_channel: crate::AdminChannel::Loopback,
+            };
             assert!(!is_operator(TenantId::ZERO, false, None, peer), "{ip:?}");
         }
         for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
-            let peer = Peer { ip: Some(ip.parse().unwrap()), admin_channel: crate::AdminChannel::Loopback };
+            let peer = Peer {
+                ip: Some(ip.parse().unwrap()),
+                admin_channel: crate::AdminChannel::Loopback,
+            };
             assert!(is_operator(TenantId::ZERO, false, None, peer), "{ip}");
         }
-        assert!(!is_operator(TenantId::ZERO, false, None, local(crate::AdminChannel::None)), "no implicit local operator");
+        assert!(
+            !is_operator(
+                TenantId::ZERO,
+                false,
+                None,
+                local(crate::AdminChannel::None)
+            ),
+            "no implicit local operator"
+        );
     }
 }
 
@@ -10798,16 +11235,35 @@ mod trained_code_contract_tests {
         assert!(shards.control_handle().evict(0, "existing").await.unwrap());
         // If INFO is reached it has to open this broken graph and report an
         // unreadable index. The type refusal must precede that work.
-        std::fs::write(dir.path().join("shard-0/vindex-existing/g0/graph.vmn"), b"broken").unwrap();
+        std::fs::write(
+            dir.path().join("shard-0/vindex-existing/g0/graph.vmn"),
+            b"broken",
+        )
+        .unwrap();
         for kind in ["f32", "binary"] {
-            let args = ["existing", "8", "KIND", kind, "BACKEND", "disk", "IFNOTEXISTS"]
-                .map(|s| Bytes::copy_from_slice(s.as_bytes()));
-            let Frame::Error(message) = skeg_vindex_create(&args, &shards, TenantId::ZERO).await else {
+            let args = [
+                "existing",
+                "8",
+                "KIND",
+                kind,
+                "BACKEND",
+                "disk",
+                "IFNOTEXISTS",
+            ]
+            .map(|s| Bytes::copy_from_slice(s.as_bytes()));
+            let Frame::Error(message) = skeg_vindex_create(&args, &shards, TenantId::ZERO).await
+            else {
                 panic!("unsupported CREATE must be refused");
             };
-            assert!(message.contains("not supported by the disk backend"), "INFO ran before validation: {message}");
+            assert!(
+                message.contains("not supported by the disk backend"),
+                "INFO ran before validation: {message}"
+            );
         }
-        assert!(shards.vindex_info_scoped("existing").await.is_err(), "fixture must make a real INFO fail to reopen");
+        assert!(
+            shards.vindex_info_scoped("existing").await.is_err(),
+            "fixture must make a real INFO fail to reopen"
+        );
         shards.shutdown().await.unwrap();
     }
 }
@@ -10833,27 +11289,44 @@ mod tenant_delete_commit_tests {
         let mut store = skeg_tenant::AuthStore::open(&auth).unwrap();
         let hash = hash_password_with(b"pw", Argon2Params::default()).unwrap();
         for (user, tenant) in [("admin", "admin"), ("u", "acme")] {
-            store.upsert(user, skeg_tenant::TenantId::from_name(tenant), hash.clone()).unwrap();
+            store
+                .upsert(user, skeg_tenant::TenantId::from_name(tenant), hash.clone())
+                .unwrap();
         }
         store.save().unwrap();
         let be = crate::tenant_auth::AuthStoreBackend::open(&auth, false, Some("admin")).unwrap();
-        let (admin, acme) = (be.resolve_tenant("admin").unwrap(), be.resolve_tenant("acme").unwrap());
-        let limited = crate::quota::TenantLimits { max_vectors: Some(1), max_disk_bytes: None };
+        let (admin, acme) = (
+            be.resolve_tenant("admin").unwrap(),
+            be.resolve_tenant("acme").unwrap(),
+        );
+        let limited = crate::quota::TenantLimits {
+            max_vectors: Some(1),
+            max_disk_bytes: None,
+        };
         be.set_limits(acme, limited).unwrap();
         let backend: Arc<dyn TenantBackend> = be.clone();
         let name = [Bytes::from_static(b"acme")];
 
         let quotas = format!("{}.quotas", auth.display());
         arm_at(W::CredentialRename, &quotas);
-        let first = skeg_tenant_delete(&name, &shards, Caller::signed_in(admin), Some(&backend)).await;
+        let first =
+            skeg_tenant_delete(&name, &shards, Caller::signed_in(admin), Some(&backend)).await;
         disarm_at(W::CredentialRename, &quotas);
         assert!(fired_at(W::CredentialRename, &quotas));
-        assert!(matches!(&first, Frame::Error(e) if e.contains("quota row left")), "{first:?}");
+        assert!(
+            matches!(&first, Frame::Error(e) if e.contains("quota row left")),
+            "{first:?}"
+        );
         assert!(!be.has_tenant(acme));
 
-        let again = skeg_tenant_delete(&name, &shards, Caller::signed_in(admin), Some(&backend)).await;
+        let again =
+            skeg_tenant_delete(&name, &shards, Caller::signed_in(admin), Some(&backend)).await;
         assert_eq!(again, Frame::Array(vec![int(0), int(0), int(0)]));
-        assert_eq!(be.limits(acme), crate::quota::TenantLimits::default(), "row left after the retry");
+        assert_eq!(
+            be.limits(acme),
+            crate::quota::TenantLimits::default(),
+            "row left after the retry"
+        );
         shards.shutdown().await.unwrap();
     }
 
@@ -10871,7 +11344,13 @@ mod tenant_delete_commit_tests {
         let mut store = skeg_tenant::AuthStore::open(auth).unwrap();
         let hash = hash_password_with(b"pw", Argon2Params::default()).unwrap();
         for (user, tenant) in logins {
-            store.upsert(*user, skeg_tenant::TenantId::from_name(tenant), hash.clone()).unwrap();
+            store
+                .upsert(
+                    *user,
+                    skeg_tenant::TenantId::from_name(tenant),
+                    hash.clone(),
+                )
+                .unwrap();
         }
         store.save().unwrap();
     }
@@ -10882,18 +11361,36 @@ mod tenant_delete_commit_tests {
         let auth = dir.path().join("auth.kdb");
         write_logins(&auth, &[("admin", "admin"), ("u", "acme")]);
         let be = crate::tenant_auth::AuthStoreBackend::open(&auth, false, Some("admin")).unwrap();
-        let (admin, acme) = (be.resolve_tenant("admin").unwrap(), be.resolve_tenant("acme").unwrap());
+        let (admin, acme) = (
+            be.resolve_tenant("admin").unwrap(),
+            be.resolve_tenant("acme").unwrap(),
+        );
         let backend: Arc<dyn TenantBackend> = be.clone();
-        Setup { _dir: dir, shards, auth, be, backend, admin, acme }
+        Setup {
+            _dir: dir,
+            shards,
+            auth,
+            be,
+            backend,
+            admin,
+            acme,
+        }
     }
 
     fn kv(parts: &[&str]) -> Vec<Bytes> {
-        parts.iter().map(|p| Bytes::copy_from_slice(p.as_bytes())).collect()
+        parts
+            .iter()
+            .map(|p| Bytes::copy_from_slice(p.as_bytes()))
+            .collect()
     }
 
     fn admitted(s: &Setup) -> crate::tenant::AdmitGuard {
         s.backend
-            .admit(crate::tenant::Admission { tenant: s.acme, op: crate::tenant::CommandKind::KvWrite, cost: 1 })
+            .admit(crate::tenant::Admission {
+                tenant: s.acme,
+                op: crate::tenant::CommandKind::KvWrite,
+                cost: 1,
+            })
             .unwrap()
     }
 
@@ -10902,23 +11399,40 @@ mod tenant_delete_commit_tests {
     #[tokio::test]
     async fn tenant_delete_erases_after_the_commands_already_admitted() {
         let s = setup();
-        assert_eq!(kv_set(&kv(&["early", "1"]), &s.shards, s.acme, Some(&s.backend)).await, Frame::ok());
+        assert_eq!(
+            kv_set(&kv(&["early", "1"]), &s.shards, s.acme, Some(&s.backend)).await,
+            Frame::ok()
+        );
         let held = admitted(&s);
         let name = [Bytes::from_static(b"acme")];
-        let delete = tenant_delete_within(&name, &s.shards, Caller::signed_in(s.admin), Some(&s.backend), std::time::Duration::from_secs(10));
+        let delete = tenant_delete_within(
+            &name,
+            &s.shards,
+            Caller::signed_in(s.admin),
+            Some(&s.backend),
+            std::time::Duration::from_secs(10),
+        );
         tokio::pin!(delete);
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(200), &mut delete).await.is_err(),
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut delete)
+                .await
+                .is_err(),
             "the removal answered while a command of the tenant was running"
         );
         // The admitted command's own write, then its end.
-        assert_eq!(kv_set(&kv(&["late", "2"]), &s.shards, s.acme, Some(&s.backend)).await, Frame::ok());
+        assert_eq!(
+            kv_set(&kv(&["late", "2"]), &s.shards, s.acme, Some(&s.backend)).await,
+            Frame::ok()
+        );
         drop(held);
         let done = delete.await;
         assert!(matches!(&done, Frame::Array(v) if v.len() == 3), "{done:?}");
         for key in ["early", "late"] {
             let got = kv_get(&kv(&[key]), &s.shards, s.acme, None).await;
-            assert!(!matches!(got, Frame::Bulk(_)), "{key} left after the removal: {got:?}");
+            assert!(
+                !matches!(got, Frame::Bulk(_)),
+                "{key} left after the removal: {got:?}"
+            );
         }
         s.shards.shutdown().await.unwrap();
     }
@@ -10928,24 +11442,49 @@ mod tenant_delete_commit_tests {
     #[tokio::test]
     async fn a_removed_tenants_session_is_refused_and_a_new_tenant_inherits_nothing() {
         let s = setup();
-        assert_eq!(kv_set(&kv(&["k", "v"]), &s.shards, s.acme, Some(&s.backend)).await, Frame::ok());
+        assert_eq!(
+            kv_set(&kv(&["k", "v"]), &s.shards, s.acme, Some(&s.backend)).await,
+            Frame::ok()
+        );
         let name = [Bytes::from_static(b"acme")];
-        let done = skeg_tenant_delete(&name, &s.shards, Caller::signed_in(s.admin), Some(&s.backend)).await;
+        let done = skeg_tenant_delete(
+            &name,
+            &s.shards,
+            Caller::signed_in(s.admin),
+            Some(&s.backend),
+        )
+        .await;
         assert!(matches!(&done, Frame::Array(_)), "{done:?}");
 
         let mut state = ConnectionState::new(0);
         let (mut tenant, mut authed) = (s.acme, true);
         let f = dispatch_command(
-            Command::Ping(None), &mut state, &mut tenant, &mut authed, &s.shards, Some(&s.backend), Peer::UNKNOWN, None,
+            Command::Ping(None),
+            &mut state,
+            &mut tenant,
+            &mut authed,
+            &s.shards,
+            Some(&s.backend),
+            Peer::UNKNOWN,
+            None,
         )
         .await;
-        assert!(matches!(&f, Frame::Error(e) if e.starts_with("NOAUTH")), "{f:?}");
+        assert!(
+            matches!(&f, Frame::Error(e) if e.starts_with("NOAUTH")),
+            "{f:?}"
+        );
 
         write_logins(&s.auth, &[("u2", "acme")]);
         let again = skeg_tenant::AuthStore::open(&s.auth).unwrap();
-        assert_eq!(again.get("u2").map(|r| *r.tenant.as_bytes()), Some(*s.acme.as_bytes()));
+        assert_eq!(
+            again.get("u2").map(|r| *r.tenant.as_bytes()),
+            Some(*s.acme.as_bytes())
+        );
         let got = kv_get(&kv(&["k"]), &s.shards, s.acme, None).await;
-        assert!(!matches!(got, Frame::Bulk(_)), "the new tenant inherited {got:?}");
+        assert!(
+            !matches!(got, Frame::Bulk(_)),
+            "the new tenant inherited {got:?}"
+        );
         s.shards.shutdown().await.unwrap();
     }
 
@@ -10955,22 +11494,61 @@ mod tenant_delete_commit_tests {
     #[tokio::test]
     async fn tenant_delete_past_its_wait_keeps_the_revocation_and_a_retry_finishes() {
         let s = setup();
-        assert_eq!(kv_set(&kv(&["k", "v"]), &s.shards, s.acme, Some(&s.backend)).await, Frame::ok());
+        assert_eq!(
+            kv_set(&kv(&["k", "v"]), &s.shards, s.acme, Some(&s.backend)).await,
+            Frame::ok()
+        );
         let held = admitted(&s);
         let name = [Bytes::from_static(b"acme")];
         let short = std::time::Duration::from_millis(100);
-        let first = tenant_delete_within(&name, &s.shards, Caller::signed_in(s.admin), Some(&s.backend), short).await;
-        assert!(matches!(&first, Frame::Error(e) if e.contains("still running")), "{first:?}");
-        assert!(s.backend.admit(crate::tenant::Admission { tenant: s.acme, op: crate::tenant::CommandKind::KvRead, cost: 1 }).is_err());
-        assert!(matches!(kv_get(&kv(&["k"]), &s.shards, s.acme, None).await, Frame::Bulk(_)), "erased under a running command");
+        let first = tenant_delete_within(
+            &name,
+            &s.shards,
+            Caller::signed_in(s.admin),
+            Some(&s.backend),
+            short,
+        )
+        .await;
+        assert!(
+            matches!(&first, Frame::Error(e) if e.contains("still running")),
+            "{first:?}"
+        );
+        assert!(
+            s.backend
+                .admit(crate::tenant::Admission {
+                    tenant: s.acme,
+                    op: crate::tenant::CommandKind::KvRead,
+                    cost: 1
+                })
+                .is_err()
+        );
+        assert!(
+            matches!(
+                kv_get(&kv(&["k"]), &s.shards, s.acme, None).await,
+                Frame::Bulk(_)
+            ),
+            "erased under a running command"
+        );
         drop(held);
-        let again = tenant_delete_within(&name, &s.shards, Caller::signed_in(s.admin), Some(&s.backend), short).await;
+        let again = tenant_delete_within(
+            &name,
+            &s.shards,
+            Caller::signed_in(s.admin),
+            Some(&s.backend),
+            short,
+        )
+        .await;
         assert!(matches!(&again, Frame::Array(_)), "{again:?}");
-        assert!(!matches!(kv_get(&kv(&["k"]), &s.shards, s.acme, None).await, Frame::Bulk(_)));
+        assert!(!matches!(
+            kv_get(&kv(&["k"]), &s.shards, s.acme, None).await,
+            Frame::Bulk(_)
+        ));
         s.shards.shutdown().await.unwrap();
     }
 
-    use crate::failpoint::{PlacementFailpoint as P, arm_gate_at, fired_gate_at, release_gate_at, wait_reached};
+    use crate::failpoint::{
+        PlacementFailpoint as P, arm_gate_at, fired_gate_at, release_gate_at, wait_reached,
+    };
 
     /// A gate released however the test ends, so no parked task outlives it.
     struct Released(P, String);
@@ -11004,7 +11582,10 @@ mod tenant_delete_commit_tests {
     async fn until(what: &str, mut holds: impl FnMut() -> bool) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         while !holds() {
-            assert!(tokio::time::Instant::now() < deadline, "not within 10 s: {what}");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "not within 10 s: {what}"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }
@@ -11014,7 +11595,12 @@ mod tenant_delete_commit_tests {
     }
 
     fn row_bytes(id: u64) -> Bytes {
-        Bytes::from(row(id).iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
+        Bytes::from(
+            row(id)
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
     }
 
     /// `shards` with the tenant's index `name` holding `rows` rows; its scoped
@@ -11023,7 +11609,10 @@ mod tenant_delete_commit_tests {
         let scoped = scope_vindex_or_reject(tenant, name).unwrap();
         shards.vindex_create_scoped(&scoped, 4, 1, 1).await.unwrap();
         for id in 0..rows {
-            shards.vset(&scoped, id, row(id), tenant_u128(tenant), None, None).await.unwrap();
+            shards
+                .vset(&scoped, id, row(id), tenant_u128(tenant), None, None)
+                .await
+                .unwrap();
         }
         scoped
     }
@@ -11034,24 +11623,63 @@ mod tenant_delete_commit_tests {
     async fn nothing_left(s: &Setup, shards: &ShardSet, scoped: &str, reserved: u64) {
         let t = tenant_u128(s.acme);
         let prefix = &scoped[..scoped.rfind("::").unwrap() + 2];
-        let indexes: Vec<String> =
-            shards.vindex_list().await.unwrap().into_iter().map(|r| r.name).filter(|n| n.starts_with(prefix)).collect();
-        assert!(indexes.is_empty(), "indexes of the removed tenant: {indexes:?}");
-        assert!(shards.router(scoped).is_none(), "a router of the removed tenant");
-        assert_eq!(shards.count_tenant_keys(t).await.unwrap(), 0, "keys of the removed tenant");
-        assert_eq!(s.backend.in_flight(s.acme), 0, "admitted work of the removed tenant");
-        assert_eq!(shards.tenant_disk_bytes(t), 0, "the removed tenant's disk charge");
-        assert_eq!(shards.memory().reserved_bytes(), reserved, "memory credit not back");
+        let indexes: Vec<String> = shards
+            .vindex_list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.name)
+            .filter(|n| n.starts_with(prefix))
+            .collect();
+        assert!(
+            indexes.is_empty(),
+            "indexes of the removed tenant: {indexes:?}"
+        );
+        assert!(
+            shards.router(scoped).is_none(),
+            "a router of the removed tenant"
+        );
+        assert_eq!(
+            shards.count_tenant_keys(t).await.unwrap(),
+            0,
+            "keys of the removed tenant"
+        );
+        assert_eq!(
+            s.backend.in_flight(s.acme),
+            0,
+            "admitted work of the removed tenant"
+        );
+        assert_eq!(
+            shards.tenant_disk_bytes(t),
+            0,
+            "the removed tenant's disk charge"
+        );
+        assert_eq!(
+            shards.memory().reserved_bytes(),
+            reserved,
+            "memory credit not back"
+        );
     }
 
     /// The removal of `acme` against `shards` with the wait `drain`: whether
     /// it reached its wait on admitted work before it answered, then, after
     /// `release`, its answer and the end of every admitted work of the tenant.
-    async fn delete_releasing(s: &Setup, shards: &ShardSet, drain: std::time::Duration, release: impl FnOnce()) -> (bool, Frame) {
+    async fn delete_releasing(
+        s: &Setup,
+        shards: &ShardSet,
+        drain: std::time::Duration,
+        release: impl FnOnce(),
+    ) -> (bool, Frame) {
         let name = [Bytes::from_static(b"acme")];
         let probe = Arc::as_ptr(&s.backend) as *const () as usize;
         let before = crate::failpoint::removal_waits(probe);
-        let delete = tenant_delete_within(&name, shards, Caller::signed_in(s.admin), Some(&s.backend), drain);
+        let delete = tenant_delete_within(
+            &name,
+            shards,
+            Caller::signed_in(s.admin),
+            Some(&s.backend),
+            drain,
+        );
         tokio::pin!(delete);
         let early = tokio::select! {
             f = &mut delete => Some(f),
@@ -11063,14 +11691,26 @@ mod tenant_delete_commit_tests {
             Some(f) => f,
             None => delete.await,
         };
-        until("the tenant's admitted work ended", || s.backend.in_flight(s.acme) == 0).await;
+        until("the tenant's admitted work ended", || {
+            s.backend.in_flight(s.acme) == 0
+        })
+        .await;
         (waited, done)
     }
 
     fn delete_again(s: &Setup, shards: &ShardSet) -> impl std::future::Future<Output = Frame> {
         let name = [Bytes::from_static(b"acme")];
         let (shards, admin, backend) = (shards.clone(), s.admin, Arc::clone(&s.backend));
-        async move { tenant_delete_within(&name, &shards, Caller::signed_in(admin), Some(&backend), std::time::Duration::from_secs(5)).await }
+        async move {
+            tenant_delete_within(
+                &name,
+                &shards,
+                Caller::signed_in(admin),
+                Some(&backend),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        }
     }
 
     /// A real SET of the tenant, received by its shard and still running
@@ -11085,8 +11725,20 @@ mod tenant_delete_commit_tests {
         {
             let mut state = ConnectionState::new(0);
             let (mut tenant, mut authed) = (s.acme, true);
-            let set = Command::Set { key: Bytes::from_static(b"late"), value: Bytes::from_static(b"v") };
-            let write = dispatch_command(set, &mut state, &mut tenant, &mut authed, &s.shards, Some(&s.backend), Peer::UNKNOWN, None);
+            let set = Command::Set {
+                key: Bytes::from_static(b"late"),
+                value: Bytes::from_static(b"v"),
+            };
+            let write = dispatch_command(
+                set,
+                &mut state,
+                &mut tenant,
+                &mut authed,
+                &s.shards,
+                Some(&s.backend),
+                Peer::UNKNOWN,
+                None,
+            );
             tokio::pin!(write);
             tokio::select! {
                 f = &mut write => panic!("the write answered through its gate: {f:?}"),
@@ -11094,13 +11746,29 @@ mod tenant_delete_commit_tests {
             }
             // The caller goes: its future, and the guard it held, dropped.
         }
-        let (waited, done) = delete_releasing(&s, &s.shards, std::time::Duration::from_secs(5), || drop(held)).await;
-        assert!(waited, "the removal answered with the tenant's write still in its shard");
+        let (waited, done) =
+            delete_releasing(&s, &s.shards, std::time::Duration::from_secs(5), || {
+                drop(held)
+            })
+            .await;
+        assert!(
+            waited,
+            "the removal answered with the tenant's write still in its shard"
+        );
         assert!(fired_gate_at(P::KvSetHeld, "late"));
         assert!(matches!(&done, Frame::Array(_)), "{done:?}");
         let got = kv_get(&kv(&["late"]), &s.shards, s.acme, None).await;
-        assert!(!matches!(got, Frame::Bulk(_)), "a write of the removed tenant outlived the removal: {got:?}");
-        nothing_left(&s, &s.shards, &scope_vindex_or_reject(s.acme, "none").unwrap(), reserved).await;
+        assert!(
+            !matches!(got, Frame::Bulk(_)),
+            "a write of the removed tenant outlived the removal: {got:?}"
+        );
+        nothing_left(
+            &s,
+            &s.shards,
+            &scope_vindex_or_reject(s.acme, "none").unwrap(),
+            reserved,
+        )
+        .await;
         s.shards.shutdown().await.unwrap();
     }
 
@@ -11119,15 +11787,31 @@ mod tenant_delete_commit_tests {
             let mut state = ConnectionState::new(0);
             let (mut tenant, mut authed) = (s.acme, true);
             let cmd = Command::SkegVindexReshard { args: kv(&["pre"]) };
-            let reshard = dispatch_command(cmd, &mut state, &mut tenant, &mut authed, &shards, Some(&s.backend), Peer::UNKNOWN, None);
+            let reshard = dispatch_command(
+                cmd,
+                &mut state,
+                &mut tenant,
+                &mut authed,
+                &shards,
+                Some(&s.backend),
+                Peer::UNKNOWN,
+                None,
+            );
             tokio::pin!(reshard);
             tokio::select! {
                 f = &mut reshard => panic!("the reshard answered through its gate: {f:?}"),
                 () = wait_reached(P::PlacementBeforeArbitration, &scoped) => {}
             }
         }
-        let (waited, done) = delete_releasing(&s, &shards, std::time::Duration::from_secs(5), || drop(held)).await;
-        assert!(waited, "the removal answered with the tenant's placement job still running");
+        let (waited, done) =
+            delete_releasing(&s, &shards, std::time::Duration::from_secs(5), || {
+                drop(held)
+            })
+            .await;
+        assert!(
+            waited,
+            "the removal answered with the tenant's placement job still running"
+        );
         assert!(fired_gate_at(P::PlacementBeforeArbitration, &scoped));
         assert!(matches!(&done, Frame::Array(_)), "{done:?}");
         nothing_left(&s, &shards, &scoped, reserved).await;
@@ -11150,35 +11834,66 @@ mod tenant_delete_commit_tests {
         {
             let mut state = ConnectionState::new(0);
             let (mut tenant, mut authed) = (s.acme, true);
-            let cmd = Command::SkegVindexReshard { args: kv(&["post"]) };
-            let reshard = dispatch_command(cmd, &mut state, &mut tenant, &mut authed, &shards, Some(&s.backend), Peer::UNKNOWN, None);
+            let cmd = Command::SkegVindexReshard {
+                args: kv(&["post"]),
+            };
+            let reshard = dispatch_command(
+                cmd,
+                &mut state,
+                &mut tenant,
+                &mut authed,
+                &shards,
+                Some(&s.backend),
+                Peer::UNKNOWN,
+                None,
+            );
             tokio::pin!(reshard);
             tokio::select! {
                 f = &mut reshard => panic!("the reshard answered through its gate: {f:?}"),
                 () = wait_reached(P::ReshardMovesPending, &scoped) => {}
             }
         }
-        assert!(shards.router(&scoped).is_some(), "fixture: the router is published");
+        assert!(
+            shards.router(&scoped).is_some(),
+            "fixture: the router is published"
+        );
         let (waited, first) = {
             let name = [Bytes::from_static(b"acme")];
             let probe = Arc::as_ptr(&s.backend) as *const () as usize;
             let before = crate::failpoint::removal_waits(probe);
-            let delete = tenant_delete_within(&name, &shards, Caller::signed_in(s.admin), Some(&s.backend), std::time::Duration::from_millis(300));
+            let delete = tenant_delete_within(
+                &name,
+                &shards,
+                Caller::signed_in(s.admin),
+                Some(&s.backend),
+                std::time::Duration::from_millis(300),
+            );
             tokio::pin!(delete);
             let early = tokio::select! {
                 f = &mut delete => Some(f),
                 () = until("the removal waits on admitted work", || crate::failpoint::removal_waits(probe) > before) => None,
             };
             let waited = early.is_none();
-            (waited, match early {
-                Some(f) => f,
-                None => delete.await,
-            })
+            (
+                waited,
+                match early {
+                    Some(f) => f,
+                    None => delete.await,
+                },
+            )
         };
         assert!(waited, "the removal did not wait on the job");
-        assert!(matches!(&first, Frame::Error(e) if e.contains("still running") && e.contains("not erased")), "{first:?}");
         assert!(
-            shards.vindex_list().await.unwrap().iter().any(|r| r.name == scoped),
+            matches!(&first, Frame::Error(e) if e.contains("still running") && e.contains("not erased")),
+            "{first:?}"
+        );
+        assert!(
+            shards
+                .vindex_list()
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.name == scoped),
             "the index erased under a job still moving its rows"
         );
         drop(held);
@@ -11201,7 +11916,13 @@ mod tenant_delete_commit_tests {
         let key = format!("{scoped}#7");
         let held = gate(P::VsetHeld, &key);
         {
-            let cmd = Command::SkegVset { args: vec![Bytes::from_static(b"pipe"), Bytes::from_static(b"7"), row_bytes(7)] };
+            let cmd = Command::SkegVset {
+                args: vec![
+                    Bytes::from_static(b"pipe"),
+                    Bytes::from_static(b"7"),
+                    row_bytes(7),
+                ],
+            };
             let write = exec_pipelined(cmd, s.acme, s.shards.clone(), Some(Arc::clone(&s.backend)));
             tokio::pin!(write);
             tokio::select! {
@@ -11209,8 +11930,15 @@ mod tenant_delete_commit_tests {
                 () = wait_reached(P::VsetHeld, &key) => {}
             }
         }
-        let (waited, done) = delete_releasing(&s, &s.shards, std::time::Duration::from_secs(5), || drop(held)).await;
-        assert!(waited, "the removal answered with the tenant's pipelined write still in its shard");
+        let (waited, done) =
+            delete_releasing(&s, &s.shards, std::time::Duration::from_secs(5), || {
+                drop(held)
+            })
+            .await;
+        assert!(
+            waited,
+            "the removal answered with the tenant's pipelined write still in its shard"
+        );
         assert!(fired_gate_at(P::VsetHeld, &key));
         assert!(matches!(&done, Frame::Array(_)), "{done:?}");
         nothing_left(&s, &s.shards, &scoped, reserved).await;
@@ -11230,7 +11958,11 @@ mod tenant_delete_commit_tests {
         let on = |id: u64| crate::shard::shard_for(&id.to_le_bytes(), 2);
         let ids: Vec<u64> = (0..8).collect();
         let held_id = ids[0];
-        let other: Vec<u64> = ids.iter().copied().filter(|id| on(*id) != on(held_id)).collect();
+        let other: Vec<u64> = ids
+            .iter()
+            .copied()
+            .filter(|id| on(*id) != on(held_id))
+            .collect();
         assert!(!other.is_empty(), "fixture: the rows fall on both shards");
         let key = format!("{scoped}#{held_id}");
         let held = gate(P::VsetHeld, &key);
@@ -11239,7 +11971,12 @@ mod tenant_delete_commit_tests {
             for id in &ids {
                 args.extend([Bytes::from(id.to_string()), row_bytes(*id), Bytes::new()]);
             }
-            let write = exec_pipelined(Command::SkegVmset { args }, s.acme, shards.clone(), Some(Arc::clone(&s.backend)));
+            let write = exec_pipelined(
+                Command::SkegVmset { args },
+                s.acme,
+                shards.clone(),
+                Some(Arc::clone(&s.backend)),
+            );
             tokio::pin!(write);
             tokio::select! {
                 f = &mut write => panic!("the write answered through its gate: {f:?}"),
@@ -11249,7 +11986,10 @@ mod tenant_delete_commit_tests {
             for id in &other {
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
                 while shards.vget(&scoped, *id).await.unwrap().is_none() {
-                    assert!(tokio::time::Instant::now() < deadline, "row {id} of the other shard not committed");
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "row {id} of the other shard not committed"
+                    );
                     tokio::select! {
                         f = &mut write => panic!("the write answered through its gate: {f:?}"),
                         () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
@@ -11257,8 +11997,15 @@ mod tenant_delete_commit_tests {
                 }
             }
         }
-        let (waited, done) = delete_releasing(&s, &shards, std::time::Duration::from_secs(5), || drop(held)).await;
-        assert!(waited, "the removal answered with one shard still holding the tenant's row");
+        let (waited, done) =
+            delete_releasing(&s, &shards, std::time::Duration::from_secs(5), || {
+                drop(held)
+            })
+            .await;
+        assert!(
+            waited,
+            "the removal answered with one shard still holding the tenant's row"
+        );
         assert!(fired_gate_at(P::VsetHeld, &key));
         assert!(matches!(&done, Frame::Array(_)), "{done:?}");
         nothing_left(&s, &shards, &scoped, reserved).await;
@@ -11285,16 +12032,31 @@ mod tenant_delete_commit_tests {
         shards.vindex_drop(&scoped, t).await.unwrap();
         shards.vindex_create_scoped(&scoped, 4, 1, 1).await.unwrap();
         for id in 100..103 {
-            shards.vset(&scoped, id, row(id), t, None, None).await.unwrap();
+            shards
+                .vset(&scoped, id, row(id), t, None, None)
+                .await
+                .unwrap();
         }
         drop(held);
         let refused = job.await.unwrap();
-        assert!(matches!(&refused, Err(crate::shard::ShardError::InvalidRequest(m)) if m.contains("dropped or recreated")), "{refused:?}");
-        assert!(shards.router(&scoped).is_none(), "the old job published a router into the new index");
+        assert!(
+            matches!(&refused, Err(crate::shard::ShardError::InvalidRequest(m)) if m.contains("dropped or recreated")),
+            "{refused:?}"
+        );
+        assert!(
+            shards.router(&scoped).is_none(),
+            "the old job published a router into the new index"
+        );
         for id in 100..103 {
-            assert!(shards.vget(&scoped, id).await.unwrap().is_some(), "row {id} of the new index");
+            assert!(
+                shards.vget(&scoped, id).await.unwrap().is_some(),
+                "row {id} of the new index"
+            );
         }
-        assert!(shards.vget(&scoped, 0).await.unwrap().is_none(), "a row of the old index in the new one");
+        assert!(
+            shards.vget(&scoped, 0).await.unwrap().is_none(),
+            "a row of the old index in the new one"
+        );
         shards.shutdown().await.unwrap();
         s.shards.shutdown().await.unwrap();
     }
@@ -11304,21 +12066,39 @@ mod tenant_delete_commit_tests {
     #[tokio::test]
     async fn a_removal_not_durable_then_past_its_wait_says_both() {
         let s = setup();
-        s.be.set_limits(s.acme, crate::quota::TenantLimits { max_vectors: Some(1), max_disk_bytes: None }).unwrap();
+        s.be.set_limits(
+            s.acme,
+            crate::quota::TenantLimits {
+                max_vectors: Some(1),
+                max_disk_bytes: None,
+            },
+        )
+        .unwrap();
         let quotas = format!("{}.quotas", s.auth.display());
         let auth_bytes = std::fs::read(&s.auth).unwrap();
         let held = admitted(&s);
         let f = {
             let _a = failing_at(W::CredentialDirSync, &s.auth.display().to_string());
             let _q = failing_at(W::CredentialRename, &quotas);
-            tenant_delete_within(&[Bytes::from_static(b"acme")], &s.shards, Caller::signed_in(s.admin), Some(&s.backend), std::time::Duration::from_millis(200)).await
+            tenant_delete_within(
+                &[Bytes::from_static(b"acme")],
+                &s.shards,
+                Caller::signed_in(s.admin),
+                Some(&s.backend),
+                std::time::Duration::from_millis(200),
+            )
+            .await
         };
         assert!(
             matches!(&f, Frame::Error(e) if e.starts_with("NOTDURABLE") && e.contains("quota row left") && e.contains("still running")),
             "{f:?}"
         );
         assert!(!s.be.has_tenant(s.acme), "logins back in memory");
-        assert_ne!(std::fs::read(&s.auth).unwrap(), auth_bytes, "auth file not renamed");
+        assert_ne!(
+            std::fs::read(&s.auth).unwrap(),
+            auth_bytes,
+            "auth file not renamed"
+        );
         drop(held);
         let again = delete_again(&s, &s.shards).await;
         assert!(matches!(&again, Frame::Array(_)), "{again:?}");
@@ -11340,12 +12120,18 @@ mod tenant_delete_commit_tests {
             delete_again(&s, &s.shards).await
         };
         assert!(fired_at(W::TenantErase, &erase));
-        assert!(matches!(&f, Frame::Error(e) if e.starts_with("NOTDURABLE") && e.contains("erase refused")), "{f:?}");
+        assert!(
+            matches!(&f, Frame::Error(e) if e.starts_with("NOTDURABLE") && e.contains("erase refused")),
+            "{f:?}"
+        );
         let control = {
             let _e = failing_at(W::TenantErase, &erase);
             delete_again(&s, &s.shards).await
         };
-        assert!(matches!(&control, Frame::Error(e) if !e.contains("NOTDURABLE") && e.contains("erase refused")), "{control:?}");
+        assert!(
+            matches!(&control, Frame::Error(e) if !e.contains("NOTDURABLE") && e.contains("erase refused")),
+            "{control:?}"
+        );
         let again = delete_again(&s, &s.shards).await;
         assert!(matches!(&again, Frame::Array(_)), "{again:?}");
         s.shards.shutdown().await.unwrap();
@@ -11355,8 +12141,17 @@ mod tenant_delete_commit_tests {
     #[tokio::test]
     async fn an_admin_cannot_delete_its_own_tenant() {
         let s = setup();
-        let f = skeg_tenant_delete(&[Bytes::from_static(b"admin")], &s.shards, Caller::signed_in(s.admin), Some(&s.backend)).await;
-        assert!(matches!(&f, Frame::Error(e) if e.contains("own tenant")), "{f:?}");
+        let f = skeg_tenant_delete(
+            &[Bytes::from_static(b"admin")],
+            &s.shards,
+            Caller::signed_in(s.admin),
+            Some(&s.backend),
+        )
+        .await;
+        assert!(
+            matches!(&f, Frame::Error(e) if e.contains("own tenant")),
+            "{f:?}"
+        );
         assert!(s.be.has_tenant(s.admin));
         s.shards.shutdown().await.unwrap();
     }
@@ -11366,12 +12161,25 @@ mod tenant_delete_commit_tests {
     #[tokio::test]
     async fn tenant_delete_reports_a_removal_not_durable_with_its_row_left() {
         let s = setup();
-        s.be.set_limits(s.acme, crate::quota::TenantLimits { max_vectors: Some(1), max_disk_bytes: None }).unwrap();
+        s.be.set_limits(
+            s.acme,
+            crate::quota::TenantLimits {
+                max_vectors: Some(1),
+                max_disk_bytes: None,
+            },
+        )
+        .unwrap();
         let quotas = format!("{}.quotas", s.auth.display());
         let auth = s.auth.display().to_string();
         arm_at(W::CredentialDirSync, &auth);
         arm_at(W::CredentialRename, &quotas);
-        let f = skeg_tenant_delete(&[Bytes::from_static(b"acme")], &s.shards, Caller::signed_in(s.admin), Some(&s.backend)).await;
+        let f = skeg_tenant_delete(
+            &[Bytes::from_static(b"acme")],
+            &s.shards,
+            Caller::signed_in(s.admin),
+            Some(&s.backend),
+        )
+        .await;
         disarm_at(W::CredentialDirSync, &auth);
         disarm_at(W::CredentialRename, &quotas);
         assert!(fired_at(W::CredentialDirSync, &auth) && fired_at(W::CredentialRename, &quotas));
@@ -11386,9 +12194,17 @@ mod tenant_delete_commit_tests {
     #[test]
     fn a_write_applied_and_not_durable_never_reads_as_nothing_changed() {
         use crate::tenant::QuotaAdminError as E;
-        assert_eq!(quota_error(&E::Unsupported, "setting quotas"), "ERR backend does not support setting quotas");
-        assert!(quota_error(&E::NotSaved("x".into()), "setting quotas").contains("nothing changed"));
+        assert_eq!(
+            quota_error(&E::Unsupported, "setting quotas"),
+            "ERR backend does not support setting quotas"
+        );
+        assert!(
+            quota_error(&E::NotSaved("x".into()), "setting quotas").contains("nothing changed")
+        );
         let not_durable = quota_error(&E::NotDurable("x".into()), "setting quotas");
-        assert!(not_durable.starts_with("NOTDURABLE ") && !not_durable.contains("nothing changed"), "{not_durable}");
+        assert!(
+            not_durable.starts_with("NOTDURABLE ") && !not_durable.contains("nothing changed"),
+            "{not_durable}"
+        );
     }
 }

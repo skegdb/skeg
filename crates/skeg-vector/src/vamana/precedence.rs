@@ -62,9 +62,18 @@ mod tests {
 
     #[test]
     fn the_newest_layer_holding_the_id_wins() {
-        assert_eq!(pick(false, Some(4), Some(3), Some(2), Some(1)), Some(Copy::Delta(4)));
-        assert_eq!(pick(false, None, Some(3), Some(2), Some(1)), Some(Copy::Flushing(3)));
-        assert_eq!(pick(false, None, None, Some(2), Some(1)), Some(Copy::Run(2)));
+        assert_eq!(
+            pick(false, Some(4), Some(3), Some(2), Some(1)),
+            Some(Copy::Delta(4))
+        );
+        assert_eq!(
+            pick(false, None, Some(3), Some(2), Some(1)),
+            Some(Copy::Flushing(3))
+        );
+        assert_eq!(
+            pick(false, None, None, Some(2), Some(1)),
+            Some(Copy::Run(2))
+        );
         assert_eq!(pick(false, None, None, None, Some(1)), Some(Copy::Base(1)));
     }
 
@@ -76,9 +85,21 @@ mod tests {
 
     #[test]
     fn layers_below_the_answer_are_not_asked() {
-        let got: Option<C> = newest(|| false, || Some(1), || panic!("flushing asked"), || panic!("runs asked"), || panic!("base asked"));
+        let got: Option<C> = newest(
+            || false,
+            || Some(1),
+            || panic!("flushing asked"),
+            || panic!("runs asked"),
+            || panic!("base asked"),
+        );
         assert_eq!(got, Some(Copy::Delta(1)));
-        let none: Option<C> = newest(|| true, || panic!("delta asked"), || panic!("flushing asked"), || panic!("runs asked"), || panic!("base asked"));
+        let none: Option<C> = newest(
+            || true,
+            || panic!("delta asked"),
+            || panic!("flushing asked"),
+            || panic!("runs asked"),
+            || panic!("base asked"),
+        );
         assert_eq!(none, None);
     }
 }

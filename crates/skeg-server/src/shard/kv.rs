@@ -222,7 +222,13 @@ impl ShardSet {
         disk_limit: Option<u64>,
     ) -> Result<Result<i64, skeg_core::counter::Refused>, ShardError> {
         let shard = shard_for(key, self.inner.n);
-        let req = ShardReq::IncrBy(Bytes::copy_from_slice(key), delta, durability, tenant, disk_limit);
+        let req = ShardReq::IncrBy(
+            Bytes::copy_from_slice(key),
+            delta,
+            durability,
+            tenant,
+            disk_limit,
+        );
         match self.call(shard, req).await? {
             ShardResp::Counted(c) => Ok(c),
             ShardResp::Err(e) => Err(ShardError::Storage(e)),

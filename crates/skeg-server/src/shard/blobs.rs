@@ -169,13 +169,16 @@ fn claimed(key: &BlobKey<'_>, live: &HashMap<String, LiveRows>) -> bool {
         // told, and its store is the conversion's to read.
         (Some((generation, _)), _, _) if generation.is_legacy() => true,
         (Some(_), None, _) | (Some(_), Some(_), None) => false,
-        (Some((generation, rows)), Some(g), Some(version)) => *generation == g && rows.contains(&(key.id, version)),
+        (Some((generation, rows)), Some(g), Some(version)) => {
+            *generation == g && rows.contains(&(key.id, version))
+        }
     }
 }
 
 /// Is this blob in a namespace the shard certified?
 fn certified(key: &BlobKey<'_>, provenance: &super::provenance::Provenance) -> bool {
-    key.generation.is_some_and(|g| provenance.certifies(key.name, g.get()))
+    key.generation
+        .is_some_and(|g| provenance.certifies(key.name, g.get()))
 }
 
 async fn delete_all(vlog: &VLog, victims: &[Vec<u8>]) -> u64 {
@@ -238,7 +241,8 @@ pub(super) async fn collect_dropped_index_blobs(
         let p = provenance.lock();
         let mut v = Vec::new();
         vlog.for_each_key(|k| {
-            if parse_payload_blob_key(k).is_some_and(|key| key.name == name.as_bytes() && certified(&key, &p))
+            if parse_payload_blob_key(k)
+                .is_some_and(|key| key.name == name.as_bytes() && certified(&key, &p))
             {
                 v.push(k.to_vec());
             }
@@ -264,7 +268,8 @@ pub(super) fn compact_provenance(
         }
     });
     provenance.lock().compact(|e| {
-        live.get(&e.name).is_some_and(|(g, _)| g.get() == e.generation)
+        live.get(&e.name)
+            .is_some_and(|(g, _)| g.get() == e.generation)
             || present.contains(&(e.name.as_bytes().to_vec(), e.generation))
     });
 }
@@ -305,7 +310,12 @@ pub(super) async fn count_dropped_index_blobs(
         }
     });
     if kept > 0 {
-        tracing::warn!(index = name, tenant, kept, "a dropped index's payload blobs are kept: their provenance cannot be told");
+        tracing::warn!(
+            index = name,
+            tenant,
+            kept,
+            "a dropped index's payload blobs are kept: their provenance cannot be told"
+        );
     }
     Ok(kept)
 }

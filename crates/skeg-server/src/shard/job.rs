@@ -33,13 +33,18 @@ pub(crate) struct Arbiter {
 
 impl Arbiter {
     pub(crate) fn new() -> Self {
-        Self { state: Mutex::new(Decision::Pending) }
+        Self {
+            state: Mutex::new(Decision::Pending),
+        }
     }
 
     /// Ask to cancel. Wins if nothing is decided yet; answers the decision
     /// that stands either way.
     pub(crate) fn cancel(&self) -> Decision {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *state == Decision::Pending {
             *state = Decision::CancelWon;
         }
@@ -48,7 +53,10 @@ impl Arbiter {
 
     /// Claim the right to publish: true only if nothing was decided before.
     pub(crate) fn claim_publish(&self) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *state == Decision::Pending {
             *state = Decision::PublishWon;
             return true;
@@ -58,7 +66,10 @@ impl Arbiter {
 
     #[cfg(any(test, loom))]
     pub(crate) fn decision(&self) -> Decision {
-        *self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -76,7 +87,11 @@ mod tests {
 
         let b = Arbiter::new();
         assert!(b.claim_publish());
-        assert_eq!(b.cancel(), Decision::PublishWon, "a cancel after publication changed it");
+        assert_eq!(
+            b.cancel(),
+            Decision::PublishWon,
+            "a cancel after publication changed it"
+        );
         assert!(!b.claim_publish(), "publication claimed twice");
         assert_eq!(b.decision(), Decision::PublishWon);
     }

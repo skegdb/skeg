@@ -286,22 +286,38 @@ impl RealIo<'_> {
 impl SaveIo for RealIo<'_> {
     fn write(&mut self, tmp: &Path, bytes: &[u8]) -> io::Result<()> {
         std::fs::write(tmp, bytes)?;
-        crate::fp_at!(WriteFailpoint::RouterWrite, &self.key(), Err(injected("write")));
+        crate::fp_at!(
+            WriteFailpoint::RouterWrite,
+            &self.key(),
+            Err(injected("write"))
+        );
         Ok(())
     }
 
     fn sync_file(&mut self, tmp: &Path) -> io::Result<()> {
-        crate::fp_at!(WriteFailpoint::RouterFileSync, &self.key(), Err(injected("file sync")));
+        crate::fp_at!(
+            WriteFailpoint::RouterFileSync,
+            &self.key(),
+            Err(injected("file sync"))
+        );
         std::fs::File::open(tmp)?.sync_all()
     }
 
     fn rename(&mut self, tmp: &Path, path: &Path) -> io::Result<()> {
-        crate::fp_at!(WriteFailpoint::RouterRename, &self.key(), Err(injected("rename")));
+        crate::fp_at!(
+            WriteFailpoint::RouterRename,
+            &self.key(),
+            Err(injected("rename"))
+        );
         std::fs::rename(tmp, path)
     }
 
     fn sync_dir(&mut self, dir: &Path) -> io::Result<()> {
-        crate::fp_at!(WriteFailpoint::RouterDirSync, &self.key(), Err(injected("directory sync")));
+        crate::fp_at!(
+            WriteFailpoint::RouterDirSync,
+            &self.key(),
+            Err(injected("directory sync"))
+        );
         skeg_platform::sync_dir(dir)
     }
 }
@@ -320,9 +336,9 @@ pub fn router_path(root: &Path, name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{Expected, HEAD_V1, HEAD_V2, MAGIC, Router, VERSION_V1, VERSION_V2, router_path};
+    use crate::shard::IndexGeneration;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
-    use crate::shard::IndexGeneration;
 
     /// What a store with `k` shards expects of a sidecar for a `dim`-wide index.
     /// The generation every fixture below is written for, unless it says
@@ -490,7 +506,11 @@ mod tests {
                 for kept in [false, true] {
                     let mut files = self.durable.clone();
                     let name = |from: &PathBuf| -> PathBuf {
-                        let rename = self.renames.iter().find(|(f, _)| f == from).filter(|_| made);
+                        let rename = self
+                            .renames
+                            .iter()
+                            .find(|(f, _)| f == from)
+                            .filter(|_| made);
                         rename.map_or_else(|| from.clone(), |(_, to)| to.clone())
                     };
                     for (file, bytes) in &self.unsynced {
@@ -578,8 +598,16 @@ mod tests {
                         std::fs::remove_file(&path).unwrap();
                         continue;
                     }
-                    assert!(step != last, "after it returned: {:?} bytes where the sidecar should be", at.map(Vec::len));
-                    assert!(at == before.as_ref(), "step {step}: torn target, {:?} bytes", at.map(Vec::len));
+                    assert!(
+                        step != last,
+                        "after it returned: {:?} bytes where the sidecar should be",
+                        at.map(Vec::len)
+                    );
+                    assert!(
+                        at == before.as_ref(),
+                        "step {step}: torn target, {:?} bytes",
+                        at.map(Vec::len)
+                    );
                 }
             }
         }
@@ -863,8 +891,9 @@ mod tests {
     /// and to infinity in NEON's lanes. Its checksum is right: a row in its own
     /// direction would go to the other shard, because the score is zero.
     const ACROSS_KERNELS: [u32; 16] = [
-        1582664078, 1566915964, 1577759030, 1586753495, 1574847990, 1585177475, 1540509947, 1590000910, 1589977758, 1566245053, 1588451734,
-        1590121473, 1584022913, 1589163919, 1570116344, 1579196985,
+        1582664078, 1566915964, 1577759030, 1586753495, 1574847990, 1585177475, 1540509947,
+        1590000910, 1589977758, 1566245053, 1588451734, 1590121473, 1584022913, 1589163919,
+        1570116344, 1579196985,
     ];
 
     /// `c` and the unit vector on the first axis: two shards.
@@ -873,23 +902,39 @@ mod tests {
         let mut other = vec![0.0f32; c.len()];
         other[0] = 1.0;
         centroids.extend(other);
-        Router { k: 2, dim: c.len(), epoch: 7, generation: IndexGeneration::new(GEN), centroids }
+        Router {
+            k: 2,
+            dim: c.len(),
+            epoch: 7,
+            generation: IndexGeneration::new(GEN),
+            centroids,
+        }
     }
 
     fn direction(c: &[f32]) -> Vec<f32> {
-        let norm = c.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt();
+        let norm = c
+            .iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            .sqrt();
         c.iter().map(|&x| (f64::from(x) / norm) as f32).collect()
     }
 
     #[test]
     fn a_centroid_finite_in_one_kernel_s_order_and_not_in_another_s_is_refused() {
         let c = ACROSS_KERNELS.map(f32::from_bits);
-        assert!(c.iter().map(|x| x * x).sum::<f32>().is_finite(), "the fixture is finite in the scalar order");
+        assert!(
+            c.iter().map(|x| x * x).sum::<f32>().is_finite(),
+            "the fixture is finite in the scalar order"
+        );
         let tmp = tempfile::TempDir::new().unwrap();
         let path = router_path(tmp.path(), "docs");
         two_shards(&c).save(&path).expect("save");
         match Router::load(&path, expect(2, 16)) {
-            Ok(r) => panic!("adopted: a row in the first centroid's own direction goes to shard {}", r.assign(&direction(&c))),
+            Ok(r) => panic!(
+                "adopted: a row in the first centroid's own direction goes to shard {}",
+                r.assign(&direction(&c))
+            ),
             Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidData),
         }
     }
@@ -899,9 +944,20 @@ mod tests {
     fn the_same_centroid_is_refused_from_a_v1_sidecar() {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = router_path(tmp.path(), "docs");
-        let legacy = Router { generation: IndexGeneration::LEGACY, ..two_shards(&ACROSS_KERNELS.map(f32::from_bits)) };
+        let legacy = Router {
+            generation: IndexGeneration::LEGACY,
+            ..two_shards(&ACROSS_KERNELS.map(f32::from_bits))
+        };
         std::fs::write(&path, v1_bytes(&legacy)).unwrap();
-        let refused = Router::load(&path, Expected { shards: 2, dim: 16, generation: IndexGeneration::LEGACY }).expect_err("adopted");
+        let refused = Router::load(
+            &path,
+            Expected {
+                shards: 2,
+                dim: 16,
+                generation: IndexGeneration::LEGACY,
+            },
+        )
+        .expect_err("adopted");
         assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
     }
 
@@ -914,24 +970,43 @@ mod tests {
         const LIMIT: f64 = f32::MAX as f64 / 2.0;
         let tmp = tempfile::TempDir::new().unwrap();
         let path = router_path(tmp.path(), "docs");
-        for dim in [2usize, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 1024] {
+        for dim in [
+            2usize, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 1024,
+        ] {
             for seed in 0..16u64 {
                 let mixed: Vec<f64> = (0..dim as u64)
                     .map(|i| {
-                        let h = (i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(seed.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                        let h = (i + 1)
+                            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                            .wrapping_add(seed.wrapping_mul(0xBF58_476D_1CE4_E5B9));
                         let h = (h ^ (h >> 29)).wrapping_mul(0x94D0_49BB_1331_11EB);
                         1.0 + (h % 1000) as f64
                     })
                     .collect();
                 let squared: f64 = mixed.iter().map(|x| x * x).sum();
-                let scaled = |to: f64| -> Vec<f32> { mixed.iter().map(|x| (x * (to / squared).sqrt()) as f32).collect() };
+                let scaled = |to: f64| -> Vec<f32> {
+                    mixed
+                        .iter()
+                        .map(|x| (x * (to / squared).sqrt()) as f32)
+                        .collect()
+                };
                 let what = format!("dim {dim}, seed {seed}");
                 let under = scaled(LIMIT * (1.0 - 1e-6));
                 two_shards(&under).save(&path).expect("save");
-                let loaded = Router::load(&path, expect(2, dim)).unwrap_or_else(|e| panic!("{what}: under the limit, refused: {e}"));
-                assert_eq!(loaded.assign(&direction(&under)), 0, "{what}: a row went to the other shard");
-                two_shards(&scaled(LIMIT * (1.0 + 1e-6))).save(&path).expect("save");
-                assert!(Router::load(&path, expect(2, dim)).is_err(), "{what}: over the limit, admitted");
+                let loaded = Router::load(&path, expect(2, dim))
+                    .unwrap_or_else(|e| panic!("{what}: under the limit, refused: {e}"));
+                assert_eq!(
+                    loaded.assign(&direction(&under)),
+                    0,
+                    "{what}: a row went to the other shard"
+                );
+                two_shards(&scaled(LIMIT * (1.0 + 1e-6)))
+                    .save(&path)
+                    .expect("save");
+                assert!(
+                    Router::load(&path, expect(2, dim)).is_err(),
+                    "{what}: over the limit, admitted"
+                );
             }
         }
     }

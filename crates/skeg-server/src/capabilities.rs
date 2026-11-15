@@ -166,9 +166,18 @@ pub(crate) fn capabilities(profile: ServerProfile<'_>) -> Frame {
                 (bulk_static("max_k"), int(profile.max_k)),
                 (bulk_static("max_l"), int(profile.max_l)),
                 (bulk_static("vmset_max_items"), int(profile.vmset_max_items)),
-                (bulk_static("vmset_max_vector_bytes"), int(profile.vmset_max_vector_bytes)),
-                (bulk_static("payload_max_bytes"), int(profile.payload_max_bytes)),
-                (bulk_static("index_name_max_bytes"), int(profile.index_name_max_bytes)),
+                (
+                    bulk_static("vmset_max_vector_bytes"),
+                    int(profile.vmset_max_vector_bytes),
+                ),
+                (
+                    bulk_static("payload_max_bytes"),
+                    int(profile.payload_max_bytes),
+                ),
+                (
+                    bulk_static("index_name_max_bytes"),
+                    int(profile.index_name_max_bytes),
+                ),
             ]),
         ),
         (
@@ -180,8 +189,14 @@ pub(crate) fn capabilities(profile: ServerProfile<'_>) -> Frame {
             }),
         ),
         (bulk_static("memory_profile"), bulk(profile.memory_profile)),
-        (bulk_static("graph_placement"), bulk_static(backing_word(profile.graph_pageable))),
-        (bulk_static("codes_placement"), bulk_static(backing_word(profile.codes_pageable))),
+        (
+            bulk_static("graph_placement"),
+            bulk_static(backing_word(profile.graph_pageable)),
+        ),
+        (
+            bulk_static("codes_placement"),
+            bulk_static(backing_word(profile.codes_pageable)),
+        ),
         (
             bulk_static("auth"),
             Frame::Map(vec![

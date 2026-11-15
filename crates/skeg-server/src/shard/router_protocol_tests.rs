@@ -21,7 +21,14 @@ fn row(id: u64) -> Vec<f32> {
 }
 
 fn open(dir: &Path, shards: usize) -> ShardSet {
-    ShardSet::open_mode_with_workers(dir, shards, false, skeg_vector::QuantKind::TurboQuant { bits: 2 }, 1).unwrap()
+    ShardSet::open_mode_with_workers(
+        dir,
+        shards,
+        false,
+        skeg_vector::QuantKind::TurboQuant { bits: 2 },
+        1,
+    )
+    .unwrap()
 }
 
 async fn filled(dir: &Path, n: usize) -> ShardSet {
@@ -38,11 +45,17 @@ async fn every_row_served(shards: &ShardSet, when: &str) {
         let got = shards.vget(NAME, id).await.unwrap();
         assert_eq!(got.as_deref(), Some(&row(id)[..]), "{when}: row {id}");
     }
-    let hits = shards.vsearch(NAME, row(3), 5, 0, 0, false, None).await.unwrap();
+    let hits = shards
+        .vsearch(NAME, row(3), 5, 0, 0, false, None)
+        .await
+        .unwrap();
     let mut ids: Vec<u64> = hits.iter().map(|&(id, _, _)| id).collect();
     ids.dedup();
     assert_eq!(ids.len(), hits.len().min(5), "{when}: a row answered twice");
-    assert!(ids.iter().all(|id| id % 2 == 1), "{when}: wrong cluster {ids:?}");
+    assert!(
+        ids.iter().all(|id| id % 2 == 1),
+        "{when}: wrong cluster {ids:?}"
+    );
 }
 
 /// A failure at any step of the save ends the reshard before any row moves.
@@ -70,20 +83,38 @@ async fn a_save_failing_at_any_step_moves_nothing_and_a_retry_converges() {
         disarm_at(step, &key);
 
         assert!(fired_at(step, &key), "{step:?}: never reached");
-        let why = refused.expect_err("a failed save must end the reshard").to_string();
+        let why = refused
+            .expect_err("a failed save must end the reshard")
+            .to_string();
         assert!(why.contains("router save failed"), "{step:?}: {why}");
-        assert!(!fired(W::ReshardDestinationWrite), "{step:?}: a row moved past a failed save");
+        assert!(
+            !fired(W::ReshardDestinationWrite),
+            "{step:?}: a row moved past a failed save"
+        );
         assert_eq!(path.exists(), renamed, "{step:?}: the sidecar");
-        assert!(shards.router(NAME).is_none(), "{step:?}: a router in memory no file promised");
+        assert!(
+            shards.router(NAME).is_none(),
+            "{step:?}: a router in memory no file promised"
+        );
         every_row_served(&shards, "in the same uptime").await;
         drop(shards);
 
         let shards = open(dir.path(), 2);
-        assert_eq!(shards.router(NAME).is_some(), renamed, "{step:?}: after the reopen");
+        assert_eq!(
+            shards.router(NAME).is_some(),
+            renamed,
+            "{step:?}: after the reopen"
+        );
         every_row_served(&shards, "after the reopen").await;
 
-        assert!(shards.reshard(NAME, 0.25, 10, 0).await.is_ok(), "{step:?}: the retry");
-        assert!(path.exists() && !path.with_extension("bin.tmp").exists(), "{step:?}: the retry's files");
+        assert!(
+            shards.reshard(NAME, 0.25, 10, 0).await.is_ok(),
+            "{step:?}: the retry"
+        );
+        assert!(
+            path.exists() && !path.with_extension("bin.tmp").exists(),
+            "{step:?}: the retry's files"
+        );
         every_row_served(&shards, "after the retry").await;
         drop(shards);
         every_row_served(&open(dir.path(), 2), "after the retry and a reopen").await;
@@ -117,13 +148,24 @@ async fn a_temporary_is_never_taken_for_a_sidecar() {
             let bytes = std::fs::read(&bytes).unwrap();
             drop(shards);
 
-            std::fs::write(path.with_extension("bin.tmp"), &bytes[..keep.min(bytes.len())]).unwrap();
+            std::fs::write(
+                path.with_extension("bin.tmp"),
+                &bytes[..keep.min(bytes.len())],
+            )
+            .unwrap();
             let shards = open(dir.path(), 2);
-            assert_eq!(shards.router(NAME).map(|r| r.epoch), epoch, "{keep} bytes kept: the router");
+            assert_eq!(
+                shards.router(NAME).map(|r| r.epoch),
+                epoch,
+                "{keep} bytes kept: the router"
+            );
             every_row_served(&shards, "beside a temporary").await;
 
             shards.reshard(NAME, 0.25, 10, 0).await.unwrap();
-            assert!(!path.with_extension("bin.tmp").exists(), "the reshard left the temporary");
+            assert!(
+                !path.with_extension("bin.tmp").exists(),
+                "the reshard left the temporary"
+            );
             every_row_served(&shards, "after the reshard").await;
         }
     }
@@ -136,13 +178,19 @@ async fn a_crash_among_the_moves_finds_the_router() {
     let dir = TempDir::new().unwrap();
     let shards = filled(dir.path(), 2).await;
     arm(W::ReshardSourceDelete);
-    assert!(shards.reshard(NAME, 0.25, 10, 0).await.is_err(), "fixture: stopped among the moves");
+    assert!(
+        shards.reshard(NAME, 0.25, 10, 0).await.is_err(),
+        "fixture: stopped among the moves"
+    );
     disarm(W::ReshardSourceDelete);
     assert!(fired(W::ReshardSourceDelete), "fixture: no move reached");
     drop(shards);
 
     let shards = open(dir.path(), 2);
-    assert!(shards.router(NAME).is_some(), "the router came after the moves");
+    assert!(
+        shards.router(NAME).is_some(),
+        "the router came after the moves"
+    );
     every_row_served(&shards, "after the crash").await;
     shards.reshard(NAME, 0.25, 10, 0).await.unwrap();
     every_row_served(&shards, "after the retry").await;
@@ -155,7 +203,10 @@ async fn a_crash_among_the_moves_finds_the_router() {
 async fn a_drop_refused_by_every_shard_keeps_the_router() {
     let dir = TempDir::new().unwrap();
     let shards = filled(dir.path(), 2).await;
-    assert!(shards.reshard(NAME, 0.25, 10, 0).await.unwrap() > 0, "fixture: rows moved");
+    assert!(
+        shards.reshard(NAME, 0.25, 10, 0).await.unwrap() > 0,
+        "fixture: rows moved"
+    );
     let path = router_path(dir.path(), NAME);
 
     for shard in 0..2 {
@@ -168,7 +219,10 @@ async fn a_drop_refused_by_every_shard_keeps_the_router() {
     assert!(refused.is_err(), "fixture: no shard can commit the removal");
 
     assert!(shards.router(NAME).is_some(), "the router left memory");
-    assert!(path.exists(), "the sidecar was removed from an index that is whole");
+    assert!(
+        path.exists(),
+        "the sidecar was removed from an index that is whole"
+    );
     every_row_served(&shards, "in the same uptime").await;
     drop(shards);
 
@@ -191,14 +245,31 @@ async fn a_drop_refused_by_some_shards_removes_the_router() {
     set_shard_writable(dir.path(), 0, false);
     let refused = shards.vindex_drop(NAME, 0).await;
     set_shard_writable(dir.path(), 0, true);
-    assert!(refused.is_err(), "fixture: one shard cannot commit the removal");
+    assert!(
+        refused.is_err(),
+        "fixture: one shard cannot commit the removal"
+    );
 
-    assert!(shards.router(NAME).is_none(), "the router of a partly dropped index stayed in memory");
-    assert!(!router_path(dir.path(), NAME).exists(), "the sidecar of a partly dropped index stayed");
+    assert!(
+        shards.router(NAME).is_none(),
+        "the router of a partly dropped index stayed in memory"
+    );
+    assert!(
+        !router_path(dir.path(), NAME).exists(),
+        "the sidecar of a partly dropped index stayed"
+    );
     drop(shards);
 
     let shards = open(dir.path(), 2);
-    assert!(shards.vindex_list().await.unwrap().iter().all(|r| r.name != NAME), "the open did not finish the drop");
+    assert!(
+        shards
+            .vindex_list()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.name != NAME),
+        "the open did not finish the drop"
+    );
 }
 
 /// The limit the manual states: a sidecar removed from outside the store opens
@@ -208,7 +279,10 @@ async fn a_drop_refused_by_some_shards_removes_the_router() {
 async fn a_sidecar_removed_from_outside_opens_unrouted_and_a_reshard_repairs_it() {
     let dir = TempDir::new().unwrap();
     let shards = filled(dir.path(), 2).await;
-    assert!(shards.reshard(NAME, 0.25, 10, 0).await.unwrap() > 0, "fixture: rows moved");
+    assert!(
+        shards.reshard(NAME, 0.25, 10, 0).await.unwrap() > 0,
+        "fixture: rows moved"
+    );
     drop(shards);
     std::fs::remove_file(router_path(dir.path(), NAME)).unwrap();
 
@@ -218,7 +292,10 @@ async fn a_sidecar_removed_from_outside_opens_unrouted_and_a_reshard_repairs_it(
     for id in 0..ROWS {
         missed += usize::from(shards.vget(NAME, id).await.unwrap().is_none());
     }
-    assert!(missed > 0, "every row still in reach: the manual's limit is wrong");
+    assert!(
+        missed > 0,
+        "every row still in reach: the manual's limit is wrong"
+    );
 
     shards.reshard(NAME, 0.25, 10, 0).await.unwrap();
     every_row_served(&shards, "after the repairing reshard").await;

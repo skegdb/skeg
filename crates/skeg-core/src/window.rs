@@ -9,7 +9,13 @@
 /// of `len` bytes: its bytes after it if so. At most `max_records`, within
 /// `max_bytes`; never on an overflow.
 #[must_use]
-pub fn window_take(taken: usize, bytes: usize, len: usize, max_records: usize, max_bytes: usize) -> Option<usize> {
+pub fn window_take(
+    taken: usize,
+    bytes: usize,
+    len: usize,
+    max_records: usize,
+    max_bytes: usize,
+) -> Option<usize> {
     let after = bytes.checked_add(len)?;
     (taken < max_records && after <= max_bytes).then_some(after)
 }

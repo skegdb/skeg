@@ -183,7 +183,9 @@ DOCS:     https://github.com/skegdb/skeg
 /// is on AND `SKEG_TRACE_OTLP_ENDPOINT` is set) chain the OTLP span
 /// exporter on top. The fmt layer always emits to stdout via the env
 /// filter from `RUST_LOG`.
-fn init_tracing(otlp: &skeg_server::trace_settings::OtlpSettings) -> Result<(), Box<dyn std::error::Error>> {
+fn init_tracing(
+    otlp: &skeg_server::trace_settings::OtlpSettings,
+) -> Result<(), Box<dyn std::error::Error>> {
     let env_filter = EnvFilter::from_default_env();
     let fmt_layer = tracing_subscriber::fmt::layer();
 
@@ -237,7 +239,10 @@ fn spawn_metrics_exporter(port: u16) -> Result<(), String> {
         // summary.
         {
             use std::io::Write;
-            let _ = writeln!(std::io::stdout().lock(), "skeg metrics on http://{bound}/metrics");
+            let _ = writeln!(
+                std::io::stdout().lock(),
+                "skeg metrics on http://{bound}/metrics"
+            );
         }
         Ok(())
     }
@@ -268,7 +273,13 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
             (Some("--declare-auth"), Some(v)) if auth.is_none() => auth = Some(declared(v)),
             (Some("--declare-quotas"), Some(v)) if quotas.is_none() => quotas = Some(declared(v)),
             (Some("--memory-budget"), Some(v)) if budget.is_none() => {
-                if let Some(b) = v.to_str().and_then(|v| v.parse::<u64>().ok()).filter(|b| *b > 0) { budget = Some(b) } else {
+                if let Some(b) = v
+                    .to_str()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|b| *b > 0)
+                {
+                    budget = Some(b)
+                } else {
                     eprintln!("{usage}");
                     return 2;
                 }
@@ -291,19 +302,29 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
     }
     // Declarations: both, every time, and on a store already converted.
     if auth.is_some() || quotas.is_some() {
-        let (None, None, None, Some(to), Some(auth), Some(quotas)) = (from, prefixed, budget, to, auth, quotas) else {
+        let (None, None, None, Some(to), Some(auth), Some(quotas)) =
+            (from, prefixed, budget, to, auth, quotas)
+        else {
             eprintln!("{usage}");
             return 2;
         };
-        return declare_main(&to, skeg_server::conversion_marker::Security { auth, quotas });
+        return declare_main(
+            &to,
+            skeg_server::conversion_marker::Security { auth, quotas },
+        );
     }
     let (Some(from), Some(to)) = (from, to) else {
         eprintln!("{usage}");
         return 2;
     };
     // Before anything opens an index: the conversion's process caches no row.
-    if let Err(held) = skeg_vector::install_query_cache_budget(skeg_server::convert::CONVERSION_QUERY_CACHE_BYTES) {
-        eprintln!("query cache budget: {held} bytes already in force, {} not applied", skeg_server::convert::CONVERSION_QUERY_CACHE_BYTES);
+    if let Err(held) =
+        skeg_vector::install_query_cache_budget(skeg_server::convert::CONVERSION_QUERY_CACHE_BYTES)
+    {
+        eprintln!(
+            "query cache budget: {held} bytes already in force, {} not applied",
+            skeg_server::convert::CONVERSION_QUERY_CACHE_BYTES
+        );
         return 1;
     }
     // Its indexes' promises move by a small step, not the server's megabyte.
@@ -352,9 +373,13 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
             match c.prefixed {
                 (_, 0) => eprintln!("keys decided by a declaration: none needed one"),
                 (skeg_server::convert::PrefixedKeys::Tenant, n) => {
-                    eprintln!("keys decided by a declaration: {n}, declared the tenant's their prefix names");
+                    eprintln!(
+                        "keys decided by a declaration: {n}, declared the tenant's their prefix names"
+                    );
                 }
-                (_, n) => eprintln!("keys decided by a declaration: {n}, declared the anonymous subject's, whole"),
+                (_, n) => eprintln!(
+                    "keys decided by a declaration: {n}, declared the anonymous subject's, whole"
+                ),
             }
             for i in &c.current {
                 eprintln!(
@@ -372,24 +397,31 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
             }
         }
         skeg_server::convert::Outcome::OutOfBudget(refused) => {
-            eprintln!("not enough memory: {refused}; give a larger --memory-budget, or convert on a larger machine");
+            eprintln!(
+                "not enough memory: {refused}; give a larger --memory-budget, or convert on a larger machine"
+            );
         }
         skeg_server::convert::Outcome::Failed => {}
     }
     eprintln!(
         "source: {}",
         match &report.source {
-            skeg_server::convert::SourceCheck::NotTaken => "not verified (never digested)".to_owned(),
+            skeg_server::convert::SourceCheck::NotTaken =>
+                "not verified (never digested)".to_owned(),
             skeg_server::convert::SourceCheck::Unchanged => "unchanged".to_owned(),
             skeg_server::convert::SourceCheck::Changed(changed) => format!(
                 "CHANGED while it was held: the second digest differs from the first, in {}",
                 changed
                     .iter()
-                    .map(|(p, c)| format!("{} ({})", p.display(), match c {
-                        skeg_server::convert::Change::Added => "added",
-                        skeg_server::convert::Change::Removed => "removed",
-                        skeg_server::convert::Change::Modified => "modified",
-                    }))
+                    .map(|(p, c)| format!(
+                        "{} ({})",
+                        p.display(),
+                        match c {
+                            skeg_server::convert::Change::Added => "added",
+                            skeg_server::convert::Change::Removed => "removed",
+                            skeg_server::convert::Change::Modified => "modified",
+                        }
+                    ))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -401,12 +433,20 @@ fn convert_main(args: &[std::ffi::OsString]) -> i32 {
         skeg_server::convert::DestinationState::HiddenLeft { path, marked } => eprintln!(
             "destination: none at the final path; a hidden directory was left behind: {}{}",
             path.display(),
-            if *marked { " (marked CONVERTING)" } else { " (NOT known to be marked CONVERTING: remove it by hand)" }
+            if *marked {
+                " (marked CONVERTING)"
+            } else {
+                " (NOT known to be marked CONVERTING: remove it by hand)"
+            }
         ),
         skeg_server::convert::DestinationState::Marked { path, certified } => eprintln!(
             "destination: {} - left marked CONVERTING; no server opens it{}",
             path.display(),
-            if *certified { "" } else { " (its publication was not made durable)" }
+            if *certified {
+                ""
+            } else {
+                " (its publication was not made durable)"
+            }
         ),
         skeg_server::convert::DestinationState::Published { path } => eprintln!(
             "destination: {} - converted and published; it opens once its security is declared: \
@@ -453,11 +493,29 @@ fn declare_main(to: &std::path::Path, wanted: skeg_server::conversion_marker::Se
     };
     match skeg_server::convert::declare(to, &wanted) {
         Ok(done) => {
-            eprintln!("skeg convert: {} in {}", skeg_server::convert::headline(DeclareReached::Certified), to.display());
-            eprintln!("authentication: {} -> {}", show(&done.before.auth), show(&done.after.auth));
-            eprintln!("quotas: {} -> {}", show(&done.before.quotas), show(&done.after.quotas));
+            eprintln!(
+                "skeg convert: {} in {}",
+                skeg_server::convert::headline(DeclareReached::Certified),
+                to.display()
+            );
+            eprintln!(
+                "authentication: {} -> {}",
+                show(&done.before.auth),
+                show(&done.after.auth)
+            );
+            eprintln!(
+                "quotas: {} -> {}",
+                show(&done.before.quotas),
+                show(&done.after.quotas)
+            );
             for f in &done.files {
-                eprintln!("checked {}: {} (device {}, inode {})", f.what, f.path.display(), f.identity.0, f.identity.1);
+                eprintln!(
+                    "checked {}: {} (device {}, inode {})",
+                    f.what,
+                    f.path.display(),
+                    f.identity.0,
+                    f.identity.1
+                );
             }
             if done.removed_leftover {
                 eprintln!("removed CONVERTED.tmp left by an earlier update that was not published");
@@ -466,7 +524,12 @@ fn declare_main(to: &std::path::Path, wanted: skeg_server::conversion_marker::Se
             0
         }
         Err(e) => {
-            eprintln!("skeg convert: {} in {}: {}", skeg_server::convert::headline(e.reached), to.display(), e.error);
+            eprintln!(
+                "skeg convert: {} in {}: {}",
+                skeg_server::convert::headline(e.reached),
+                to.display(),
+                e.error
+            );
             eprintln!("state: {}", reached(e.reached));
             if e.tmp_left {
                 eprintln!("CONVERTED.tmp could not be removed: the next update removes it");
@@ -514,8 +577,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "data_dir {} ({}){}{}",
         cfg.data_dir,
         cfg.data_dir_source,
-        cfg.data_dir_shadows.as_deref().map(|s| format!(" shadows {s}")).unwrap_or_default(),
-        cfg.auto_revision.map(|r| format!(", auto file revision {r}")).unwrap_or_default()
+        cfg.data_dir_shadows
+            .as_deref()
+            .map(|s| format!(" shadows {s}"))
+            .unwrap_or_default(),
+        cfg.auto_revision
+            .map(|r| format!(", auto file revision {r}"))
+            .unwrap_or_default()
     );
     if let Err(msg) = unsupported_by_this_build(&cfg) {
         eprintln!("{msg}");
@@ -544,13 +612,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Before anything opens an index: every segment's cache takes its credit
     // from this one budget.
     if let Err(held) = skeg_vector::install_query_cache_budget(cfg.query_cache_bytes) {
-        eprintln!("query cache budget: {held} bytes already in force, {} not applied", cfg.query_cache_bytes);
+        eprintln!(
+            "query cache budget: {held} bytes already in force, {} not applied",
+            cfg.query_cache_bytes
+        );
         std::process::exit(1);
     }
-    tracing::info!("query caches: {} bytes for the process", cfg.query_cache_bytes);
+    tracing::info!(
+        "query caches: {} bytes for the process",
+        cfg.query_cache_bytes
+    );
     // Before the first search: every payload read takes one of these slots.
-    if let Err(held) = skeg_server::shard::install_payload_read_slots(cfg.limits.payload_read_slots) {
-        eprintln!("payload read slots: {held} already in force, {} not applied", cfg.limits.payload_read_slots);
+    if let Err(held) = skeg_server::shard::install_payload_read_slots(cfg.limits.payload_read_slots)
+    {
+        eprintln!(
+            "payload read slots: {held} already in force, {} not applied",
+            cfg.limits.payload_read_slots
+        );
         std::process::exit(1);
     }
     // Before anything reads them: the shards, the router, a rebuild, a bind.
@@ -600,7 +678,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
     let data_dir = std::path::Path::new(&cfg.data_dir);
-    let (memory, _) = skeg_server::memory_on_this_platform(cfg.memory_limit, cfg.memory_reserve, cfg.ingress).map_err(std::io::Error::other)?;
+    let (memory, _) =
+        skeg_server::memory_on_this_platform(cfg.memory_limit, cfg.memory_reserve, cfg.ingress)
+            .map_err(std::io::Error::other)?;
     let server = if cfg.serve {
         tracing::info!(
             "{} serve mode (read-only) on {} over {}, tier {:?}",
@@ -641,7 +721,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?
     };
-    server.shards().set_memory_profile(cfg.memory_profile.name());
+    server
+        .shards()
+        .set_memory_profile(cfg.memory_profile.name());
     #[cfg(feature = "tenant-auth")]
     let server = match cfg.tenant_auth.as_ref() {
         Some(path) => {
@@ -666,14 +748,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_max_connections(l.max_connections)
         .with_pre_auth_deadline(std::time::Duration::from_millis(l.pre_auth_deadline_ms))
         .with_pre_auth_limits(l.pre_auth_connections, l.pre_auth_connections_per_source)
-        .with_password_queue(l.password_waiters, l.password_waiters_per_source, std::time::Duration::from_millis(l.password_wait_ms));
+        .with_password_queue(
+            l.password_waiters,
+            l.password_waiters_per_source,
+            std::time::Duration::from_millis(l.password_wait_ms),
+        );
     // Before readiness is announced: a SIGTERM from then on is an orderly stop.
     let shutdown = skeg_server::arm_shutdown_signal()?;
     print_startup_summary(&server, &cfg).await;
     // Holds the process between readiness and its run loop, so a test can put
     // a signal in that window every time.
     #[cfg(feature = "failpoints")]
-    if let Some(ms) = std::env::var("SKEG_TEST_AFTER_READY_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+    if let Some(ms) = std::env::var("SKEG_TEST_AFTER_READY_DELAY_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
     }
     let run_result = match cfg.protocol {
@@ -919,7 +1008,9 @@ fn env_layer_named<T: PartialEq>(
     let mut seen: Option<(&str, T)> = None;
     for name in std::iter::once(canonical.as_str()).chain(legacy.iter().copied()) {
         let Some(raw) = env_str(name)? else { continue };
-        let Some(value) = parse(name, raw)? else { continue };
+        let Some(value) = parse(name, raw)? else {
+            continue;
+        };
         match &seen {
             Some((first, held)) if *held != value => {
                 return Err(format!("{first} and {name} disagree: set one of them"));
@@ -937,12 +1028,16 @@ fn parse_env_bool(name: &str, v: String) -> Result<Option<bool>, String> {
         "" => Ok(None),
         "0" | "false" | "off" | "no" => Ok(Some(false)),
         "1" | "true" | "on" | "yes" => Ok(Some(true)),
-        other => Err(format!("{name}={other}: expected 1/true/on/yes or 0/false/off/no")),
+        other => Err(format!(
+            "{name}={other}: expected 1/true/on/yes or 0/false/off/no"
+        )),
     }
 }
 
 fn parse_env<T: std::str::FromStr>(name: &str, v: String) -> Result<Option<T>, String> {
-    v.parse().map(Some).map_err(|_| format!("{name}={v}: not a valid value"))
+    v.parse()
+        .map(Some)
+        .map_err(|_| format!("{name}={v}: not a valid value"))
 }
 
 /// A parsed environment variable: absent is `None`; present must parse.
@@ -1115,24 +1210,43 @@ impl ProcessSettings {
     /// file, else the default. A value that does not parse, or falls out of
     /// the schema's range, refuses the start.
     fn resolve(file: &FileLayer) -> Result<Self, String> {
-        let uint = |key: &str, legacy: &str, lo: u64, hi: u64, default: u64| -> Result<u64, String> {
-            Ok(uint_setting(key, legacy, lo, hi, file)?.unwrap_or(default))
-        };
+        let uint =
+            |key: &str, legacy: &str, lo: u64, hi: u64, default: u64| -> Result<u64, String> {
+                Ok(uint_setting(key, legacy, lo, hi, file)?.unwrap_or(default))
+            };
         let millis = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         let u32_max = u64::from(u32::MAX);
-        let consolidate_threads = match env_layer("maintenance.consolidate_threads", &["SKEG_CONSOLIDATE_THREADS"], |name, v| {
-            if v.is_empty() { Ok(None) } else { parse_threads(name, &v).map(Some) }
-        })? {
+        let consolidate_threads = match env_layer(
+            "maintenance.consolidate_threads",
+            &["SKEG_CONSOLIDATE_THREADS"],
+            |name, v| {
+                if v.is_empty() {
+                    Ok(None)
+                } else {
+                    parse_threads(name, &v).map(Some)
+                }
+            },
+        )? {
             Some(threads) => threads,
             None => match file.settings.get("maintenance.consolidate_threads") {
-                Some(serde_json::Value::String(s)) => parse_threads("maintenance.consolidate_threads", s)?,
+                Some(serde_json::Value::String(s)) => {
+                    parse_threads("maintenance.consolidate_threads", s)?
+                }
                 Some(v) => v.as_u64(),
                 None => None,
             },
         };
-        let vacuum_garbage = match env_layer("maintenance.vacuum_garbage", &["SKEG_VACUUM_GARBAGE"], |name, v| {
-            if v.is_empty() { Ok(None) } else { parse_ratio(name, &v).map(Some) }
-        })? {
+        let vacuum_garbage = match env_layer(
+            "maintenance.vacuum_garbage",
+            &["SKEG_VACUUM_GARBAGE"],
+            |name, v| {
+                if v.is_empty() {
+                    Ok(None)
+                } else {
+                    parse_ratio(name, &v).map(Some)
+                }
+            },
+        )? {
             Some(r) => r,
             None => file
                 .settings
@@ -1141,33 +1255,97 @@ impl ProcessSettings {
                 .unwrap_or(f64::from(skeg_vector::DEFAULT_VACUUM_GARBAGE)),
         };
         let text = |_: &str, v: String| Ok(if v.is_empty() { None } else { Some(v) });
-        let endpoint = env_layer("observability.trace_otlp_endpoint", &["SKEG_TRACE_OTLP_ENDPOINT"], text)?
-            .or_else(|| file.str("observability.trace_otlp_endpoint"));
-        let sample_rate = match env_layer("observability.trace_sample_rate", &["SKEG_TRACE_SAMPLE_RATE"], |name, v| {
-            if v.is_empty() { Ok(None) } else { parse_ratio(name, &v).map(Some) }
-        })? {
+        let endpoint = env_layer(
+            "observability.trace_otlp_endpoint",
+            &["SKEG_TRACE_OTLP_ENDPOINT"],
+            text,
+        )?
+        .or_else(|| file.str("observability.trace_otlp_endpoint"));
+        let sample_rate = match env_layer(
+            "observability.trace_sample_rate",
+            &["SKEG_TRACE_SAMPLE_RATE"],
+            |name, v| {
+                if v.is_empty() {
+                    Ok(None)
+                } else {
+                    parse_ratio(name, &v).map(Some)
+                }
+            },
+        )? {
             Some(r) => r,
-            None => file.settings.get("observability.trace_sample_rate").and_then(serde_json::Value::as_f64).unwrap_or(1.0),
+            None => file
+                .settings
+                .get("observability.trace_sample_rate")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(1.0),
         };
-        let resource_attrs = match env_layer("observability.trace_resource_attrs", &["SKEG_TRACE_RESOURCE_ATTRS"], text)? {
+        let resource_attrs = match env_layer(
+            "observability.trace_resource_attrs",
+            &["SKEG_TRACE_RESOURCE_ATTRS"],
+            text,
+        )? {
             Some(raw) => skeg_server::trace_settings::parse_resource_attrs(&raw),
             None => file
                 .settings
                 .get("observability.trace_resource_attrs")
                 .and_then(serde_json::Value::as_object)
-                .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect())
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                        .collect()
+                })
                 .unwrap_or_default(),
         };
         Ok(Self {
-            deadline_ms: uint("search.deadline_ms", "SKEG_VSEARCH_DEADLINE_MS", 1, u64::MAX, millis(skeg_server::shard::DEFAULT_VSEARCH_DEADLINE))?,
-            speed_window: uint("search.speed_window", "SKEG_SPEED_WINDOW", 1, u32_max, skeg_vector::DEFAULT_SPEED_WINDOW as u64)?,
-            idle_interval_ms: uint("maintenance.idle_interval_ms", "SKEG_IDLE_MAINT_MS", 1, u64::MAX, millis(skeg_server::shard::DEFAULT_IDLE_MAINT_INTERVAL))?,
-            fold_concurrency: uint("maintenance.fold_concurrency", "SKEG_FOLD_CONCURRENCY", 1, u32_max, skeg_server::shard::DEFAULT_FOLD_CONCURRENCY as u64)?,
+            deadline_ms: uint(
+                "search.deadline_ms",
+                "SKEG_VSEARCH_DEADLINE_MS",
+                1,
+                u64::MAX,
+                millis(skeg_server::shard::DEFAULT_VSEARCH_DEADLINE),
+            )?,
+            speed_window: uint(
+                "search.speed_window",
+                "SKEG_SPEED_WINDOW",
+                1,
+                u32_max,
+                skeg_vector::DEFAULT_SPEED_WINDOW as u64,
+            )?,
+            idle_interval_ms: uint(
+                "maintenance.idle_interval_ms",
+                "SKEG_IDLE_MAINT_MS",
+                1,
+                u64::MAX,
+                millis(skeg_server::shard::DEFAULT_IDLE_MAINT_INTERVAL),
+            )?,
+            fold_concurrency: uint(
+                "maintenance.fold_concurrency",
+                "SKEG_FOLD_CONCURRENCY",
+                1,
+                u32_max,
+                skeg_server::shard::DEFAULT_FOLD_CONCURRENCY as u64,
+            )?,
             consolidate_threads,
             vacuum_garbage,
-            max_fds: uint("server.max_fds", "SKEG_MAX_FDS", 1, u32_max, skeg_server::DEFAULT_MAX_FDS)?,
-            shutdown_timeout_ms: uint("server.shutdown_timeout_ms", "SKEG_SHUTDOWN_TIMEOUT_MS", 1, u64::MAX, millis(skeg_server::DEFAULT_SHUTDOWN_TIMEOUT))?,
-            otlp: skeg_server::trace_settings::OtlpSettings { endpoint, sample_rate, resource_attrs },
+            max_fds: uint(
+                "server.max_fds",
+                "SKEG_MAX_FDS",
+                1,
+                u32_max,
+                skeg_server::DEFAULT_MAX_FDS,
+            )?,
+            shutdown_timeout_ms: uint(
+                "server.shutdown_timeout_ms",
+                "SKEG_SHUTDOWN_TIMEOUT_MS",
+                1,
+                u64::MAX,
+                millis(skeg_server::DEFAULT_SHUTDOWN_TIMEOUT),
+            )?,
+            otlp: skeg_server::trace_settings::OtlpSettings {
+                endpoint,
+                sample_rate,
+                resource_attrs,
+            },
         })
     }
 
@@ -1175,15 +1353,22 @@ impl ProcessSettings {
     /// does; then read each back from there, for the start's log.
     fn install(&self) -> Result<String, String> {
         use std::time::Duration;
-        let held = |key: &str, held: &dyn std::fmt::Debug| format!("{key}: {held:?} already in force");
-        skeg_server::shard::install_vsearch_deadline(Duration::from_millis(self.deadline_ms)).map_err(|h| held("search.deadline_ms", &h))?;
-        skeg_vector::install_speed_window(self.speed_window as usize).map_err(|h| held("search.speed_window", &h))?;
-        skeg_server::shard::install_idle_maint_interval(Duration::from_millis(self.idle_interval_ms))
-            .map_err(|h| held("maintenance.idle_interval_ms", &h))?;
-        skeg_server::shard::install_fold_concurrency(self.fold_concurrency as usize).map_err(|h| held("maintenance.fold_concurrency", &h))?;
+        let held =
+            |key: &str, held: &dyn std::fmt::Debug| format!("{key}: {held:?} already in force");
+        skeg_server::shard::install_vsearch_deadline(Duration::from_millis(self.deadline_ms))
+            .map_err(|h| held("search.deadline_ms", &h))?;
+        skeg_vector::install_speed_window(self.speed_window as usize)
+            .map_err(|h| held("search.speed_window", &h))?;
+        skeg_server::shard::install_idle_maint_interval(Duration::from_millis(
+            self.idle_interval_ms,
+        ))
+        .map_err(|h| held("maintenance.idle_interval_ms", &h))?;
+        skeg_server::shard::install_fold_concurrency(self.fold_concurrency as usize)
+            .map_err(|h| held("maintenance.fold_concurrency", &h))?;
         skeg_vector::install_consolidate_threads(self.consolidate_threads.map(|n| n as usize))
             .map_err(|h| held("maintenance.consolidate_threads", &h))?;
-        skeg_vector::install_vacuum_garbage(self.vacuum_garbage as f32).map_err(|h| held("maintenance.vacuum_garbage", &h))?;
+        skeg_vector::install_vacuum_garbage(self.vacuum_garbage as f32)
+            .map_err(|h| held("maintenance.vacuum_garbage", &h))?;
         skeg_server::install_max_fds(self.max_fds).map_err(|h| held("server.max_fds", &h))?;
         skeg_server::install_shutdown_timeout(Duration::from_millis(self.shutdown_timeout_ms))
             .map_err(|h| held("server.shutdown_timeout_ms", &h))?;
@@ -1207,9 +1392,26 @@ impl ProcessSettings {
 /// field, only where the flag is absent.
 /// The server's options that take a value.
 const VALUE_FLAGS: &[&str] = &[
-    "--config", "--protocol", "--addr", "--data-dir", "--mode", "--tier", "--workers", "--metrics-port", "--tenant-auth", "--admin-tenant", "--admin-channel",
-    "--max-connections", "--pre-auth-deadline-ms", "--password-waiters", "--password-waiters-per-source", "--password-wait-ms",
-    "--pre-auth-connections", "--pre-auth-connections-per-source", "--query-cache-bytes", "--memory-profile",
+    "--config",
+    "--protocol",
+    "--addr",
+    "--data-dir",
+    "--mode",
+    "--tier",
+    "--workers",
+    "--metrics-port",
+    "--tenant-auth",
+    "--admin-tenant",
+    "--admin-channel",
+    "--max-connections",
+    "--pre-auth-deadline-ms",
+    "--password-waiters",
+    "--password-waiters-per-source",
+    "--password-wait-ms",
+    "--pre-auth-connections",
+    "--pre-auth-connections-per-source",
+    "--query-cache-bytes",
+    "--memory-profile",
     "--payload-read-slots",
 ];
 
@@ -1218,20 +1420,65 @@ const VALUE_FLAGS: &[&str] = &[
 /// value must fall in. The ranges that depend on another key are checked
 /// once both are resolved.
 const LIMIT_KEYS: [(&str, &str, &[&str], u64, u64); 8] = [
-    ("server.max_connections", "--max-connections", &["SKEG_MAX_CONNECTIONS"], 1, u32::MAX as u64),
-    ("auth.pre_auth_deadline_ms", "--pre-auth-deadline-ms", &[], 100, 600_000),
+    (
+        "server.max_connections",
+        "--max-connections",
+        &["SKEG_MAX_CONNECTIONS"],
+        1,
+        u32::MAX as u64,
+    ),
+    (
+        "auth.pre_auth_deadline_ms",
+        "--pre-auth-deadline-ms",
+        &[],
+        100,
+        600_000,
+    ),
     ("auth.password_waiters", "--password-waiters", &[], 1, 4096),
-    ("auth.password_waiters_per_source", "--password-waiters-per-source", &[], 1, 4096),
-    ("auth.password_wait_ms", "--password-wait-ms", &[], 0, 600_000),
-    ("listener.pre_auth_connections", "--pre-auth-connections", &[], 1, u32::MAX as u64),
-    ("listener.pre_auth_connections_per_source", "--pre-auth-connections-per-source", &[], 1, u32::MAX as u64),
-    ("search.payload_read_slots", "--payload-read-slots", &[], 1, 1024),
+    (
+        "auth.password_waiters_per_source",
+        "--password-waiters-per-source",
+        &[],
+        1,
+        4096,
+    ),
+    (
+        "auth.password_wait_ms",
+        "--password-wait-ms",
+        &[],
+        0,
+        600_000,
+    ),
+    (
+        "listener.pre_auth_connections",
+        "--pre-auth-connections",
+        &[],
+        1,
+        u32::MAX as u64,
+    ),
+    (
+        "listener.pre_auth_connections_per_source",
+        "--pre-auth-connections-per-source",
+        &[],
+        1,
+        u32::MAX as u64,
+    ),
+    (
+        "search.payload_read_slots",
+        "--payload-read-slots",
+        &[],
+        1,
+        1024,
+    ),
 ];
 
 /// The placement asked of disk indexes: the profile's, each component
 /// promoted to mapped by its own flag, never demoted by one.
 fn target_placement(cfg: &Config) -> (bool, bool) {
-    (cfg.graph_mmap || cfg.memory_profile.graph_mapped(), cfg.tier_mmap || cfg.memory_profile.codes_mapped())
+    (
+        cfg.graph_mmap || cfg.memory_profile.graph_mapped(),
+        cfg.tier_mmap || cfg.memory_profile.codes_mapped(),
+    )
 }
 
 /// `memory.profile`: what disk indexes keep on the heap or mapped, and the
@@ -1249,7 +1496,9 @@ impl MemoryProfile {
             "latency" => Ok(Self::Latency),
             "balanced" => Ok(Self::Balanced),
             "capacity" => Ok(Self::Capacity),
-            other => Err(format!("{name} {other}: expected latency, balanced or capacity")),
+            other => Err(format!(
+                "{name} {other}: expected latency, balanced or capacity"
+            )),
         }
     }
 
@@ -1291,7 +1540,9 @@ fn memory_profile(flag: Option<MemoryProfile>, file: &FileLayer) -> Result<Memor
         if v.is_empty() {
             return Ok(None);
         }
-        MemoryProfile::parse(name, &v).map(Some).map_err(|_| format!("{name}={v}: expected latency, balanced or capacity"))
+        MemoryProfile::parse(name, &v)
+            .map(Some)
+            .map_err(|_| format!("{name}={v}: expected latency, balanced or capacity"))
     };
     if let Some(profile) = env_layer("memory.profile", &["SKEG_MEMORY_PROFILE"], parse)? {
         return Ok(profile);
@@ -1306,33 +1557,56 @@ fn memory_profile(flag: Option<MemoryProfile>, file: &FileLayer) -> Result<Memor
 /// name, `SKEG_QUERY_CACHE_BYTES`, or the 0.8 `SKEG_RERANK_CACHE_MB` read as a
 /// total in mebibytes, not one per segment), else the file, else the default.
 /// Zero disables the caches.
-fn query_cache_bytes(flag: Option<u64>, file: &FileLayer, profile: MemoryProfile) -> Result<u64, String> {
+fn query_cache_bytes(
+    flag: Option<u64>,
+    file: &FileLayer,
+    profile: MemoryProfile,
+) -> Result<u64, String> {
     if let Some(bytes) = flag {
         return Ok(bytes);
     }
     let parse = |name: &str, v: String| -> Result<Option<u64>, String> {
-        let n: u64 = v.parse().map_err(|_| format!("{name}={v}: not a byte count"))?;
+        let n: u64 = v
+            .parse()
+            .map_err(|_| format!("{name}={v}: not a byte count"))?;
         if name == "SKEG_RERANK_CACHE_MB" {
-            return n.checked_mul(1 << 20).map(Some).ok_or_else(|| format!("{name}={v}: more bytes than a u64 holds"));
+            return n
+                .checked_mul(1 << 20)
+                .map(Some)
+                .ok_or_else(|| format!("{name}={v}: more bytes than a u64 holds"));
         }
         Ok(Some(n))
     };
-    if let Some(bytes) = env_layer("memory.query_cache_bytes", &["SKEG_QUERY_CACHE_BYTES", "SKEG_RERANK_CACHE_MB"], parse)? {
+    if let Some(bytes) = env_layer(
+        "memory.query_cache_bytes",
+        &["SKEG_QUERY_CACHE_BYTES", "SKEG_RERANK_CACHE_MB"],
+        parse,
+    )? {
         return Ok(bytes);
     }
-    Ok(file.uint("memory.query_cache_bytes").unwrap_or(profile.query_cache_bytes()))
+    Ok(file
+        .uint("memory.query_cache_bytes")
+        .unwrap_or(profile.query_cache_bytes()))
 }
 
 /// A number setting in `lo..=hi`: the environment (its canonical name, then
 /// the 0.8 `legacy` one), else the file, else no opinion. A value that does
 /// not parse, or falls outside the range, refuses the start: read as absent, a
 /// bad limit would leave the process with no ceiling at all.
-fn uint_setting(key: &str, legacy: &str, lo: u64, hi: u64, file: &FileLayer) -> Result<Option<u64>, String> {
+fn uint_setting(
+    key: &str,
+    legacy: &str,
+    lo: u64,
+    hi: u64,
+    file: &FileLayer,
+) -> Result<Option<u64>, String> {
     let parse = |name: &str, v: String| -> Result<Option<u64>, String> {
         if v.is_empty() {
             return Ok(None);
         }
-        let n: u64 = v.parse().map_err(|_| format!("{name}={v}: not a whole number"))?;
+        let n: u64 = v
+            .parse()
+            .map_err(|_| format!("{name}={v}: not a whole number"))?;
         if n < lo {
             return Err(format!("{name}={v}: {key} is at least {lo}"));
         }
@@ -1365,8 +1639,12 @@ impl Limits {
     /// (flag, environment, file; never the auto file), checked against its
     /// own range; then the absent ones derived, and every explicit value
     /// checked against the ones it depends on, derived or not.
-    fn resolve(flags: &std::collections::HashMap<&'static str, u64>, file: &FileLayer) -> Result<Self, String> {
-        let mut given: std::collections::HashMap<&'static str, u64> = std::collections::HashMap::new();
+    fn resolve(
+        flags: &std::collections::HashMap<&'static str, u64>,
+        file: &FileLayer,
+    ) -> Result<Self, String> {
+        let mut given: std::collections::HashMap<&'static str, u64> =
+            std::collections::HashMap::new();
         for (key, flag, legacy, lo, hi) in LIMIT_KEYS {
             let (value, at) = match flags.get(key) {
                 Some(v) => (*v, format!("flag {flag}")),
@@ -1390,34 +1668,82 @@ impl Limits {
                 default
             })
         };
-        let max_connections = take("server.max_connections", "", skeg_server::DEFAULT_MAX_CONNECTIONS as u64);
-        let deadline = take("auth.pre_auth_deadline_ms", "", skeg_server::DEFAULT_PRE_AUTH_DEADLINE.as_millis() as u64);
-        let waiters = take("auth.password_waiters", "", skeg_server::DEFAULT_PASSWORD_WAITERS as u64);
-        let waiters_per_source =
-            take("auth.password_waiters_per_source", "auth.password_waiters", skeg_server::derived_password_waiters_per_source(waiters as usize) as u64);
+        let max_connections = take(
+            "server.max_connections",
+            "",
+            skeg_server::DEFAULT_MAX_CONNECTIONS as u64,
+        );
+        let deadline = take(
+            "auth.pre_auth_deadline_ms",
+            "",
+            skeg_server::DEFAULT_PRE_AUTH_DEADLINE.as_millis() as u64,
+        );
+        let waiters = take(
+            "auth.password_waiters",
+            "",
+            skeg_server::DEFAULT_PASSWORD_WAITERS as u64,
+        );
+        let waiters_per_source = take(
+            "auth.password_waiters_per_source",
+            "auth.password_waiters",
+            skeg_server::derived_password_waiters_per_source(waiters as usize) as u64,
+        );
         let wait = take(
             "auth.password_wait_ms",
             "auth.pre_auth_deadline_ms",
-            skeg_server::derived_password_wait(std::time::Duration::from_millis(deadline)).as_millis() as u64,
+            skeg_server::derived_password_wait(std::time::Duration::from_millis(deadline))
+                .as_millis() as u64,
         );
-        let pre_auth = take("listener.pre_auth_connections", "server.max_connections", skeg_server::derived_pre_auth_connections(max_connections as usize) as u64);
+        let pre_auth = take(
+            "listener.pre_auth_connections",
+            "server.max_connections",
+            skeg_server::derived_pre_auth_connections(max_connections as usize) as u64,
+        );
         let pre_auth_per_source = take(
             "listener.pre_auth_connections_per_source",
             "listener.pre_auth_connections",
             skeg_server::derived_pre_auth_connections_per_source(pre_auth as usize) as u64,
         );
-        let payload_read_slots = take("search.payload_read_slots", "", skeg_server::shard::DEFAULT_PAYLOAD_READ_SLOTS as u64);
+        let payload_read_slots = take(
+            "search.payload_read_slots",
+            "",
+            skeg_server::shard::DEFAULT_PAYLOAD_READ_SLOTS as u64,
+        );
         if skeg_server::valid_max_connections(max_connections as usize).is_none() {
-            return Err(format!("server.max_connections: {max_connections} is more than this platform can hold"));
+            return Err(format!(
+                "server.max_connections: {max_connections} is more than this platform can hold"
+            ));
         }
         for (key, value, bound, of) in [
-            ("auth.password_waiters_per_source", waiters_per_source, waiters, "auth.password_waiters"),
-            ("auth.password_wait_ms", wait, deadline, "auth.pre_auth_deadline_ms"),
-            ("listener.pre_auth_connections", pre_auth, max_connections, "server.max_connections"),
-            ("listener.pre_auth_connections_per_source", pre_auth_per_source, pre_auth, "listener.pre_auth_connections"),
+            (
+                "auth.password_waiters_per_source",
+                waiters_per_source,
+                waiters,
+                "auth.password_waiters",
+            ),
+            (
+                "auth.password_wait_ms",
+                wait,
+                deadline,
+                "auth.pre_auth_deadline_ms",
+            ),
+            (
+                "listener.pre_auth_connections",
+                pre_auth,
+                max_connections,
+                "server.max_connections",
+            ),
+            (
+                "listener.pre_auth_connections_per_source",
+                pre_auth_per_source,
+                pre_auth,
+                "listener.pre_auth_connections",
+            ),
         ] {
             if value > bound {
-                return Err(format!("{key}: {value} is more than {of} ({bound}); set them so they agree"));
+                return Err(format!(
+                    "{key}: {value} is more than {of} ({bound}); set them so they agree"
+                ));
             }
         }
         // Default entries carry no dependency: only the derived ones are kept.
@@ -1511,19 +1837,29 @@ impl Cli {
                         "--tenant-auth" => cli.tenant_auth = Some(value.to_owned()),
                         "--admin-tenant" => cli.admin_tenant = Some(value.to_owned()),
                         "--admin-channel" => {
-                            cli.admin_channel =
-                                Some(value.parse().map_err(|why| format!("--admin-channel: {why}"))?);
+                            cli.admin_channel = Some(
+                                value
+                                    .parse()
+                                    .map_err(|why| format!("--admin-channel: {why}"))?,
+                            );
                         }
                         "--memory-profile" => {
-                            cli.memory_profile = Some(MemoryProfile::parse("--memory-profile", value)?);
+                            cli.memory_profile =
+                                Some(MemoryProfile::parse("--memory-profile", value)?);
                         }
                         "--query-cache-bytes" => {
-                            cli.query_cache_bytes =
-                                Some(value.parse().map_err(|_| format!("--query-cache-bytes {value}: not a byte count"))?);
+                            cli.query_cache_bytes = Some(value.parse().map_err(|_| {
+                                format!("--query-cache-bytes {value}: not a byte count")
+                            })?);
                         }
                         limit => {
-                            let (key, ..) = LIMIT_KEYS.iter().find(|k| k.1 == limit).expect("listed above");
-                            let n = value.parse().map_err(|_| format!("{limit} {value}: not a count ({key})"))?;
+                            let (key, ..) = LIMIT_KEYS
+                                .iter()
+                                .find(|k| k.1 == limit)
+                                .expect("listed above");
+                            let n = value
+                                .parse()
+                                .map_err(|_| format!("{limit} {value}: not a count ({key})"))?;
                             cli.limits.insert(key, n);
                         }
                     }
@@ -1622,7 +1958,8 @@ impl Config {
                 .map(|v| format!("{:?} (env)", v))
         };
         let data_dir_shadows = match data_dir_source {
-            "flag" => env_shadow().or_else(|| file.str("server.data_dir").map(|d| format!("{d:?} (file)"))),
+            "flag" => env_shadow()
+                .or_else(|| file.str("server.data_dir").map(|d| format!("{d:?} (file)"))),
             "env" => file.str("server.data_dir").map(|d| format!("{d:?} (file)")),
             _ => None,
         };
@@ -1644,18 +1981,25 @@ impl Config {
         let text = |_: &str, v: String| Ok(Some(v));
         let tenant_auth = match cli.tenant_auth {
             Some(path) => Some(path),
-            None => env_layer("auth.tenant_auth", &["SKEG_TENANT_AUTH"], text)?.or_else(|| file.str("auth.tenant_auth")),
+            None => env_layer("auth.tenant_auth", &["SKEG_TENANT_AUTH"], text)?
+                .or_else(|| file.str("auth.tenant_auth")),
         };
         let admin_tenant = match cli.admin_tenant {
             Some(name) => Some(name),
-            None => env_layer("auth.admin_tenant", &["SKEG_ADMIN_TENANT"], text)?.or_else(|| file.str("auth.admin_tenant")),
+            None => env_layer("auth.admin_tenant", &["SKEG_ADMIN_TENANT"], text)?
+                .or_else(|| file.str("auth.admin_tenant")),
         };
         let admin_channel = match cli.admin_channel {
             Some(channel) => Some(channel),
-            None => match env_layer("auth.admin_channel", &["SKEG_ADMIN_CHANNEL"], |name, v| v.parse().map(Some).map_err(|why| format!("{name}: {why}")))? {
+            None => match env_layer("auth.admin_channel", &["SKEG_ADMIN_CHANNEL"], |name, v| {
+                v.parse().map(Some).map_err(|why| format!("{name}: {why}"))
+            })? {
                 Some(c) => Some(c),
                 None => match file.str("auth.admin_channel") {
-                    Some(v) => Some(v.parse().map_err(|why| format!("auth.admin_channel: {why}"))?),
+                    Some(v) => Some(
+                        v.parse()
+                            .map_err(|why| format!("auth.admin_channel: {why}"))?,
+                    ),
                     None => None,
                 },
             },
@@ -1683,7 +2027,11 @@ impl Config {
             listeners: None,
             serve: match cli.serve {
                 Some(v) => v,
-                None => match env_layer("server.mode", &["SKEG_MODE"], |name, v| parse_mode(&v).map(Some).map_err(|why| format!("{name}={v}: {why}")))? {
+                None => match env_layer("server.mode", &["SKEG_MODE"], |name, v| {
+                    parse_mode(&v)
+                        .map(Some)
+                        .map_err(|why| format!("{name}={v}: {why}"))
+                })? {
                     Some(v) => v,
                     None => match file.str("server.mode") {
                         Some(v) => parse_mode(&v).map_err(|why| format!("server.mode: {why}"))?,
@@ -1707,7 +2055,10 @@ impl Config {
                 Some(n) => n,
                 None => match env_layer("server.workers", &["SKEG_WORKERS"], parse_env)? {
                     Some(n) => n,
-                    None => file.uint("server.workers").map_or(Ok(0), usize::try_from).map_err(|_| "server.workers: too large".to_owned())?,
+                    None => file
+                        .uint("server.workers")
+                        .map_or(Ok(0), usize::try_from)
+                        .map_err(|_| "server.workers: too large".to_owned())?,
                 },
             },
             tier_mmap: flag_env_or_file(cli.tier_mmap, "SKEG_TIER_MMAP", "storage.tier_mmap")?,
@@ -1718,7 +2069,11 @@ impl Config {
             allow_unauthenticated_network: cli.allow_unauthenticated_network
                 || env_bool("SKEG_ALLOW_UNAUTHENTICATED_NETWORK")?,
             tenant_auth,
-            tenant_strict: flag_env_or_file(cli.tenant_strict, "SKEG_TENANT_STRICT", "auth.tenant_strict")?,
+            tenant_strict: flag_env_or_file(
+                cli.tenant_strict,
+                "SKEG_TENANT_STRICT",
+                "auth.tenant_strict",
+            )?,
             admin_tenant,
             admin_channel,
             shards: match env_parsed::<usize>("SKEG_SHARDS")? {
@@ -1728,30 +2083,72 @@ impl Config {
             limits: Limits::resolve(&cli.limits, &file)?,
             query_cache_bytes: query_cache_bytes(cli.query_cache_bytes, &file, profile)?,
             memory_profile: profile,
-            memory_limit: uint_setting("memory.limit_bytes", "SKEG_MEMORY_LIMIT_BYTES", 1, u64::MAX, &file)?,
-            memory_reserve: uint_setting("memory.reserve_bytes", "SKEG_MEMORY_RESERVE_BYTES", 0, u64::MAX, &file)?,
+            memory_limit: uint_setting(
+                "memory.limit_bytes",
+                "SKEG_MEMORY_LIMIT_BYTES",
+                1,
+                u64::MAX,
+                &file,
+            )?,
+            memory_reserve: uint_setting(
+                "memory.reserve_bytes",
+                "SKEG_MEMORY_RESERVE_BYTES",
+                0,
+                u64::MAX,
+                &file,
+            )?,
             ingress: skeg_server::IngressSettings {
-                fraction_percent: uint_setting("memory.ingress_fraction", "SKEG_INGRESS_FRACTION", 1, 100, &file)?,
-                budget_bytes: uint_setting("memory.ingress_budget_bytes", "SKEG_INGRESS_BUDGET_BYTES", skeg_server::ingress::FLOOR_BYTES, u64::MAX, &file)?,
-                stall_ms: uint_setting("memory.ingress_stall_ms", "SKEG_INGRESS_STALL_MS", 0, u64::MAX, &file)?,
+                fraction_percent: uint_setting(
+                    "memory.ingress_fraction",
+                    "SKEG_INGRESS_FRACTION",
+                    1,
+                    100,
+                    &file,
+                )?,
+                budget_bytes: uint_setting(
+                    "memory.ingress_budget_bytes",
+                    "SKEG_INGRESS_BUDGET_BYTES",
+                    skeg_server::ingress::FLOOR_BYTES,
+                    u64::MAX,
+                    &file,
+                )?,
+                stall_ms: uint_setting(
+                    "memory.ingress_stall_ms",
+                    "SKEG_INGRESS_STALL_MS",
+                    0,
+                    u64::MAX,
+                    &file,
+                )?,
             },
             process: ProcessSettings::resolve(&file)?,
         };
         // The reserve the governor will hold, named or not.
-        let held = cfg.memory_limit.map(|limit| (limit, skeg_server::memory::effective_reserve(cfg.memory_reserve, Some(limit))));
+        let held = cfg.memory_limit.map(|limit| {
+            (
+                limit,
+                skeg_server::memory::effective_reserve(cfg.memory_reserve, Some(limit)),
+            )
+        });
         if let Some((limit, reserve)) = held
             && reserve >= limit
         {
-            return Err(format!("memory.reserve_bytes {reserve} is not below memory.limit_bytes {limit}"));
+            return Err(format!(
+                "memory.reserve_bytes {reserve} is not below memory.limit_bytes {limit}"
+            ));
         }
         // The schema's two rules on one file, over whichever layers named them.
         if cfg.ingress.fraction_percent.is_some() && cfg.ingress.budget_bytes.is_some() {
-            return Err("memory.ingress_fraction and memory.ingress_budget_bytes are mutually exclusive".to_owned());
+            return Err(
+                "memory.ingress_fraction and memory.ingress_budget_bytes are mutually exclusive"
+                    .to_owned(),
+            );
         }
         if let (Some((limit, reserve)), Some(budget)) = (held, cfg.ingress.budget_bytes)
             && budget > limit - reserve
         {
-            return Err(format!("memory.ingress_budget_bytes {budget} exceeds available memory: {limit} less {reserve}"));
+            return Err(format!(
+                "memory.ingress_budget_bytes {budget} exceeds available memory: {limit} less {reserve}"
+            ));
         }
 
         // The engine reads this diagnostic build knob when maintenance makes
@@ -1793,9 +2190,11 @@ impl Config {
         // With a backend its admin is the operator; a local channel beside it
         // would be a second operator the backend does not know.
         if cfg.admin_channel.is_some() && cfg.tenant_auth.is_some() {
-            return Err("--admin-channel is for a server without --tenant-auth: with one, its admin \
+            return Err(
+                "--admin-channel is for a server without --tenant-auth: with one, its admin \
                         tenant is the operator"
-                .to_owned());
+                    .to_owned(),
+            );
         }
         if cfg.tenant_auth.is_none() {
             if cfg.tenant_strict {
@@ -1806,9 +2205,22 @@ impl Config {
             }
         }
         let mut cfg = cfg;
-        let auto_label = cfg.auto_revision.map(|r| format!("auto:{}#rev{r}", std::path::Path::new(&cfg.data_dir).join(AUTO_FILE).display()));
+        let auto_label = cfg.auto_revision.map(|r| {
+            format!(
+                "auto:{}#rev{r}",
+                std::path::Path::new(&cfg.data_dir)
+                    .join(AUTO_FILE)
+                    .display()
+            )
+        });
         cfg.listeners = Some(listeners);
-        cfg.origins = origins(&cfg, &given, &file_alone, &auto_alone, auto_label.as_deref());
+        cfg.origins = origins(
+            &cfg,
+            &given,
+            &file_alone,
+            &auto_alone,
+            auto_label.as_deref(),
+        );
         Ok(cfg)
     }
 }
@@ -1872,7 +2284,12 @@ impl FileLayer {
     fn load(path: &str, whence: &str) -> Result<Self, String> {
         let checked = skeg_config::checker::check_file(std::path::Path::new(path))
             .map_err(|e| format!("{whence} {path}: {e}"))?;
-        for section in checked["given"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str) {
+        for section in checked["given"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+        {
             if section == "index_defaults" || section == "templates" {
                 return Err(format!(
                     "{whence} {path}: {section} is not applied by this build: an index's settings \
@@ -1890,14 +2307,25 @@ impl FileLayer {
             .filter(|(k, _)| given(k))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        if let Some(key) = settings.keys().find(|k| !FILE_APPLIED.contains(&k.as_str())) {
-            return Err(format!("{whence} {path}: {key} is not applied by this build"));
+        if let Some(key) = settings
+            .keys()
+            .find(|k| !FILE_APPLIED.contains(&k.as_str()))
+        {
+            return Err(format!(
+                "{whence} {path}: {key} is not applied by this build"
+            ));
         }
-        Ok(Self { settings, path: Some(path.to_owned()) })
+        Ok(Self {
+            settings,
+            path: Some(path.to_owned()),
+        })
     }
 
     fn str(&self, key: &str) -> Option<String> {
-        self.settings.get(key).and_then(serde_json::Value::as_str).map(str::to_owned)
+        self.settings
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
     }
 
     /// This layer with `auto`'s settings over it.
@@ -1933,24 +2361,37 @@ fn layered<T>(
         match r {
             Ok(o) => {
                 decided |= o.is_some();
-                Ok(o.map(|(location, value)| Candidate { value, location: Some(location) }))
+                Ok(o.map(|(location, value)| Candidate {
+                    value,
+                    location: Some(location),
+                }))
             }
             Err(_) if decided => Ok(None),
             Err(e) => Err(e),
         }
     };
-    let command_line = flag.map(|(location, value)| Candidate { value, location: Some(location) });
+    let command_line = flag.map(|(location, value)| Candidate {
+        value,
+        location: Some(location),
+    });
     let environment = read(env())?;
     let automatic = read(auto())?;
     let file = read(file())?;
-    Ok(Layers { file, automatic, environment, command_line })
+    Ok(Layers {
+        file,
+        automatic,
+        environment,
+        command_line,
+    })
 }
 
 /// An address as every layer must give it: a numeric socket address,
 /// `IP:PORT` with the port in 0..=65535 and IPv6 in brackets. No name is
 /// resolved, so no DNS is asked.
 fn socket(source: &str, raw: &str) -> Result<std::net::SocketAddr, String> {
-    raw.parse().map_err(|_| format!("{source} {raw}: expected IP:port, with port 0..=65535; IPv6 uses [address]:port"))
+    raw.parse().map_err(|_| {
+        format!("{source} {raw}: expected IP:port, with port 0..=65535; IPv6 uses [address]:port")
+    })
 }
 
 /// The protocol, address and metrics port the server listens on, from the
@@ -1960,20 +2401,40 @@ fn listener_requests(
     file: &FileLayer,
     auto: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<skeg_config::listeners::ListenerRequests, String> {
-    use skeg_config::listeners::{ListenerDefaults, ListenerLayers, Protocol as P, resolve_listeners};
+    use skeg_config::listeners::{
+        ListenerDefaults, ListenerLayers, Protocol as P, resolve_listeners,
+    };
     let to_p = |p: Protocol| match p {
         Protocol::Resp3 => P::Resp3,
         Protocol::Native => P::Native,
     };
-    let file_at = |key: &str| file.settings.get(key).map(|v| (format!("file:{}", file.path.as_deref().unwrap_or("")), v.clone()));
+    let file_at = |key: &str| {
+        file.settings.get(key).map(|v| {
+            (
+                format!("file:{}", file.path.as_deref().unwrap_or("")),
+                v.clone(),
+            )
+        })
+    };
     let auto_at = |key: &str| auto.get(key).map(|v| ("auto".to_owned(), v.clone()));
     let protocol_of = |(at, v): (String, serde_json::Value)| -> Result<(String, P), String> {
-        let p: Protocol = v.as_str().ok_or_else(|| format!("{at} server.protocol: expected a string"))?.parse()?;
+        let p: Protocol = v
+            .as_str()
+            .ok_or_else(|| format!("{at} server.protocol: expected a string"))?
+            .parse()?;
         Ok((at, to_p(p)))
     };
     let protocol = layered(
-        cli.protocol.map(|p| ("flag:--protocol".to_owned(), to_p(p))),
-        || Ok(env_layer_named("server.protocol", &["SKEG_PROTOCOL"], |_, v| v.parse::<Protocol>().map(Some))?.map(|(n, p)| (format!("env:{n}"), to_p(p)))),
+        cli.protocol
+            .map(|p| ("flag:--protocol".to_owned(), to_p(p))),
+        || {
+            Ok(
+                env_layer_named("server.protocol", &["SKEG_PROTOCOL"], |_, v| {
+                    v.parse::<Protocol>().map(Some)
+                })?
+                .map(|(n, p)| (format!("env:{n}"), to_p(p))),
+            )
+        },
         || auto_at("server.protocol").map(protocol_of).transpose(),
         || file_at("server.protocol").map(protocol_of).transpose(),
     )?;
@@ -1984,29 +2445,71 @@ fn listener_requests(
     };
     // The RESP-only name for the address is read under RESP3 alone, so the
     // protocol is settled before the address's layers are read.
-    let resolved_protocol = skeg_config::layers::resolve(defaults.protocol, protocol.clone(), true).map_err(|e| format!("server.protocol: {e:?}"))?.effective.value;
+    let resolved_protocol = skeg_config::layers::resolve(defaults.protocol, protocol.clone(), true)
+        .map_err(|e| format!("server.protocol: {e:?}"))?
+        .effective
+        .value;
     let addr_names: &[&str] = match resolved_protocol {
         P::Resp3 => &["SKEG_ADDR", "SKEG_RESP3_ADDR"],
         P::Native => &["SKEG_ADDR"],
     };
     let address = layered(
-        cli.addr.as_deref().map(|a| socket("--addr", a).map(|s| ("flag:--addr".to_owned(), s))).transpose()?,
-        || Ok(env_layer_named("server.addr", addr_names, |name, v| socket(name, &v).map(Some))?.map(|(n, s)| (format!("env:{n}"), s))),
+        cli.addr
+            .as_deref()
+            .map(|a| socket("--addr", a).map(|s| ("flag:--addr".to_owned(), s)))
+            .transpose()?,
+        || {
+            Ok(env_layer_named("server.addr", addr_names, |name, v| {
+                socket(name, &v).map(Some)
+            })?
+            .map(|(n, s)| (format!("env:{n}"), s)))
+        },
         // Never from the auto file: auto_layer refuses it there.
         || Ok(None),
-        || file_at("server.addr").map(|(at, v)| socket(&at, v.as_str().unwrap_or_default()).map(|s| (at, s))).transpose(),
+        || {
+            file_at("server.addr")
+                .map(|(at, v)| socket(&at, v.as_str().unwrap_or_default()).map(|s| (at, s)))
+                .transpose()
+        },
     )?;
     let port_of = |(at, v): (String, serde_json::Value)| -> Result<(String, u16), String> {
-        let p = v.as_u64().and_then(|p| u16::try_from(p).ok()).ok_or_else(|| format!("{at} observability.metrics_port: not a port"))?;
+        let p = v
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .ok_or_else(|| format!("{at} observability.metrics_port: not a port"))?;
         Ok((at, p))
     };
     let metrics_port = layered(
-        cli.metrics_port.map(|p| ("flag:--metrics-port".to_owned(), p)),
-        || Ok(env_layer_named("observability.metrics_port", &["SKEG_METRICS_PORT"], parse_env)?.map(|(n, p)| (format!("env:{n}"), p))),
-        || auto_at("observability.metrics_port").map(port_of).transpose(),
-        || file_at("observability.metrics_port").map(port_of).transpose(),
+        cli.metrics_port
+            .map(|p| ("flag:--metrics-port".to_owned(), p)),
+        || {
+            Ok(env_layer_named(
+                "observability.metrics_port",
+                &["SKEG_METRICS_PORT"],
+                parse_env,
+            )?
+            .map(|(n, p)| (format!("env:{n}"), p)))
+        },
+        || {
+            auto_at("observability.metrics_port")
+                .map(port_of)
+                .transpose()
+        },
+        || {
+            file_at("observability.metrics_port")
+                .map(port_of)
+                .transpose()
+        },
     )?;
-    resolve_listeners(defaults, ListenerLayers { protocol, address, metrics_port }).map_err(|e| format!("listeners: {e:?}"))
+    resolve_listeners(
+        defaults,
+        ListenerLayers {
+            protocol,
+            address,
+            metrics_port,
+        },
+    )
+    .map_err(|e| format!("listeners: {e:?}"))
 }
 
 /// What this build cannot serve, refused before any bind by the server and by
@@ -2015,12 +2518,20 @@ fn listener_requests(
 fn unsupported_by_this_build(cfg: &Config) -> Result<(), String> {
     #[cfg(not(feature = "tenant-auth"))]
     if cfg.tenant_auth.is_some() || cfg.tenant_strict || cfg.admin_tenant.is_some() {
-        return Err("this build has no tenant-auth support: --tenant-auth / --tenant-strict / \
+        return Err(
+            "this build has no tenant-auth support: --tenant-auth / --tenant-strict / \
                     --admin-tenant are not available. Rebuild with the `tenant-auth` feature."
-            .to_owned());
+                .to_owned(),
+        );
     }
     #[cfg(not(feature = "tracing-otlp"))]
-    if cfg.process.otlp.endpoint.as_deref().is_some_and(|e| !e.is_empty()) {
+    if cfg
+        .process
+        .otlp
+        .endpoint
+        .as_deref()
+        .is_some_and(|e| !e.is_empty())
+    {
         return Err("observability.trace_otlp_endpoint: this build has no `tracing-otlp` feature; rebuild with it, \
                     or unset the endpoint"
             .to_owned());
@@ -2044,7 +2555,10 @@ fn exposure(cfg: &Config) -> Result<bool, String> {
     // lenient mode maps an anonymous HELLO to tenant ZERO, which is the same
     // unauthenticated engine the single profile serves.
     if cfg.tenant_auth.is_none() || !cfg.tenant_strict {
-        return skeg_server::check_unauthenticated_bind(&cfg.addr, cfg.allow_unauthenticated_network);
+        return skeg_server::check_unauthenticated_bind(
+            &cfg.addr,
+            cfg.allow_unauthenticated_network,
+        );
     }
     Ok(false)
 }
@@ -2073,7 +2587,13 @@ impl Origin {
 
 /// The layers' opinions on every applied setting, read as a diagnostic:
 /// nothing here can refuse what the resolution accepted.
-fn origins(cfg: &Config, cli: &Cli, file: &FileLayer, auto: &serde_json::Map<String, serde_json::Value>, auto_label: Option<&str>) -> Vec<Origin> {
+fn origins(
+    cfg: &Config,
+    cli: &Cli,
+    file: &FileLayer,
+    auto: &serde_json::Map<String, serde_json::Value>,
+    auto_label: Option<&str>,
+) -> Vec<Origin> {
     use serde_json::{Value, json};
     let opt = |v: &Option<String>| v.clone().map_or(Value::Null, Value::from);
     let channel = |c: Option<skeg_server::AdminChannel>| match c {
@@ -2086,64 +2606,338 @@ fn origins(cfg: &Config, cli: &Cli, file: &FileLayer, auto: &serde_json::Map<Str
     let redact = skeg_server::trace_settings::redact_endpoint;
     // key, flag, the flag's raw value, legacy env names, whether resolution
     // takes an empty variable as no opinion, effective
-    type Row<'a> = (&'static str, &'a str, Option<String>, &'a [&'a str], bool, Value);
+    type Row<'a> = (
+        &'static str,
+        &'a str,
+        Option<String>,
+        &'a [&'a str],
+        bool,
+        Value,
+    );
     let addr_legacy: &[&str] = match cfg.protocol {
         Protocol::Resp3 => &["SKEG_ADDR", "SKEG_RESP3_ADDR"],
         Protocol::Native => &["SKEG_ADDR"],
     };
     let rows: Vec<Row> = vec![
-        ("server.protocol", "--protocol", cli.protocol.map(|p| p.to_string()), &["SKEG_PROTOCOL"], false, json!(cfg.protocol.to_string())),
-        ("server.addr", "--addr", cli.addr.clone(), addr_legacy, false, json!(cfg.addr)),
-        ("server.data_dir", "--data-dir", cli.data_dir.clone(), &["SKEG_DATA_DIR"], false, json!(cfg.data_dir)),
-        ("server.mode", "--mode", cli.serve.map(|s| if s { "serve" } else { "rw" }.to_owned()), &["SKEG_MODE"], false, json!(if cfg.serve { "serve" } else { "rw" })),
-        ("server.workers", "--workers", cli.workers.map(|w| w.to_string()), &["SKEG_WORKERS"], false, json!(cfg.workers)),
-        ("auth.tenant_auth", "--tenant-auth", cli.tenant_auth.clone(), &["SKEG_TENANT_AUTH"], false, opt(&cfg.tenant_auth)),
-        ("auth.tenant_strict", "--tenant-strict", yes(cli.tenant_strict), &["SKEG_TENANT_STRICT"], true, json!(cfg.tenant_strict)),
-        ("auth.admin_tenant", "--admin-tenant", cli.admin_tenant.clone(), &["SKEG_ADMIN_TENANT"], false, opt(&cfg.admin_tenant)),
-        ("auth.admin_channel", "--admin-channel", cli.admin_channel.map(|c| channel(Some(c)).as_str().unwrap_or_default().to_owned()), &["SKEG_ADMIN_CHANNEL"], false, channel(cfg.admin_channel)),
-        ("storage.tier_mmap", "--tier-mmap", yes(cli.tier_mmap), &["SKEG_TIER_MMAP"], true, json!(cfg.tier_mmap)),
-        ("storage.graph_mmap", "--graph-mmap", yes(cli.graph_mmap), &["SKEG_GRAPH_MMAP"], true, json!(cfg.graph_mmap)),
-        ("search.speed", "--speed", yes(cli.speed), &["SKEG_SPEED"], true, json!(cfg.speed)),
-        ("observability.metrics_port", "--metrics-port", cli.metrics_port.map(|p| p.to_string()), &["SKEG_METRICS_PORT"], false, cfg.metrics_port.map_or(Value::Null, Value::from)),
-        ("memory.query_cache_bytes", "--query-cache-bytes", cli.query_cache_bytes.map(|b| b.to_string()), &["SKEG_QUERY_CACHE_BYTES", "SKEG_RERANK_CACHE_MB"], false, json!(cfg.query_cache_bytes)),
-        ("memory.profile", "--memory-profile", cli.memory_profile.map(|p| p.name().to_owned()), &["SKEG_MEMORY_PROFILE"], true, json!(cfg.memory_profile.name())),
-        ("memory.limit_bytes", "", None, &["SKEG_MEMORY_LIMIT_BYTES"], true, json!(cfg.memory_limit)),
-        ("memory.reserve_bytes", "", None, &["SKEG_MEMORY_RESERVE_BYTES"], true, json!(cfg.memory_reserve)),
-        ("memory.ingress_fraction", "", None, &["SKEG_INGRESS_FRACTION"], true, json!(cfg.ingress.fraction_percent)),
-        ("memory.ingress_budget_bytes", "", None, &["SKEG_INGRESS_BUDGET_BYTES"], true, json!(cfg.ingress.budget_bytes)),
-        ("memory.ingress_stall_ms", "", None, &["SKEG_INGRESS_STALL_MS"], true, json!(cfg.ingress.stall_ms)),
-        ("search.deadline_ms", "", None, &["SKEG_VSEARCH_DEADLINE_MS"], true, json!(p.deadline_ms)),
-        ("search.speed_window", "", None, &["SKEG_SPEED_WINDOW"], true, json!(p.speed_window)),
-        ("maintenance.idle_interval_ms", "", None, &["SKEG_IDLE_MAINT_MS"], true, json!(p.idle_interval_ms)),
-        ("maintenance.fold_concurrency", "", None, &["SKEG_FOLD_CONCURRENCY"], true, json!(p.fold_concurrency)),
-        ("maintenance.consolidate_threads", "", None, &["SKEG_CONSOLIDATE_THREADS"], true, p.consolidate_threads.map_or(json!("auto"), |n| json!(n))),
-        ("maintenance.vacuum_garbage", "", None, &["SKEG_VACUUM_GARBAGE"], true, json!(p.vacuum_garbage)),
-        ("server.max_fds", "", None, &["SKEG_MAX_FDS"], true, json!(p.max_fds)),
-        ("server.shutdown_timeout_ms", "", None, &["SKEG_SHUTDOWN_TIMEOUT_MS"], true, json!(p.shutdown_timeout_ms)),
-        ("observability.trace_otlp_endpoint", "", None, &["SKEG_TRACE_OTLP_ENDPOINT"], true, p.otlp.endpoint.as_deref().map_or(Value::Null, |e| json!(redact(e)))),
-        ("observability.trace_sample_rate", "", None, &["SKEG_TRACE_SAMPLE_RATE"], true, json!(p.otlp.sample_rate)),
+        (
+            "server.protocol",
+            "--protocol",
+            cli.protocol.map(|p| p.to_string()),
+            &["SKEG_PROTOCOL"],
+            false,
+            json!(cfg.protocol.to_string()),
+        ),
+        (
+            "server.addr",
+            "--addr",
+            cli.addr.clone(),
+            addr_legacy,
+            false,
+            json!(cfg.addr),
+        ),
+        (
+            "server.data_dir",
+            "--data-dir",
+            cli.data_dir.clone(),
+            &["SKEG_DATA_DIR"],
+            false,
+            json!(cfg.data_dir),
+        ),
+        (
+            "server.mode",
+            "--mode",
+            cli.serve.map(|s| if s { "serve" } else { "rw" }.to_owned()),
+            &["SKEG_MODE"],
+            false,
+            json!(if cfg.serve { "serve" } else { "rw" }),
+        ),
+        (
+            "server.workers",
+            "--workers",
+            cli.workers.map(|w| w.to_string()),
+            &["SKEG_WORKERS"],
+            false,
+            json!(cfg.workers),
+        ),
+        (
+            "auth.tenant_auth",
+            "--tenant-auth",
+            cli.tenant_auth.clone(),
+            &["SKEG_TENANT_AUTH"],
+            false,
+            opt(&cfg.tenant_auth),
+        ),
+        (
+            "auth.tenant_strict",
+            "--tenant-strict",
+            yes(cli.tenant_strict),
+            &["SKEG_TENANT_STRICT"],
+            true,
+            json!(cfg.tenant_strict),
+        ),
+        (
+            "auth.admin_tenant",
+            "--admin-tenant",
+            cli.admin_tenant.clone(),
+            &["SKEG_ADMIN_TENANT"],
+            false,
+            opt(&cfg.admin_tenant),
+        ),
+        (
+            "auth.admin_channel",
+            "--admin-channel",
+            cli.admin_channel
+                .map(|c| channel(Some(c)).as_str().unwrap_or_default().to_owned()),
+            &["SKEG_ADMIN_CHANNEL"],
+            false,
+            channel(cfg.admin_channel),
+        ),
+        (
+            "storage.tier_mmap",
+            "--tier-mmap",
+            yes(cli.tier_mmap),
+            &["SKEG_TIER_MMAP"],
+            true,
+            json!(cfg.tier_mmap),
+        ),
+        (
+            "storage.graph_mmap",
+            "--graph-mmap",
+            yes(cli.graph_mmap),
+            &["SKEG_GRAPH_MMAP"],
+            true,
+            json!(cfg.graph_mmap),
+        ),
+        (
+            "search.speed",
+            "--speed",
+            yes(cli.speed),
+            &["SKEG_SPEED"],
+            true,
+            json!(cfg.speed),
+        ),
+        (
+            "observability.metrics_port",
+            "--metrics-port",
+            cli.metrics_port.map(|p| p.to_string()),
+            &["SKEG_METRICS_PORT"],
+            false,
+            cfg.metrics_port.map_or(Value::Null, Value::from),
+        ),
+        (
+            "memory.query_cache_bytes",
+            "--query-cache-bytes",
+            cli.query_cache_bytes.map(|b| b.to_string()),
+            &["SKEG_QUERY_CACHE_BYTES", "SKEG_RERANK_CACHE_MB"],
+            false,
+            json!(cfg.query_cache_bytes),
+        ),
+        (
+            "memory.profile",
+            "--memory-profile",
+            cli.memory_profile.map(|p| p.name().to_owned()),
+            &["SKEG_MEMORY_PROFILE"],
+            true,
+            json!(cfg.memory_profile.name()),
+        ),
+        (
+            "memory.limit_bytes",
+            "",
+            None,
+            &["SKEG_MEMORY_LIMIT_BYTES"],
+            true,
+            json!(cfg.memory_limit),
+        ),
+        (
+            "memory.reserve_bytes",
+            "",
+            None,
+            &["SKEG_MEMORY_RESERVE_BYTES"],
+            true,
+            json!(cfg.memory_reserve),
+        ),
+        (
+            "memory.ingress_fraction",
+            "",
+            None,
+            &["SKEG_INGRESS_FRACTION"],
+            true,
+            json!(cfg.ingress.fraction_percent),
+        ),
+        (
+            "memory.ingress_budget_bytes",
+            "",
+            None,
+            &["SKEG_INGRESS_BUDGET_BYTES"],
+            true,
+            json!(cfg.ingress.budget_bytes),
+        ),
+        (
+            "memory.ingress_stall_ms",
+            "",
+            None,
+            &["SKEG_INGRESS_STALL_MS"],
+            true,
+            json!(cfg.ingress.stall_ms),
+        ),
+        (
+            "search.deadline_ms",
+            "",
+            None,
+            &["SKEG_VSEARCH_DEADLINE_MS"],
+            true,
+            json!(p.deadline_ms),
+        ),
+        (
+            "search.speed_window",
+            "",
+            None,
+            &["SKEG_SPEED_WINDOW"],
+            true,
+            json!(p.speed_window),
+        ),
+        (
+            "maintenance.idle_interval_ms",
+            "",
+            None,
+            &["SKEG_IDLE_MAINT_MS"],
+            true,
+            json!(p.idle_interval_ms),
+        ),
+        (
+            "maintenance.fold_concurrency",
+            "",
+            None,
+            &["SKEG_FOLD_CONCURRENCY"],
+            true,
+            json!(p.fold_concurrency),
+        ),
+        (
+            "maintenance.consolidate_threads",
+            "",
+            None,
+            &["SKEG_CONSOLIDATE_THREADS"],
+            true,
+            p.consolidate_threads.map_or(json!("auto"), |n| json!(n)),
+        ),
+        (
+            "maintenance.vacuum_garbage",
+            "",
+            None,
+            &["SKEG_VACUUM_GARBAGE"],
+            true,
+            json!(p.vacuum_garbage),
+        ),
+        (
+            "server.max_fds",
+            "",
+            None,
+            &["SKEG_MAX_FDS"],
+            true,
+            json!(p.max_fds),
+        ),
+        (
+            "server.shutdown_timeout_ms",
+            "",
+            None,
+            &["SKEG_SHUTDOWN_TIMEOUT_MS"],
+            true,
+            json!(p.shutdown_timeout_ms),
+        ),
+        (
+            "observability.trace_otlp_endpoint",
+            "",
+            None,
+            &["SKEG_TRACE_OTLP_ENDPOINT"],
+            true,
+            p.otlp
+                .endpoint
+                .as_deref()
+                .map_or(Value::Null, |e| json!(redact(e))),
+        ),
+        (
+            "observability.trace_sample_rate",
+            "",
+            None,
+            &["SKEG_TRACE_SAMPLE_RATE"],
+            true,
+            json!(p.otlp.sample_rate),
+        ),
         (
             "observability.trace_resource_attrs",
             "",
             None,
             &["SKEG_TRACE_RESOURCE_ATTRS"],
             true,
-            Value::Object(p.otlp.resource_attrs.iter().map(|(k, v)| (k.clone(), json!(v))).collect()),
+            Value::Object(
+                p.otlp
+                    .resource_attrs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), json!(v)))
+                    .collect(),
+            ),
         ),
     ];
     let l = &cfg.limits;
     let mut rows = rows;
     for (key, flag, legacy, value) in [
-        ("server.max_connections", "--max-connections", &["SKEG_MAX_CONNECTIONS"][..], l.max_connections as u64),
-        ("auth.pre_auth_deadline_ms", "--pre-auth-deadline-ms", &[][..], l.pre_auth_deadline_ms),
-        ("auth.password_waiters", "--password-waiters", &[][..], l.password_waiters as u64),
-        ("auth.password_waiters_per_source", "--password-waiters-per-source", &[][..], l.password_waiters_per_source as u64),
-        ("auth.password_wait_ms", "--password-wait-ms", &[][..], l.password_wait_ms),
-        ("listener.pre_auth_connections", "--pre-auth-connections", &[][..], l.pre_auth_connections as u64),
-        ("listener.pre_auth_connections_per_source", "--pre-auth-connections-per-source", &[][..], l.pre_auth_connections_per_source as u64),
-        ("search.payload_read_slots", "--payload-read-slots", &[][..], l.payload_read_slots as u64),
+        (
+            "server.max_connections",
+            "--max-connections",
+            &["SKEG_MAX_CONNECTIONS"][..],
+            l.max_connections as u64,
+        ),
+        (
+            "auth.pre_auth_deadline_ms",
+            "--pre-auth-deadline-ms",
+            &[][..],
+            l.pre_auth_deadline_ms,
+        ),
+        (
+            "auth.password_waiters",
+            "--password-waiters",
+            &[][..],
+            l.password_waiters as u64,
+        ),
+        (
+            "auth.password_waiters_per_source",
+            "--password-waiters-per-source",
+            &[][..],
+            l.password_waiters_per_source as u64,
+        ),
+        (
+            "auth.password_wait_ms",
+            "--password-wait-ms",
+            &[][..],
+            l.password_wait_ms,
+        ),
+        (
+            "listener.pre_auth_connections",
+            "--pre-auth-connections",
+            &[][..],
+            l.pre_auth_connections as u64,
+        ),
+        (
+            "listener.pre_auth_connections_per_source",
+            "--pre-auth-connections-per-source",
+            &[][..],
+            l.pre_auth_connections_per_source as u64,
+        ),
+        (
+            "search.payload_read_slots",
+            "--payload-read-slots",
+            &[][..],
+            l.payload_read_slots as u64,
+        ),
     ] {
-        rows.push((key, flag, cli.limits.get(key).map(u64::to_string), legacy, false, json!(value)));
+        rows.push((
+            key,
+            flag,
+            cli.limits.get(key).map(u64::to_string),
+            legacy,
+            false,
+            json!(value),
+        ));
     }
     rows.into_iter()
         .map(|(key, flag, flag_raw, legacy, blank_is_none, value)| {
@@ -2153,7 +2947,9 @@ fn origins(cfg: &Config, cli: &Cli, file: &FileLayer, auto: &serde_json::Map<Str
             }
             let canonical = format!("SKEG_{}", key.to_ascii_uppercase().replace('.', "__"));
             for name in std::iter::once(canonical.as_str()).chain(legacy.iter().copied()) {
-                if let Some(raw) = std::env::var_os(name).filter(|v| !(blank_is_none && v.is_empty())) {
+                if let Some(raw) =
+                    std::env::var_os(name).filter(|v| !(blank_is_none && v.is_empty()))
+                {
                     chain.push((format!("env:{name}"), raw.to_string_lossy().into_owned()));
                 }
             }
@@ -2168,24 +2964,61 @@ fn origins(cfg: &Config, cli: &Cli, file: &FileLayer, auto: &serde_json::Map<Str
             }
             // The build's default is the last opinion under every other; a
             // setting no layer names takes it as its value, with no chain.
-            let default = skeg_config::schema::SETTINGS.iter().find(|s| s.path == key).map_or("null", |s| s.default);
-            let value = if value.is_null() { serde_json::from_str(default).unwrap_or(Value::Null) } else { value };
+            let default = skeg_config::schema::SETTINGS
+                .iter()
+                .find(|s| s.path == key)
+                .map_or("null", |s| s.default);
+            let value = if value.is_null() {
+                serde_json::from_str(default).unwrap_or(Value::Null)
+            } else {
+                value
+            };
             if !chain.is_empty() {
                 chain.push(("default".to_owned(), default.to_owned()));
             }
-            let derived_from = cfg.limits.derived.iter().find(|(k, _)| *k == key).map(|(_, from)| *from);
-            Origin { key, value, chain, derived_from }
+            let derived_from = cfg
+                .limits
+                .derived
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, from)| *from);
+            Origin {
+                key,
+                value,
+                chain,
+                derived_from,
+            }
         })
         .map(|o| match (&cfg.listeners, o.key) {
-            (Some(l), "server.protocol") => listener_origin(o, &l.protocol, |p| format!("{p:?}").to_ascii_lowercase(), auto_label),
-            (Some(l), "server.addr") => listener_origin(o, &l.address, std::string::ToString::to_string, auto_label),
-            (Some(l), "observability.metrics_port") => listener_origin(o, &l.metrics_port, |p| p.map_or("null".to_owned(), |p| p.to_string()), auto_label),
-            // A budget replaces the fraction: its default is not in force.
-            (_, "memory.ingress_fraction") if cfg.ingress.budget_bytes.is_some() => Origin { value: Value::Null, ..o },
-            // An endpoint may carry credentials: no layer's raw value is shown.
-            (_, "observability.trace_otlp_endpoint") => {
-                Origin { chain: o.chain.iter().map(|(at, raw)| (at.clone(), redact(raw))).collect(), ..o }
+            (Some(l), "server.protocol") => listener_origin(
+                o,
+                &l.protocol,
+                |p| format!("{p:?}").to_ascii_lowercase(),
+                auto_label,
+            ),
+            (Some(l), "server.addr") => {
+                listener_origin(o, &l.address, std::string::ToString::to_string, auto_label)
             }
+            (Some(l), "observability.metrics_port") => listener_origin(
+                o,
+                &l.metrics_port,
+                |p| p.map_or("null".to_owned(), |p| p.to_string()),
+                auto_label,
+            ),
+            // A budget replaces the fraction: its default is not in force.
+            (_, "memory.ingress_fraction") if cfg.ingress.budget_bytes.is_some() => Origin {
+                value: Value::Null,
+                ..o
+            },
+            // An endpoint may carry credentials: no layer's raw value is shown.
+            (_, "observability.trace_otlp_endpoint") => Origin {
+                chain: o
+                    .chain
+                    .iter()
+                    .map(|(at, raw)| (at.clone(), redact(raw)))
+                    .collect(),
+                ..o
+            },
             _ => o,
         })
         .collect()
@@ -2194,7 +3027,12 @@ fn origins(cfg: &Config, cli: &Cli, file: &FileLayer, auto: &serde_json::Map<Str
 /// A listener setting's chain as its resolver gave it: the effective
 /// opinion, then every one it set aside, highest first, down to the build's
 /// default.
-fn listener_origin<T>(o: Origin, r: &skeg_config::layers::Resolved<T>, raw: impl Fn(&T) -> String, auto_label: Option<&str>) -> Origin {
+fn listener_origin<T>(
+    o: Origin,
+    r: &skeg_config::layers::Resolved<T>,
+    raw: impl Fn(&T) -> String,
+    auto_label: Option<&str>,
+) -> Origin {
     use skeg_config::layers::{Layer, Sourced};
     let label = |s: &Sourced<T>| match (s.origin.layer, s.origin.location.as_deref()) {
         (Layer::BuiltIn, _) => "default".to_owned(),
@@ -2249,7 +3087,9 @@ fn config_main(args: &[String]) -> i32 {
             return 2;
         }
         None => {
-            eprintln!("skeg config: a subcommand is needed: check or show (see skeg config --help)");
+            eprintln!(
+                "skeg config: a subcommand is needed: check or show (see skeg config --help)"
+            );
             return 2;
         }
     };
@@ -2269,7 +3109,10 @@ fn config_main(args: &[String]) -> i32 {
                     Some("json") => json = true,
                     Some(f @ ("yaml" | "toml")) => return unsupported(&format!("--format {f}")),
                     other => {
-                        eprintln!("skeg config: --format {}: text or json", other.unwrap_or(""));
+                        eprintln!(
+                            "skeg config: --format {}: text or json",
+                            other.unwrap_or("")
+                        );
                         return 2;
                     }
                 }
@@ -2307,7 +3150,11 @@ fn config_main(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let data_dir = cfg.origins.iter().find(|o| o.key == "server.data_dir").expect("data_dir is applied");
+    let data_dir = cfg
+        .origins
+        .iter()
+        .find(|o| o.key == "server.data_dir")
+        .expect("data_dir is applied");
     if sub == "check" {
         // The server's own refusals before a bind: what this build cannot
         // serve, then the exposure of a numeric address; no port is tried.
@@ -2315,7 +3162,13 @@ fn config_main(args: &[String]) -> i32 {
         // sound and this host still leave it too little.
         let checked = unsupported_by_this_build(&cfg)
             .and_then(|()| exposure(&cfg).map(drop))
-            .and_then(|()| skeg_server::memory_on_this_platform(cfg.memory_limit, cfg.memory_reserve, cfg.ingress));
+            .and_then(|()| {
+                skeg_server::memory_on_this_platform(
+                    cfg.memory_limit,
+                    cfg.memory_reserve,
+                    cfg.ingress,
+                )
+            });
         let cap = match checked {
             Ok((_, cap)) => cap,
             Err(msg) => {
@@ -2328,22 +3181,36 @@ fn config_main(args: &[String]) -> i32 {
             }
         };
         if json {
-            println!("{}", serde_json::json!({ "valid": true, "data_dir": cfg.data_dir, "source": data_dir.source(), "auto_revision": cfg.auto_revision, "ingress_cap_bytes": cap.bytes(), "ingress_state": cap.state_name() }));
+            println!(
+                "{}",
+                serde_json::json!({ "valid": true, "data_dir": cfg.data_dir, "source": data_dir.source(), "auto_revision": cfg.auto_revision, "ingress_cap_bytes": cap.bytes(), "ingress_state": cap.state_name() })
+            );
         } else {
             println!("valid");
             println!("data_dir {} ({})", cfg.data_dir, data_dir.source());
-            println!("ingress cap {} bytes ({}), on this platform now", cap.bytes(), cap.state_name());
+            println!(
+                "ingress cap {} bytes ({}), on this platform now",
+                cap.bytes(),
+                cap.state_name()
+            );
             if let Some(r) = cfg.auto_revision {
                 println!("auto file revision {r}");
             }
         }
         return 0;
     }
-    if let Some(unknown) = keys.iter().find(|k| !cfg.origins.iter().any(|o| o.key == k.as_str())) {
+    if let Some(unknown) = keys
+        .iter()
+        .find(|k| !cfg.origins.iter().any(|o| o.key == k.as_str()))
+    {
         eprintln!("skeg config show: {unknown} is not a setting this build applies");
         return 2;
     }
-    let shown: Vec<&Origin> = cfg.origins.iter().filter(|o| keys.is_empty() || keys.iter().any(|k| k == o.key)).collect();
+    let shown: Vec<&Origin> = cfg
+        .origins
+        .iter()
+        .filter(|o| keys.is_empty() || keys.iter().any(|k| k == o.key))
+        .collect();
     if json {
         let settings: serde_json::Map<String, serde_json::Value> = shown
             .iter()
@@ -2356,11 +3223,16 @@ fn config_main(args: &[String]) -> i32 {
                 (o.key.to_owned(), entry)
             })
             .collect();
-        println!("{}", serde_json::json!({ "data_dir": cfg.data_dir, "auto_revision": cfg.auto_revision, "settings": settings }));
+        println!(
+            "{}",
+            serde_json::json!({ "data_dir": cfg.data_dir, "auto_revision": cfg.auto_revision, "settings": settings })
+        );
     } else {
         for o in shown {
             match o.derived_from {
-                Some(from) if o.chain.is_empty() => println!("{} = {} (derived from {from})", o.key, o.value),
+                Some(from) if o.chain.is_empty() => {
+                    println!("{} = {} (derived from {from})", o.key, o.value)
+                }
                 _ => println!("{} = {} ({})", o.key, o.value, o.source()),
             }
             let lower = o.chain.iter().skip(1);
@@ -2410,17 +3282,27 @@ const SECURITY: &[&str] = &[
 /// no key twice and exactly the auto file's fields, and hold only settings in
 /// [`AUTO_APPLIED`]; anything else refuses the start, naming the file. Any
 /// JSON of that shape is read: canonical bytes are the writer's to produce.
-fn auto_layer(data_dir: &std::path::Path) -> Result<(serde_json::Map<String, serde_json::Value>, Option<u64>), String> {
+fn auto_layer(
+    data_dir: &std::path::Path,
+) -> Result<(serde_json::Map<String, serde_json::Value>, Option<u64>), String> {
     let path = data_dir.join(AUTO_FILE);
     let at = |why: String| format!("auto file {}: {why}", path.display());
-    let file = match skeg_platform::Dir::open(data_dir).and_then(|d| d.open_beneath(std::path::Path::new(AUTO_FILE))) {
+    let file = match skeg_platform::Dir::open(data_dir)
+        .and_then(|d| d.open_beneath(std::path::Path::new(AUTO_FILE)))
+    {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((serde_json::Map::new(), None)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((serde_json::Map::new(), None));
+        }
         Err(e) => return Err(at(format!("cannot open it without following a link: {e}"))),
     };
-    let bytes = skeg_config::files::read_checked(file, skeg_config::files::auto_file_policy).map_err(at)?;
-    let doc = skeg_config::json::decode(&bytes).map_err(|e| at(format!("not JSON within the loader's limits: {e}")))?;
-    let root = doc.as_object().ok_or_else(|| at("not a JSON object".into()))?;
+    let bytes =
+        skeg_config::files::read_checked(file, skeg_config::files::auto_file_policy).map_err(at)?;
+    let doc = skeg_config::json::decode(&bytes)
+        .map_err(|e| at(format!("not JSON within the loader's limits: {e}")))?;
+    let root = doc
+        .as_object()
+        .ok_or_else(|| at("not a JSON object".into()))?;
     const FIELDS: [&str; 6] = ["_note", "format", "meta", "revision", "settings", "version"];
     if let Some(extra) = root.keys().find(|k| !FIELDS.contains(&k.as_str())) {
         return Err(at(format!("unknown field {extra}")));
@@ -2431,25 +3313,43 @@ fn auto_layer(data_dir: &std::path::Path) -> Result<(serde_json::Map<String, ser
     if root.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
         return Err(at("version: expected 1".into()));
     }
-    let revision = root.get("revision").and_then(serde_json::Value::as_u64).ok_or_else(|| at("revision: expected an unsigned integer".into()))?;
-    if !root.get("meta").is_some_and(serde_json::Value::is_object) || !root.get("_note").is_some_and(serde_json::Value::is_string) {
+    let revision = root
+        .get("revision")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| at("revision: expected an unsigned integer".into()))?;
+    if !root.get("meta").is_some_and(serde_json::Value::is_object)
+        || !root.get("_note").is_some_and(serde_json::Value::is_string)
+    {
         return Err(at("meta and _note are required".into()));
     }
-    let settings = root.get("settings").and_then(serde_json::Value::as_object).ok_or_else(|| at("settings: expected an object".into()))?;
+    let settings = root
+        .get("settings")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| at("settings: expected an object".into()))?;
     let mut nested = serde_json::json!({ "version": 1 });
     for (key, value) in settings {
         if SECURITY.contains(&key.as_str()) {
-            return Err(at(format!("{key} is a security setting, never taken from the auto file")));
+            return Err(at(format!(
+                "{key} is a security setting, never taken from the auto file"
+            )));
         }
         if !AUTO_APPLIED.contains(&key.as_str()) {
-            return Err(at(format!("{key} is not a setting the auto file may hold in this build")));
+            return Err(at(format!(
+                "{key} is not a setting the auto file may hold in this build"
+            )));
         }
         let mut node = &mut nested;
         let parts: Vec<&str> = key.split('.').collect();
         for p in &parts[..parts.len() - 1] {
-            node = node.as_object_mut().expect("built as objects").entry(*p).or_insert_with(|| serde_json::json!({}));
+            node = node
+                .as_object_mut()
+                .expect("built as objects")
+                .entry(*p)
+                .or_insert_with(|| serde_json::json!({}));
         }
-        node.as_object_mut().expect("built as objects").insert(parts[parts.len() - 1].to_owned(), value.clone());
+        node.as_object_mut()
+            .expect("built as objects")
+            .insert(parts[parts.len() - 1].to_owned(), value.clone());
     }
     skeg_config::schema::validate_process(&nested).map_err(at)?;
     Ok((settings.clone(), Some(revision)))

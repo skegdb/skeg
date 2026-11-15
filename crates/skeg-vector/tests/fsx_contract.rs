@@ -19,7 +19,9 @@ fn a_handle_from_another_thread_cannot_alias_this_recording() {
         file.write_all(b"old").unwrap();
         recording.finish().ops().unwrap();
         file
-    }).join().unwrap();
+    })
+    .join()
+    .unwrap();
     // Initial scanning gives `a` the inode formerly assigned to `z`.
     std::fs::write(tmp.path().join("a"), b"keep").unwrap();
     let recording = fsx::record(tmp.path());
@@ -28,8 +30,11 @@ fn a_handle_from_another_thread_cannot_alias_this_recording() {
     if let Ok(ops) = trace.ops() {
         let replay = crash_model::live(&trace.initial, &ops);
         for name in ["a", "z"] {
-            assert_eq!(replay.files[name], std::fs::read(tmp.path().join(name)).unwrap(),
-                "an accepted trace confused sessions on different threads");
+            assert_eq!(
+                replay.files[name],
+                std::fs::read(tmp.path().join(name)).unwrap(),
+                "an accepted trace confused sessions on different threads"
+            );
         }
     }
 }
@@ -48,8 +53,11 @@ fn recursive_removal_does_not_follow_a_root_symlink() {
     let link = tmp.path().join("staging");
     std::os::unix::fs::symlink(&target, &link).unwrap();
     let _result = fsx::remove_dir_all(&link);
-    assert_eq!(std::fs::read(target.join("keep")).ok().as_deref(), Some(b"keep".as_slice()),
-        "cleanup followed the root symlink and deleted another directory's contents");
+    assert_eq!(
+        std::fs::read(target.join("keep")).ok().as_deref(),
+        Some(b"keep".as_slice()),
+        "cleanup followed the root symlink and deleted another directory's contents"
+    );
 }
 
 #[test]
@@ -63,8 +71,11 @@ fn initial_hard_links_are_preserved_or_the_trace_is_refused() {
     if let Ok(ops) = trace.ops() {
         let replay = crash_model::live(&trace.initial, &ops);
         for name in ["a", "b"] {
-            assert_eq!(replay.files[name], std::fs::read(tmp.path().join(name)).unwrap(),
-                "an accepted trace split one inode into independent files");
+            assert_eq!(
+                replay.files[name],
+                std::fs::read(tmp.path().join(name)).unwrap(),
+                "an accepted trace split one inode into independent files"
+            );
         }
     }
 }
@@ -80,8 +91,11 @@ fn writes_through_a_preexisting_handle_cannot_disappear_from_a_trace() {
     let trace = recording.finish();
     if let Ok(ops) = trace.ops() {
         let replay = crash_model::live(&trace.initial, &ops);
-        assert_eq!(replay.files["f"], std::fs::read(tmp.path().join("f")).unwrap(),
-            "successful I/O through fsx was silently omitted");
+        assert_eq!(
+            replay.files["f"],
+            std::fs::read(tmp.path().join("f")).unwrap(),
+            "successful I/O through fsx was silently omitted"
+        );
     }
 }
 
@@ -97,7 +111,10 @@ fn dropping_a_recording_clears_its_pending_fault() {
     file.write_all(b"ok").unwrap();
     let synced = file.sync_all();
     let _trace = recording.finish();
-    assert!(synced.is_ok(), "fault from an abandoned scenario contaminated the next one");
+    assert!(
+        synced.is_ok(),
+        "fault from an abandoned scenario contaminated the next one"
+    );
 }
 
 #[test]
@@ -113,7 +130,15 @@ fn a_remove_fault_lets_n_removals_through_and_refuses_the_next_before_it_happens
     let third = fsx::remove_file(&tmp.path().join("c"));
     let _trace = recording.finish();
     assert!(first.is_ok());
-    assert!(second.unwrap_err().to_string().contains("injected remove fault"));
-    assert!(tmp.path().join("b").exists(), "the refused removal took effect");
+    assert!(
+        second
+            .unwrap_err()
+            .to_string()
+            .contains("injected remove fault")
+    );
+    assert!(
+        tmp.path().join("b").exists(),
+        "the refused removal took effect"
+    );
     assert!(third.is_ok(), "the fault fires once");
 }

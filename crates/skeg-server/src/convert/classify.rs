@@ -19,7 +19,7 @@ use super::copy::{blob_of, blob_v2_of, index_tenant};
 use super::diagnostics::{Diagnostics, Undecided};
 use super::source_kv::SourceParts;
 use super::source072::PayloadRef;
-use super::spill::{SpillError, Sorter};
+use super::spill::{Sorter, SpillError};
 use crate::shard::shard_for;
 
 /// Sort buffer, bytes, before it spills.
@@ -28,20 +28,40 @@ const SORT: u64 = 16 << 20;
 /// A sort charge small enough that a small store spills: tests of the
 /// verdict's memory then do not depend on how full a buffer is.
 #[cfg(test)]
-pub(crate) static SMALL_SORTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static SMALL_SORTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 /// The small sort's charge; a test whose records need more sets it.
 #[cfg(test)]
-pub(crate) static SMALL_SORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(64 << 10);
+pub(crate) static SMALL_SORT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(64 << 10);
 
 /// What a classifier was handed, recorded on this thread while a test
 /// asks for it: what a bridge compares with an independent specification.
 #[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Handed {
-    Row { name: String, id: u64, shard: usize, version: u64, routed: bool, declared: Option<PayloadRef> },
-    OffRow { name: String, id: u64, shard: usize },
-    OffTombstone { name: String, id: u64, shard: usize },
-    Excluded { name: String, shard: usize },
+    Row {
+        name: String,
+        id: u64,
+        shard: usize,
+        version: u64,
+        routed: bool,
+        declared: Option<PayloadRef>,
+    },
+    OffRow {
+        name: String,
+        id: u64,
+        shard: usize,
+    },
+    OffTombstone {
+        name: String,
+        id: u64,
+        shard: usize,
+    },
+    Excluded {
+        name: String,
+        shard: usize,
+    },
 }
 
 #[cfg(test)]
@@ -71,7 +91,10 @@ pub(crate) fn sort_charge() -> u64 {
 pub(crate) fn replay_memory() -> super::source072::plan::ReplayMemory {
     #[cfg(test)]
     if SMALL_SORTS.load(std::sync::atomic::Ordering::Acquire) {
-        return super::source072::plan::ReplayMemory { sort: SMALL_SORT.load(std::sync::atomic::Ordering::Acquire), ..super::writer::REPLAY };
+        return super::source072::plan::ReplayMemory {
+            sort: SMALL_SORT.load(std::sync::atomic::Ordering::Acquire),
+            ..super::writer::REPLAY
+        };
     }
     super::writer::REPLAY
 }
@@ -167,25 +190,39 @@ fn place(segment: u16, offset: u64, tag: u8, ordinal: u64) -> [u8; 19] {
 
 impl skeg_core::verify::Boundaries for Joined {
     fn start(&mut self, segment: u16, offset: u64) -> io::Result<()> {
-        self.0.as_mut().ok_or_else(|| io::Error::other("a start after the join"))?.push(&place(segment, offset, START, 0), &[]).map_err(spill)
+        self.0
+            .as_mut()
+            .ok_or_else(|| io::Error::other("a start after the join"))?
+            .push(&place(segment, offset, START, 0), &[])
+            .map_err(spill)
     }
 
     fn entry(&mut self, ordinal: u64, segment: u16, offset: u64, mismatch: bool) -> io::Result<()> {
         self.0
             .as_mut()
             .ok_or_else(|| io::Error::other("an entry after the join"))?
-            .push(&place(segment, offset, ENTRY, ordinal), &[u8::from(mismatch)])
+            .push(
+                &place(segment, offset, ENTRY, ordinal),
+                &[u8::from(mismatch)],
+            )
             .map_err(spill)
     }
 
     fn first(&mut self) -> io::Result<Option<(u64, skeg_core::verify::SnapshotCheck)>> {
         use skeg_core::verify::SnapshotCheck;
-        let mut merge = self.0.take().ok_or_else(|| io::Error::other("a join made twice"))?.finish().map_err(spill)?;
+        let mut merge = self
+            .0
+            .take()
+            .ok_or_else(|| io::Error::other("a join made twice"))?
+            .finish()
+            .map_err(spill)?;
         let mut start: Option<(u16, u64)> = None;
         let mut first: Option<(u64, SnapshotCheck)> = None;
         while let Some(r) = merge.next() {
             let (k, v) = r?;
-            let k: &[u8; 19] = k.try_into().map_err(|_| io::Error::other("a boundary that does not read"))?;
+            let k: &[u8; 19] = k
+                .try_into()
+                .map_err(|_| io::Error::other("a boundary that does not read"))?;
             let segment = u16::from_be_bytes([k[0], k[1]]);
             let offset = u64::from_be_bytes(k[2..10].try_into().expect("eight bytes"));
             let ordinal = u64::from_be_bytes(k[11..].try_into().expect("eight bytes"));
@@ -194,7 +231,9 @@ impl skeg_core::verify::Boundaries for Joined {
                     start = Some((segment, offset));
                     None
                 }
-                (ENTRY, [_]) if start != Some((segment, offset)) => Some(SnapshotCheck::NotARecord { segment, offset }),
+                (ENTRY, [_]) if start != Some((segment, offset)) => {
+                    Some(SnapshotCheck::NotARecord { segment, offset })
+                }
                 (ENTRY, [1]) => Some(SnapshotCheck::EntryMismatch { segment, offset }),
                 (ENTRY, [0]) => None,
                 _ => return Err(io::Error::other("a boundary that does not read")),
@@ -220,7 +259,11 @@ pub(crate) struct Unverified {
 
 impl std::fmt::Display for Unverified {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "shard-{} of the source could not be verified: {}", self.shard, self.source)
+        write!(
+            f,
+            "shard-{} of the source could not be verified: {}",
+            self.shard, self.source
+        )
     }
 }
 
@@ -232,15 +275,32 @@ impl std::error::Error for Unverified {
 
 /// Shard `shard` verified beneath its directory as held: every file opened
 /// there, nothing waited on; what the verification holds charged first.
-fn verify(locks: &SourceLocks, shard: usize, budget: &Budget, scratch: &std::path::Path) -> io::Result<Checked> {
-    let mut charge = budget.charge("verifying a source shard", VERIFYING_FIXED).map_err(refused)?;
+fn verify(
+    locks: &SourceLocks,
+    shard: usize,
+    budget: &Budget,
+    scratch: &std::path::Path,
+) -> io::Result<Checked> {
+    let mut charge = budget
+        .charge("verifying a source shard", VERIFYING_FIXED)
+        .map_err(refused)?;
     let (dir, _lock, _) = locks.shard_dir(shard)?;
     // Beside the join's sort: what the verification holds, a record at a
     // time, its size unknown before it is read. Half of what is free is left
     // to it.
     let free = budget.cap().saturating_sub(budget.reserved());
-    let quota = super::spill::sort_quota(budget, "the boundaries' sort", BOUNDARIES_SORT, 1, free / 2, 19 + 1).map_err(refused)?;
-    let mut joined = Joined(Some(Sorter::new(budget, scratch, quota, 19 + 1).map_err(spill)?));
+    let quota = super::spill::sort_quota(
+        budget,
+        "the boundaries' sort",
+        BOUNDARIES_SORT,
+        1,
+        free / 2,
+        19 + 1,
+    )
+    .map_err(refused)?;
+    let mut joined = Joined(Some(
+        Sorter::new(budget, scratch, quota, 19 + 1).map_err(spill)?,
+    ));
     let mut refusal = None;
     let verified = skeg_core::verify::verify_store_within(
         skeg_core::vlog::Root::Dir(dir),
@@ -254,10 +314,21 @@ fn verify(locks: &SourceLocks, shard: usize, budget: &Budget, scratch: &std::pat
         &mut joined,
     );
     match (verified, refusal) {
-        (Ok(verified), _) => Ok(Checked { verified, _charge: charge }),
+        (Ok(verified), _) => Ok(Checked {
+            verified,
+            _charge: charge,
+        }),
         (Err(_), Some(r)) => Err(refused(r)),
         // A refusal the join's sort met, as it came.
-        (Err(e), None) if e.get_ref().is_some_and(<dyn std::error::Error + std::marker::Send + std::marker::Sync + 'static>::is::<super::budget::Refusal>) => Err(e),
+        (Err(e), None)
+            if e.get_ref().is_some_and(
+                <dyn std::error::Error + std::marker::Send + std::marker::Sync + 'static>::is::<
+                    super::budget::Refusal,
+                >,
+            ) =>
+        {
+            Err(e)
+        }
         (Err(e), None) => Err(io::Error::new(e.kind(), Unverified { shard, source: e })),
     }
 }
@@ -295,10 +366,18 @@ fn read_row(shard: usize, v: &[u8]) -> Option<RowFact> {
     let declared = match (v.get(9)?, v.len()) {
         (0, 10) => None,
         (1, 10) => Some(PayloadRef::Cleared),
-        (2, 18) => Some(PayloadRef::Blob(u64::from_le_bytes(v[10..18].try_into().ok()?))),
+        (2, 18) => Some(PayloadRef::Blob(u64::from_le_bytes(
+            v[10..18].try_into().ok()?,
+        ))),
         _ => return None,
     };
-    Some(RowFact { shard, version, routed, declared, payload: None })
+    Some(RowFact {
+        shard,
+        version,
+        routed,
+        declared,
+        payload: None,
+    })
 }
 
 /// Key fact value: shape (0.8 blob with generation and version, or 0.7; plus
@@ -339,10 +418,18 @@ fn read_key(shard: usize, v: &[u8]) -> Option<KeyFact> {
     let shape = match v.len() {
         17 => Shape::Legacy(None),
         33 => Shape::Legacy(Some(v[17..33].try_into().ok()?)),
-        41 => Shape::Current(u128::from_le_bytes(v[17..33].try_into().ok()?), u64::from_le_bytes(v[33..41].try_into().ok()?)),
+        41 => Shape::Current(
+            u128::from_le_bytes(v[17..33].try_into().ok()?),
+            u64::from_le_bytes(v[33..41].try_into().ok()?),
+        ),
         _ => return None,
     };
-    Some(KeyFact { shard, reached, tenant, shape })
+    Some(KeyFact {
+        shard,
+        reached,
+        tenant,
+        shape,
+    })
 }
 
 /// Decide every key of every shard against the rows `kept`, pushed from
@@ -362,15 +449,37 @@ pub(crate) async fn classify(
 ) -> io::Result<()> {
     let n = locks.shard_count();
     let dim = |name: &str| kept.indexes.get(name).map(|ix| ix.dim);
-    let meta = Meta { generations: kept.indexes.iter().map(|(name, ix)| (name.as_str(), ix.generation)).collect(), dim: &dim, routed: kept.routed };
-    let mut classifier = Classifier::new(meta, n, super::copy::PrefixedKeys::Undeclared, budget, scratch, sort_charge())?;
+    let meta = Meta {
+        generations: kept
+            .indexes
+            .iter()
+            .map(|(name, ix)| (name.as_str(), ix.generation))
+            .collect(),
+        dim: &dim,
+        routed: kept.routed,
+    };
+    let mut classifier = Classifier::new(
+        meta,
+        n,
+        super::copy::PrefixedKeys::Undeclared,
+        budget,
+        scratch,
+        sort_charge(),
+    )?;
     for (name, ix) in kept.indexes {
         if kept.routed.contains(name) {
             continue;
         }
         for &id in ix.rows.keys() {
             let version = ix.versions.get(&id).copied().unwrap_or(0);
-            classifier.push_row(name, id, shard_for(&id.to_le_bytes(), n), version, false, ix.declared.get(&id).copied())?;
+            classifier.push_row(
+                name,
+                id,
+                shard_for(&id.to_le_bytes(), n),
+                version,
+                false,
+                ix.declared.get(&id).copied(),
+            )?;
         }
     }
     for ((name, id), shards) in kept.copies {
@@ -378,7 +487,10 @@ pub(crate) async fn classify(
             classifier.push_row(name, *id, shard, 0, true, None)?;
         }
     }
-    classifier.finish(locks, budget, scratch, diagnostics).await.map(drop)
+    classifier
+        .finish(locks, budget, scratch, diagnostics)
+        .await
+        .map(drop)
 }
 
 /// Inputs of the destination's floor, as the verdict decides them: each
@@ -410,22 +522,46 @@ pub(crate) struct FloorCounts {
 impl FloorCounts {
     /// What [`Self::new`] charges for these names over `n` shards.
     pub(crate) fn bytes(names: &BTreeMap<&str, u128>, n: usize) -> Option<u64> {
-        let entry = (std::mem::size_of::<(String, u64)>() + std::mem::size_of::<Option<u32>>() + std::mem::size_of::<bool>()) as u64;
+        let entry = (std::mem::size_of::<(String, u64)>()
+            + std::mem::size_of::<Option<u32>>()
+            + std::mem::size_of::<bool>()) as u64;
         let tables = (n as u64).checked_mul(std::mem::size_of::<super::budget::KeyTable>() as u64);
-        tables.and_then(|t| names.keys().try_fold(t, |b, name| b.checked_add(entry)?.checked_add(name.len() as u64)))
+        tables.and_then(|t| {
+            names.keys().try_fold(t, |b, name| {
+                b.checked_add(entry)?.checked_add(name.len() as u64)
+            })
+        })
     }
 
     /// Charged before anything is held: a table per shard and an entry per
     /// index name.
-    pub(crate) fn new(names: &BTreeMap<&str, u128>, dim: &dyn Fn(&str) -> Option<u32>, n: usize, prefixed: super::copy::PrefixedKeys, budget: &Budget) -> io::Result<Self> {
-        let _charge = budget.charge_size("the floor's counts", Self::bytes(names, n)).map_err(refused)?;
+    pub(crate) fn new(
+        names: &BTreeMap<&str, u128>,
+        dim: &dyn Fn(&str) -> Option<u32>,
+        n: usize,
+        prefixed: super::copy::PrefixedKeys,
+        budget: &Budget,
+    ) -> io::Result<Self> {
+        let _charge = budget
+            .charge_size("the floor's counts", Self::bytes(names, n))
+            .map_err(refused)?;
         let mut rows = Vec::with_capacity(names.len());
         rows.extend(names.keys().map(|name| ((*name).to_owned(), 0)));
         let mut index_dims = Vec::with_capacity(names.len());
         index_dims.extend(names.keys().map(|name| dim(name)));
         let mut payloads = Vec::with_capacity(names.len());
         payloads.resize(names.len(), false);
-        Ok(Self { tables: vec![super::budget::KeyTable::default(); n], rows, dims: index_dims, payloads, undeclared: 0, first_undeclared: ([0; UNDECLARED_SHOWN], 0), overflowed: false, prefixed, _charge })
+        Ok(Self {
+            tables: vec![super::budget::KeyTable::default(); n],
+            rows,
+            dims: index_dims,
+            payloads,
+            undeclared: 0,
+            first_undeclared: ([0; UNDECLARED_SHOWN], 0),
+            overflowed: false,
+            prefixed,
+            _charge,
+        })
     }
 
     /// A record carried under the source key `parts` make: on the shard its
@@ -445,7 +581,10 @@ impl FloorCounts {
         let owner = skeg_core::keyspace::owner_prefix(skeg_core::keyspace::ANONYMOUS);
         let owner: &[u8] = if gains { &owner } else { &[] };
         let len = parts.iter().map(|p| p.len() as u64).sum::<u64>() + owner.len() as u64;
-        let shard = crate::shard::shard_for_parts(std::iter::once(owner).chain(parts.iter().copied()), self.tables.len());
+        let shard = crate::shard::shard_for_parts(
+            std::iter::once(owner).chain(parts.iter().copied()),
+            self.tables.len(),
+        );
         self.add(shard, len);
     }
 
@@ -472,14 +611,19 @@ impl FloorCounts {
     /// Whether a row of index `name` has a payload; an index it does not
     /// know may.
     pub(crate) fn has_payloads(&self, name: &str) -> bool {
-        self.rows.binary_search_by(|(n, _)| n.as_str().cmp(name)).map_or(true, |i| self.payloads[i])
+        self.rows
+            .binary_search_by(|(n, _)| n.as_str().cmp(name))
+            .map_or(true, |i| self.payloads[i])
     }
 
     /// Why the conversion cannot go on without the operator's declaration:
     /// keys whose owner only it can say.
     pub(crate) fn undeclared(&self) -> Option<String> {
         let (shown, len) = &self.first_undeclared;
-        let hex: String = shown[..(*len).min(UNDECLARED_SHOWN)].iter().map(|b| format!("{b:02x}")).collect();
+        let hex: String = shown[..(*len).min(UNDECLARED_SHOWN)]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         (self.undeclared != 0).then(|| {
             format!(
                 "{} key{} of sixteen bytes or more begin with a non-zero prefix (first: {hex}{}): the old layout does \
@@ -507,7 +651,12 @@ impl FloorCounts {
             shards,
             value_cache_per_shard: 0,
             segments: super::budget::segments(shards, self.rows.iter().map(|(_, r)| *r))?,
-            query_cache_process: query_cache_bound(self.rows.iter().map(|(_, r)| *r).zip(self.dims.iter().copied())),
+            query_cache_process: query_cache_bound(
+                self.rows
+                    .iter()
+                    .map(|(_, r)| *r)
+                    .zip(self.dims.iter().copied()),
+            ),
         };
         Some((floor, &self.tables))
     }
@@ -526,7 +675,12 @@ pub(crate) fn query_cache_bound(indexes: impl IntoIterator<Item = (u64, Option<u
     let limit = skeg_vector::process_query_cache().stats().limit;
     indexes
         .into_iter()
-        .try_fold(0u64, |sum, (rows, dim)| sum.checked_add(skeg_vector::row_cache_bound(rows, usize::try_from(dim?).ok()?)?))
+        .try_fold(0u64, |sum, (rows, dim)| {
+            sum.checked_add(skeg_vector::row_cache_bound(
+                rows,
+                usize::try_from(dim?).ok()?,
+            )?)
+        })
         .map_or(limit, |sum| sum.min(limit))
 }
 
@@ -558,12 +712,32 @@ impl<'a> Classifier<'a> {
     ///
     /// # Errors
     /// Budget refusal, or I/O making the scratch.
-    pub(crate) fn new(meta: Meta<'a>, n: usize, prefixed: super::copy::PrefixedKeys, budget: &Budget, scratch: &std::path::Path, sort: u64) -> io::Result<Self> {
-        let longest = meta.generations.keys().map(|name| name.len()).max().unwrap_or(0) as u64;
+    pub(crate) fn new(
+        meta: Meta<'a>,
+        n: usize,
+        prefixed: super::copy::PrefixedKeys,
+        budget: &Budget,
+        scratch: &std::path::Path,
+        sort: u64,
+    ) -> io::Result<Self> {
+        let longest = meta
+            .generations
+            .keys()
+            .map(|name| name.len())
+            .max()
+            .unwrap_or(0) as u64;
         let counts = FloorCounts::new(&meta.generations, meta.dim, n, prefixed, budget)?;
         let max = fact_max(longest);
         let sorter = Sorter::new(budget, scratch, sort, max).map_err(spill)?;
-        Ok(Self { meta, n, counts, sorter, sort, max, excluded: BTreeMap::new() })
+        Ok(Self {
+            meta,
+            n,
+            counts,
+            sorter,
+            sort,
+            max,
+            excluded: BTreeMap::new(),
+        })
     }
 
     /// Row `id` of `name` on `shard`, which is not the shard that reads it.
@@ -572,8 +746,14 @@ impl<'a> Classifier<'a> {
     /// Sort refusal or spill failure.
     pub(crate) fn push_off_row(&mut self, name: &str, id: u64, shard: usize) -> io::Result<()> {
         #[cfg(test)]
-        handed(|| Handed::OffRow { name: name.to_owned(), id, shard });
-        self.sorter.push(&sort_key(name, id, OFF_ROW, shard), &[]).map_err(spill)
+        handed(|| Handed::OffRow {
+            name: name.to_owned(),
+            id,
+            shard,
+        });
+        self.sorter
+            .push(&sort_key(name, id, OFF_ROW, shard), &[])
+            .map_err(spill)
     }
 
     /// Tombstone of `id` of `name` on `shard`, which is not the shard that
@@ -581,18 +761,35 @@ impl<'a> Classifier<'a> {
     ///
     /// # Errors
     /// Sort refusal or spill failure.
-    pub(crate) fn push_off_tombstone(&mut self, name: &str, id: u64, shard: usize) -> io::Result<()> {
+    pub(crate) fn push_off_tombstone(
+        &mut self,
+        name: &str,
+        id: u64,
+        shard: usize,
+    ) -> io::Result<()> {
         #[cfg(test)]
-        handed(|| Handed::OffTombstone { name: name.to_owned(), id, shard });
-        self.sorter.push(&sort_key(name, id, OFF_TOMBSTONE, shard), &[]).map_err(spill)
+        handed(|| Handed::OffTombstone {
+            name: name.to_owned(),
+            id,
+            shard,
+        });
+        self.sorter
+            .push(&sort_key(name, id, OFF_TOMBSTONE, shard), &[])
+            .map_err(spill)
     }
 
     /// Index `name`'s replay on `shard` not taken: what it pushed decides
     /// and says nothing.
     pub(crate) fn exclude(&mut self, name: &str, shard: usize) {
         #[cfg(test)]
-        handed(|| Handed::Excluded { name: name.to_owned(), shard });
-        self.excluded.entry(name.to_owned()).or_default().insert(shard);
+        handed(|| Handed::Excluded {
+            name: name.to_owned(),
+            shard,
+        });
+        self.excluded
+            .entry(name.to_owned())
+            .or_default()
+            .insert(shard);
     }
 
     /// A copy of row `id` of `name` on `shard`: version, routed or not, and
@@ -600,10 +797,30 @@ impl<'a> Classifier<'a> {
     ///
     /// # Errors
     /// Sort refusal or spill failure.
-    pub(crate) fn push_row(&mut self, name: &str, id: u64, shard: usize, version: u64, routed: bool, declared: Option<PayloadRef>) -> io::Result<()> {
+    pub(crate) fn push_row(
+        &mut self,
+        name: &str,
+        id: u64,
+        shard: usize,
+        version: u64,
+        routed: bool,
+        declared: Option<PayloadRef>,
+    ) -> io::Result<()> {
         #[cfg(test)]
-        handed(|| Handed::Row { name: name.to_owned(), id, shard, version, routed, declared });
-        self.sorter.push(&sort_key(name, id, ROW, shard), &row_value(version, routed, declared)).map_err(spill)
+        handed(|| Handed::Row {
+            name: name.to_owned(),
+            id,
+            shard,
+            version,
+            routed,
+            declared,
+        });
+        self.sorter
+            .push(
+                &sort_key(name, id, ROW, shard),
+                &row_value(version, routed, declared),
+            )
+            .map_err(spill)
     }
 
     /// Decide every key of every shard against the rows pushed; undecided
@@ -613,15 +830,36 @@ impl<'a> Classifier<'a> {
     /// # Errors
     /// I/O, or a budget refusal (shard open, count) as a
     /// [`super::budget::Refusal`] inside.
-    pub(crate) async fn finish(self, locks: &SourceLocks, budget: &Budget, scratch: &std::path::Path, diagnostics: &mut Diagnostics) -> io::Result<FloorCounts> {
-        let Self { meta, n, mut counts, mut sorter, sort, max, excluded } = self;
-        let taken = |name: &str, shard: usize| !excluded.get(name).is_some_and(|s| s.contains(&shard));
+    pub(crate) async fn finish(
+        self,
+        locks: &SourceLocks,
+        budget: &Budget,
+        scratch: &std::path::Path,
+        diagnostics: &mut Diagnostics,
+    ) -> io::Result<FloorCounts> {
+        let Self {
+            meta,
+            n,
+            mut counts,
+            mut sorter,
+            sort,
+            max,
+            excluded,
+        } = self;
+        let taken =
+            |name: &str, shard: usize| !excluded.get(name).is_some_and(|s| s.contains(&shard));
         // A shard's verification and its key index are sized only once
         // reached: the sort stands aside for them, then takes what they
         // leave beside the routed payloads read for their digest.
         let resumed = |sorter: &mut Sorter, others: Option<u64>| -> io::Result<()> {
-            let others = others.ok_or_else(|| refused(super::budget::Refusal::Overflow { what: "the verdict's sorts".into() }))?;
-            let quota = super::spill::sort_quota(budget, "the verdict's sorts", sort, 1, others, max).map_err(refused)?;
+            let others = others.ok_or_else(|| {
+                refused(super::budget::Refusal::Overflow {
+                    what: "the verdict's sorts".into(),
+                })
+            })?;
+            let quota =
+                super::spill::sort_quota(budget, "the verdict's sorts", sort, 1, others, max)
+                    .map_err(refused)?;
             sorter.resume(quota).map_err(spill)
         };
         sorter.park().map_err(spill)?;
@@ -656,9 +894,14 @@ impl<'a> Classifier<'a> {
                 super::source072::stream::StreamError::Io(e) => e,
             };
             // A partition of its keys at a time, the sort parked between.
-            let parts = SourceParts::measure(locks, shard, budget).await.map_err(opened)?;
+            let parts = SourceParts::measure(locks, shard, budget)
+                .await
+                .map_err(opened)?;
             for part in 0..parts.count().map_err(opened)? {
-                let kv = parts.open(locks, shard, part, budget).await.map_err(opened)?;
+                let kv = parts
+                    .open(locks, shard, part, budget)
+                    .await
+                    .map_err(opened)?;
                 let mut read = 0u64;
                 kv.for_each_key(|key| {
                     if blob_of(key, &names).is_some_and(|(_, name, _)| meta.routed.contains(name)) {
@@ -749,7 +992,8 @@ impl<'a> Classifier<'a> {
         let mut held = false;
         while let Some(r) = merge.next() {
             let (k, v) = r?;
-            let (name, id, species, shard) = split_key(k).ok_or_else(|| io::Error::other("a sort record that is no fact"))?;
+            let (name, id, species, shard) =
+                split_key(k).ok_or_else(|| io::Error::other("a sort record that is no fact"))?;
             if group.as_ref().is_none_or(|(g, i)| g != name || *i != id) {
                 if let Some((g, i)) = group.take() {
                     declared(&g, i, &rows, held, &meta, diagnostics)?;
@@ -936,7 +1180,10 @@ fn decide_key(
     if !key.reached {
         diagnostics
             .record(Undecided::PayloadShapedUnreached, |w| {
-                write!(w, "shard-{shard} holds a payload-shaped record of {name} {id} no read reaches")
+                write!(
+                    w,
+                    "shard-{shard} holds a payload-shaped record of {name} {id} no read reaches"
+                )
             })
             .map_err(refused)?;
         return Ok(KeyIs::Said);
@@ -946,13 +1193,23 @@ fn decide_key(
 
 /// A routed row's copies against one another: the same payload on every
 /// copy's shard, absent and empty told apart.
-fn routed_payloads(name: &str, id: u64, rows: &[RowFact], diagnostics: &mut Diagnostics) -> io::Result<()> {
+fn routed_payloads(
+    name: &str,
+    id: u64,
+    rows: &[RowFact],
+    diagnostics: &mut Diagnostics,
+) -> io::Result<()> {
     let mut copies = rows.iter().filter(|r| r.routed);
     if let Some(first) = copies.next()
         && copies.any(|r| r.payload != first.payload)
     {
         diagnostics
-            .record(Undecided::RoutedPayloadsDiffer, |w| write!(w, "payloads of row {id} of {name} differ between its copies"))
+            .record(Undecided::RoutedPayloadsDiffer, |w| {
+                write!(
+                    w,
+                    "payloads of row {id} of {name} differ between its copies"
+                )
+            })
             .map_err(refused)?;
     }
     Ok(())
@@ -960,7 +1217,14 @@ fn routed_payloads(name: &str, id: u64, rows: &[RowFact], diagnostics: &mut Diag
 
 /// What a current index's log declares of row `id`'s payload against
 /// whether a key holds one.
-fn declared(name: &str, id: u64, rows: &[RowFact], held: bool, meta: &Meta<'_>, diagnostics: &mut Diagnostics) -> io::Result<()> {
+fn declared(
+    name: &str,
+    id: u64,
+    rows: &[RowFact],
+    held: bool,
+    meta: &Meta<'_>,
+    diagnostics: &mut Diagnostics,
+) -> io::Result<()> {
     if meta.generations.get(name).is_none_or(|g| *g == 0) {
         return Ok(());
     }

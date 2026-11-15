@@ -15,10 +15,19 @@ const NAME: &str = "refused";
 const WRITE_ROOM: u64 = 128 << 10;
 const REASONS: [(FoldRefusal, Counter); 5] = [
     (FoldRefusal::WriteRoom, Counter::PayloadFoldRefusedWriteRoom),
-    (FoldRefusal::CandidateCredit, Counter::PayloadFoldRefusedCandidateCredit),
-    (FoldRefusal::CandidateGrowth, Counter::PayloadFoldRefusedCandidateGrowth),
+    (
+        FoldRefusal::CandidateCredit,
+        Counter::PayloadFoldRefusedCandidateCredit,
+    ),
+    (
+        FoldRefusal::CandidateGrowth,
+        Counter::PayloadFoldRefusedCandidateGrowth,
+    ),
     (FoldRefusal::Stale, Counter::PayloadFoldRefusedStale),
-    (FoldRefusal::Unreadable, Counter::PayloadFoldRefusedUnreadable),
+    (
+        FoldRefusal::Unreadable,
+        Counter::PayloadFoldRefusedUnreadable,
+    ),
 ];
 
 /// In the parent, run `test` alone in a child and return `None`; in the
@@ -27,7 +36,12 @@ fn in_child(test: &str) -> Option<tokio::runtime::Runtime> {
     if crate::convert::alone_in_a_child(&format!("shard::fold_refusal_tests::{test}")) {
         return None;
     }
-    Some(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap())
+    Some(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    )
 }
 
 #[derive(Debug)]
@@ -39,7 +53,10 @@ impl crate::memory::MemorySource for FixedRoom {
     }
 }
 
-fn index_at(memory: &Arc<crate::memory::MemoryGovernor>, generation: u128) -> Arc<index_lock::IndexLock> {
+fn index_at(
+    memory: &Arc<crate::memory::MemoryGovernor>,
+    generation: u128,
+) -> Arc<index_lock::IndexLock> {
     let mut index = Vindex::new_at(
         VectorBackend::Flat(Box::new(skeg_vector::FlatIndex::new(4, QuantKind::F32))),
         0,
@@ -50,7 +67,11 @@ fn index_at(memory: &Arc<crate::memory::MemoryGovernor>, generation: u128) -> Ar
     index.payload.upsert(1, vec![("tag".into(), Value::Int(7))]);
     let live = index.payload.payload_heap_bytes();
     index.reserve_payload_memory(memory, live).unwrap();
-    assert_eq!(Vindex::reservation_bytes(&index.payload_memory), MEMORY_CHUNK, "fixture: the live index holds one chunk");
+    assert_eq!(
+        Vindex::reservation_bytes(&index.payload_memory),
+        MEMORY_CHUNK,
+        "fixture: the live index holds one chunk"
+    );
     Arc::new(index_lock::IndexLock::new(NAME, index))
 }
 
@@ -72,10 +93,25 @@ impl Store {
     async fn new() -> Self {
         let dir = tempfile::TempDir::new().unwrap();
         let vlog = VLog::open(dir.path()).await.unwrap();
-        vlog.set(b"seed", b"value", Durability::Relaxed).await.unwrap();
-        let memory = Arc::new(crate::memory::MemoryGovernor::new(Arc::new(FixedRoom(2 * MEMORY_CHUNK)), None, Some(0)).unwrap());
+        vlog.set(b"seed", b"value", Durability::Relaxed)
+            .await
+            .unwrap();
+        let memory = Arc::new(
+            crate::memory::MemoryGovernor::new(
+                Arc::new(FixedRoom(2 * MEMORY_CHUNK)),
+                None,
+                Some(0),
+            )
+            .unwrap(),
+        );
         let indexes = RwLock::new(HashMap::from([(NAME.to_owned(), index_at(&memory, 7))]));
-        Self { dir, vlog, memory, indexes, written: HashMap::new() }
+        Self {
+            dir,
+            vlog,
+            memory,
+            indexes,
+            written: HashMap::new(),
+        }
     }
 
     fn entry(&self) -> Arc<index_lock::IndexLock> {
@@ -88,23 +124,41 @@ impl Store {
 
     /// Everything the governor has left, taken.
     fn take_the_rest(&self) -> crate::memory::MemoryReservation {
-        self.memory.try_reserve(2 * MEMORY_CHUNK - self.memory.reserved_bytes()).unwrap()
+        self.memory
+            .try_reserve(2 * MEMORY_CHUNK - self.memory.reserved_bytes())
+            .unwrap()
     }
 
     /// Room for the file's write and not for the candidate.
     fn leave_write_room(&self) -> crate::memory::MemoryReservation {
-        self.memory.try_reserve(2 * MEMORY_CHUNK - self.memory.reserved_bytes() - WRITE_ROOM).unwrap()
+        self.memory
+            .try_reserve(2 * MEMORY_CHUNK - self.memory.reserved_bytes() - WRITE_ROOM)
+            .unwrap()
     }
 
     /// A write: the index's epoch and the log's stamp move, so a fold is
     /// owed again and its file is rewritten.
     async fn write(&self, id: u64) {
-        self.entry().write().payload.upsert(id, vec![("tag".into(), Value::Int(8))]);
-        self.vlog.set(format!("k{id}").as_bytes(), b"v", Durability::Relaxed).await.unwrap();
+        self.entry()
+            .write()
+            .payload
+            .upsert(id, vec![("tag".into(), Value::Int(8))]);
+        self.vlog
+            .set(format!("k{id}").as_bytes(), b"v", Durability::Relaxed)
+            .await
+            .unwrap();
     }
 
     async fn pass(&mut self) {
-        snapshot_and_payload_indexes(&self.vlog, &self.indexes, self.dir.path(), 0, &mut self.written, false).await;
+        snapshot_and_payload_indexes(
+            &self.vlog,
+            &self.indexes,
+            self.dir.path(),
+            0,
+            &mut self.written,
+            false,
+        )
+        .await;
     }
 
     /// The pass since `before` refused for `why`: its counter alone moved,
@@ -115,7 +169,11 @@ impl Store {
         let want: Vec<u64> = REASONS.iter().map(|(r, _)| u64::from(*r == why)).collect();
         let memo = self.written.get(NAME);
         assert_eq!(
-            (moved, memo.and_then(|m| m.last_refusal), memo.map_or(0, |m| m.refusals)),
+            (
+                moved,
+                memo.and_then(|m| m.last_refusal),
+                memo.map_or(0, |m| m.refusals)
+            ),
             (want, Some(why), streak),
             "a refused fold did not name its reason"
         );
@@ -134,7 +192,9 @@ impl Store {
 
 #[test]
 fn a_fold_without_room_to_write_names_write_room() {
-    let Some(rt) = in_child("a_fold_without_room_to_write_names_write_room") else { return };
+    let Some(rt) = in_child("a_fold_without_room_to_write_names_write_room") else {
+        return;
+    };
     rt.block_on(async {
         let mut s = Store::new().await;
         let _rest = s.take_the_rest();
@@ -147,7 +207,9 @@ fn a_fold_without_room_to_write_names_write_room() {
 
 #[test]
 fn a_fold_without_room_for_its_candidate_names_candidate_credit() {
-    let Some(rt) = in_child("a_fold_without_room_for_its_candidate_names_candidate_credit") else { return };
+    let Some(rt) = in_child("a_fold_without_room_for_its_candidate_names_candidate_credit") else {
+        return;
+    };
     rt.block_on(async {
         let mut s = Store::new().await;
         let _rest = s.leave_write_room();
@@ -160,18 +222,28 @@ fn a_fold_without_room_for_its_candidate_names_candidate_credit() {
 
 #[test]
 fn a_fold_raced_by_a_write_names_stale() {
-    use crate::failpoint::{SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached};
-    let Some(rt) = in_child("a_fold_raced_by_a_write_names_stale") else { return };
+    use crate::failpoint::{
+        SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached,
+    };
+    let Some(rt) = in_child("a_fold_raced_by_a_write_names_stale") else {
+        return;
+    };
     rt.block_on(async {
         let mut s = Store::new().await;
         let entry = s.entry();
         arm_search_gate_at(SearchFailpoint::PayloadFoldBeforeSwap, NAME);
         let before = counts();
         let race = async {
-            tokio::time::timeout(std::time::Duration::from_secs(10), wait_search_reached(SearchFailpoint::PayloadFoldBeforeSwap, NAME))
-                .await
-                .expect("fixture: the fold never reached its swap");
-            entry.write().payload.upsert(2, vec![("tag".into(), Value::Int(8))]);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                wait_search_reached(SearchFailpoint::PayloadFoldBeforeSwap, NAME),
+            )
+            .await
+            .expect("fixture: the fold never reached its swap");
+            entry
+                .write()
+                .payload
+                .upsert(2, vec![("tag".into(), Value::Int(8))]);
             release_search_gate_at(SearchFailpoint::PayloadFoldBeforeSwap, NAME);
         };
         tokio::join!(s.pass(), race);
@@ -183,16 +255,25 @@ fn a_fold_raced_by_a_write_names_stale() {
 /// The file written, then cut short: no header to estimate from.
 #[test]
 fn a_fold_with_no_estimate_names_unreadable() {
-    let Some(rt) = in_child("a_fold_with_no_estimate_names_unreadable") else { return };
+    let Some(rt) = in_child("a_fold_with_no_estimate_names_unreadable") else {
+        return;
+    };
     rt.block_on(async {
         let mut s = Store::new().await;
         let rest = s.leave_write_room();
         s.refused(FoldRefusal::CandidateCredit, 1).await;
         std::fs::write(s.file(), b"skeg").unwrap();
         let generation = s.written[NAME].generation;
-        let stamp = s.written[NAME].stamp.expect("fixture: the file was written");
+        let stamp = s.written[NAME]
+            .stamp
+            .expect("fixture: the file was written");
         assert!(
-            DiskPostings::peek_directory_heap_bytes(&s.dir.path().join(format!("vindex-{NAME}")), stamp, generation).is_none(),
+            DiskPostings::peek_directory_heap_bytes(
+                &s.dir.path().join(format!("vindex-{NAME}")),
+                stamp,
+                generation
+            )
+            .is_none(),
             "fixture: the cut file still has an estimate"
         );
         drop(rest);
@@ -205,7 +286,9 @@ fn a_fold_with_no_estimate_names_unreadable() {
 /// estimate, the open refuses the body.
 #[test]
 fn a_fold_whose_file_does_not_open_names_unreadable() {
-    let Some(rt) = in_child("a_fold_whose_file_does_not_open_names_unreadable") else { return };
+    let Some(rt) = in_child("a_fold_whose_file_does_not_open_names_unreadable") else {
+        return;
+    };
     rt.block_on(async {
         let mut s = Store::new().await;
         let rest = s.leave_write_room();
@@ -213,9 +296,21 @@ fn a_fold_whose_file_does_not_open_names_unreadable() {
         let mut bytes = std::fs::read(s.file()).unwrap();
         *bytes.last_mut().unwrap() ^= 0xff;
         std::fs::write(s.file(), &bytes).unwrap();
-        let (vdir, stamp, generation) = (s.dir.path().join(format!("vindex-{NAME}")), s.written[NAME].stamp.expect("fixture: the file was written"), s.written[NAME].generation);
-        assert!(DiskPostings::peek_directory_heap_bytes(&vdir, stamp, generation).is_some(), "fixture: the header was damaged");
-        assert!(DiskPostings::open(&vdir, stamp, generation).is_none(), "fixture: the damaged body still opens");
+        let (vdir, stamp, generation) = (
+            s.dir.path().join(format!("vindex-{NAME}")),
+            s.written[NAME]
+                .stamp
+                .expect("fixture: the file was written"),
+            s.written[NAME].generation,
+        );
+        assert!(
+            DiskPostings::peek_directory_heap_bytes(&vdir, stamp, generation).is_some(),
+            "fixture: the header was damaged"
+        );
+        assert!(
+            DiskPostings::open(&vdir, stamp, generation).is_none(),
+            "fixture: the damaged body still opens"
+        );
         drop(rest);
         s.refused(FoldRefusal::Unreadable, 2).await;
         assert!(!s.adopted());
@@ -227,9 +322,16 @@ fn a_fold_whose_file_does_not_open_names_unreadable() {
 /// next pass folds and the streak ends; a new streak warns once again.
 #[test]
 fn a_fold_refused_past_the_limit_warns_once_and_is_still_tried() {
-    let Some(rt) = in_child("a_fold_refused_past_the_limit_warns_once_and_is_still_tried") else { return };
+    let Some(rt) = in_child("a_fold_refused_past_the_limit_warns_once_and_is_still_tried") else {
+        return;
+    };
     let (log, _guard) = crate::admission::capture::counting();
-    let warns = || log.warn_lines().iter().filter(|l| l.contains("payload fold") && l.contains(NAME)).count();
+    let warns = || {
+        log.warn_lines()
+            .iter()
+            .filter(|l| l.contains("payload fold") && l.contains(NAME))
+            .count()
+    };
     rt.block_on(async {
         let mut s = Store::new().await;
         let rest = s.leave_write_room();
@@ -239,7 +341,10 @@ fn a_fold_refused_past_the_limit_warns_once_and_is_still_tried() {
         let first = s.written[NAME].stamp;
         s.write(2).await;
         s.refused(FoldRefusal::CandidateCredit, 4).await;
-        assert_ne!(s.written[NAME].stamp, first, "fixture: the file was not rewritten");
+        assert_ne!(
+            s.written[NAME].stamp, first,
+            "fixture: the file was not rewritten"
+        );
         for n in 5..=6 {
             s.refused(FoldRefusal::CandidateCredit, n).await;
         }
@@ -248,7 +353,11 @@ fn a_fold_refused_past_the_limit_warns_once_and_is_still_tried() {
         s.refused(FoldRefusal::WriteRoom, 7).await;
         assert_eq!(warns(), 0, "a fold refused 7 times was warned about");
         s.refused(FoldRefusal::WriteRoom, 8).await;
-        assert_eq!(warns(), 1, "the 8th refusal in a row was not warned about once");
+        assert_eq!(
+            warns(),
+            1,
+            "the 8th refusal in a row was not warned about once"
+        );
         s.refused(FoldRefusal::WriteRoom, 9).await;
         assert_eq!(warns(), 1, "a refusal past the 8th was warned about again");
 
@@ -256,8 +365,16 @@ fn a_fold_refused_past_the_limit_warns_once_and_is_still_tried() {
         let before = counts();
         s.pass().await;
         assert!(s.adopted(), "the fold was not tried once there was room");
-        assert_eq!(counts(), before, "a fold that happened was counted as refused");
-        assert_eq!((s.written[NAME].refusals, s.written[NAME].last_refusal), (0, None), "the fold did not end the streak");
+        assert_eq!(
+            counts(),
+            before,
+            "a fold that happened was counted as refused"
+        );
+        assert_eq!(
+            (s.written[NAME].refusals, s.written[NAME].last_refusal),
+            (0, None),
+            "the fold did not end the streak"
+        );
 
         s.write(4).await;
         let _rest = s.take_the_rest();
@@ -272,7 +389,9 @@ fn a_fold_refused_past_the_limit_warns_once_and_is_still_tried() {
 /// incarnation: its refusals start from one.
 #[test]
 fn a_new_incarnation_starts_a_new_streak() {
-    let Some(rt) = in_child("a_new_incarnation_starts_a_new_streak") else { return };
+    let Some(rt) = in_child("a_new_incarnation_starts_a_new_streak") else {
+        return;
+    };
     rt.block_on(async {
         let mut s = Store::new().await;
         let rest = s.leave_write_room();
@@ -283,7 +402,10 @@ fn a_new_incarnation_starts_a_new_streak() {
         s.indexes.write().insert(NAME.to_owned(), again);
         let _rest = s.leave_write_room();
         s.refused(FoldRefusal::CandidateCredit, 1).await;
-        assert_eq!(s.written[NAME].generation, 8, "the streak is not the new incarnation's");
+        assert_eq!(
+            s.written[NAME].generation, 8,
+            "the streak is not the new incarnation's"
+        );
     });
 }
 
@@ -291,7 +413,9 @@ fn a_new_incarnation_starts_a_new_streak() {
 /// with the log not moved: the new incarnation's fold is still owed.
 #[test]
 fn an_adopted_fold_is_owed_again_for_a_new_incarnation() {
-    let Some(rt) = in_child("an_adopted_fold_is_owed_again_for_a_new_incarnation") else { return };
+    let Some(rt) = in_child("an_adopted_fold_is_owed_again_for_a_new_incarnation") else {
+        return;
+    };
     rt.block_on(async {
         let mut s = Store::new().await;
         s.pass().await;
@@ -307,14 +431,26 @@ fn an_adopted_fold_is_owed_again_for_a_new_incarnation() {
 /// not the log: the fold is still owed.
 #[test]
 fn an_adopted_fold_is_owed_again_after_its_epoch_moves() {
-    let Some(rt) = in_child("an_adopted_fold_is_owed_again_after_its_epoch_moves") else { return };
+    let Some(rt) = in_child("an_adopted_fold_is_owed_again_after_its_epoch_moves") else {
+        return;
+    };
     rt.block_on(async {
         let mut s = Store::new().await;
         s.pass().await;
         assert!(s.adopted(), "fixture: the first fold was not adopted");
-        s.entry().write().payload.upsert(2, vec![("tag".into(), Value::Int(8))]);
-        assert!(s.entry().read().payload.memory_bytes().2 > 0, "fixture: the write left no delta");
+        s.entry()
+            .write()
+            .payload
+            .upsert(2, vec![("tag".into(), Value::Int(8))]);
+        assert!(
+            s.entry().read().payload.memory_bytes().2 > 0,
+            "fixture: the write left no delta"
+        );
         s.pass().await;
-        assert_eq!(s.entry().read().payload.memory_bytes().2, 0, "an adopted memo hid a fold still owed");
+        assert_eq!(
+            s.entry().read().payload.memory_bytes().2,
+            0,
+            "an adopted memo hid a fold still owed"
+        );
     });
 }

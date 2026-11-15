@@ -32,7 +32,14 @@ pub enum Record {
     /// ready long before it is collected. `end`: `reply`, `closed` (the
     /// shard dropped the reply channel), `expired` (the search's deadline,
     /// on the send or on the reply), `abandoned` (the search ended first).
-    Coord { req: u64, shard: u32, send_start: u64, send_accepted: u64, collected: u64, end: &'static str },
+    Coord {
+        req: u64,
+        shard: u32,
+        send_start: u64,
+        send_accepted: u64,
+        collected: u64,
+        end: &'static str,
+    },
     /// Shard task: started; asked for the index's read lock (the dimension
     /// check) and got it; began waiting for the walk (lock or pool); built
     /// the reply. A walk holding the index delays the task at the read
@@ -51,11 +58,25 @@ pub enum Record {
     },
     /// The walk: a pool thread took it (0 inline), the index's write lock
     /// was held, the search returned.
-    Walk { req: u64, shard: u32, dequeued: u64, lock_acquired: u64, search_end: u64 },
+    Walk {
+        req: u64,
+        shard: u32,
+        dequeued: u64,
+        lock_acquired: u64,
+        search_end: u64,
+    },
     /// Coordinator, per request: the search started, the merge ran.
     /// `index` is [`index_tag`] of the index's name, `targets` the shards
     /// asked. `outcome`: `ok`, `err`, `cancelled`.
-    Merge { req: u64, index: u64, targets: u32, start: u64, merge_start: u64, merge_end: u64, outcome: &'static str },
+    Merge {
+        req: u64,
+        index: u64,
+        targets: u32,
+        start: u64,
+        merge_start: u64,
+        merge_end: u64,
+        outcome: &'static str,
+    },
     /// A maintenance job on `shard` (`u32::MAX` when not run by a shard's
     /// loop): called; past the gates and the budgets; holding the index's
     /// lock for `begin`; `begin` done; build done; holding the lock for
@@ -99,7 +120,9 @@ pub struct Counts {
 /// Buffer capacity from `SKEG_DIAG_TIMINGS_RECORDS`. Allocated at that size
 /// on the first record, so a long run never reallocates under the lock.
 pub fn capacity_from(var: Option<&str>) -> usize {
-    var.and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(CAPACITY)
+    var.and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(CAPACITY)
 }
 
 /// A stable number for an index name, for the merge record.
@@ -117,19 +140,70 @@ pub fn render(records: &[Record], counts: Counts) -> String {
     let mut s = String::new();
     for r in records {
         let _ = match r {
-            Record::Coord { req, shard, send_start, send_accepted, collected, end } => {
-                writeln!(s, "C {req} {shard} {send_start} {send_accepted} {collected} {end}")
+            Record::Coord {
+                req,
+                shard,
+                send_start,
+                send_accepted,
+                collected,
+                end,
+            } => {
+                writeln!(
+                    s,
+                    "C {req} {shard} {send_start} {send_accepted} {collected} {end}"
+                )
             }
-            Record::Task { req, shard, received, read_from, read_acquired, wait_from, reply_ready, outcome } => {
-                writeln!(s, "T {req} {shard} {received} {read_from} {read_acquired} {wait_from} {reply_ready} {outcome}")
+            Record::Task {
+                req,
+                shard,
+                received,
+                read_from,
+                read_acquired,
+                wait_from,
+                reply_ready,
+                outcome,
+            } => {
+                writeln!(
+                    s,
+                    "T {req} {shard} {received} {read_from} {read_acquired} {wait_from} {reply_ready} {outcome}"
+                )
             }
-            Record::Walk { req, shard, dequeued, lock_acquired, search_end } => {
+            Record::Walk {
+                req,
+                shard,
+                dequeued,
+                lock_acquired,
+                search_end,
+            } => {
                 writeln!(s, "W {req} {shard} {dequeued} {lock_acquired} {search_end}")
             }
-            Record::Merge { req, index, targets, start, merge_start, merge_end, outcome } => {
-                writeln!(s, "M {req} {index} {targets} {start} {merge_start} {merge_end} {outcome}")
+            Record::Merge {
+                req,
+                index,
+                targets,
+                start,
+                merge_start,
+                merge_end,
+                outcome,
+            } => {
+                writeln!(
+                    s,
+                    "M {req} {index} {targets} {start} {merge_start} {merge_end} {outcome}"
+                )
             }
-            Record::Job { job, shard, kind, queued, admitted, begin_lock, begun, built, finish_lock, finished, outcome } => {
+            Record::Job {
+                job,
+                shard,
+                kind,
+                queued,
+                admitted,
+                begin_lock,
+                begun,
+                built,
+                finish_lock,
+                finished,
+                outcome,
+            } => {
                 writeln!(
                     s,
                     "J {job} {shard} {kind} {queued} {admitted} {begin_lock} {begun} {built} {finish_lock} {finished} {outcome}"
@@ -137,8 +211,16 @@ pub fn render(records: &[Record], counts: Counts) -> String {
             }
         };
     }
-    let Counts { dropped, contended, open, capacity } = counts;
-    let _ = writeln!(s, "dropped {dropped}\ncontended {contended}\nopen {open}\ncapacity {capacity}");
+    let Counts {
+        dropped,
+        contended,
+        open,
+        capacity,
+    } = counts;
+    let _ = writeln!(
+        s,
+        "dropped {dropped}\ncontended {contended}\nopen {open}\ncapacity {capacity}"
+    );
     s
 }
 
@@ -160,7 +242,9 @@ mod on {
     static LIMIT: OnceLock<usize> = OnceLock::new();
 
     fn capacity() -> usize {
-        *LIMIT.get_or_init(|| super::capacity_from(std::env::var("SKEG_DIAG_TIMINGS_RECORDS").ok().as_deref()))
+        *LIMIT.get_or_init(|| {
+            super::capacity_from(std::env::var("SKEG_DIAG_TIMINGS_RECORDS").ok().as_deref())
+        })
     }
 
     pub fn now() -> u64 {
@@ -240,7 +324,13 @@ mod on {
         }
 
         pub fn sending(&mut self, shard: usize) {
-            self.sent.push(Sent { shard: shard as u32, send_start: now(), send_accepted: 0, collected: 0, end: "abandoned" });
+            self.sent.push(Sent {
+                shard: shard as u32,
+                send_start: now(),
+                send_accepted: 0,
+                collected: 0,
+                end: "abandoned",
+            });
         }
 
         pub fn accepted(&mut self, shard: usize) {
@@ -316,7 +406,15 @@ mod on {
     impl TaskTrace {
         pub fn start(tag: Tag) -> Self {
             OPEN.fetch_add(1, Ordering::Relaxed);
-            Self { tag, received: now(), read_from: 0, read_acquired: 0, wait_from: 0, reply_ready: 0, outcome: "cancelled" }
+            Self {
+                tag,
+                received: now(),
+                read_from: 0,
+                read_acquired: 0,
+                wait_from: 0,
+                reply_ready: 0,
+                outcome: "cancelled",
+            }
         }
 
         pub fn tag(&self) -> Tag {
@@ -398,7 +496,15 @@ mod on {
 
     impl Drop for JobTrace {
         fn drop(&mut self) {
-            let [queued, admitted, begin_lock, begun, built, finish_lock, finished] = self.t;
+            let [
+                queued,
+                admitted,
+                begin_lock,
+                begun,
+                built,
+                finish_lock,
+                finished,
+            ] = self.t;
             record(Record::Job {
                 job: self.job,
                 shard: self.shard,

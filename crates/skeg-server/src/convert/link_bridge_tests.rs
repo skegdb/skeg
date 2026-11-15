@@ -38,11 +38,19 @@ fn link_case(rt: &tokio::runtime::Runtime, case: &Value) -> Value {
     let locks = crate::convert::lock_source(&root).unwrap();
     let budget = Budget::new(1 << 30).unwrap();
     let scratch = tempfile::TempDir::new().unwrap();
-    let plan = source072::plan::plan_vectors(&locks, &budget).unwrap_or_else(|e| panic!("{}: the plan: {e:?}", case["name"]));
+    let plan = source072::plan::plan_vectors(&locks, &budget)
+        .unwrap_or_else(|e| panic!("{}: the plan: {e:?}", case["name"]));
     let mut diagnostics = Diagnostics::new(&budget).unwrap();
     HANDED.with(|h| *h.borrow_mut() = Some(Vec::new()));
     HAND_ONLY.store(true, std::sync::atomic::Ordering::Release);
-    let decided = rt.block_on(decide(&locks, &plan, &budget, scratch.path(), PrefixedKeys::Undeclared, &mut diagnostics));
+    let decided = rt.block_on(decide(
+        &locks,
+        &plan,
+        &budget,
+        scratch.path(),
+        PrefixedKeys::Undeclared,
+        &mut diagnostics,
+    ));
     HAND_ONLY.store(false, std::sync::atomic::Ordering::Release);
     let handed = HANDED.with(|h| h.borrow_mut().take()).unwrap();
     crate::convert::classify::SMALL_SORTS.store(false, std::sync::atomic::Ordering::Release);
@@ -58,8 +66,19 @@ fn link_case(rt: &tokio::runtime::Runtime, case: &Value) -> Value {
     let mut off = 0u64;
     for h in &handed {
         match h {
-            Handed::Row { name, id, shard, version, routed, declared: d } if !excluded.contains(&(name.clone(), *shard)) => {
-                assert!(!routed, "{}: a routed fact from a current index", case["name"]);
+            Handed::Row {
+                name,
+                id,
+                shard,
+                version,
+                routed,
+                declared: d,
+            } if !excluded.contains(&(name.clone(), *shard)) => {
+                assert!(
+                    !routed,
+                    "{}: a routed fact from a current index",
+                    case["name"]
+                );
                 taken.insert(id.to_string(), json!([version, declared(*d)]));
             }
             Handed::OffRow { .. } | Handed::OffTombstone { .. } => off += 1,
@@ -83,7 +102,10 @@ fn link_bridge_cases() {
     let path = std::env::var_os(CASES).expect("SKEG_LINK_BRIDGE_CASES names the cases");
     let cases: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let cases = cases["cases"].as_array().expect("a list of cases");
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     for case in cases {
         println!("LINK-BRIDGE {}", link_case(&rt, case));
     }

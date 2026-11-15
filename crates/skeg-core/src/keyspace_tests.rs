@@ -17,7 +17,12 @@ fn the_owner_is_the_first_sixteen_bytes_zero_for_the_anonymous_subject() {
 
 #[test]
 fn a_stored_key_splits_back_into_its_owner_and_key() {
-    for (owner, key) in [(ANONYMOUS, &b""[..]), (ANONYMOUS, b"k"), (T, b""), (T, b"a longer key")] {
+    for (owner, key) in [
+        (ANONYMOUS, &b""[..]),
+        (ANONYMOUS, b"k"),
+        (T, b""),
+        (T, b"a longer key"),
+    ] {
         assert_eq!(split(&stored(owner, key)), Some((owner, key)));
     }
     assert_eq!(split(&[7u8; 15]), None, "shorter than an owner");
@@ -27,7 +32,10 @@ fn a_stored_key_splits_back_into_its_owner_and_key() {
 fn an_anonymous_key_spelling_a_tenant_is_not_that_tenants_key() {
     let spelled = [&T.to_le_bytes()[..], b"k"].concat();
     assert_ne!(stored(ANONYMOUS, &spelled), stored(T, b"k"));
-    assert_eq!(split(&stored(ANONYMOUS, &spelled)), Some((ANONYMOUS, &spelled[..])));
+    assert_eq!(
+        split(&stored(ANONYMOUS, &spelled)),
+        Some((ANONYMOUS, &spelled[..]))
+    );
 }
 
 #[test]

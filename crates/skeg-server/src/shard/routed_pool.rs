@@ -153,7 +153,9 @@ impl<W: Work> Clone for Share<W> {
 impl<W: Work> std::ops::Deref for Share<W> {
     type Target = Shared<W>;
     fn deref(&self) -> &Shared<W> {
-        self.0.as_deref().expect("a share holds the state until it is dropped")
+        self.0
+            .as_deref()
+            .expect("a share holds the state until it is dropped")
     }
 }
 
@@ -191,7 +193,10 @@ impl<W: Work> Drop for Sentinel<W> {
         let _ = HOLD_AT_END.try_with(|hold| {
             if let Some(held) = hold.borrow_mut().as_mut() {
                 let share: Held<W> = self.share.clone();
-                match held.as_mut().and_then(|slot| slot.downcast_mut::<Option<Held<W>>>()) {
+                match held
+                    .as_mut()
+                    .and_then(|slot| slot.downcast_mut::<Option<Held<W>>>())
+                {
                     Some(slot) => *slot = Some(share),
                     None => *held = Some(Box::new(share)),
                 }
@@ -212,7 +217,9 @@ impl<W: Work> Drop for Sentinel<W> {
 
 /// The sentinel's task: holds it until the pool lets it go or the owner
 /// runtime drops it.
-fn sentinel_task<W: Work>(sentinel: Sentinel<W>) -> impl std::future::Future<Output = ()> + Send + 'static {
+fn sentinel_task<W: Work>(
+    sentinel: Sentinel<W>,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
     async move {
         sentinel.share.closed.notified().await;
     }
@@ -248,7 +255,11 @@ fn queue_bytes<W: Work>(slots: usize) -> usize {
 /// may make, and itself.
 pub(super) fn capacity<W: Work>(slots: usize) -> usize {
     queue_bytes::<W>(slots)
-        + slots * (std::mem::size_of::<Slot<W::Out>>() + std::mem::size_of::<usize>() + W::CELL_FUTURE + TASK_HEADER)
+        + slots
+            * (std::mem::size_of::<Slot<W::Out>>()
+                + std::mem::size_of::<usize>()
+                + W::CELL_FUTURE
+                + TASK_HEADER)
         + POOL_FIXED
 }
 
@@ -291,19 +302,26 @@ impl<W: Work> Pool<W> {
     /// charged first; the same pool on every later call, ended or not.
     /// `Unavailable` when no owner runtime is bound or it is gone before the
     /// pool is made; a refusal of the charge leaves nothing made.
-    pub(super) fn scope(memory: &Arc<MemoryGovernor>, slots: usize) -> Result<Arc<Self>, ShardError> {
+    pub(super) fn scope(
+        memory: &Arc<MemoryGovernor>,
+        slots: usize,
+    ) -> Result<Arc<Self>, ShardError> {
         Self::scope_charged(memory, memory, slots)
     }
 
     /// [`scope`](Self::scope), the pool's standing charge and scope on `held`
     /// and each work's credit on `works`: one governor in use, two where a
     /// test needs to tell them apart.
-    fn scope_charged(held: &Arc<MemoryGovernor>, works: &Arc<MemoryGovernor>, slots: usize) -> Result<Arc<Self>, ShardError> {
+    fn scope_charged(
+        held: &Arc<MemoryGovernor>,
+        works: &Arc<MemoryGovernor>,
+        slots: usize,
+    ) -> Result<Arc<Self>, ShardError> {
         let mut scope = held.scope();
         if let Some(state) = &scope.state {
-            return Arc::clone(state)
-                .downcast::<Self>()
-                .map_err(|_| ShardError::Storage("the governor's scope holds another kind of pool".to_owned()));
+            return Arc::clone(state).downcast::<Self>().map_err(|_| {
+                ShardError::Storage("the governor's scope holds another kind of pool".to_owned())
+            });
         }
         if scope.gone {
             return Err(ShardError::Unavailable);
@@ -319,7 +337,9 @@ impl<W: Work> Pool<W> {
             // it pays for. The owed amount is set before the pool lets go,
             // and the pool's own allocation is freed before its share goes.
             scope.gone = true;
-            pool.shared.owed.store(charge - sentinel_cell::<W>() as u64, Ordering::Release);
+            pool.shared
+                .owed
+                .store(charge - sentinel_cell::<W>() as u64, Ordering::Release);
             drop(Arc::into_inner(pool));
             return Err(ShardError::Unavailable);
         }
@@ -327,9 +347,17 @@ impl<W: Work> Pool<W> {
         Ok(pool)
     }
 
-    fn build(memory: Weak<MemoryGovernor>, to: Weak<MemoryGovernor>, owner: tokio::runtime::Handle, slots: usize) -> Arc<Self> {
+    fn build(
+        memory: Weak<MemoryGovernor>,
+        to: Weak<MemoryGovernor>,
+        owner: tokio::runtime::Handle,
+        slots: usize,
+    ) -> Arc<Self> {
         let shared = Share::new(Shared {
-            queue: parking_lot::Mutex::new(Queue { jobs: VecDeque::with_capacity(slots), ended: false }),
+            queue: parking_lot::Mutex::new(Queue {
+                jobs: VecDeque::with_capacity(slots),
+                ended: false,
+            }),
             ready: Notify::new(),
             admitted: Arc::new(Semaphore::new(slots)),
             answers: (0..slots)
@@ -345,8 +373,16 @@ impl<W: Work> Pool<W> {
             owed: AtomicU64::new(0),
             to,
         });
-        owner.spawn(sentinel_task(Sentinel { share: shared.clone() }));
-        Arc::new(Self { shared, memory, owner, slots, tasks: parking_lot::Mutex::new(0) })
+        owner.spawn(sentinel_task(Sentinel {
+            share: shared.clone(),
+        }));
+        Arc::new(Self {
+            shared,
+            memory,
+            owner,
+            slots,
+            tasks: parking_lot::Mutex::new(0),
+        })
     }
 
     /// Run the work `make` builds, `bytes` being what it allocates, to its
@@ -363,7 +399,12 @@ impl<W: Work> Pool<W> {
         if shared.queue.lock().ended {
             return Err(ShardError::Unavailable);
         }
-        let permit = shared.admitted.clone().acquire_owned().await.map_err(|_| ShardError::Unavailable)?;
+        let permit = shared
+            .admitted
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ShardError::Unavailable)?;
         let memory = self.memory.upgrade().ok_or(ShardError::Unavailable)?;
         let credit = memory.try_reserve(bytes as u64).map_err(refused)?;
         drop(memory);
@@ -374,8 +415,16 @@ impl<W: Work> Pool<W> {
         let s = &shared.answers[slot];
         s.users.store(2, Ordering::SeqCst);
         *s.permit.lock() = Some(permit);
-        let caller = Caller { answers: &shared.answers, free: &shared.free, slot };
-        let job = Job { work, _credit: credit, slot };
+        let caller = Caller {
+            answers: &shared.answers,
+            free: &shared.free,
+            slot,
+        };
+        let job = Job {
+            work,
+            _credit: credit,
+            slot,
+        };
         let late = {
             let mut queue = shared.queue.lock();
             if queue.ended {
@@ -435,7 +484,10 @@ impl<W: Work> Sentinel<W> {
     /// A sentinel of `slots` on state of its own.
     fn alone(slots: usize) -> Self {
         let shared = Share::new(Shared {
-            queue: parking_lot::Mutex::new(Queue { jobs: VecDeque::with_capacity(slots), ended: false }),
+            queue: parking_lot::Mutex::new(Queue {
+                jobs: VecDeque::with_capacity(slots),
+                ended: false,
+            }),
             ready: Notify::new(),
             admitted: Arc::new(Semaphore::new(slots)),
             answers: (0..slots)
@@ -474,13 +526,21 @@ async fn run_jobs<W: Work>(shared: Share<W>) {
             }
             queue.jobs.pop_front()
         };
-        let Some(Job { work, _credit, slot }) = job else {
+        let Some(Job {
+            work,
+            _credit,
+            slot,
+        }) = job
+        else {
             woken.await;
             continue;
         };
         // A panicking work loses its answer, not the task. The work's
         // buffers are gone with its future, before its credit.
-        let out = std::panic::AssertUnwindSafe(work.run()).catch_unwind().await.ok();
+        let out = std::panic::AssertUnwindSafe(work.run())
+            .catch_unwind()
+            .await
+            .ok();
         drop(_credit);
         *shared.answers[slot].out.lock() = Some(out);
         shared.answers[slot].done.notify_one();
@@ -539,22 +599,34 @@ mod tests {
     }
 
     fn current() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_current_thread().build().unwrap()
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
     }
 
     fn threaded() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
     }
 
     /// `g`'s pool of `slots`, its owner `rt`.
-    fn scope<W: Work>(g: &Arc<MemoryGovernor>, rt: &tokio::runtime::Runtime, slots: usize) -> Arc<Pool<W>> {
+    fn scope<W: Work>(
+        g: &Arc<MemoryGovernor>,
+        rt: &tokio::runtime::Runtime,
+        slots: usize,
+    ) -> Arc<Pool<W>> {
         bind_owner(g, rt.handle().clone());
         Pool::<W>::scope(g, slots).unwrap()
     }
 
     fn buffers(rt: &tokio::runtime::Runtime, pool: &Pool<Buffer>, at_once: usize) {
         rt.block_on(async {
-            let works: Vec<_> = (0..at_once).map(|_| pool.submit(64, || Ok(Buffer(vec![0; 64])))).collect();
+            let works: Vec<_> = (0..at_once)
+                .map(|_| pool.submit(64, || Ok(Buffer(vec![0; 64]))))
+                .collect();
             for out in futures_util::future::join_all(works).await {
                 assert_eq!(out.unwrap(), 64);
             }
@@ -570,7 +642,11 @@ mod tests {
         let g = MemoryGovernor::unlimited_for_tests();
         let pool = scope::<Buffer>(&g, &rt, 4);
         let first = g.reserved_bytes();
-        assert_eq!(first, capacity::<Buffer>(4) as u64, "the scope's charge is not its whole capacity");
+        assert_eq!(
+            first,
+            capacity::<Buffer>(4) as u64,
+            "the scope's charge is not its whole capacity"
+        );
         let mut after = Vec::new();
         for at_once in [0, 0, 1, 1, 2, 4, 4] {
             let again = Pool::<Buffer>::scope(&g, 4).unwrap();
@@ -578,8 +654,15 @@ mod tests {
             buffers(&rt, &again, at_once);
             after.push(g.reserved_bytes());
         }
-        assert!(after.iter().all(|&a| a == first), "a cycle moved the governor off the scope's first charge {first}: {after:?}");
-        assert_eq!(*pool.tasks.lock(), 4, "the tasks did not reach the works at once");
+        assert!(
+            after.iter().all(|&a| a == first),
+            "a cycle moved the governor off the scope's first charge {first}: {after:?}"
+        );
+        assert_eq!(
+            *pool.tasks.lock(),
+            4,
+            "the tasks did not reach the works at once"
+        );
     }
 
     /// Concurrent first asks for a governor's scope make one pool and one
@@ -602,8 +685,15 @@ mod tests {
             .into_iter()
             .map(|t| t.join().unwrap())
             .collect();
-        assert!(made.iter().all(|p| Arc::ptr_eq(p, &made[0])), "concurrent asks made more than one pool");
-        assert_eq!(g.reserved_bytes(), capacity::<Buffer>(2) as u64, "concurrent asks charged more than once");
+        assert!(
+            made.iter().all(|p| Arc::ptr_eq(p, &made[0])),
+            "concurrent asks made more than one pool"
+        );
+        assert_eq!(
+            g.reserved_bytes(),
+            capacity::<Buffer>(2) as u64,
+            "concurrent asks charged more than once"
+        );
     }
 
     /// A scope its governor cannot pay for is refused before anything of it
@@ -614,8 +704,12 @@ mod tests {
         let g = room(capacity::<Buffer>(2) as u64 - 1);
         bind_owner(&g, rt.handle().clone());
         let mut out = None;
-        let excess = crate::counting_allocator::excess_over(&g, || out = Some(Pool::<Buffer>::scope(&g, 2)));
-        assert!(matches!(out, Some(Err(ShardError::Admission(_)))), "a scope past the budget was made");
+        let excess =
+            crate::counting_allocator::excess_over(&g, || out = Some(Pool::<Buffer>::scope(&g, 2)));
+        assert!(
+            matches!(out, Some(Err(ShardError::Admission(_)))),
+            "a scope past the budget was made"
+        );
         assert_eq!(excess, 0, "a refused scope allocated {excess} bytes");
         assert_eq!(g.reserved_bytes(), 0, "a refused scope left a charge");
         assert!(g.scope().state.is_none(), "a refused scope was kept");
@@ -629,8 +723,13 @@ mod tests {
         let g = room(capacity::<Buffer>(2) as u64 + 64);
         let pool = scope::<Buffer>(&g, &rt, 2);
         for cycle in 0..6 {
-            let out = Pool::<Buffer>::scope(&g, 2).and_then(|again| rt.block_on(again.submit(64, || Ok(Buffer(vec![0; 64])))));
-            assert!(out.is_ok(), "a work refused at cycle {cycle} in the budget of one: {:?}", out.err());
+            let out = Pool::<Buffer>::scope(&g, 2)
+                .and_then(|again| rt.block_on(again.submit(64, || Ok(Buffer(vec![0; 64])))));
+            assert!(
+                out.is_ok(),
+                "a work refused at cycle {cycle} in the budget of one: {:?}",
+                out.err()
+            );
         }
         drop(pool);
     }
@@ -649,11 +748,23 @@ mod tests {
         let other = threaded();
         bind_owner(&g, other.handle().clone());
         let again = Pool::<Buffer>::scope(&g, 2).unwrap();
-        assert!(Arc::ptr_eq(&again, &pool), "a new pool after the owner runtime ended");
+        assert!(
+            Arc::ptr_eq(&again, &pool),
+            "a new pool after the owner runtime ended"
+        );
         let out = other
-            .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(10), again.submit(64, || Ok(Buffer(vec![0; 64])))).await })
+            .block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    again.submit(64, || Ok(Buffer(vec![0; 64]))),
+                )
+                .await
+            })
             .expect("a work asked after the owner runtime ended waited past its bound");
-        assert!(matches!(out, Err(ShardError::Unavailable)), "a work served after the owner runtime ended: {out:?}");
+        assert!(
+            matches!(out, Err(ShardError::Unavailable)),
+            "a work served after the owner runtime ended: {out:?}"
+        );
         assert_eq!(g.reserved_bytes(), charged, "the ended scope charged again");
     }
 
@@ -672,11 +783,18 @@ mod tests {
             while *pool.tasks.lock() == 0 {
                 tokio::task::yield_now().await;
             }
-            tokio::task::spawn_blocking(move || owner.shutdown_timeout(std::time::Duration::from_secs(5))).await.unwrap();
+            tokio::task::spawn_blocking(move || {
+                owner.shutdown_timeout(std::time::Duration::from_secs(5))
+            })
+            .await
+            .unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(10), waiting).await
         });
         let out = out.expect("a caller waited past its scope's end").unwrap();
-        assert!(matches!(out, Err(ShardError::Unavailable)), "a pending work's caller got {out:?}");
+        assert!(
+            matches!(out, Err(ShardError::Unavailable)),
+            "a pending work's caller got {out:?}"
+        );
     }
 
     /// Every byte a work and its pool task allocate - the work's buffer, the
@@ -696,16 +814,29 @@ mod tests {
             let pool = scope::<Buffer>(&g, &rt, 2);
             rt.block_on(async {
                 for _ in 0..3 {
-                    assert_eq!(pool.submit(4096, || Ok(Buffer(vec![0; 4096]))).await.unwrap(), 4096);
+                    assert_eq!(
+                        pool.submit(4096, || Ok(Buffer(vec![0; 4096])))
+                            .await
+                            .unwrap(),
+                        4096
+                    );
                 }
                 {
                     let mut gone = std::pin::pin!(pool.submit(4096, || Ok(Buffer(vec![0; 4096]))));
                     assert!(futures_util::poll!(gone.as_mut()).is_pending());
                 }
-                assert_eq!(pool.submit(4096, || Ok(Buffer(vec![0; 4096]))).await.unwrap(), 4096);
+                assert_eq!(
+                    pool.submit(4096, || Ok(Buffer(vec![0; 4096])))
+                        .await
+                        .unwrap(),
+                    4096
+                );
             });
         });
-        assert_eq!(excess, 0, "a pool task held memory past its credit: {excess} bytes");
+        assert_eq!(
+            excess, 0,
+            "a pool task held memory past its credit: {excess} bytes"
+        );
     }
 
     /// A work's credit, on a governor of its own, outlasts its buffer, for a
@@ -714,14 +845,22 @@ mod tests {
     #[test]
     fn a_works_credit_outlasts_its_buffer() {
         let rt = current();
-        let (works, held) = (MemoryGovernor::unlimited_for_tests(), MemoryGovernor::unlimited_for_tests());
+        let (works, held) = (
+            MemoryGovernor::unlimited_for_tests(),
+            MemoryGovernor::unlimited_for_tests(),
+        );
         bind_owner(&held, rt.handle().clone());
         let pool = Pool::<Buffer>::scope_charged(&held, &works, 2).unwrap();
         buffers(&rt, &pool, 2);
         let excess = crate::counting_allocator::excess_over(&works, || {
             rt.block_on(async {
                 for _ in 0..3 {
-                    assert_eq!(pool.submit(4096, || Ok(Buffer(vec![0; 4096]))).await.unwrap(), 4096);
+                    assert_eq!(
+                        pool.submit(4096, || Ok(Buffer(vec![0; 4096])))
+                            .await
+                            .unwrap(),
+                        4096
+                    );
                 }
                 {
                     let mut gone = std::pin::pin!(pool.submit(4096, || Ok(Buffer(vec![0; 4096]))));
@@ -730,11 +869,23 @@ mod tests {
                 // Queued behind the abandoned work, so that one has ended
                 // when this answers; no yield, whose waker list the runtime
                 // makes afresh on every `block_on`.
-                assert_eq!(pool.submit(4096, || Ok(Buffer(vec![0; 4096]))).await.unwrap(), 4096);
+                assert_eq!(
+                    pool.submit(4096, || Ok(Buffer(vec![0; 4096])))
+                        .await
+                        .unwrap(),
+                    4096
+                );
             });
         });
-        assert_eq!(excess, 0, "a work's credit was given back before what it pays for: {excess} bytes");
-        assert_eq!(works.reserved_bytes(), 0, "a work kept its credit after it ended");
+        assert_eq!(
+            excess, 0,
+            "a work's credit was given back before what it pays for: {excess} bytes"
+        );
+        assert_eq!(
+            works.reserved_bytes(),
+            0,
+            "a work kept its credit after it ended"
+        );
     }
 
     /// Work past the room is refused before anything of it is made.
@@ -748,7 +899,10 @@ mod tests {
             made = true;
             Ok(Buffer(vec![0; 128 * 1024]))
         }));
-        assert!(matches!(out, Err(ShardError::Admission(_))), "a work past the room was admitted");
+        assert!(
+            matches!(out, Err(ShardError::Admission(_))),
+            "a work past the room was admitted"
+        );
         assert!(!made, "a refused work was made");
     }
 
@@ -766,8 +920,17 @@ mod tests {
         let gp = MemoryGovernor::unlimited_for_tests();
         let panics = scope::<Panics>(&gp, &rt, 1);
         rt.block_on(async {
-            assert!(matches!(panics.submit(0, || Ok(Panics)).await, Err(ShardError::Unavailable)));
-            assert!(matches!(panics.submit(0, || Ok(Panics)).await, Err(ShardError::Unavailable)), "the task died with its work");
+            assert!(matches!(
+                panics.submit(0, || Ok(Panics)).await,
+                Err(ShardError::Unavailable)
+            ));
+            assert!(
+                matches!(
+                    panics.submit(0, || Ok(Panics)).await,
+                    Err(ShardError::Unavailable)
+                ),
+                "the task died with its work"
+            );
         });
         assert_eq!(*panics.tasks.lock(), 1, "a task remade after a panic");
     }
@@ -775,7 +938,10 @@ mod tests {
     const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
     fn timed() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
     }
 
     /// Work that marks, as it goes, the credit its governor still holds.
@@ -786,7 +952,8 @@ mod tests {
 
     impl Drop for Witness {
         fn drop(&mut self) {
-            self.seen.store(self.works.reserved_bytes(), Ordering::SeqCst);
+            self.seen
+                .store(self.works.reserved_bytes(), Ordering::SeqCst);
         }
     }
 
@@ -811,41 +978,71 @@ mod tests {
             tokio::time::timeout(
                 WAIT,
                 pool.submit(64, move || {
-                    std::thread::spawn(move || owner.shutdown_timeout(WAIT)).join().unwrap();
+                    std::thread::spawn(move || owner.shutdown_timeout(WAIT))
+                        .join()
+                        .unwrap();
                     Ok(Buffer(vec![0; 64]))
                 }),
             )
             .await
         });
         let out = out.expect("a work made as its owner runtime ended waited past its bound");
-        assert!(matches!(out, Err(ShardError::Unavailable)), "a work made as its owner runtime ended got {out:?}");
+        assert!(
+            matches!(out, Err(ShardError::Unavailable)),
+            "a work made as its owner runtime ended got {out:?}"
+        );
         let weak = Arc::downgrade(&g);
         drop((caller, pool, g));
-        assert!(weak.upgrade().is_none(), "a work made as its owner runtime ended keeps its governor");
+        assert!(
+            weak.upgrade().is_none(),
+            "a work made as its owner runtime ended keeps its governor"
+        );
     }
 
     /// A work still queued when its owner runtime ends goes, its buffers
     /// before its credit, and its caller is answered.
     #[test]
     fn a_work_queued_when_its_owner_runtime_ends_goes_before_its_credit() {
-        let (works, held) = (MemoryGovernor::unlimited_for_tests(), MemoryGovernor::unlimited_for_tests());
+        let (works, held) = (
+            MemoryGovernor::unlimited_for_tests(),
+            MemoryGovernor::unlimited_for_tests(),
+        );
         // Never driven: the work stays queued.
         let owner = current();
         bind_owner(&held, owner.handle().clone());
         let pool = Pool::<Witness>::scope_charged(&held, &works, 2).unwrap();
         let seen = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
         let caller = timed();
-        let mut waiting = Box::pin(pool.submit(64, || Ok(Witness { seen: seen.clone(), works: works.clone() })));
+        let mut waiting = Box::pin(pool.submit(64, || {
+            Ok(Witness {
+                seen: seen.clone(),
+                works: works.clone(),
+            })
+        }));
         caller.block_on(async {
-            assert!(futures_util::poll!(waiting.as_mut()).is_pending(), "fixture: the work was answered on a runtime nobody drives");
+            assert!(
+                futures_util::poll!(waiting.as_mut()).is_pending(),
+                "fixture: the work was answered on a runtime nobody drives"
+            );
         });
         drop(owner);
-        assert_eq!(seen.load(Ordering::SeqCst), 64, "a queued work was kept, or went after its credit, when its scope ended");
-        assert_eq!(works.reserved_bytes(), 0, "a queued work's credit was kept after its scope ended");
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            64,
+            "a queued work was kept, or went after its credit, when its scope ended"
+        );
+        assert_eq!(
+            works.reserved_bytes(),
+            0,
+            "a queued work's credit was kept after its scope ended"
+        );
         let out = caller
             .block_on(async { tokio::time::timeout(WAIT, waiting).await })
             .expect("a queued work's caller waited past its scope's end");
-        assert!(matches!(out, Err(ShardError::Unavailable)), "a queued work's caller got {out:?}");
+        assert!(
+            matches!(out, Err(ShardError::Unavailable)),
+            "a queued work's caller got {out:?}"
+        );
     }
 
     /// An owner runtime that ended before its governor's first pool leaves
@@ -855,7 +1052,11 @@ mod tests {
     fn a_first_scope_after_its_owner_runtime_ended_is_refused_uncharged() {
         for flavour in ["current", "threaded"] {
             let g = MemoryGovernor::unlimited_for_tests();
-            let owner = if flavour == "current" { current() } else { threaded() };
+            let owner = if flavour == "current" {
+                current()
+            } else {
+                threaded()
+            };
             bind_owner(&g, owner.handle().clone());
             owner.shutdown_timeout(WAIT);
             let other = threaded();
@@ -871,7 +1072,10 @@ mod tests {
                     sentinel_cell::<Buffer>() as u64,
                     "{flavour} ask {ask}: a refused scope kept more or less than its sentinel's cell"
                 );
-                assert!(g.scope().state.is_none(), "{flavour} ask {ask}: a scope was kept after its owner runtime ended");
+                assert!(
+                    g.scope().state.is_none(),
+                    "{flavour} ask {ask}: a scope was kept after its owner runtime ended"
+                );
             }
         }
     }
@@ -882,21 +1086,43 @@ mod tests {
     /// nothing charged, even with no room left for one.
     #[test]
     fn a_scope_found_gone_gives_its_charge_back_once_and_stays_closed() {
-        let (cap, cell) = (capacity::<Buffer>(2) as u64, sentinel_cell::<Buffer>() as u64);
+        let (cap, cell) = (
+            capacity::<Buffer>(2) as u64,
+            sentinel_cell::<Buffer>() as u64,
+        );
         let g = room(cap + 64);
         let owner = threaded();
         bind_owner(&g, owner.handle().clone());
         owner.shutdown_timeout(WAIT);
         let other = g.try_reserve(64).unwrap();
         let out = Pool::<Buffer>::scope(&g, 2);
-        assert!(matches!(out, Err(ShardError::Unavailable)), "a scope was made after its owner runtime ended");
-        assert_eq!(g.reserved_bytes(), 64 + cell, "the refused scope did not give back exactly its own charge");
+        assert!(
+            matches!(out, Err(ShardError::Unavailable)),
+            "a scope was made after its owner runtime ended"
+        );
+        assert_eq!(
+            g.reserved_bytes(),
+            64 + cell,
+            "the refused scope did not give back exactly its own charge"
+        );
         let full = g.try_reserve(cap - cell).unwrap();
         let out = Pool::<Buffer>::scope(&g, 2);
-        assert!(matches!(out, Err(ShardError::Unavailable)), "a closed scope was asked to charge again: {:?}", out.err());
-        assert_eq!(g.reserved_bytes(), cap + 64, "a closed scope moved other reservations");
+        assert!(
+            matches!(out, Err(ShardError::Unavailable)),
+            "a closed scope was asked to charge again: {:?}",
+            out.err()
+        );
+        assert_eq!(
+            g.reserved_bytes(),
+            cap + 64,
+            "a closed scope moved other reservations"
+        );
         drop((other, full));
-        assert_eq!(g.reserved_bytes(), cell, "a closed scope left more than its sentinel's cell");
+        assert_eq!(
+            g.reserved_bytes(),
+            cell,
+            "a closed scope left more than its sentinel's cell"
+        );
     }
 
     /// A first ask that finds its owner runtime gone gives nothing back while
@@ -912,14 +1138,31 @@ mod tests {
         HOLD_AT_END.with(|hold| *hold.borrow_mut() = Some(None));
         let out = Pool::<Buffer>::scope(&g, 2);
         let held = HOLD_AT_END.with(|hold| hold.borrow_mut().take()).flatten();
-        assert!(held.is_some(), "fixture: the sentinel did not end on the asking thread");
-        assert!(matches!(out, Err(ShardError::Unavailable)), "a scope was made after its owner runtime ended");
-        assert_eq!(g.reserved_bytes(), cap, "a refused scope gave back memory its sentinel still holds");
+        assert!(
+            held.is_some(),
+            "fixture: the sentinel did not end on the asking thread"
+        );
+        assert!(
+            matches!(out, Err(ShardError::Unavailable)),
+            "a scope was made after its owner runtime ended"
+        );
+        assert_eq!(
+            g.reserved_bytes(),
+            cap,
+            "a refused scope gave back memory its sentinel still holds"
+        );
         drop(held);
         let kept = g.reserved_bytes();
-        assert!(kept < cap, "the scope's state was freed and nothing was given back");
+        assert!(
+            kept < cap,
+            "the scope's state was freed and nothing was given back"
+        );
         let out = Pool::<Buffer>::scope(&g, 2);
-        assert!(matches!(out, Err(ShardError::Unavailable)), "a closed scope was asked again: {:?}", out.err());
+        assert!(
+            matches!(out, Err(ShardError::Unavailable)),
+            "a closed scope was asked again: {:?}",
+            out.err()
+        );
         assert_eq!(g.reserved_bytes(), kept, "a closed scope moved its charge");
     }
 
@@ -937,8 +1180,15 @@ mod tests {
         let sentinel = Sentinel::<Buffer>::alone(2);
         let cover = g.try_reserve(sentinel_cell::<Buffer>() as u64).unwrap();
         let mut task = None;
-        let excess = crate::counting_allocator::excess_over(&g, || task = Some(rt.spawn(sentinel_task(sentinel))));
-        assert_eq!(excess, 0, "the sentinel's task took {excess} bytes past its cell of {}", sentinel_cell::<Buffer>());
+        let excess = crate::counting_allocator::excess_over(&g, || {
+            task = Some(rt.spawn(sentinel_task(sentinel)))
+        });
+        assert_eq!(
+            excess,
+            0,
+            "the sentinel's task took {excess} bytes past its cell of {}",
+            sentinel_cell::<Buffer>()
+        );
         drop((task, cover));
     }
 
@@ -953,14 +1203,33 @@ mod tests {
         bind_owner(&g, owner.handle().clone());
         drop(owner);
         let mut out = None;
-        let excess =
-            crate::counting_allocator::excess_over_beside(&g, cell as isize, || out = Some(Pool::<Buffer>::scope(&g, 2)));
-        assert!(matches!(out, Some(Err(ShardError::Unavailable))), "a scope was made after its owner runtime ended");
-        assert_eq!(g.reserved_bytes(), cell as u64, "a refused scope kept more or less than its sentinel's cell");
-        assert_eq!(excess, 0, "a refund went before what it pays for was freed: {excess} bytes");
+        let excess = crate::counting_allocator::excess_over_beside(&g, cell as isize, || {
+            out = Some(Pool::<Buffer>::scope(&g, 2))
+        });
+        assert!(
+            matches!(out, Some(Err(ShardError::Unavailable))),
+            "a scope was made after its owner runtime ended"
+        );
+        assert_eq!(
+            g.reserved_bytes(),
+            cell as u64,
+            "a refused scope kept more or less than its sentinel's cell"
+        );
+        assert_eq!(
+            excess, 0,
+            "a refund went before what it pays for was freed: {excess} bytes"
+        );
         let out = Pool::<Buffer>::scope(&g, 2);
-        assert!(matches!(out, Err(ShardError::Unavailable)), "a closed scope was asked to charge again: {:?}", out.err());
-        assert_eq!(g.reserved_bytes(), cell as u64, "a closed scope moved its charge");
+        assert!(
+            matches!(out, Err(ShardError::Unavailable)),
+            "a closed scope was asked to charge again: {:?}",
+            out.err()
+        );
+        assert_eq!(
+            g.reserved_bytes(),
+            cell as u64,
+            "a closed scope moved its charge"
+        );
     }
 
     /// Its sentinel the last to hold it: nothing goes back while the
@@ -989,14 +1258,38 @@ mod tests {
             drop(held);
         });
         HOLD_AT_END.with(|hold| hold.borrow_mut().take());
-        assert!(fixture, "fixture: the sentinel did not end on the asking thread");
-        assert!(matches!(out, Some(Err(ShardError::Unavailable))), "a scope was made after its owner runtime ended");
-        assert_eq!(while_held, cap, "a refused scope gave back memory its sentinel still holds");
-        assert_eq!(g.reserved_bytes(), cell as u64, "a refused scope kept more or less than its sentinel's cell");
-        assert_eq!(excess, 0, "a refund went before what it pays for was freed: {excess} bytes");
+        assert!(
+            fixture,
+            "fixture: the sentinel did not end on the asking thread"
+        );
+        assert!(
+            matches!(out, Some(Err(ShardError::Unavailable))),
+            "a scope was made after its owner runtime ended"
+        );
+        assert_eq!(
+            while_held, cap,
+            "a refused scope gave back memory its sentinel still holds"
+        );
+        assert_eq!(
+            g.reserved_bytes(),
+            cell as u64,
+            "a refused scope kept more or less than its sentinel's cell"
+        );
+        assert_eq!(
+            excess, 0,
+            "a refund went before what it pays for was freed: {excess} bytes"
+        );
         let out = Pool::<Buffer>::scope(&g, 2);
-        assert!(matches!(out, Err(ShardError::Unavailable)), "a closed scope was asked to charge again: {:?}", out.err());
-        assert_eq!(g.reserved_bytes(), cell as u64, "a closed scope moved its charge");
+        assert!(
+            matches!(out, Err(ShardError::Unavailable)),
+            "a closed scope was asked to charge again: {:?}",
+            out.err()
+        );
+        assert_eq!(
+            g.reserved_bytes(),
+            cell as u64,
+            "a closed scope moved its charge"
+        );
     }
 
     /// Guard: a first ask racing its owner runtime's end is either refused
@@ -1017,18 +1310,36 @@ mod tests {
                         sentinel_cell::<Buffer>() as u64,
                         "round {round}: a refused scope left more or less than its sentinel's cell"
                     );
-                    assert!(g.scope().state.is_none(), "round {round}: a refused scope was kept");
+                    assert!(
+                        g.scope().state.is_none(),
+                        "round {round}: a refused scope was kept"
+                    );
                 }
                 Ok(pool) => {
-                    assert_eq!(g.reserved_bytes(), capacity::<Buffer>(2) as u64, "round {round}: the scope's charge is not its capacity");
+                    assert_eq!(
+                        g.reserved_bytes(),
+                        capacity::<Buffer>(2) as u64,
+                        "round {round}: the scope's charge is not its capacity"
+                    );
                     let again = Pool::<Buffer>::scope(&g, 2).expect("the made scope stays");
-                    assert!(Arc::ptr_eq(&again, &pool), "round {round}: a second pool after the owner runtime ended");
+                    assert!(
+                        Arc::ptr_eq(&again, &pool),
+                        "round {round}: a second pool after the owner runtime ended"
+                    );
                     let out = timed()
-                        .block_on(async { tokio::time::timeout(WAIT, pool.submit(64, || Ok(Buffer(vec![0; 64])))).await })
+                        .block_on(async {
+                            tokio::time::timeout(WAIT, pool.submit(64, || Ok(Buffer(vec![0; 64]))))
+                                .await
+                        })
                         .expect("a work on an ended scope waited past its bound");
-                    assert!(matches!(out, Err(ShardError::Unavailable)), "round {round}: a work served after the owner runtime ended: {out:?}");
+                    assert!(
+                        matches!(out, Err(ShardError::Unavailable)),
+                        "round {round}: a work served after the owner runtime ended: {out:?}"
+                    );
                 }
-                Err(e) => panic!("round {round}: a first ask racing the owner runtime's end got {e:?}"),
+                Err(e) => {
+                    panic!("round {round}: a first ask racing the owner runtime's end got {e:?}")
+                }
             }
         }
     }

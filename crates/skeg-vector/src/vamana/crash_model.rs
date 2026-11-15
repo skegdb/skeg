@@ -129,7 +129,10 @@ pub(super) fn explore(
     check: &mut dyn FnMut(usize, &Tree) -> Result<(), String>,
 ) -> Report {
     let mut fs = Fs::durable(initial);
-    let mut report = Report { complete: true, ..Report::default() };
+    let mut report = Report {
+        complete: true,
+        ..Report::default()
+    };
     for point in 0..=trace.len() {
         if point > 0 {
             fs.apply(&trace[point - 1]);
@@ -265,7 +268,12 @@ fn fates(p: &Pend) -> Vec<Fate> {
         Pend::Truncate(_) => vec![Fate::Absent, Fate::Bytes(0)],
         Pend::Write { data, .. } => {
             let mut v = vec![Fate::Absent, Fate::Bytes(data.len())];
-            v.extend((0..data.len().div_ceil(BLOCK)).map(|k| k * BLOCK).filter(|&b| b < data.len()).map(Fate::Bytes));
+            v.extend(
+                (0..data.len().div_ceil(BLOCK))
+                    .map(|k| k * BLOCK)
+                    .filter(|&b| b < data.len())
+                    .map(Fate::Bytes),
+            );
             v
         }
     }
@@ -303,8 +311,19 @@ impl<'a> Enumeration<'a> {
     fn new(fs: &'a Fs, budget: usize) -> Self {
         let dirs: Vec<Ino> = fs.dirs.keys().copied().collect();
         let deps = dirs.iter().map(|i| entry_deps(&fs.dirs[i])).collect();
-        let chosen = dirs.iter().map(|i| vec![false; fs.dirs[i].pending.len()]).collect();
-        Enumeration { fs, dirs, deps, chosen, budget, work: 0, stopped: false }
+        let chosen = dirs
+            .iter()
+            .map(|i| vec![false; fs.dirs[i].pending.len()])
+            .collect();
+        Enumeration {
+            fs,
+            dirs,
+            deps,
+            chosen,
+            budget,
+            work: 0,
+            stopped: false,
+        }
     }
 
     /// Count one node; refuse it once the budget is spent.
@@ -360,7 +379,11 @@ impl<'a> Enumeration<'a> {
         let mut stack = vec![(0 as Ino, String::new())];
         while let Some((d, prefix)) = stack.pop() {
             for (name, ino) in &entries[&d] {
-                let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+                let path = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}/{name}")
+                };
                 if fs.dirs.contains_key(ino) {
                     dirs.insert(path.clone());
                     stack.push((*ino, path));
@@ -391,7 +414,10 @@ impl<'a> Enumeration<'a> {
             return;
         }
         if k == items.len() {
-            let mut tree = Tree { files: BTreeMap::new(), dirs: dirs.clone() };
+            let mut tree = Tree {
+                files: BTreeMap::new(),
+                dirs: dirs.clone(),
+            };
             let mut next = 0;
             for (r, (path, ino)) in reach.iter().enumerate() {
                 let st = &self.fs.files[ino];
@@ -946,9 +972,17 @@ mod tests {
     /// the enumeration visits about 100 nodes and says it stopped.
     #[test]
     fn the_budget_bounds_the_enumeration_work() {
-        let trace: Vec<Op> =
-            (0..24).map(|i| Op::Create { dir: ROOT, name: format!("f{i}"), ino: 2 + i }).collect();
-        let init = Initial { files: vec![], dirs: vec![] };
+        let trace: Vec<Op> = (0..24)
+            .map(|i| Op::Create {
+                dir: ROOT,
+                name: format!("f{i}"),
+                ino: 2 + i,
+            })
+            .collect();
+        let init = Initial {
+            files: vec![],
+            dirs: vec![],
+        };
         let mut delivered = 0usize;
         let r = explore(&init, &trace[..], 100, &mut |point, _| {
             if point == trace.len() {
@@ -958,14 +992,23 @@ mod tests {
         });
         assert!(!r.complete, "{r:?}");
         // One budget per crash point; each point stops at the budget.
-        assert!(r.work <= (trace.len() + 1) * 101, "work {} exceeds the budget", r.work);
+        assert!(
+            r.work <= (trace.len() + 1) * 101,
+            "work {} exceeds the budget",
+            r.work
+        );
         assert!(delivered <= 100, "delivered {delivered}");
 
         // Exact: never a node past the budget, not even inside a descent.
         // A budget of 10 runs out in the first descent of every late point.
         let r = explore(&init, &trace[..], 10, &mut |_, _| Ok(()));
         assert!(!r.complete);
-        assert!(r.work <= r.points * 10, "work {} over {} points", r.work, r.points);
+        assert!(
+            r.work <= r.points * 10,
+            "work {} over {} points",
+            r.work,
+            r.points
+        );
     }
 
     /// The work counter is deterministic and counts every node: one pending
@@ -973,8 +1016,15 @@ mod tests {
     /// point after it, one include/exclude decision and two states (3).
     #[test]
     fn the_work_counter_counts_decisions_and_states() {
-        let trace = vec![Op::Create { dir: ROOT, name: "f".into(), ino: 2 }];
-        let init = Initial { files: vec![], dirs: vec![] };
+        let trace = vec![Op::Create {
+            dir: ROOT,
+            name: "f".into(),
+            ino: 2,
+        }];
+        let init = Initial {
+            files: vec![],
+            dirs: vec![],
+        };
         let r = explore(&init, &trace, 1_000, &mut |_, _| Ok(()));
         assert!(r.complete);
         assert_eq!(r.work, 4, "{r:?}");

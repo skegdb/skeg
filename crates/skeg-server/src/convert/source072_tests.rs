@@ -615,7 +615,14 @@ fn a_registry_decodes_in_both_forms() {
 fn a_registry_of_0_8_decodes_with_each_generation() {
     let mut b = b"SVI3".to_vec();
     b.extend_from_slice(&2u32.to_le_bytes());
-    for (name, dim, generation) in [(&b"fresh"[..], 4u32, 0x0123_4567_89ab_cdef_0011_2233_4455_6677u128), (b"legacy", 4, 0)] {
+    for (name, dim, generation) in [
+        (
+            &b"fresh"[..],
+            4u32,
+            0x0123_4567_89ab_cdef_0011_2233_4455_6677u128,
+        ),
+        (b"legacy", 4, 0),
+    ] {
         b.extend_from_slice(&(name.len() as u16).to_le_bytes());
         b.extend_from_slice(name);
         b.extend_from_slice(&dim.to_le_bytes());
@@ -625,8 +632,23 @@ fn a_registry_of_0_8_decodes_with_each_generation() {
     let (r, d) = reg(&b);
     assert!(d.is_empty(), "{d:?}");
     assert_eq!(r.format, RegistryFormat::V3);
-    let got: Vec<_> = r.entries.iter().map(|e| (e.name.as_str(), e.dim, e.kind, e.generation)).collect();
-    assert_eq!(got, [("fresh", 4, Some(4), 0x0123_4567_89ab_cdef_0011_2233_4455_6677), ("legacy", 4, Some(4), 0)]);
+    let got: Vec<_> = r
+        .entries
+        .iter()
+        .map(|e| (e.name.as_str(), e.dim, e.kind, e.generation))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (
+                "fresh",
+                4,
+                Some(4),
+                0x0123_4567_89ab_cdef_0011_2233_4455_6677
+            ),
+            ("legacy", 4, Some(4), 0)
+        ]
+    );
     let (_, d) = reg(&b[..b.len() - 3]);
     assert_eq!(d, [DefectKind::RegistryTruncated]);
 }
@@ -962,7 +984,10 @@ fn a_router_decodes_in_both_versions_and_refuses_damage() {
     for version in [1, 2] {
         let r = decode_router(p, &body(version), 2, 3).unwrap();
         assert_eq!((r.k, r.dim, r.epoch), (2, 3, 9));
-        assert_eq!(r.centroids.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), bits(&[1.0, 0.0, -0.0, 0.5, 0.25, 2.0]));
+        assert_eq!(
+            r.centroids.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            bits(&[1.0, 0.0, -0.0, 0.5, 0.25, 2.0])
+        );
         let good = body(version);
         for at in 0..good.len() {
             let mut b = good.clone();
@@ -970,7 +995,10 @@ fn a_router_decodes_in_both_versions_and_refuses_damage() {
             assert!(decode_router(p, &b, 2, 3).is_err(), "v{version} byte {at}");
         }
         assert!(decode_router(p, &good[..good.len() - 1], 2, 3).is_err());
-        assert!(decode_router(p, &good, 3, 3).is_err(), "k is the shard count");
+        assert!(
+            decode_router(p, &good, 3, 3).is_err(),
+            "k is the shard count"
+        );
         assert!(decode_router(p, &good, 2, 4).is_err(), "dim is the index's");
     }
 }
@@ -1007,32 +1035,62 @@ fn a_v3_log_decodes_with_each_records_version() {
     log.extend(v3_delete(6, 4));
     let w = decode_wal(Path::new("delta.log"), &log, 2).unwrap();
     assert_eq!(w.format, WalFormat::V3);
-    let got: Vec<_> = w.records.iter().map(|r| (r.op.clone(), r.version)).collect();
+    let got: Vec<_> = w
+        .records
+        .iter()
+        .map(|r| (r.op.clone(), r.version))
+        .collect();
     assert_eq!(
         got,
         [
-            (WalOp::Insert { id: 5, vector: vec![1.0f32.to_bits(), 2.0f32.to_bits()] }, 3),
-            (WalOp::Insert { id: 7, vector: vec![3.0f32.to_bits(), 4.0f32.to_bits()] }, 1),
+            (
+                WalOp::Insert {
+                    id: 5,
+                    vector: vec![1.0f32.to_bits(), 2.0f32.to_bits()]
+                },
+                3
+            ),
+            (
+                WalOp::Insert {
+                    id: 7,
+                    vector: vec![3.0f32.to_bits(), 4.0f32.to_bits()]
+                },
+                1
+            ),
             (WalOp::Delete { id: 6 }, 4),
         ]
     );
     assert_eq!(w.torn_tail, None);
     let refs: Vec<_> = w.records.iter().map(|r| r.payload_ref).collect();
-    assert_eq!(refs, [Some(PayloadRef::Blob(3)), Some(PayloadRef::Cleared), None]);
+    assert_eq!(
+        refs,
+        [Some(PayloadRef::Blob(3)), Some(PayloadRef::Cleared), None]
+    );
     // A payload reference of no known kind is damage, not a tail.
     let mut bad = b"SKWL\x03".to_vec();
     bad.extend(v3_insert(5, 3, &[7], &[1.0, 2.0]));
-    assert_eq!(decode_wal(Path::new("d"), &bad, 2).unwrap_err().kind, DefectKind::WalUnknownRef);
+    assert_eq!(
+        decode_wal(Path::new("d"), &bad, 2).unwrap_err().kind,
+        DefectKind::WalUnknownRef
+    );
     // Cut inside the reference: a torn tail.
     let mut cut = b"SKWL\x03".to_vec();
     cut.extend(&v3_insert(5, 3, &[2, 3, 0, 0, 0, 0, 0, 0, 0], &[1.0, 2.0])[..20]);
-    assert!(decode_wal(Path::new("d"), &cut, 2).unwrap().torn_tail.is_some());
+    assert!(
+        decode_wal(Path::new("d"), &cut, 2)
+            .unwrap()
+            .torn_tail
+            .is_some()
+    );
 }
 
 fn layer(rows: &[(u64, f32, u64)]) -> Base {
     Base {
         dim: 1,
-        rows: rows.iter().map(|(id, x, _)| (*id, vec![x.to_bits()])).collect(),
+        rows: rows
+            .iter()
+            .map(|(id, x, _)| (*id, vec![x.to_bits()]))
+            .collect(),
         versions: rows.iter().map(|(_, _, v)| *v).collect(),
     }
 }
@@ -1042,7 +1100,13 @@ fn wal_of(records: &[(WalOp, u64)]) -> Wal {
         format: WalFormat::V3,
         records: records
             .iter()
-            .map(|(op, v)| WalRecord { offset: 0, len: 0, op: op.clone(), version: *v, payload_ref: None })
+            .map(|(op, v)| WalRecord {
+                offset: 0,
+                len: 0,
+                op: op.clone(),
+                version: *v,
+                payload_ref: None,
+            })
             .collect(),
         torn_tail: None,
     }
@@ -1056,15 +1120,30 @@ fn wal_of(records: &[(WalOp, u64)]) -> Wal {
 fn a_current_index_replays_by_version_with_its_tombstones() {
     let base = layer(&[(1, 1.0, 1), (2, 2.0, 1), (3, 3.0, 5)]);
     let run = layer(&[(2, 2.5, 2)]);
-    let ins = |id, x: f32| WalOp::Insert { id, vector: vec![x.to_bits()] };
-    let wal = wal_of(&[(ins(1, 1.5), 2), (ins(3, 9.0), 4), (WalOp::Delete { id: 2 }, 3), (WalOp::Delete { id: 9 }, 7)]);
+    let ins = |id, x: f32| WalOp::Insert {
+        id,
+        vector: vec![x.to_bits()],
+    };
+    let wal = wal_of(&[
+        (ins(1, 1.5), 2),
+        (ins(3, 9.0), 4),
+        (WalOp::Delete { id: 2 }, 3),
+        (WalOp::Delete { id: 9 }, 7),
+    ]);
     let r = replay_versioned(Path::new("x"), &base, &[(0, run)], &wal).unwrap();
     assert_eq!(
         r.rows,
-        BTreeMap::from([(1, (vec![1.5f32.to_bits()], 2)), (3, (vec![3.0f32.to_bits()], 5))]),
+        BTreeMap::from([
+            (1, (vec![1.5f32.to_bits()], 2)),
+            (3, (vec![3.0f32.to_bits()], 5))
+        ]),
         "3's record at 4 is below the base's 5 and dropped"
     );
-    assert_eq!(r.tombstones, BTreeMap::from([(2, 3), (9, 7)]), "a tombstone of an id no layer holds is kept");
+    assert_eq!(
+        r.tombstones,
+        BTreeMap::from([(2, 3), (9, 7)]),
+        "a tombstone of an id no layer holds is kept"
+    );
 }
 
 /// A newer layer whose copy carries a strictly lower version than an older
@@ -1082,7 +1161,15 @@ fn a_newer_layer_with_an_older_version_is_not_decided() {
 /// delete leaves no row to say it of.
 #[test]
 fn the_replay_keeps_each_live_rows_last_payload_reference() {
-    let ins = |id, x: f32, r| (WalOp::Insert { id, vector: vec![x.to_bits()] }, r);
+    let ins = |id, x: f32, r| {
+        (
+            WalOp::Insert {
+                id,
+                vector: vec![x.to_bits()],
+            },
+            r,
+        )
+    };
     let mut wal = wal_of(&[]);
     for (i, ((op, r), v)) in [
         (ins(1, 1.0, Some(PayloadRef::Blob(1))), 1),
@@ -1095,10 +1182,19 @@ fn the_replay_keeps_each_live_rows_last_payload_reference() {
     .into_iter()
     .enumerate()
     {
-        wal.records.push(WalRecord { offset: i as u64, len: 0, op, version: v, payload_ref: r });
+        wal.records.push(WalRecord {
+            offset: i as u64,
+            len: 0,
+            op,
+            version: v,
+            payload_ref: r,
+        });
     }
     let r = replay_versioned(Path::new("x"), &layer(&[]), &[], &wal).unwrap();
-    assert_eq!(r.refs, BTreeMap::from([(1, PayloadRef::Blob(1)), (2, PayloadRef::Cleared)]));
+    assert_eq!(
+        r.refs,
+        BTreeMap::from([(1, PayloadRef::Blob(1)), (2, PayloadRef::Cleared)])
+    );
 }
 
 fn intents(body: &str) -> Vec<u8> {
@@ -1111,11 +1207,21 @@ fn intents(body: &str) -> Vec<u8> {
 #[test]
 fn the_catalogue_intents_decode_only_when_whole() {
     let p = Path::new("catalog-intents");
-    assert_eq!(decode_intents(p, &intents("")).unwrap(), Vec::<String>::new());
-    assert_eq!(decode_intents(p, &intents("create docs\ndrop t::x\n")).unwrap(), ["create docs", "drop t::x"]);
+    assert_eq!(
+        decode_intents(p, &intents("")).unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        decode_intents(p, &intents("create docs\ndrop t::x\n")).unwrap(),
+        ["create docs", "drop t::x"]
+    );
     for bad in [
         b"SCI1\ncrc=garbage\n".to_vec(),
-        b"SCI1\ncrc=00000000\n".to_vec().into_iter().chain(*b"x").collect(),
+        b"SCI1\ncrc=00000000\n"
+            .to_vec()
+            .into_iter()
+            .chain(*b"x")
+            .collect(),
         {
             let mut b = intents("create docs\n");
             b[6] ^= 1;
@@ -1130,7 +1236,12 @@ fn the_catalogue_intents_decode_only_when_whole() {
         b"SCI2\ncrc=00000000\n".to_vec(),
     ] {
         let e = decode_intents(p, &bad).unwrap_err();
-        assert_eq!(e.kind, DefectKind::CatalogueIntent, "{:?}", String::from_utf8_lossy(&bad));
+        assert_eq!(
+            e.kind,
+            DefectKind::CatalogueIntent,
+            "{:?}",
+            String::from_utf8_lossy(&bad)
+        );
     }
 }
 
@@ -1140,6 +1251,13 @@ fn the_catalogue_intents_decode_only_when_whole() {
 fn a_router_s_size_is_counted_past_u32() {
     use super::router_size;
     assert_eq!(router_size(2, 3, 24), Some((6, 24 + 6 * 4 + 4)));
-    assert_eq!(router_size(1 << 16, 1 << 16, 40).map(|(n, _)| n), Some(1 << 32));
-    assert_eq!(router_size(u32::MAX, u32::MAX, 40), None, "its length in bytes overflows");
+    assert_eq!(
+        router_size(1 << 16, 1 << 16, 40).map(|(n, _)| n),
+        Some(1 << 32)
+    );
+    assert_eq!(
+        router_size(u32::MAX, u32::MAX, 40),
+        None,
+        "its length in bytes overflows"
+    );
 }

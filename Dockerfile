@@ -16,6 +16,8 @@ ARG CARGO_FEATURES=
 # SDK adapters are not dependencies of the shipped RESP3 server image.
 COPY docker/Cargo.toml ./Cargo.toml
 COPY docker/Cargo.lock ./Cargo.lock
+# Each published crate's LICENSE and NOTICE are symlinks to these two.
+COPY LICENSE NOTICE ./
 COPY crates ./crates
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

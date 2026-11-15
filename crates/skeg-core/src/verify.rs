@@ -49,7 +49,6 @@ pub enum Structure {
     Damaged,
 }
 
-
 /// What a segment's scan found short of its end.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Finding {
@@ -112,18 +111,34 @@ pub enum SnapshotCheck {
     /// Every entry names a record the scan read, by offset, key and size, and
     /// the covered prefix lies within what was read. Agreement with those
     /// records only: not a bound on what was written after the snapshot.
-    Agrees { entries: usize },
+    Agrees {
+        entries: usize,
+    },
     /// An entry (or the covered prefix) points past what the scan read.
-    BeyondValid { segment: u16, offset: u64 },
-    UnknownSegment { segment: u16 },
+    BeyondValid {
+        segment: u16,
+        offset: u64,
+    },
+    UnknownSegment {
+        segment: u16,
+    },
     /// An entry inside what the scan read, at an offset where no record
     /// starts.
-    NotARecord { segment: u16, offset: u64 },
+    NotARecord {
+        segment: u16,
+        offset: u64,
+    },
     /// An entry at a record's start whose key or size is another's.
-    EntryMismatch { segment: u16, offset: u64 },
+    EntryMismatch {
+        segment: u16,
+        offset: u64,
+    },
     /// A covered prefix (`hwm_offset`) that recovery would resume from inside
     /// a record or between the members of a batch.
-    BadResumePoint { segment: u16, offset: u64 },
+    BadResumePoint {
+        segment: u16,
+        offset: u64,
+    },
 }
 
 /// An access of the verification a test can make fail, to see that its
@@ -196,11 +211,22 @@ impl StoreReport {
     /// # Errors
     ///
     /// The first segment, in id order, that falls short.
-    pub fn reaches(&self, declared: &std::collections::BTreeMap<u16, u64>) -> Result<(), Shortfall> {
+    pub fn reaches(
+        &self,
+        declared: &std::collections::BTreeMap<u16, u64>,
+    ) -> Result<(), Shortfall> {
         for (&segment, &end) in declared {
-            let found = self.segments.iter().find(|s| s.id == segment).map_or(0, |s| s.batch_end);
+            let found = self
+                .segments
+                .iter()
+                .find(|s| s.id == segment)
+                .map_or(0, |s| s.batch_end);
             if found < end {
-                return Err(Shortfall { segment, declared: end, found });
+                return Err(Shortfall {
+                    segment,
+                    declared: end,
+                    found,
+                });
             }
         }
         Ok(())
@@ -217,12 +243,21 @@ pub(crate) fn zeros(pf: &PlatformFile, from: u64, to: u64) -> io::Result<bool> {
 /// Only an empty `buf` takes one, no wider than the range or `chunk`.
 /// Holes are skipped unread: a hole reads as zeros. A range past the file's
 /// end is an error, holes or not.
-pub(crate) fn zeros_in(pf: &PlatformFile, from: u64, to: u64, buf: &mut Vec<u8>, chunk: usize) -> io::Result<bool> {
+pub(crate) fn zeros_in(
+    pf: &PlatformFile,
+    from: u64,
+    to: u64,
+    buf: &mut Vec<u8>,
+    chunk: usize,
+) -> io::Result<bool> {
     if from >= to {
         return Ok(true);
     }
     if pf.size()? < to {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "segment shorter than its length"));
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "segment shorter than its length",
+        ));
     }
     if buf.capacity() == 0 {
         buf.reserve_exact(zero_check_bytes(from, to).min(chunk.max(1)));
@@ -253,7 +288,10 @@ fn zeros_read(pf: &PlatformFile, from: u64, to: u64, buf: &mut Vec<u8>) -> io::R
         buf.resize(want, 0);
         let n = pf.pread_sync(at, buf)?;
         if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "segment shorter than its length"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "segment shorter than its length",
+            ));
         }
         if buf[..n].iter().any(|&b| b != 0) {
             return Ok(false);
@@ -265,7 +303,11 @@ fn zeros_read(pf: &PlatformFile, from: u64, to: u64, buf: &mut Vec<u8>) -> io::R
 
 /// The buffer [`zeros`] takes for `[from, to)`.
 pub(crate) fn zero_check_bytes(from: u64, to: u64) -> usize {
-    usize::try_from(to.saturating_sub(from).min(crate::segment::ZERO_CHECK as u64)).expect("bounded by the check")
+    usize::try_from(
+        to.saturating_sub(from)
+            .min(crate::segment::ZERO_CHECK as u64),
+    )
+    .expect("bounded by the check")
 }
 
 fn verify_segment(dir: &Path, id: u16) -> io::Result<SegmentReport> {
@@ -281,7 +323,11 @@ fn verify_segment(dir: &Path, id: u16) -> io::Result<SegmentReport> {
         }
         records.push(RecordAt {
             offset: off,
-            padded: u32::try_from(crate::record::padded_record_size(rec.key.len(), rec.value.len())).expect("a record fits a segment"),
+            padded: u32::try_from(crate::record::padded_record_size(
+                rec.key.len(),
+                rec.value.len(),
+            ))
+            .expect("a record fits a segment"),
             key: rec.key.to_vec(),
         });
         gate.feed(off, rec.to_owned(), |_, _| {});
@@ -296,20 +342,44 @@ fn verify_segment(dir: &Path, id: u16) -> io::Result<SegmentReport> {
     let finding = match stop {
         ScanStop::EndOfFile => None,
         _ if tail_zero => None,
-        ScanStop::CrcMismatch { padded } | ScanStop::UnknownKind { padded } => Some(if after(padded as u64)? {
-            Finding::UnreadableLastRecord { at: records_end, stop }
-        } else {
-            Finding::DamageBeforeData { at: records_end, stop }
-        }),
+        ScanStop::CrcMismatch { padded } | ScanStop::UnknownKind { padded } => {
+            Some(if after(padded as u64)? {
+                Finding::UnreadableLastRecord {
+                    at: records_end,
+                    stop,
+                }
+            } else {
+                Finding::DamageBeforeData {
+                    at: records_end,
+                    stop,
+                }
+            })
+        }
         ScanStop::ImplausibleLength => Some(if after(HEADER_SIZE as u64)? {
-            Finding::UnreadableLastRecord { at: records_end, stop }
+            Finding::UnreadableLastRecord {
+                at: records_end,
+                stop,
+            }
         } else {
-            Finding::DamageBeforeData { at: records_end, stop }
+            Finding::DamageBeforeData {
+                at: records_end,
+                stop,
+            }
         }),
-        ScanStop::IncompleteHeader | ScanStop::IncompleteRecord => Some(Finding::IncompleteTail { at: records_end, stop }),
-        ScanStop::Caller | ScanStop::WindowRefused { .. } => unreachable!("the scan above never stops itself"),
+        ScanStop::IncompleteHeader | ScanStop::IncompleteRecord => Some(Finding::IncompleteTail {
+            at: records_end,
+            stop,
+        }),
+        ScanStop::Caller | ScanStop::WindowRefused { .. } => {
+            unreachable!("the scan above never stops itself")
+        }
     };
-    let finding = finding.or((batch_end < records_end).then_some(Finding::IncompleteBatch { batch_start: batch_end, records_end }));
+    let finding = finding.or(
+        (batch_end < records_end).then_some(Finding::IncompleteBatch {
+            batch_start: batch_end,
+            records_end,
+        }),
+    );
     Ok(SegmentReport {
         id,
         physical_len,
@@ -345,27 +415,46 @@ fn snapshot_against(raw: &[u8], segments: &[SegmentReport]) -> SnapshotCheck {
         return SnapshotCheck::UnknownSegment { segment: snap.hwm };
     };
     if snap.hwm_offset > hwm.batch_end {
-        return SnapshotCheck::BeyondValid { segment: snap.hwm, offset: snap.hwm_offset };
+        return SnapshotCheck::BeyondValid {
+            segment: snap.hwm,
+            offset: snap.hwm_offset,
+        };
     }
     if hwm.resume_points.binary_search(&snap.hwm_offset).is_err() {
-        return SnapshotCheck::BadResumePoint { segment: snap.hwm, offset: snap.hwm_offset };
+        return SnapshotCheck::BadResumePoint {
+            segment: snap.hwm,
+            offset: snap.hwm_offset,
+        };
     }
     for (key, e) in &snap.entries {
         let Some(s) = seg(e.segment_id) else {
-            return SnapshotCheck::UnknownSegment { segment: e.segment_id };
+            return SnapshotCheck::UnknownSegment {
+                segment: e.segment_id,
+            };
         };
         let (at, end) = (u64::from(e.offset), u64::from(e.offset) + u64::from(e.size));
         if end > s.batch_end {
-            return SnapshotCheck::BeyondValid { segment: e.segment_id, offset: at };
+            return SnapshotCheck::BeyondValid {
+                segment: e.segment_id,
+                offset: at,
+            };
         }
         let Ok(i) = s.records.binary_search_by_key(&at, |r| r.offset) else {
-            return SnapshotCheck::NotARecord { segment: e.segment_id, offset: at };
+            return SnapshotCheck::NotARecord {
+                segment: e.segment_id,
+                offset: at,
+            };
         };
         if s.records[i].key != *key || u64::from(s.records[i].padded) != u64::from(e.size) {
-            return SnapshotCheck::EntryMismatch { segment: e.segment_id, offset: at };
+            return SnapshotCheck::EntryMismatch {
+                segment: e.segment_id,
+                offset: at,
+            };
         }
     }
-    SnapshotCheck::Agrees { entries: snap.entries.len() }
+    SnapshotCheck::Agrees {
+        entries: snap.entries.len(),
+    }
 }
 
 /// Verify every segment of the store at `dir` and its snapshot, reading only.
@@ -376,7 +465,10 @@ fn snapshot_against(raw: &[u8], segments: &[SegmentReport]) -> SnapshotCheck {
 ///
 /// Any I/O error fails the whole verification: there is no partial report.
 pub fn verify_store(dir: &Path) -> io::Result<StoreReport> {
-    let segments = list_segments(dir)?.into_iter().map(|id| verify_segment(dir, id)).collect::<io::Result<Vec<_>>>()?;
+    let segments = list_segments(dir)?
+        .into_iter()
+        .map(|id| verify_segment(dir, id))
+        .collect::<io::Result<Vec<_>>>()?;
     let snapshot = check_snapshot(dir, &segments)?;
     let from_snapshot = match snapshot {
         SnapshotCheck::Absent | SnapshotCheck::Agrees { .. } => Structure::Intact,
@@ -385,9 +477,7 @@ pub fn verify_store(dir: &Path) -> io::Result<StoreReport> {
         | SnapshotCheck::UnknownSegment { .. }
         | SnapshotCheck::NotARecord { .. }
         | SnapshotCheck::EntryMismatch { .. }
-        | SnapshotCheck::BadResumePoint { .. } => {
-            Structure::Damaged
-        }
+        | SnapshotCheck::BadResumePoint { .. } => Structure::Damaged,
     };
     let structure = segments
         .iter()
@@ -399,7 +489,11 @@ pub fn verify_store(dir: &Path) -> io::Result<StoreReport> {
             Structure::Damaged => 2,
         })
         .expect("one verdict at least");
-    Ok(StoreReport { segments, snapshot, structure })
+    Ok(StoreReport {
+        segments,
+        snapshot,
+        structure,
+    })
 }
 
 /// Batches as [`BatchGate`] follows them, by their count alone: whether a
@@ -419,7 +513,10 @@ impl Bounds {
 
     fn feed(&mut self, offset: u64, kind: crate::record::RecordKind, value: &[u8]) {
         if kind == crate::record::RecordKind::BatchBegin {
-            let n = value.get(..4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes) as usize;
+            let n = value
+                .get(..4)
+                .and_then(|b| b.try_into().ok())
+                .map_or(0, u32::from_le_bytes) as usize;
             self.members = 0;
             self.expect = (n > 0).then_some(n);
             self.start = (n > 0).then_some(offset);
@@ -456,7 +553,10 @@ pub struct SegmentScan {
 }
 
 fn refused(bytes: usize) -> io::Error {
-    io::Error::new(io::ErrorKind::OutOfMemory, format!("holding {bytes} bytes was refused"))
+    io::Error::new(
+        io::ErrorKind::OutOfMemory,
+        format!("holding {bytes} bytes was refused"),
+    )
 }
 
 /// Segment `id`, open in `pf`, scanned as [`verify_store`] scans it: `each`
@@ -477,14 +577,15 @@ pub fn scan_segment_within(
     let physical_len = pf.size()?;
     let mut bounds = Bounds::default();
     let mut failed = None;
-    let (records_end, stop) = crate::segment::for_each_record_within(pf, 0, &mut *grow, |off, rec| {
-        if let Err(e) = each(off, !bounds.in_batch()) {
-            failed = Some(e);
-            return ControlFlow::Break(());
-        }
-        bounds.feed(off, rec.kind, rec.value);
-        ControlFlow::Continue(())
-    })?;
+    let (records_end, stop) =
+        crate::segment::for_each_record_within(pf, 0, &mut *grow, |off, rec| {
+            if let Err(e) = each(off, !bounds.in_batch()) {
+                failed = Some(e);
+                return ControlFlow::Break(());
+            }
+            bounds.feed(off, rec.kind, rec.value);
+            ControlFlow::Continue(())
+        })?;
     if let Some(e) = failed {
         return Err(e);
     }
@@ -503,23 +604,55 @@ pub fn scan_segment_within(
     let finding = match stop {
         ScanStop::EndOfFile => None,
         _ if tail_zero => None,
-        ScanStop::CrcMismatch { padded } | ScanStop::UnknownKind { padded } => {
-            Some(if zeros_from((records_end + padded as u64).min(physical_len))? {
-                Finding::UnreadableLastRecord { at: records_end, stop }
+        ScanStop::CrcMismatch { padded } | ScanStop::UnknownKind { padded } => Some(
+            if zeros_from((records_end + padded as u64).min(physical_len))? {
+                Finding::UnreadableLastRecord {
+                    at: records_end,
+                    stop,
+                }
             } else {
-                Finding::DamageBeforeData { at: records_end, stop }
-            })
-        }
-        ScanStop::ImplausibleLength => Some(if zeros_from((records_end + HEADER_SIZE as u64).min(physical_len))? {
-            Finding::UnreadableLastRecord { at: records_end, stop }
-        } else {
-            Finding::DamageBeforeData { at: records_end, stop }
+                Finding::DamageBeforeData {
+                    at: records_end,
+                    stop,
+                }
+            },
+        ),
+        ScanStop::ImplausibleLength => Some(
+            if zeros_from((records_end + HEADER_SIZE as u64).min(physical_len))? {
+                Finding::UnreadableLastRecord {
+                    at: records_end,
+                    stop,
+                }
+            } else {
+                Finding::DamageBeforeData {
+                    at: records_end,
+                    stop,
+                }
+            },
+        ),
+        ScanStop::IncompleteHeader | ScanStop::IncompleteRecord => Some(Finding::IncompleteTail {
+            at: records_end,
+            stop,
         }),
-        ScanStop::IncompleteHeader | ScanStop::IncompleteRecord => Some(Finding::IncompleteTail { at: records_end, stop }),
-        ScanStop::Caller | ScanStop::WindowRefused { .. } => unreachable!("the scan above never stops itself"),
+        ScanStop::Caller | ScanStop::WindowRefused { .. } => {
+            unreachable!("the scan above never stops itself")
+        }
     };
-    let finding = finding.or((batch_end < records_end).then_some(Finding::IncompleteBatch { batch_start: batch_end, records_end }));
-    Ok(SegmentScan { id, physical_len, records_end, batch_end, stop, tail_zero, finding })
+    let finding = finding.or(
+        (batch_end < records_end).then_some(Finding::IncompleteBatch {
+            batch_start: batch_end,
+            records_end,
+        }),
+    );
+    Ok(SegmentScan {
+        id,
+        physical_len,
+        records_end,
+        batch_end,
+        stop,
+        tail_zero,
+        finding,
+    })
 }
 
 /// What a streamed snapshot check leaves to its caller: whether each entry
@@ -573,69 +706,95 @@ pub fn snapshot_against_scans(
 ) -> io::Result<EntriesChecked> {
     use std::os::unix::fs::FileExt;
     let Some(header) = snapshot_header(f)? else {
-        return Ok(EntriesChecked { snapshot: None, first: None, entries: 0 });
+        return Ok(EntriesChecked {
+            snapshot: None,
+            first: None,
+            entries: 0,
+        });
     };
     let mut entries = 0u64;
     let mut first: Option<(u64, SnapshotCheck)> = None;
     let mut files: Vec<(u16, PlatformFile)> = Vec::new();
     let mut record: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
-    let whole = crate::snapshot::for_each_entry_at(f, &mut |ordinal, key_at, klen, segment, offset, size| {
-        entries += 1;
-        if first.is_some() {
-            return Ok(());
-        }
-        let at = u64::from(offset);
-        let Some(scan) = scans.iter().find(|s| s.id == segment) else {
-            first = Some((ordinal, SnapshotCheck::UnknownSegment { segment }));
-            return Ok(());
-        };
-        if at + u64::from(size) > scan.batch_end {
-            first = Some((ordinal, SnapshotCheck::BeyondValid { segment, offset: at }));
-            return Ok(());
-        }
-        // The record the entry names, read whole, its key against the
-        // entry's - read again in pieces from the snapshot.
-        let size = size as usize;
-        if size > record.capacity() {
-            if grow(size).is_break() {
-                return Err(refused(size));
+    let whole = crate::snapshot::for_each_entry_at(
+        f,
+        &mut |ordinal, key_at, klen, segment, offset, size| {
+            entries += 1;
+            if first.is_some() {
+                return Ok(());
             }
-            record = Vec::new();
-            record.reserve_exact(size);
-        }
-        record.clear();
-        record.resize(size, 0);
-        let file = if let Some(i) = files.iter().position(|(id, _)| *id == segment) { &files[i].1 } else {
-            files.push((segment, open(segment)?));
-            &files.last().expect("just pushed").1
-        };
-        let read = file.pread_sync(at, &mut record)?;
-        let mismatch = match (read == size).then(|| crate::record::decode_record_ref(&record)).and_then(Result::ok) {
-            None => true,
-            Some(rec) => {
-                let padded = crate::record::padded_record_size(rec.key.len(), rec.value.len());
-                if padded != size || rec.key.len() != klen as usize {
-                    true
-                } else {
-                    let mut same = true;
-                    let mut done = 0usize;
-                    while same && done < rec.key.len() {
-                        let part = (rec.key.len() - done).min(chunk.len());
-                        f.read_exact_at(&mut chunk[..part], key_at + done as u64)?;
-                        same = chunk[..part] == rec.key[done..done + part];
-                        done += part;
-                    }
-                    !same
+            let at = u64::from(offset);
+            let Some(scan) = scans.iter().find(|s| s.id == segment) else {
+                first = Some((ordinal, SnapshotCheck::UnknownSegment { segment }));
+                return Ok(());
+            };
+            if at + u64::from(size) > scan.batch_end {
+                first = Some((
+                    ordinal,
+                    SnapshotCheck::BeyondValid {
+                        segment,
+                        offset: at,
+                    },
+                ));
+                return Ok(());
+            }
+            // The record the entry names, read whole, its key against the
+            // entry's - read again in pieces from the snapshot.
+            let size = size as usize;
+            if size > record.capacity() {
+                if grow(size).is_break() {
+                    return Err(refused(size));
                 }
+                record = Vec::new();
+                record.reserve_exact(size);
             }
-        };
-        boundary(ordinal, segment, at, mismatch)
-    })?;
+            record.clear();
+            record.resize(size, 0);
+            let file = if let Some(i) = files.iter().position(|(id, _)| *id == segment) {
+                &files[i].1
+            } else {
+                files.push((segment, open(segment)?));
+                &files.last().expect("just pushed").1
+            };
+            let read = file.pread_sync(at, &mut record)?;
+            let mismatch = match (read == size)
+                .then(|| crate::record::decode_record_ref(&record))
+                .and_then(Result::ok)
+            {
+                None => true,
+                Some(rec) => {
+                    let padded = crate::record::padded_record_size(rec.key.len(), rec.value.len());
+                    if padded != size || rec.key.len() != klen as usize {
+                        true
+                    } else {
+                        let mut same = true;
+                        let mut done = 0usize;
+                        while same && done < rec.key.len() {
+                            let part = (rec.key.len() - done).min(chunk.len());
+                            f.read_exact_at(&mut chunk[..part], key_at + done as u64)?;
+                            same = chunk[..part] == rec.key[done..done + part];
+                            done += part;
+                        }
+                        !same
+                    }
+                }
+            };
+            boundary(ordinal, segment, at, mismatch)
+        },
+    )?;
     if !whole {
-        return Ok(EntriesChecked { snapshot: None, first: None, entries: 0 });
+        return Ok(EntriesChecked {
+            snapshot: None,
+            first: None,
+            entries: 0,
+        });
     }
-    Ok(EntriesChecked { snapshot: Some(header), first, entries })
+    Ok(EntriesChecked {
+        snapshot: Some(header),
+        first,
+        entries,
+    })
 }
 
 /// The join [`verify_store_within`] leaves to its caller: every record's
@@ -686,11 +845,13 @@ pub fn verify_store_within(
 ) -> io::Result<Verified> {
     use std::cell::{Cell, RefCell};
     let snapshot = match root {
-        crate::vlog::Root::Path(p) => match std::fs::File::open(crate::snapshot::snapshot_path(p)) {
-            Ok(f) => Some(f),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        },
+        crate::vlog::Root::Path(p) => {
+            match std::fs::File::open(crate::snapshot::snapshot_path(p)) {
+                Ok(f) => Some(f),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            }
+        }
         crate::vlog::Root::Dir(d) => crate::snapshot::open_beneath(d)?,
     };
     let header = match &snapshot {
@@ -701,11 +862,15 @@ pub fn verify_store_within(
     // Asked from each closure below, never two at once.
     let grow = RefCell::new(grow);
     // What is held for the whole verification, and what beside it now.
-    let held = Cell::new(2 * ids.len() as u64 + (ids.len() * std::mem::size_of::<SegmentScan>()) as u64);
+    let held =
+        Cell::new(2 * ids.len() as u64 + (ids.len() * std::mem::size_of::<SegmentScan>()) as u64);
     let ask = |beside: u64| {
         let total = held.get().saturating_add(beside);
         if (grow.borrow_mut())(total).is_break() {
-            return Err(io::Error::new(io::ErrorKind::OutOfMemory, format!("holding {total} bytes was refused")));
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!("holding {total} bytes was refused"),
+            ));
         }
         Ok(())
     };
@@ -752,17 +917,31 @@ pub fn verify_store_within(
                     Ok(()) => ControlFlow::Continue(()),
                     Err(_) => ControlFlow::Break(()),
                 },
-                &mut |ordinal, segment, offset, mismatch| boundaries.entry(ordinal, segment, offset, mismatch),
+                &mut |ordinal, segment, offset, mismatch| {
+                    boundaries.entry(ordinal, segment, offset, mismatch)
+                },
             )?;
             match checked.snapshot {
                 None => SnapshotCheck::Unreadable,
                 Some(h) => match scans.iter().find(|s| s.id == h.hwm) {
                     None => SnapshotCheck::UnknownSegment { segment: h.hwm },
-                    Some(s) if h.hwm_offset > s.batch_end => SnapshotCheck::BeyondValid { segment: h.hwm, offset: h.hwm_offset },
-                    Some(_) if !resumes => SnapshotCheck::BadResumePoint { segment: h.hwm, offset: h.hwm_offset },
-                    Some(_) => match [checked.first, boundaries.first()?].into_iter().flatten().min_by_key(|(o, _)| *o) {
+                    Some(s) if h.hwm_offset > s.batch_end => SnapshotCheck::BeyondValid {
+                        segment: h.hwm,
+                        offset: h.hwm_offset,
+                    },
+                    Some(_) if !resumes => SnapshotCheck::BadResumePoint {
+                        segment: h.hwm,
+                        offset: h.hwm_offset,
+                    },
+                    Some(_) => match [checked.first, boundaries.first()?]
+                        .into_iter()
+                        .flatten()
+                        .min_by_key(|(o, _)| *o)
+                    {
                         Some((_, c)) => c,
-                        None => SnapshotCheck::Agrees { entries: checked.entries as usize },
+                        None => SnapshotCheck::Agrees {
+                            entries: checked.entries as usize,
+                        },
                     },
                 },
             }
@@ -784,7 +963,11 @@ pub fn verify_store_within(
         .chain([from_snapshot])
         .max_by_key(rank)
         .expect("one at least");
-    Ok(Verified { segments: scans, snapshot: check, structure })
+    Ok(Verified {
+        segments: scans,
+        snapshot: check,
+        structure,
+    })
 }
 
 #[cfg(test)]
@@ -818,7 +1001,9 @@ mod tests {
     }
 
     fn four(ts0: u64) -> Vec<Vec<u8>> {
-        (0..4).map(|i| rec(format!("k{i}").as_bytes(), &[i as u8 + 1; 40], ts0 + i)).collect()
+        (0..4)
+            .map(|i| rec(format!("k{i}").as_bytes(), &[i as u8 + 1; 40], ts0 + i))
+            .collect()
     }
 
     /// Names, sizes and bytes of every file: a verification changes none.
@@ -826,7 +1011,12 @@ mod tests {
         std::fs::read_dir(dir)
             .unwrap()
             .flatten()
-            .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap()))
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
             .collect()
     }
 
@@ -844,14 +1034,31 @@ mod tests {
         let r = verify(d.path());
         assert_eq!(r.structure, Structure::Intact, "{r:?}");
         let s = &r.segments[0];
-        assert_eq!((s.physical_len, s.records_end, s.batch_end, s.examined_end), (4096, 512, 512, 4096));
+        assert_eq!(
+            (s.physical_len, s.records_end, s.batch_end, s.examined_end),
+            (4096, 512, 512, 4096)
+        );
         assert!(s.tail_zero && s.finding.is_none());
         assert_eq!(r.snapshot, SnapshotCheck::Absent);
         // Readable says nothing about completeness; a declared boundary does,
         // and only up to itself.
         assert_eq!(r.reaches(&BTreeMap::from([(0, 512)])), Ok(()));
-        assert_eq!(r.reaches(&BTreeMap::from([(0, 640)])), Err(Shortfall { segment: 0, declared: 640, found: 512 }));
-        assert_eq!(r.reaches(&BTreeMap::from([(1, 128)])), Err(Shortfall { segment: 1, declared: 128, found: 0 }));
+        assert_eq!(
+            r.reaches(&BTreeMap::from([(0, 640)])),
+            Err(Shortfall {
+                segment: 0,
+                declared: 640,
+                found: 512
+            })
+        );
+        assert_eq!(
+            r.reaches(&BTreeMap::from([(1, 128)])),
+            Err(Shortfall {
+                segment: 1,
+                declared: 128,
+                found: 0
+            })
+        );
     }
 
     #[test]
@@ -871,7 +1078,13 @@ mod tests {
         std::fs::write(segment_path(d.path(), 0), &bytes).unwrap();
         let r = verify(d.path());
         assert_eq!(r.structure, Structure::Damaged, "{r:?}");
-        assert_eq!(r.segments[0].finding, Some(Finding::DamageBeforeData { at: 128, stop: ScanStop::CrcMismatch { padded: 128 } }));
+        assert_eq!(
+            r.segments[0].finding,
+            Some(Finding::DamageBeforeData {
+                at: 128,
+                stop: ScanStop::CrcMismatch { padded: 128 }
+            })
+        );
         assert_eq!(r.segments[0].records_end, 128);
     }
 
@@ -888,7 +1101,10 @@ mod tests {
             std::fs::write(segment_path(d.path(), 0), &bytes).unwrap();
             let r = verify(d.path());
             assert_eq!(r.structure, Structure::Damaged, "{r:?}");
-            assert_eq!(r.segments[0].finding, Some(Finding::DamageBeforeData { at: 128, stop }));
+            assert_eq!(
+                r.segments[0].finding,
+                Some(Finding::DamageBeforeData { at: 128, stop })
+            );
         }
     }
 
@@ -900,14 +1116,23 @@ mod tests {
         std::fs::write(segment_path(d.path(), 0), &bytes).unwrap();
         let r = verify(d.path());
         assert_eq!(r.structure, Structure::Indeterminate, "{r:?}");
-        assert_eq!(r.segments[0].finding, Some(Finding::UnreadableLastRecord { at: 384, stop: ScanStop::CrcMismatch { padded: 128 } }));
+        assert_eq!(
+            r.segments[0].finding,
+            Some(Finding::UnreadableLastRecord {
+                at: 384,
+                stop: ScanStop::CrcMismatch { padded: 128 }
+            })
+        );
     }
 
     #[test]
     fn a_record_cut_by_the_end_of_the_file_is_told_apart_from_damage() {
         // Cut inside the header, then inside the body: no preallocation, the
         // file simply ends.
-        for (cut, stop) in [(10, ScanStop::IncompleteHeader), (60, ScanStop::IncompleteRecord)] {
+        for (cut, stop) in [
+            (10, ScanStop::IncompleteHeader),
+            (60, ScanStop::IncompleteRecord),
+        ] {
             let d = TempDir::new().unwrap();
             let recs = four(1);
             let mut bytes: Vec<u8> = recs[..3].concat();
@@ -915,7 +1140,11 @@ mod tests {
             std::fs::write(segment_path(d.path(), 0), &bytes).unwrap();
             let r = verify(d.path());
             assert_eq!(r.structure, Structure::Indeterminate, "{r:?}");
-            assert_eq!(r.segments[0].finding, Some(Finding::IncompleteTail { at: 384, stop }), "cut at {cut}");
+            assert_eq!(
+                r.segments[0].finding,
+                Some(Finding::IncompleteTail { at: 384, stop }),
+                "cut at {cut}"
+            );
         }
     }
 
@@ -923,16 +1152,34 @@ mod tests {
     fn a_batch_with_members_missing_ends_before_the_last_record() {
         let d = TempDir::new().unwrap();
         let begin = encode_record(b"", &3u32.to_le_bytes(), RecordKind::BatchBegin, 2);
-        let recs = vec![rec(b"a", b"1", 1), begin, rec(b"m1", b"x", 3), rec(b"m2", b"y", 4)];
+        let recs = vec![
+            rec(b"a", b"1", 1),
+            begin,
+            rec(b"m1", b"x", 3),
+            rec(b"m2", b"y", 4),
+        ];
         segment(d.path(), 0, &recs, Some(4096));
         let r = verify(d.path());
         assert_eq!(r.structure, Structure::Indeterminate, "{r:?}");
         let s = &r.segments[0];
         assert_eq!((s.records_end, s.batch_end), (512, 128));
-        assert_eq!(s.finding, Some(Finding::IncompleteBatch { batch_start: 128, records_end: 512 }));
+        assert_eq!(
+            s.finding,
+            Some(Finding::IncompleteBatch {
+                batch_start: 128,
+                records_end: 512
+            })
+        );
         // The batch's members are not the store's: a boundary past its header
         // is not reached.
-        assert_eq!(r.reaches(&BTreeMap::from([(0, 512)])), Err(Shortfall { segment: 0, declared: 512, found: 128 }));
+        assert_eq!(
+            r.reaches(&BTreeMap::from([(0, 512)])),
+            Err(Shortfall {
+                segment: 0,
+                declared: 512,
+                found: 128
+            })
+        );
     }
 
     #[test]
@@ -943,7 +1190,10 @@ mod tests {
         std::fs::write(segment_path(d.path(), 0), &bytes).unwrap();
         let r = verify(d.path());
         assert_eq!(r.structure, Structure::Damaged, "{r:?}");
-        assert!(matches!(r.segments[0].finding, Some(Finding::DamageBeforeData { at: 128, .. })));
+        assert!(matches!(
+            r.segments[0].finding,
+            Some(Finding::DamageBeforeData { at: 128, .. })
+        ));
     }
 
     #[test]
@@ -958,15 +1208,31 @@ mod tests {
         assert_eq!(r.structure, Structure::Intact);
         assert_eq!(r.segments[0].records_end, 256);
         // The caller's own record of what was written sees the loss.
-        assert_eq!(r.reaches(&BTreeMap::from([(0, 512)])), Err(Shortfall { segment: 0, declared: 512, found: 256 }));
+        assert_eq!(
+            r.reaches(&BTreeMap::from([(0, 512)])),
+            Err(Shortfall {
+                segment: 0,
+                declared: 512,
+                found: 256
+            })
+        );
     }
 
     fn store_with_snapshot(dir: &Path) {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async {
             let v = crate::VLog::open_with_max_segment(dir, 1024).await.unwrap();
             for i in 0..20u32 {
-                v.set(format!("key{i:03}").as_bytes(), &[i as u8; 40], crate::Durability::Kernel).await.unwrap();
+                v.set(
+                    format!("key{i:03}").as_bytes(),
+                    &[i as u8; 40],
+                    crate::Durability::Kernel,
+                )
+                .await
+                .unwrap();
             }
             v.write_snapshot().await.unwrap();
         });
@@ -992,7 +1258,10 @@ mod tests {
         std::fs::write(&p, &bytes).unwrap();
         let r = verify(d.path());
         assert_eq!(r.structure, Structure::Damaged, "{r:?}");
-        assert!(matches!(r.segments[0].finding, Some(Finding::DamageBeforeData { at: 0, .. })));
+        assert!(matches!(
+            r.segments[0].finding,
+            Some(Finding::DamageBeforeData { at: 0, .. })
+        ));
     }
 
     #[test]
@@ -1001,13 +1270,21 @@ mod tests {
         store_with_snapshot(d.path());
         // The last segment's records zeroed: the scan sees preallocation, the
         // snapshot says records were there.
-        let last = crate::segment::list_segments(d.path()).unwrap().into_iter().max().unwrap();
+        let last = crate::segment::list_segments(d.path())
+            .unwrap()
+            .into_iter()
+            .max()
+            .unwrap();
         let p = segment_path(d.path(), last);
         let len = std::fs::metadata(&p).unwrap().len() as usize;
         std::fs::write(&p, vec![0u8; len]).unwrap();
         let r = verify(d.path());
         assert_eq!(r.structure, Structure::Damaged, "{r:?}");
-        assert!(matches!(r.snapshot, SnapshotCheck::BeyondValid { segment, .. } if segment == last), "{:?}", r.snapshot);
+        assert!(
+            matches!(r.snapshot, SnapshotCheck::BeyondValid { segment, .. } if segment == last),
+            "{:?}",
+            r.snapshot
+        );
     }
 
     #[test]
@@ -1022,9 +1299,16 @@ mod tests {
         bytes[end - 256..end].fill(0);
         std::fs::write(&p, &bytes).unwrap();
         let r = verify(d.path());
-        assert_eq!(r.segments[0].finding, None, "the scan alone sees preallocation");
+        assert_eq!(
+            r.segments[0].finding, None,
+            "the scan alone sees preallocation"
+        );
         assert_eq!(r.structure, Structure::Damaged, "{r:?}");
-        assert!(matches!(r.snapshot, SnapshotCheck::BeyondValid { segment: 0, .. }), "{:?}", r.snapshot);
+        assert!(
+            matches!(r.snapshot, SnapshotCheck::BeyondValid { segment: 0, .. }),
+            "{:?}",
+            r.snapshot
+        );
     }
 
     #[test]
@@ -1034,7 +1318,13 @@ mod tests {
         // No entries: only the covered prefix says what should be there.
         crate::snapshot::write(d.path(), 0, 1024, 9, &[]).unwrap();
         let r = verify(d.path());
-        assert_eq!(r.snapshot, SnapshotCheck::BeyondValid { segment: 0, offset: 1024 });
+        assert_eq!(
+            r.snapshot,
+            SnapshotCheck::BeyondValid {
+                segment: 0,
+                offset: 1024
+            }
+        );
         assert_eq!(r.structure, Structure::Damaged);
     }
 
@@ -1042,22 +1332,50 @@ mod tests {
     fn a_snapshot_entry_inside_a_record_is_rejected() {
         let d = TempDir::new().unwrap();
         segment(d.path(), 0, &four(1), Some(4096));
-        let inside = crate::index::IndexEntry { fingerprint: 0, segment_id: 0, _pad: 0, offset: 64, size: 128 };
+        let inside = crate::index::IndexEntry {
+            fingerprint: 0,
+            segment_id: 0,
+            _pad: 0,
+            offset: 64,
+            size: 128,
+        };
         crate::snapshot::write(d.path(), 0, 512, 9, &[(b"k0".to_vec(), inside)]).unwrap();
         let r = verify(d.path());
-        assert_eq!(r.snapshot, SnapshotCheck::NotARecord { segment: 0, offset: 64 });
+        assert_eq!(
+            r.snapshot,
+            SnapshotCheck::NotARecord {
+                segment: 0,
+                offset: 64
+            }
+        );
         assert_eq!(r.structure, Structure::Damaged);
     }
 
     #[test]
     fn a_snapshot_entry_at_the_start_of_another_record_is_rejected() {
-        for (key, size, what) in [(&b"k1"[..], 128, "another key"), (&b"k0"[..], 256, "another size")] {
+        for (key, size, what) in [
+            (&b"k1"[..], 128, "another key"),
+            (&b"k0"[..], 256, "another size"),
+        ] {
             let d = TempDir::new().unwrap();
             segment(d.path(), 0, &four(1), Some(4096));
-            let e = crate::index::IndexEntry { fingerprint: 0, segment_id: 0, _pad: 0, offset: 0, size };
+            let e = crate::index::IndexEntry {
+                fingerprint: 0,
+                segment_id: 0,
+                _pad: 0,
+                offset: 0,
+                size,
+            };
             crate::snapshot::write(d.path(), 0, 512, 9, &[(key.to_vec(), e)]).unwrap();
             let r = verify(d.path());
-            assert_eq!(r.snapshot, SnapshotCheck::EntryMismatch { segment: 0, offset: 0 }, "{what}");
+            assert_eq!(
+                r.snapshot,
+                SnapshotCheck::EntryMismatch {
+                    segment: 0,
+                    offset: 0
+                },
+                "{what}"
+            );
             assert_eq!(r.structure, Structure::Damaged, "{what}");
         }
     }
@@ -1065,12 +1383,19 @@ mod tests {
     #[test]
     fn a_snapshot_agreeing_with_the_records_says_nothing_of_writes_after_it() {
         let d = TempDir::new().unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async {
             let v = crate::VLog::open(d.path()).await.unwrap();
-            v.set(b"a", &[1; 40], crate::Durability::Kernel).await.unwrap();
+            v.set(b"a", &[1; 40], crate::Durability::Kernel)
+                .await
+                .unwrap();
             v.write_snapshot().await.unwrap();
-            v.set(b"b", &[2; 40], crate::Durability::Kernel).await.unwrap();
+            v.set(b"b", &[2; 40], crate::Durability::Kernel)
+                .await
+                .unwrap();
         });
         let declared = BTreeMap::from([(0, verify(d.path()).segments[0].records_end)]);
         // `b`, written after the snapshot and confirmed, zeroed.
@@ -1080,8 +1405,19 @@ mod tests {
         std::fs::write(&p, &bytes).unwrap();
         let r = verify(d.path());
         assert_eq!(r.structure, Structure::Intact, "{r:?}");
-        assert!(matches!(r.snapshot, SnapshotCheck::Agrees { .. }), "{:?}", r.snapshot);
-        assert_eq!(r.reaches(&declared), Err(Shortfall { segment: 0, declared: 256, found: 128 }));
+        assert!(
+            matches!(r.snapshot, SnapshotCheck::Agrees { .. }),
+            "{:?}",
+            r.snapshot
+        );
+        assert_eq!(
+            r.reaches(&declared),
+            Err(Shortfall {
+                segment: 0,
+                declared: 256,
+                found: 128
+            })
+        );
     }
 
     #[test]
@@ -1089,13 +1425,51 @@ mod tests {
         // Recovery resumes the scan at `hwm_offset`: it has to be where a
         // complete batch ends, however right the entries are.
         let begin = |n: u32, ts| encode_record(b"", &n.to_le_bytes(), RecordKind::BatchBegin, ts);
-        let complete = vec![rec(b"a", b"1", 1), begin(2, 2), rec(b"m1", b"x", 3), rec(b"m2", b"y", 4), rec(b"b", b"2", 5)];
-        let torn = vec![rec(b"a", b"1", 1), begin(3, 2), rec(b"m1", b"x", 3), rec(b"m2", b"y", 4)];
-        let a = crate::index::IndexEntry { fingerprint: 0, segment_id: 0, _pad: 0, offset: 0, size: 128 };
+        let complete = vec![
+            rec(b"a", b"1", 1),
+            begin(2, 2),
+            rec(b"m1", b"x", 3),
+            rec(b"m2", b"y", 4),
+            rec(b"b", b"2", 5),
+        ];
+        let torn = vec![
+            rec(b"a", b"1", 1),
+            begin(3, 2),
+            rec(b"m1", b"x", 3),
+            rec(b"m2", b"y", 4),
+        ];
+        let a = crate::index::IndexEntry {
+            fingerprint: 0,
+            segment_id: 0,
+            _pad: 0,
+            offset: 0,
+            size: 128,
+        };
         for (records, resume, want) in [
-            (&complete, 64, SnapshotCheck::BadResumePoint { segment: 0, offset: 64 }),
-            (&complete, 384, SnapshotCheck::BadResumePoint { segment: 0, offset: 384 }),
-            (&torn, 256, SnapshotCheck::BeyondValid { segment: 0, offset: 256 }),
+            (
+                &complete,
+                64,
+                SnapshotCheck::BadResumePoint {
+                    segment: 0,
+                    offset: 64,
+                },
+            ),
+            (
+                &complete,
+                384,
+                SnapshotCheck::BadResumePoint {
+                    segment: 0,
+                    offset: 384,
+                },
+            ),
+            (
+                &torn,
+                256,
+                SnapshotCheck::BeyondValid {
+                    segment: 0,
+                    offset: 256,
+                },
+            ),
         ] {
             let d = TempDir::new().unwrap();
             segment(d.path(), 0, records, Some(4096));
@@ -1109,7 +1483,10 @@ mod tests {
             let d = TempDir::new().unwrap();
             segment(d.path(), 0, &complete, Some(4096));
             crate::snapshot::write(d.path(), 0, resume, 9, &[(b"a".to_vec(), a)]).unwrap();
-            assert!(matches!(verify(d.path()).snapshot, SnapshotCheck::Agrees { .. }), "resume at {resume}");
+            assert!(
+                matches!(verify(d.path()).snapshot, SnapshotCheck::Agrees { .. }),
+                "resume at {resume}"
+            );
         }
     }
 
@@ -1122,7 +1499,11 @@ mod tests {
             arm(access);
             let got = verify_store(d.path());
             assert!(fired(access), "{access:?} was never reached");
-            assert!(got.is_err(), "{access:?}: an error became {:?}", got.map(|r| r.snapshot));
+            assert!(
+                got.is_err(),
+                "{access:?}: an error became {:?}",
+                got.map(|r| r.snapshot)
+            );
         }
         // And a real one: a snapshot that cannot be opened is not an absent one.
         use std::os::unix::fs::PermissionsExt;
@@ -1188,18 +1569,34 @@ mod zeros_tests {
         let pf = sparse(d.path(), 64 * MB, &[(0, b"head")]);
         let before = pf.sync_read_count();
         assert!(zeros_in(&pf, 4096, 64 * MB, &mut Vec::new(), 1 << 20).unwrap());
-        assert!(pf.sync_read_count() - before < 4, "read {} times for a hole", pf.sync_read_count() - before);
+        assert!(
+            pf.sync_read_count() - before < 4,
+            "read {} times for a hole",
+            pf.sync_read_count() - before
+        );
     }
 
     #[test]
     fn a_byte_past_a_hole_is_found_and_the_ends_still_hold() {
         let d = tempfile::TempDir::new().unwrap();
         let pf = sparse(d.path(), 64 * MB, &[(0, b"head"), (40 * MB, b"x")]);
-        assert!(!zeros_in(&pf, 4096, 64 * MB, &mut Vec::new(), 1 << 20).unwrap(), "the byte after the hole");
+        assert!(
+            !zeros_in(&pf, 4096, 64 * MB, &mut Vec::new(), 1 << 20).unwrap(),
+            "the byte after the hole"
+        );
         assert!(zeros_in(&pf, 40 * MB + 1, 64 * MB, &mut Vec::new(), 1 << 20).unwrap());
-        assert!(!zeros_in(&pf, 0, 4, &mut Vec::new(), 1 << 20).unwrap(), "data at the start");
-        assert!(zeros_in(&pf, 4, 4, &mut Vec::new(), 1 << 20).unwrap(), "an empty range");
+        assert!(
+            !zeros_in(&pf, 0, 4, &mut Vec::new(), 1 << 20).unwrap(),
+            "data at the start"
+        );
+        assert!(
+            zeros_in(&pf, 4, 4, &mut Vec::new(), 1 << 20).unwrap(),
+            "an empty range"
+        );
         let short = zeros_in(&pf, 60 * MB, 80 * MB, &mut Vec::new(), 1 << 20);
-        assert!(short.is_err(), "a range past the end is not zeros: {short:?}");
+        assert!(
+            short.is_err(),
+            "a range past the end is not zeros: {short:?}"
+        );
     }
 }

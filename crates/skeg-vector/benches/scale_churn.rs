@@ -309,8 +309,10 @@ fn run_l2(n: usize, turns: usize, dim: usize, max_runs: usize, tier: QuantKind) 
 }
 
 fn main() {
-    let sizes: Vec<usize> = std::env::var("SKEG_SIZES")
-        .ok().map_or_else(|| vec![25_000usize, 50_000, 100_000], |v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
+    let sizes: Vec<usize> = std::env::var("SKEG_SIZES").ok().map_or_else(
+        || vec![25_000usize, 50_000, 100_000],
+        |v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
+    );
     let turns: usize = env("SKEG_TURNS", 3);
     let dim: usize = env("SKEG_DIM", 768);
     let max_runs: usize = env("SKEG_MAXRUNS", 4);

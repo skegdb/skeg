@@ -21,7 +21,9 @@ use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::conversion_marker::{CONVERTED, CONVERTED_TMP, CONVERTING, Declared, Manifest, Security};
+use crate::conversion_marker::{
+    CONVERTED, CONVERTED_TMP, CONVERTING, Declared, Manifest, Security,
+};
 
 /// How far an update got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,18 +79,26 @@ impl std::error::Error for DeclareError {}
 /// See [`DeclareError`]. A refusal before the write leaves the store
 /// `Unchanged`.
 pub fn declare(to: &Path, wanted: &Security) -> Result<DeclareOutcome, DeclareError> {
-    let unchanged = |error: io::Error| DeclareError { error, reached: DeclareReached::Unchanged, tmp_left: false };
+    let unchanged = |error: io::Error| DeclareError {
+        error,
+        reached: DeclareReached::Unchanged,
+        tmp_left: false,
+    };
     // Checked before the store is touched: what is declared, and the files.
     let files = check_declarations(wanted).map_err(unchanged)?;
     let locks = super::lock_source(to).map_err(unchanged)?;
     let root = &locks.root;
     let (before, leftover) = read_converted(root, to).map_err(unchanged)?;
-    let next = Manifest { security: wanted.clone(), ..before.clone() };
+    let next = Manifest {
+        security: wanted.clone(),
+        ..before.clone()
+    };
     let bytes = next.encode().map_err(unchanged)?;
     // Only once the new manifest is whole: a refusal leaves the leftover,
     // and the activation it blocks, as they were.
     if leftover {
-        root.remove_file(OsStr::new(CONVERTED_TMP)).map_err(unchanged)?;
+        root.remove_file(OsStr::new(CONVERTED_TMP))
+            .map_err(unchanged)?;
     }
     let removed_leftover = leftover;
     publish(root, to, &bytes)?;
@@ -100,12 +110,20 @@ pub fn declare(to: &Path, wanted: &Security) -> Result<DeclareOutcome, DeclareEr
     })?;
     if back != next {
         return Err(DeclareError {
-            error: io::Error::new(io::ErrorKind::InvalidData, "the manifest read back is not the one written"),
+            error: io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the manifest read back is not the one written",
+            ),
             reached: DeclareReached::Certified,
             tmp_left: false,
         });
     }
-    Ok(DeclareOutcome { before: before.security, after: next.security, files, removed_leftover })
+    Ok(DeclareOutcome {
+        before: before.security,
+        after: next.security,
+        files,
+        removed_leftover,
+    })
 }
 
 /// The declarations, and every file they name, as the server would read
@@ -115,7 +133,9 @@ fn check_declarations(wanted: &Security) -> io::Result<Vec<CheckedFile>> {
     let refuse = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, msg);
     for (what, d) in [("authentication", &wanted.auth), ("quotas", &wanted.quotas)] {
         if *d == Declared::Undeclared {
-            return Err(refuse(format!("{what} must be declared: none or a file - never left undeclared")));
+            return Err(refuse(format!(
+                "{what} must be declared: none or a file - never left undeclared"
+            )));
         }
     }
     let mut files = Vec::new();
@@ -175,15 +195,26 @@ type Parser<'a> = &'a dyn Fn(&Path, &mut std::fs::File) -> io::Result<()>;
 #[cfg(feature = "tenant-auth")]
 fn check_file(what: &'static str, path: &Path, parse: Parser<'_>) -> io::Result<CheckedFile> {
     use std::os::unix::fs::MetadataExt;
-    let refuse = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, format!("{what}: {msg}"));
-    let text = path
-        .to_str()
-        .ok_or_else(|| refuse(format!("{} is not UTF-8: the manifest cannot hold it", path.display())))?;
+    let refuse =
+        |msg: String| io::Error::new(io::ErrorKind::InvalidInput, format!("{what}: {msg}"));
+    let text = path.to_str().ok_or_else(|| {
+        refuse(format!(
+            "{} is not UTF-8: the manifest cannot hold it",
+            path.display()
+        ))
+    })?;
     if !path.is_absolute() || text.contains(['\n', '\r']) {
-        return Err(refuse(format!("{} is not an absolute path on one line", path.display())));
+        return Err(refuse(format!(
+            "{} is not an absolute path on one line",
+            path.display()
+        )));
     }
-    let mut opened = skeg_platform::open_regular_nofollow(path)
-        .map_err(|e| refuse(format!("{} is not a plain regular file (links are not followed): {e}", path.display())))?;
+    let mut opened = skeg_platform::open_regular_nofollow(path).map_err(|e| {
+        refuse(format!(
+            "{} is not a plain regular file (links are not followed): {e}",
+            path.display()
+        ))
+    })?;
     let m = opened.metadata()?;
     let identity = (m.dev(), m.ino());
     #[cfg(test)]
@@ -191,21 +222,39 @@ fn check_file(what: &'static str, path: &Path, parse: Parser<'_>) -> io::Result<
     let decoded = parse(path, &mut opened);
     // Still the file the path names, asked without opening it: a FIFO or a
     // link put there meanwhile is neither waited on nor followed.
-    let named = std::fs::symlink_metadata(path).map(|m| (m.dev(), m.ino())).ok();
+    let named = std::fs::symlink_metadata(path)
+        .map(|m| (m.dev(), m.ino()))
+        .ok();
     if named != Some(identity) {
-        return Err(refuse(format!("{} changed while it was checked", path.display())));
+        return Err(refuse(format!(
+            "{} changed while it was checked",
+            path.display()
+        )));
     }
     decoded.map_err(|e| refuse(format!("{} does not read as one: {e}", path.display())))?;
-    Ok(CheckedFile { what, path: path.to_path_buf(), identity })
+    Ok(CheckedFile {
+        what,
+        path: path.to_path_buf(),
+        identity,
+    })
 }
 
 /// The manifest in force (store checked to be a finished conversion), and
 /// whether an unpublished update left a temporary (a plain file). Removes
 /// nothing.
 fn read_converted(root: &skeg_platform::Dir, to: &Path) -> io::Result<(Manifest, bool)> {
-    let refuse = |msg: String| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {msg}", to.display()));
+    let refuse = |msg: String| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {msg}", to.display()),
+        )
+    };
     match root.stat_at(OsStr::new(CONVERTING)) {
-        Ok(_) => return Err(refuse(format!("{CONVERTING} is present: the conversion did not conclude"))),
+        Ok(_) => {
+            return Err(refuse(format!(
+                "{CONVERTING} is present: the conversion did not conclude"
+            )));
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
@@ -216,20 +265,33 @@ fn read_converted(root: &skeg_platform::Dir, to: &Path) -> io::Result<(Manifest,
         // A file, and only a file, is what an update leaves before its
         // rename; the name is never followed.
         Ok(st) if st.kind == skeg_platform::Kind::File => true,
-        Ok(_) => return Err(refuse(format!("{CONVERTED_TMP} is there and is not a file an update leaves"))),
+        Ok(_) => {
+            return Err(refuse(format!(
+                "{CONVERTED_TMP} is there and is not a file an update leaves"
+            )));
+        }
     };
     Ok((manifest, leftover))
 }
 
 fn read_manifest(root: &skeg_platform::Dir, to: &Path) -> io::Result<Manifest> {
     const MAX: u64 = crate::conversion_marker::MANIFEST_MAX_BYTES;
-    let refuse = |msg: String| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {msg}", to.display()));
-    let st = root.stat_at(OsStr::new(CONVERTED)).map_err(|e| refuse(format!("no {CONVERTED}: {e}")))?;
+    let refuse = |msg: String| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {msg}", to.display()),
+        )
+    };
+    let st = root
+        .stat_at(OsStr::new(CONVERTED))
+        .map_err(|e| refuse(format!("no {CONVERTED}: {e}")))?;
     if st.kind != skeg_platform::Kind::File {
         return Err(refuse(format!("{CONVERTED} is not a file")));
     }
     let mut bytes = Vec::new();
-    root.open_beneath(Path::new(CONVERTED))?.take(MAX + 1).read_to_end(&mut bytes)?;
+    root.open_beneath(Path::new(CONVERTED))?
+        .take(MAX + 1)
+        .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX {
         return Err(refuse(format!("{CONVERTED} is larger than a manifest")));
     }
@@ -263,9 +325,17 @@ fn publish(root: &skeg_platform::Dir, to: &Path, bytes: &[u8]) -> Result<(), Dec
                 Ok(()) => false,
                 Err(e) => e.kind() != io::ErrorKind::NotFound,
             };
-        return Err(DeclareError { error, reached: DeclareReached::Unchanged, tmp_left });
+        return Err(DeclareError {
+            error,
+            reached: DeclareReached::Unchanged,
+            tmp_left,
+        });
     }
-    let uncertified = |error| DeclareError { error, reached: DeclareReached::PublishedUncertified, tmp_left: false };
+    let uncertified = |error| DeclareError {
+        error,
+        reached: DeclareReached::PublishedUncertified,
+        tmp_left: false,
+    };
     #[cfg(test)]
     at(to, Stage::Renamed).map_err(uncertified)?;
     let _ = to;
@@ -287,7 +357,11 @@ pub(crate) enum Stage {
 }
 
 #[cfg(test)]
-type Probe = (std::path::PathBuf, Stage, Box<dyn FnOnce() -> io::Result<()> + Send>);
+type Probe = (
+    std::path::PathBuf,
+    Stage,
+    Box<dyn FnOnce() -> io::Result<()> + Send>,
+);
 
 #[cfg(test)]
 static PROBES: parking_lot::Mutex<Vec<Probe>> = parking_lot::Mutex::new(Vec::new());

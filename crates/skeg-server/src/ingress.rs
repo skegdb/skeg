@@ -245,12 +245,22 @@ impl IngressBudget {
         stall: Option<Duration>,
         per_connection_ceiling: u64,
     ) -> Self {
-        let cap = Self::derive_cap(&governor, fraction_percent, explicit_bytes, per_connection_ceiling);
+        let cap = Self::derive_cap(
+            &governor,
+            fraction_percent,
+            explicit_bytes,
+            per_connection_ceiling,
+        );
         Self::with_cap(governor, cap, stall, per_connection_ceiling)
     }
 
     /// The cap these values give, on one reading of what the governor has.
-    fn derive_cap(governor: &MemoryGovernor, fraction_percent: Option<u64>, explicit_bytes: Option<u64>, per_connection_ceiling: u64) -> IngressCap {
+    fn derive_cap(
+        governor: &MemoryGovernor,
+        fraction_percent: Option<u64>,
+        explicit_bytes: Option<u64>,
+        per_connection_ceiling: u64,
+    ) -> IngressCap {
         let fraction = fraction_percent
             .filter(|f| *f > 0 && *f <= 100)
             .unwrap_or(DEFAULT_FRACTION);
@@ -279,7 +289,12 @@ impl IngressBudget {
         }
     }
 
-    fn with_cap(governor: Arc<MemoryGovernor>, cap: IngressCap, stall: Option<Duration>, per_connection_ceiling: u64) -> Self {
+    fn with_cap(
+        governor: Arc<MemoryGovernor>,
+        cap: IngressCap,
+        stall: Option<Duration>,
+        per_connection_ceiling: u64,
+    ) -> Self {
         if matches!(cap, IngressCap::FloorOnly) {
             // Said out loud, once, at startup. A server quietly serving only
             // small frames looks to a client like refusals it cannot explain,
@@ -317,8 +332,17 @@ impl IngressBudget {
     ///
     /// The named budget is above what the governor has: the limit or the
     /// platform's headroom, whichever is less, and the reserve.
-    pub fn configured_cap(governor: &MemoryGovernor, settings: IngressSettings, per_connection_ceiling: u64) -> Result<IngressCap, String> {
-        let cap = Self::derive_cap(governor, settings.fraction_percent, settings.budget_bytes, per_connection_ceiling);
+    pub fn configured_cap(
+        governor: &MemoryGovernor,
+        settings: IngressSettings,
+        per_connection_ceiling: u64,
+    ) -> Result<IngressCap, String> {
+        let cap = Self::derive_cap(
+            governor,
+            settings.fraction_percent,
+            settings.budget_bytes,
+            per_connection_ceiling,
+        );
         match settings.budget_bytes {
             Some(named) if cap.bytes() < named => Err(format!(
                 "memory.ingress_budget_bytes {named} does not fit: the memory limit and this platform's headroom leave {} after the reserve",
@@ -333,14 +357,25 @@ impl IngressBudget {
     /// # Errors
     ///
     /// As [`IngressBudget::configured_cap`].
-    pub fn configured(governor: Arc<MemoryGovernor>, settings: IngressSettings, per_connection_ceiling: u64) -> Result<Self, String> {
+    pub fn configured(
+        governor: Arc<MemoryGovernor>,
+        settings: IngressSettings,
+        per_connection_ceiling: u64,
+    ) -> Result<Self, String> {
         let cap = Self::configured_cap(&governor, settings, per_connection_ceiling)?;
-        let budget = Self::with_cap(governor, cap, settings.stall_ms.map(Duration::from_millis), per_connection_ceiling);
+        let budget = Self::with_cap(
+            governor,
+            cap,
+            settings.stall_ms.map(Duration::from_millis),
+            per_connection_ceiling,
+        );
         // A fraction of nothing: with no headroom known the cap comes from
         // elsewhere, and the operator's figure would otherwise pass in silence.
-        if let (Some(fraction), None, false) =
-            (settings.fraction_percent, settings.budget_bytes, matches!(budget.cap, IngressCap::Room(_)))
-        {
+        if let (Some(fraction), None, false) = (
+            settings.fraction_percent,
+            settings.budget_bytes,
+            matches!(budget.cap, IngressCap::Room(_)),
+        ) {
             tracing::warn!(
                 "memory.ingress_fraction {fraction} is not applied: no memory limit is known, so the ingress cap is {:?}. \
                  Set memory.limit_bytes for it to apply, or memory.ingress_budget_bytes for a figure.",
@@ -452,7 +487,10 @@ impl IngressBudget {
             }
         }
         #[cfg(any(test, feature = "failpoints"))]
-        crate::gate_blocking_at!(crate::failpoint::PlacementFailpoint::IngressClassCharged, &format!("{self:p}/{bytes}"));
+        crate::gate_blocking_at!(
+            crate::failpoint::PlacementFailpoint::IngressClassCharged,
+            &format!("{self:p}/{bytes}")
+        );
         match self.governor.try_reserve(bytes) {
             Ok(r) => Ok(r),
             Err(e) => {
@@ -492,7 +530,10 @@ impl skeg_telemetry::GaugeSource for IngressBudget {
         }
         out.push(S::new("skeg_ingress_cap_bytes", cap.bytes()));
         out.push(S::new("skeg_ingress_held_bytes", self.held_bytes()));
-        out.push(S::new("skeg_ingress_stall_ms", self.stall.as_millis() as u64));
+        out.push(S::new(
+            "skeg_ingress_stall_ms",
+            self.stall.as_millis() as u64,
+        ));
         out.push(S::new(
             "skeg_ingress_per_connection_max_bytes",
             self.per_connection_max(),
@@ -741,7 +782,10 @@ struct WorkSlot(std::sync::OnceLock<ConnectionBudget>);
 
 impl HeldForWork {
     pub(crate) fn new(budget: ConnectionBudget) -> Self {
-        Self { budget: Some(budget), slot: Arc::new(WorkSlot(std::sync::OnceLock::new())) }
+        Self {
+            budget: Some(budget),
+            slot: Arc::new(WorkSlot(std::sync::OnceLock::new())),
+        }
     }
 
     /// Held by work the connection admitted until it ends.
@@ -784,9 +828,25 @@ mod tests {
     fn the_parse_share_of_any_charge_holds_the_decoder_stack() {
         let stack = skeg_resp3::decoder::STACK_BYTES as u64;
         let chunk = (CHUNK_BYTES / PARSE_FACTOR) as usize;
-        for cap in [0, 1, 512, 4095, 4096, 4097, 8192, chunk - 1, chunk, chunk + 1, 2 * chunk, 64 << 20] {
+        for cap in [
+            0,
+            1,
+            512,
+            4095,
+            4096,
+            4097,
+            8192,
+            chunk - 1,
+            chunk,
+            chunk + 1,
+            2 * chunk,
+            64 << 20,
+        ] {
             let share = charge_for(cap) - cap as u64;
-            assert!(share >= stack, "capacity {cap}: parse share {share} under the stack's {stack}");
+            assert!(
+                share >= stack,
+                "capacity {cap}: parse share {share} under the stack's {stack}"
+            );
         }
     }
 
@@ -814,15 +874,36 @@ mod tests {
                 self.1.store(self.0.held_bytes(), Ordering::SeqCst);
             }
         }
-        let class = Arc::new(IngressBudget::new(governor(Headroom::Known(1 << 30)), None, Some(64 * CHUNK_BYTES), None, u64::from(u32::MAX)));
+        let class = Arc::new(IngressBudget::new(
+            governor(Headroom::Known(1 << 30)),
+            None,
+            Some(64 * CHUNK_BYTES),
+            None,
+            u64::from(u32::MAX),
+        ));
         let connection = HeldForWork::new(class.try_accept().expect("a floor"));
         let seen = Arc::new(AtomicU64::new(u64::MAX));
-        let held = crate::shard::Held { value: Probe(Arc::clone(&class), Arc::clone(&seen)), hold: connection.token() };
+        let held = crate::shard::Held {
+            value: Probe(Arc::clone(&class), Arc::clone(&seen)),
+            hold: connection.token(),
+        };
         drop(connection);
-        assert_eq!(class.held_bytes(), FLOOR_BYTES, "the hold keeps the connection's credit");
+        assert_eq!(
+            class.held_bytes(),
+            FLOOR_BYTES,
+            "the hold keeps the connection's credit"
+        );
         drop(held);
-        assert_eq!(seen.load(Ordering::SeqCst), FLOOR_BYTES, "the value was dropped after its credit went");
-        assert_eq!(class.held_bytes(), 0, "the last hold did not release the connection");
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            FLOOR_BYTES,
+            "the value was dropped after its credit went"
+        );
+        assert_eq!(
+            class.held_bytes(),
+            0,
+            "the last hold did not release the connection"
+        );
     }
 
     /// A charge on the class share parked before the governor is asked,
@@ -843,8 +924,16 @@ mod tests {
             }
         }
         let room = Arc::new(Movable(AtomicU64::new(1 << 30)));
-        let gov = Arc::new(MemoryGovernor::new(Arc::clone(&room) as Arc<dyn MemorySource>, None, Some(0)).unwrap());
-        let class = Arc::new(IngressBudget::new(Arc::clone(&gov), None, Some(64 * CHUNK_BYTES), None, u64::from(u32::MAX)));
+        let gov = Arc::new(
+            MemoryGovernor::new(Arc::clone(&room) as Arc<dyn MemorySource>, None, Some(0)).unwrap(),
+        );
+        let class = Arc::new(IngressBudget::new(
+            Arc::clone(&gov),
+            None,
+            Some(64 * CHUNK_BYTES),
+            None,
+            u64::from(u32::MAX),
+        ));
         let mut peer = class.try_accept().expect("the peer's floor");
         let key = format!("{:p}/{FLOOR_BYTES}", Arc::as_ptr(&class));
         arm_gate_at(IngressClassCharged, &key);
@@ -854,17 +943,32 @@ mod tests {
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         while !fired_gate_at(IngressClassCharged, &key) {
-            assert!(Instant::now() < deadline, "the charge never reached the class gate");
+            assert!(
+                Instant::now() < deadline,
+                "the charge never reached the class gate"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(class.held_bytes(), 2 * FLOOR_BYTES, "the parked charge holds its class share");
+        assert_eq!(
+            class.held_bytes(),
+            2 * FLOOR_BYTES,
+            "the parked charge holds its class share"
+        );
         let grown = charge_for(CHUNK_BYTES as usize);
-        peer.grow_to(CHUNK_BYTES as usize).expect("the peer grows meanwhile");
+        peer.grow_to(CHUNK_BYTES as usize)
+            .expect("the peer grows meanwhile");
         // No room left for the parked charge's governor reservation.
         room.0.store(gov.reserved_bytes(), Ordering::SeqCst);
         release_gate_at(IngressClassCharged, &key);
-        assert!(matches!(parked.join().unwrap(), Err(IngressRejected::Governor(_))), "the governor refuses the parked charge");
-        assert_eq!(class.held_bytes(), grown, "the rollback took back more or less than its own share");
+        assert!(
+            matches!(parked.join().unwrap(), Err(IngressRejected::Governor(_))),
+            "the governor refuses the parked charge"
+        );
+        assert_eq!(
+            class.held_bytes(),
+            grown,
+            "the rollback took back more or less than its own share"
+        );
         assert_eq!(gov.reserved_bytes(), grown);
         peer.shrink_to(0);
         assert_eq!(class.held_bytes(), FLOOR_BYTES);
@@ -911,10 +1015,13 @@ mod tests {
         }
         stalled.grow_to(quarter).expect_err("the class is full");
         drop(full.pop());
-        tokio::time::timeout(Duration::from_secs(30), grow_or_stall(&mut stalled, quarter, ""))
-            .await
-            .expect("room had come back")
-            .expect("the room was granted");
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            grow_or_stall(&mut stalled, quarter, ""),
+        )
+        .await
+        .expect("room had come back")
+        .expect("the room was granted");
     }
 
     #[test]

@@ -99,9 +99,17 @@ pub(crate) fn directory_heap_bound<'a, V: ExactSizeIterator<Item = &'a Value>>(
         total = total
             .saturating_add(name_len as u64)
             .saturating_add(value_text)
-            .saturating_add(crate::payload::node_floored(n_values, VALUE_OVERHEAD, VALUE_NODE_FLOOR));
+            .saturating_add(crate::payload::node_floored(
+                n_values,
+                VALUE_OVERHEAD,
+                VALUE_NODE_FLOOR,
+            ));
     }
-    total.saturating_add(crate::payload::node_floored(n_fields, FIELD_OVERHEAD, FIELD_NODE_FLOOR))
+    total.saturating_add(crate::payload::node_floored(
+        n_fields,
+        FIELD_OVERHEAD,
+        FIELD_NODE_FLOOR,
+    ))
 }
 
 /// The V2 directory stores every on-disk span and text length as a `u32`.
@@ -219,13 +227,21 @@ where
         if ids.is_empty() {
             continue;
         }
-        debug_assert!(ids.windows(2).all(|w| w[0] < w[1]), "id list must be sorted");
+        debug_assert!(
+            ids.windows(2).all(|w| w[0] < w[1]),
+            "id list must be sorted"
+        );
         let len = encoded_len(&ids);
-        directory
-            .entry(field.to_owned())
-            .or_default()
-            .insert(value.clone(), Span { off: u32_len(off, "postings")?, len: u32_len(len, "posting list")? });
-        off = off.checked_add(len).ok_or_else(|| std::io::Error::other("payload index postings overflow"))?;
+        directory.entry(field.to_owned()).or_default().insert(
+            value.clone(),
+            Span {
+                off: u32_len(off, "postings")?,
+                len: u32_len(len, "posting list")?,
+            },
+        );
+        off = off
+            .checked_add(len)
+            .ok_or_else(|| std::io::Error::other("payload index postings overflow"))?;
     }
     u32_len(off, "postings")?;
 
@@ -240,7 +256,11 @@ where
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut body = Body { w: std::io::BufWriter::with_capacity(WRITE_BUFFER, opts.open(&tmp)?), crc: 0, len: 0 };
+        let mut body = Body {
+            w: std::io::BufWriter::with_capacity(WRITE_BUFFER, opts.open(&tmp)?),
+            crc: 0,
+            len: 0,
+        };
         // The header's place; it is written once the checksum is known.
         body.w.write_all(&[0u8; HEADER])?;
         body.put(&u32_len(directory.len(), "directory")?.to_le_bytes())?;
@@ -287,7 +307,9 @@ where
             }
         }
         if body.len - postings_at != off {
-            return Err(std::io::Error::other("payload index lists changed between the two passes"));
+            return Err(std::io::Error::other(
+                "payload index lists changed between the two passes",
+            ));
         }
         let mut head = [0u8; HEADER];
         head[0..4].copy_from_slice(&MAGIC.to_le_bytes());
@@ -298,7 +320,10 @@ where
         head[32..40].copy_from_slice(&(dir_len as u64).to_le_bytes());
         head[40..44].copy_from_slice(&body.crc.to_le_bytes());
         head[44..60].copy_from_slice(&generation.to_le_bytes());
-        let mut f = body.w.into_inner().map_err(std::io::IntoInnerError::into_error)?;
+        let mut f = body
+            .w
+            .into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?;
         use std::io::Seek;
         f.seek(std::io::SeekFrom::Start(0))?;
         f.write_all(&head)?;
@@ -339,11 +364,12 @@ impl Body {
 fn encoded_len(ids: &[u64]) -> usize {
     let mut buf = [0u8; 10];
     let mut prev = 0u64;
-    ids.iter().fold(put_varint_into(ids.len() as u64, &mut buf), |n, &id| {
-        let d = id - prev;
-        prev = id;
-        n + put_varint_into(d, &mut buf)
-    })
+    ids.iter()
+        .fold(put_varint_into(ids.len() as u64, &mut buf), |n, &id| {
+            let d = id - prev;
+            prev = id;
+            n + put_varint_into(d, &mut buf)
+        })
 }
 
 /// `v` as a varint into `buf`; its length.
@@ -511,11 +537,16 @@ impl DiskPostings {
         }
         #[cfg(test)]
         crate::payload::ACCOUNTING_WORK.with(|w| {
-            let walked = directory.len() + directory.values().map(std::collections::BTreeMap::len).sum::<usize>();
+            let walked = directory.len()
+                + directory
+                    .values()
+                    .map(std::collections::BTreeMap::len)
+                    .sum::<usize>();
             let (calls, units) = w.get();
             w.set((calls, units + walked as u64));
         });
-        let directory_heap = directory_heap_bound(directory.iter().map(|(f, vs)| (f.len(), vs.keys())));
+        let directory_heap =
+            directory_heap_bound(directory.iter().map(|(f, vs)| (f.len(), vs.keys())));
         Some(Self {
             directory,
             directory_heap,
@@ -646,7 +677,9 @@ impl DiskPostings {
         let Some(buf) = body.get(start..(start + span.len as usize).min(body.len())) else {
             return 0;
         };
-        get_varint(buf, &mut 0).and_then(|c| usize::try_from(c).ok()).map_or(0, |c| c.min(self.n_ids))
+        get_varint(buf, &mut 0)
+            .and_then(|c| usize::try_from(c).ok())
+            .map_or(0, |c| c.min(self.n_ids))
     }
 
     fn decode_into(&self, span: Span, out: &mut Vec<u64>) {
@@ -679,7 +712,10 @@ impl DiskPostings {
     /// How many ids `(field, value)`'s list holds, at most; zero when absent.
     #[must_use]
     pub fn postings_len(&self, field: &str, value: &Value) -> usize {
-        self.directory.get(field).and_then(|vs| vs.get(value)).map_or(0, |s| self.span_count(*s))
+        self.directory
+            .get(field)
+            .and_then(|vs| vs.get(value))
+            .map_or(0, |s| self.span_count(*s))
     }
 
     /// [`Self::postings`] appended to `out`, which allocates nothing while
@@ -805,7 +841,14 @@ mod tests {
     fn a_failed_write_keeps_the_previous_file_and_removes_its_own() {
         let dir = tempfile::TempDir::new().unwrap();
         let v = Value::Int(1);
-        write(dir.path(), STAMP, GEN, &[1, 2], std::iter::once(("f", &v, &[1u64, 2][..]))).unwrap();
+        write(
+            dir.path(),
+            STAMP,
+            GEN,
+            &[1, 2],
+            std::iter::once(("f", &v, &[1u64, 2][..])),
+        )
+        .unwrap();
         let before = std::fs::read(dir.path().join(super::FILE)).unwrap();
         // A list that answers differently the second time it is asked: the
         // write finds out only after the body is under way.
@@ -818,14 +861,29 @@ mod tests {
             || std::iter::once(("f", &v)),
             |_, _, _, ids| {
                 asked += 1;
-                ids.extend(if asked == 1 { &[1u64, 2][..] } else { &[1u64, 2, 3][..] });
+                ids.extend(if asked == 1 {
+                    &[1u64, 2][..]
+                } else {
+                    &[1u64, 2, 3][..]
+                });
             },
             Vec::with_capacity(3),
         );
-        assert!(failed.is_err(), "lists that changed between the passes were written");
-        assert_eq!(std::fs::read(dir.path().join(super::FILE)).unwrap(), before, "the previous file was touched");
-        assert!(!dir.path().join("payload.idx.tmp").exists(), "the partial file was left behind");
-        let disk = DiskPostings::open(dir.path(), STAMP, GEN).expect("the previous file no longer opens");
+        assert!(
+            failed.is_err(),
+            "lists that changed between the passes were written"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(super::FILE)).unwrap(),
+            before,
+            "the previous file was touched"
+        );
+        assert!(
+            !dir.path().join("payload.idx.tmp").exists(),
+            "the partial file was left behind"
+        );
+        let disk =
+            DiskPostings::open(dir.path(), STAMP, GEN).expect("the previous file no longer opens");
         assert_eq!(disk.postings("f", &v), vec![1, 2]);
     }
 

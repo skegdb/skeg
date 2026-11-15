@@ -34,7 +34,10 @@ pub(in crate::shard) async fn on_set(
     }
     #[cfg(any(test, feature = "failpoints"))]
     if let Some((_, name)) = skeg_core::keyspace::split(&key) {
-        crate::gate_at!(crate::failpoint::PlacementFailpoint::KvSetHeld, &String::from_utf8_lossy(name));
+        crate::gate_at!(
+            crate::failpoint::PlacementFailpoint::KvSetHeld,
+            &String::from_utf8_lossy(name)
+        );
     }
     let needed = val.len() as u64;
     match vlog

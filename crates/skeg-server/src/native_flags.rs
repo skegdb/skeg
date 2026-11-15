@@ -50,8 +50,18 @@ mod tests {
         let known = Flags::all().bits();
         assert!(accepted_flags(0, known, 0));
         assert!(accepted_flags(NO_REPLY, known, NO_REPLY));
-        assert!(!accepted_flags(NO_REPLY, known, 0), "NO_REPLY where nothing implements it");
-        assert!(!accepted_flags(Flags::SET_NX.bits() | Flags::SET_XX.bits(), known, NO_REPLY));
-        assert!(!accepted_flags(1 << 31, known, u32::MAX), "an unknown bit, whatever is allowed");
+        assert!(
+            !accepted_flags(NO_REPLY, known, 0),
+            "NO_REPLY where nothing implements it"
+        );
+        assert!(!accepted_flags(
+            Flags::SET_NX.bits() | Flags::SET_XX.bits(),
+            known,
+            NO_REPLY
+        ));
+        assert!(
+            !accepted_flags(1 << 31, known, u32::MAX),
+            "an unknown bit, whatever is allowed"
+        );
     }
 }

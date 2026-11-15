@@ -141,10 +141,11 @@ const MAX_CENTROID_SQUARED_NORM: f64 = f32::MAX as f64 / 2.0;
 /// 2^23.
 #[must_use]
 pub fn centroids_admitted(centroids: &[f32], dim: usize) -> bool {
-    dim != 0 && !centroids.chunks_exact(dim).any(|c| {
-        let squared = squared_norm(c);
-        squared.is_nan() || squared > MAX_CENTROID_SQUARED_NORM
-    })
+    dim != 0
+        && !centroids.chunks_exact(dim).any(|c| {
+            let squared = squared_norm(c);
+            squared.is_nan() || squared > MAX_CENTROID_SQUARED_NORM
+        })
 }
 
 fn squared_norm(c: &[f32]) -> f64 {
@@ -297,7 +298,11 @@ impl IvfRouter {
 
     /// The members of `s` bucketed by cell, and those cells nearest-first:
     /// the order [`probe`](Self::probe) gathers in.
-    pub(crate) fn ranked_cells(&self, query: &[f32], s: &[u64]) -> (AHashMap<u32, Vec<u64>>, Vec<u32>) {
+    pub(crate) fn ranked_cells(
+        &self,
+        query: &[f32],
+        s: &[u64],
+    ) -> (AHashMap<u32, Vec<u64>>, Vec<u32>) {
         // Bucket s into the cells that hold it (O(|s|) cheap lookups).
         let mut by_cell: AHashMap<u32, Vec<u64>> = AHashMap::new();
         for &id in s {
@@ -687,12 +692,27 @@ mod tests {
     #[test]
     fn the_limit_keeps_the_bits_on_one_side_and_scales_on_the_other() {
         let (low, high) = at_the_limit();
-        assert_eq!(low.to_bits(), 0x5F35_04F2, "the limit moved: it decides which saved files open");
+        assert_eq!(
+            low.to_bits(),
+            0x5F35_04F2,
+            "the limit moved: it decides which saved files open"
+        );
         assert!(squared_norm(&[high]) > MAX_CENTROID_SQUARED_NORM, "fixture");
-        assert_eq!(bits(&bounded(&[low, 0.0])), bits(&[low, 0.0]), "under the limit: bits changed");
+        assert_eq!(
+            bits(&bounded(&[low, 0.0])),
+            bits(&[low, 0.0]),
+            "under the limit: bits changed"
+        );
         let scaled = bounded(&[high, 0.0]);
-        assert_ne!(bits(&scaled), bits(&[high, 0.0]), "past the limit: not scaled");
-        assert!(centroids_admitted(&scaled, 2), "past the limit: refused after scaling");
+        assert_ne!(
+            bits(&scaled),
+            bits(&[high, 0.0]),
+            "past the limit: not scaled"
+        );
+        assert!(
+            centroids_admitted(&scaled, 2),
+            "past the limit: refused after scaling"
+        );
     }
 
     #[test]
@@ -706,12 +726,21 @@ mod tests {
                 let length = (f64::from(high) * ratio.powi(step)).min(f64::from(f32::MAX));
                 let c = vec![(length / share) as f32; dim];
                 let scaled = bounded(&c);
-                assert!(centroids_admitted(&scaled, dim), "refused: dim {dim}, length {length:e}");
-                assert!(scaled.iter().all(|x| x.is_finite() && *x > 0.0), "dim {dim}, length {length:e}");
+                assert!(
+                    centroids_admitted(&scaled, dim),
+                    "refused: dim {dim}, length {length:e}"
+                );
+                assert!(
+                    scaled.iter().all(|x| x.is_finite() && *x > 0.0),
+                    "dim {dim}, length {length:e}"
+                );
             }
         }
         let c = vec![f32::MAX; 1024];
-        assert!(centroids_admitted(&bounded(&c), 1024), "every component at f32::MAX");
+        assert!(
+            centroids_admitted(&bounded(&c), 1024),
+            "every component at f32::MAX"
+        );
     }
 
     #[test]
@@ -728,7 +757,11 @@ mod tests {
             .collect();
         let ivf = IvfRouter::build(&flat(&rows), 64, 8, 4, 0);
         for c in 0..4 {
-            assert_eq!(bits(&ivf.centroids[c * 8..c * 8 + 8]), bits(&rows[c * 16]), "seed {c}");
+            assert_eq!(
+                bits(&ivf.centroids[c * 8..c * 8 + 8]),
+                bits(&rows[c * 16]),
+                "seed {c}"
+            );
         }
     }
 
@@ -738,13 +771,28 @@ mod tests {
         // of length one, and the limit itself is tried by the test above.
         let (_, high) = at_the_limit();
         for length in [f64::from(high) * 1.001, 1.5e19, 1.8e19, f64::from(f32::MAX)] {
-            let c: Vec<f32> = spread(3, 16).iter().map(|&x| (f64::from(x) * length) as f32).collect();
+            let c: Vec<f32> = spread(3, 16)
+                .iter()
+                .map(|&x| (f64::from(x) * length) as f32)
+                .collect();
             let scaled = bounded(&c);
             assert_ne!(bits(&scaled), bits(&c), "fixture: length {length:e}");
-            let dot: f64 = c.iter().zip(&scaled).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+            let dot: f64 = c
+                .iter()
+                .zip(&scaled)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum();
             let cosine = dot / (squared_norm(&c).sqrt() * squared_norm(&scaled).sqrt());
-            assert!((cosine - 1.0).abs() < 1e-6, "cosine {cosine} at length {length:e}");
-            assert!(c.iter().zip(&scaled).all(|(a, b)| a.is_sign_negative() == b.is_sign_negative()), "a sign flipped");
+            assert!(
+                (cosine - 1.0).abs() < 1e-6,
+                "cosine {cosine} at length {length:e}"
+            );
+            assert!(
+                c.iter()
+                    .zip(&scaled)
+                    .all(|(a, b)| a.is_sign_negative() == b.is_sign_negative()),
+                "a sign flipped"
+            );
         }
     }
 
@@ -769,9 +817,16 @@ mod tests {
             })
             .collect();
         let ivf = IvfRouter::build(&flat(&rows), 8, 4, 2, 0);
-        assert_eq!(ivf.cell_of[1..4], [0, 0, 0], "an ordinary row went by an overflowed norm");
+        assert_eq!(
+            ivf.cell_of[1..4],
+            [0, 0, 0],
+            "an ordinary row went by an overflowed norm"
+        );
         assert_eq!(ivf.cell_of[4..8], [1, 1, 1, 1], "the other cell's rows");
-        assert!(centroids_admitted(&ivf.centroids, 4), "the seed was not bounded");
+        assert!(
+            centroids_admitted(&ivf.centroids, 4),
+            "the seed was not bounded"
+        );
     }
 
     /// The first update makes cell 0's centroid long, and the next assignment
@@ -789,12 +844,30 @@ mod tests {
             })
             .collect();
         let ivf = IvfRouter::build(&flat(&rows), 102, 4, 2, 2);
-        assert_eq!(ivf.cell_of[0..3], [0, 0, 0], "an ordinary row went by an overflowed norm");
-        let members: Vec<&Vec<f32>> = rows.iter().zip(&ivf.cell_of).filter(|&(_, &c)| c == 1).map(|(r, _)| r).collect();
+        assert_eq!(
+            ivf.cell_of[0..3],
+            [0, 0, 0],
+            "an ordinary row went by an overflowed norm"
+        );
+        let members: Vec<&Vec<f32>> = rows
+            .iter()
+            .zip(&ivf.cell_of)
+            .filter(|&(_, &c)| c == 1)
+            .map(|(r, _)| r)
+            .collect();
         let inv = 1.0 / members.len() as f32;
-        let mean: Vec<f32> = (0..4).map(|j| members.iter().map(|r| r[j]).sum::<f32>() * inv).collect();
-        assert_eq!(bits(&ivf.centroids[4..8]), bits(&mean), "cell 1's centroid is not the mean of its rows");
-        assert!(centroids_admitted(&ivf.centroids, 4), "cell 0's centroid was not bounded");
+        let mean: Vec<f32> = (0..4)
+            .map(|j| members.iter().map(|r| r[j]).sum::<f32>() * inv)
+            .collect();
+        assert_eq!(
+            bits(&ivf.centroids[4..8]),
+            bits(&mean),
+            "cell 1's centroid is not the mean of its rows"
+        );
+        assert!(
+            centroids_admitted(&ivf.centroids, 4),
+            "cell 0's centroid was not bounded"
+        );
     }
 
     /// Scaling changes the cosine only by rounding: measured on the kernel this
@@ -806,15 +879,23 @@ mod tests {
             let centroids: Vec<Vec<f32>> = (0..16u32)
                 .map(|c| {
                     let length = if c % 2 == 0 { 1.5e19 } else { 1.8e19 };
-                    spread(c * 977 + 1, dim).iter().map(|x| x * length).collect()
+                    spread(c * 977 + 1, dim)
+                        .iter()
+                        .map(|x| x * length)
+                        .collect()
                 })
                 .collect();
             let scaled: Vec<Vec<f32>> = centroids.iter().map(|c| bounded(c)).collect();
             for c in &centroids {
-                assert!(squared_norm(c) > MAX_CENTROID_SQUARED_NORM && squared_norm(c) < f64::from(f32::MAX), "fixture");
+                assert!(
+                    squared_norm(c) > MAX_CENTROID_SQUARED_NORM
+                        && squared_norm(c) < f64::from(f32::MAX),
+                    "fixture"
+                );
             }
             let (original, reduced) = (flat(&centroids), flat(&scaled));
-            let (mut random, mut random_differ, mut near, mut near_differ) = (0u32, 0u32, 0u32, 0u32);
+            let (mut random, mut random_differ, mut near, mut near_differ) =
+                (0u32, 0u32, 0u32, 0u32);
             for r in 0..2_000u32 {
                 let row = spread(r + 50_000, dim);
                 for (a, b) in centroids.iter().zip(&scaled) {
@@ -822,24 +903,42 @@ mod tests {
                     worst = worst.max((cosine_f32(&row, a) - cosine_f32(&row, b)).abs());
                 }
                 random += 1;
-                random_differ += u32::from(nearest(&original, 16, dim, &row) != nearest(&reduced, 16, dim, &row));
+                random_differ += u32::from(
+                    nearest(&original, 16, dim, &row) != nearest(&reduced, 16, dim, &row),
+                );
                 // A row close to a centroid's direction: a clear winner.
                 let home = (r % 16) as usize;
-                let close: Vec<f32> = spread(home as u32 * 977 + 1, dim).iter().zip(&row).map(|(c, x)| c + 0.1 * x).collect();
+                let close: Vec<f32> = spread(home as u32 * 977 + 1, dim)
+                    .iter()
+                    .zip(&row)
+                    .map(|(c, x)| c + 0.1 * x)
+                    .collect();
                 // Two directions of this fixture nearly coincide at dim 8: rounding
                 // may settle a tie, and only a clear winner is a claim.
-                let mut scores: Vec<f32> = centroids.iter().map(|c| cosine_f32(&close, c)).collect();
+                let mut scores: Vec<f32> =
+                    centroids.iter().map(|c| cosine_f32(&close, c)).collect();
                 scores.sort_by(|a, b| b.total_cmp(a));
                 if scores[0] - scores[1] < 1e-4 {
                     continue;
                 }
                 near += 1;
-                near_differ += u32::from(nearest(&original, 16, dim, &close) != nearest(&reduced, 16, dim, &close));
+                near_differ += u32::from(
+                    nearest(&original, 16, dim, &close) != nearest(&reduced, 16, dim, &close),
+                );
             }
-            eprintln!("scoring dim={dim} backend={} worst_cosine_difference={worst:e} random_rows={random} differ={random_differ} close_rows={near} differ={near_differ}", skeg_simd::simd_backend());
+            eprintln!(
+                "scoring dim={dim} backend={} worst_cosine_difference={worst:e} random_rows={random} differ={random_differ} close_rows={near} differ={near_differ}",
+                skeg_simd::simd_backend()
+            );
             assert!(worst <= 1e-5, "dim {dim}: cosine moved by {worst}");
-            assert!(near > 1_000, "fixture: dim {dim}, {near} rows with a clear winner");
-            assert_eq!(near_differ, 0, "dim {dim}: a row close to one centroid changed cell");
+            assert!(
+                near > 1_000,
+                "fixture: dim {dim}, {near} rows with a clear winner"
+            );
+            assert_eq!(
+                near_differ, 0,
+                "dim {dim}: a row close to one centroid changed cell"
+            );
         }
     }
 
@@ -1172,7 +1271,11 @@ mod tests {
         // Distinct ids in an order unrelated to the rows.
         let ids: Vec<u64> = (0..u64::from(n)).map(|r| (r * 7919) % 100_003).collect();
         ivf.attach_members(&ids);
-        let row_of: AHashMap<u64, u64> = ids.iter().enumerate().map(|(r, &id)| (id, r as u64)).collect();
+        let row_of: AHashMap<u64, u64> = ids
+            .iter()
+            .enumerate()
+            .map(|(r, &id)| (id, r as u64))
+            .collect();
 
         let mut s_ids: Vec<u64> = ids.iter().copied().filter(|id| id % 4 == 0).collect();
         s_ids.sort_unstable();
@@ -1218,7 +1321,11 @@ mod tests {
             "the tail past the budget was walked for nothing"
         );
         // A budget of zero has nothing to walk and nothing to allocate.
-        assert!(ivf.probe_marked(&spread(7, dim), &bits, 0).unwrap().is_empty());
+        assert!(
+            ivf.probe_marked(&spread(7, dim), &bits, 0)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(bit_tests_taken(), 0);
     }
 
@@ -1229,6 +1336,9 @@ mod tests {
     fn marked_probe_without_members_declines() {
         let dim = 4;
         let ivf = one_big_cell(64, dim);
-        assert!(ivf.probe_marked(&spread(1, dim), &marks(&[0, 1], 64), 4).is_none());
+        assert!(
+            ivf.probe_marked(&spread(1, dim), &marks(&[0, 1], 64), 4)
+                .is_none()
+        );
     }
 }

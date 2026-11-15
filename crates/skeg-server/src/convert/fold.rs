@@ -26,9 +26,17 @@ pub(crate) enum Location {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fact {
     /// A segment holds the id at this version.
-    Row { run: Option<u64>, row: u64, version: u64 },
+    Row {
+        run: Option<u64>,
+        row: u64,
+        version: u64,
+    },
     /// The log inserts it.
-    Insert { offset: u64, version: u64, payload: Option<PayloadRef> },
+    Insert {
+        offset: u64,
+        version: u64,
+        payload: Option<PayloadRef>,
+    },
     /// The log deletes it.
     Delete { version: u64 },
 }
@@ -58,7 +66,10 @@ pub(crate) fn key(id: u64, order: u64) -> [u8; 16] {
 pub(crate) fn split_key(key: &[u8]) -> Option<(u64, u64)> {
     let key: &[u8; 16] = key.try_into().ok()?;
     let (id, order) = key.split_at(8);
-    Some((u64::from_be_bytes(id.try_into().ok()?), u64::from_be_bytes(order.try_into().ok()?)))
+    Some((
+        u64::from_be_bytes(id.try_into().ok()?),
+        u64::from_be_bytes(order.try_into().ok()?),
+    ))
 }
 
 /// The id a sort key names, the key exactly sixteen bytes.
@@ -97,7 +108,11 @@ pub(crate) fn encode(f: &Fact) -> Vec<u8> {
             b.extend_from_slice(&row.to_le_bytes());
             b.extend_from_slice(&version.to_le_bytes());
         }
-        Fact::Insert { offset, version, payload } => {
+        Fact::Insert {
+            offset,
+            version,
+            payload,
+        } => {
             b.push(INSERT);
             b.extend_from_slice(&offset.to_le_bytes());
             b.extend_from_slice(&version.to_le_bytes());
@@ -130,7 +145,11 @@ pub(crate) fn decode(b: &[u8]) -> Option<Fact> {
                 1 => Some(u64_at(2)?),
                 _ => return None,
             };
-            Some(Fact::Row { run, row: u64_at(10)?, version: u64_at(18)? })
+            Some(Fact::Row {
+                run,
+                row: u64_at(10)?,
+                version: u64_at(18)?,
+            })
         }
         INSERT => {
             let payload = match (b.get(17)?, b.len()) {
@@ -140,9 +159,15 @@ pub(crate) fn decode(b: &[u8]) -> Option<Fact> {
                 (3, 26) => Some(PayloadRef::Blob(u64_at(18)?)),
                 _ => return None,
             };
-            Some(Fact::Insert { offset: u64_at(1)?, version: u64_at(9)?, payload })
+            Some(Fact::Insert {
+                offset: u64_at(1)?,
+                version: u64_at(9)?,
+                payload,
+            })
         }
-        DELETE if b.len() == 9 => Some(Fact::Delete { version: u64_at(1)? }),
+        DELETE if b.len() == 9 => Some(Fact::Delete {
+            version: u64_at(1)?,
+        }),
         _ => None,
     }
 }
@@ -195,7 +220,9 @@ impl LegacyFold {
 /// # Errors
 /// A segment naming the id twice.
 #[cfg(test)]
-pub(crate) fn fold_legacy(facts: impl IntoIterator<Item = Fact>) -> Result<Option<Location>, FoldError> {
+pub(crate) fn fold_legacy(
+    facts: impl IntoIterator<Item = Fact>,
+) -> Result<Option<Location>, FoldError> {
     let mut f = LegacyFold::default();
     for fact in facts {
         f.push(fact)?;
@@ -217,7 +244,11 @@ pub(crate) struct IdState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FoldError {
     /// A newer segment holding a copy older than an earlier one's.
-    OutOfOrder { run: Option<u64>, version: u64, known: u64 },
+    OutOfOrder {
+        run: Option<u64>,
+        version: u64,
+        known: u64,
+    },
     /// A segment naming the id twice: the second at this row.
     Duplicate { run: Option<u64>, row: u64 },
 }
@@ -238,7 +269,11 @@ pub(crate) struct VersionedFold {
 
 impl VersionedFold {
     fn above(&self) -> u64 {
-        [self.known, self.delta.map(|d| d.1), self.tombstone].into_iter().flatten().max().unwrap_or(0)
+        [self.known, self.delta.map(|d| d.1), self.tombstone]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(0)
     }
 
     /// # Errors
@@ -251,12 +286,20 @@ impl VersionedFold {
                 if let Some(k) = self.known
                     && version < k
                 {
-                    return Err(FoldError::OutOfOrder { run, version, known: k });
+                    return Err(FoldError::OutOfOrder {
+                        run,
+                        version,
+                        known: k,
+                    });
                 }
                 self.known = Some(version);
                 self.held = Some((Location::Segment { run, row }, version));
             }
-            Fact::Insert { offset, version, payload: reference } => {
+            Fact::Insert {
+                offset,
+                version,
+                payload: reference,
+            } => {
                 if version < self.above() {
                     return Ok(());
                 }
@@ -280,8 +323,16 @@ impl VersionedFold {
     }
 
     pub(crate) fn finish(self) -> IdState {
-        let live = if self.tombstone.is_some() { None } else { self.delta.or(self.held) };
-        IdState { live, tombstone: self.tombstone, payload: live.and(self.payload) }
+        let live = if self.tombstone.is_some() {
+            None
+        } else {
+            self.delta.or(self.held)
+        };
+        IdState {
+            live,
+            tombstone: self.tombstone,
+            payload: live.and(self.payload),
+        }
     }
 }
 

@@ -51,14 +51,23 @@ fn hex(b: &[u8]) -> String {
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
     (s.len() % 2 == 0)
-        .then(|| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect())
+        .then(|| {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+                .collect()
+        })
         .flatten()
 }
 
 fn encode(entries: &BTreeSet<Entry>) -> Vec<u8> {
     let mut body = format!("{MAGIC}\n");
     for e in entries {
-        body.push_str(&format!("{:032x} {}\n", e.generation, hex(e.name.as_bytes())));
+        body.push_str(&format!(
+            "{:032x} {}\n",
+            e.generation,
+            hex(e.name.as_bytes())
+        ));
     }
     format!("{body}crc {:08x}\n", crc32c::crc32c(body.as_bytes())).into_bytes()
 }
@@ -67,7 +76,9 @@ fn decode(bytes: &[u8]) -> Option<BTreeSet<Entry>> {
     let text = std::str::from_utf8(bytes).ok()?;
     let at = text.rfind("crc ")?;
     let (body, crc) = text.split_at(at);
-    if u32::from_str_radix(crc.strip_prefix("crc ")?.strip_suffix('\n')?, 16).ok()? != crc32c::crc32c(body.as_bytes()) {
+    if u32::from_str_radix(crc.strip_prefix("crc ")?.strip_suffix('\n')?, 16).ok()?
+        != crc32c::crc32c(body.as_bytes())
+    {
         return None;
     }
     let mut lines = body.lines();
@@ -117,9 +128,17 @@ fn publish(dir: &Path, entries: &BTreeSet<Entry>, fp_key: &str) -> io::Result<()
     f.write_all(&encode(entries))?;
     skeg_platform::sync_file(&f)?;
     drop(f);
-    crate::fp_at!(crate::failpoint::WriteFailpoint::ProvenancePublish, fp_key, Err(io::Error::other("failpoint: provenance not published")));
+    crate::fp_at!(
+        crate::failpoint::WriteFailpoint::ProvenancePublish,
+        fp_key,
+        Err(io::Error::other("failpoint: provenance not published"))
+    );
     std::fs::rename(&tmp, dir.join(FILE))?;
-    crate::fp_at!(crate::failpoint::WriteFailpoint::ProvenanceDirSync, fp_key, Err(io::Error::other("failpoint: provenance not made durable")));
+    crate::fp_at!(
+        crate::failpoint::WriteFailpoint::ProvenanceDirSync,
+        fp_key,
+        Err(io::Error::other("failpoint: provenance not made durable"))
+    );
     skeg_platform::sync_dir(dir)
 }
 
@@ -131,13 +150,18 @@ pub(crate) struct Provenance {
 
 impl Provenance {
     pub(crate) fn load(dir: &Path) -> Self {
-        Self { dir: dir.to_path_buf(), durable: read(dir) }
+        Self {
+            dir: dir.to_path_buf(),
+            durable: read(dir),
+        }
     }
 
     pub(crate) fn certifies(&self, name: &[u8], generation: u128) -> bool {
         // The set is small (bounded by compaction); a scan keeps the key
         // borrowed as bytes.
-        self.durable.iter().any(|e| e.generation == generation && e.name.as_bytes() == name)
+        self.durable
+            .iter()
+            .any(|e| e.generation == generation && e.name.as_bytes() == name)
     }
 
     /// Certify the namespace of a create: only if no key of it exists, and
@@ -151,11 +175,17 @@ impl Provenance {
             }
         });
         if taken {
-            tracing::warn!(index = name, "a new index's blob namespace already holds keys: not certified, its blobs are never collected");
+            tracing::warn!(
+                index = name,
+                "a new index's blob namespace already holds keys: not certified, its blobs are never collected"
+            );
             return false;
         }
         let mut next = self.durable.clone();
-        next.insert(Entry { name: name.to_owned(), generation: generation.get() });
+        next.insert(Entry {
+            name: name.to_owned(),
+            generation: generation.get(),
+        });
         match publish(&self.dir, &next, name) {
             Ok(()) => {
                 self.durable = next;
@@ -201,7 +231,11 @@ mod tests {
 
     #[test]
     fn the_registry_reads_back_and_refuses_damage() {
-        let e: BTreeSet<Entry> = [Entry { name: "a::b c".into(), generation: 9 }].into();
+        let e: BTreeSet<Entry> = [Entry {
+            name: "a::b c".into(),
+            generation: 9,
+        }]
+        .into();
         let bytes = encode(&e);
         assert_eq!(decode(&bytes), Some(e));
         for i in 0..bytes.len() {

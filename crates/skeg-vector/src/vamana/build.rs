@@ -207,7 +207,12 @@ fn robust_prune(
 }
 
 /// The graph of a disk rebuild: the exact-f32 build.
-pub(super) fn build_disk_graph(vectors: Vec<f32>, ids: Vec<u64>, dim: usize, config: &VamanaConfig) -> VamanaIndex {
+pub(super) fn build_disk_graph(
+    vectors: Vec<f32>,
+    ids: Vec<u64>,
+    dim: usize,
+    config: &VamanaConfig,
+) -> VamanaIndex {
     VamanaIndex::build(vectors, ids, dim, config)
 }
 
@@ -698,19 +703,29 @@ pub(super) fn patch_connectivity(
         let candidates: Vec<VecId> = list.iter().map(|(_, v)| v).filter(|&v| v != u).collect();
         // The nearest candidate with room; else, nearest first, a full one
         // gives up its farthest edge that is not on the tree of paths.
-        let mut donor = candidates.iter().copied().find(|&v| nodes[v as usize].try_push(u, r));
+        let mut donor = candidates
+            .iter()
+            .copied()
+            .find(|&v| nodes[v as usize].try_push(u, r));
         if donor.is_none() {
-            donor = candidates.iter().copied().find(|&v| swap_off_tree(nodes, source, &parent, v, u));
+            donor = candidates
+                .iter()
+                .copied()
+                .find(|&v| swap_off_tree(nodes, source, &parent, v, u));
         }
         // The nearest candidates are a bounded search: past them, any reachable
         // node with room, then any with an edge off the tree. Full lists hold
         // as many edges as reachable nodes, the tree only one fewer, so one is
         // always found. A scan of the reachable nodes, on this rare path.
         if donor.is_none() {
-            donor = (0..n).filter(|&v| v != u && parent[v as usize] != NONE).find(|&v| nodes[v as usize].try_push(u, r));
+            donor = (0..n)
+                .filter(|&v| v != u && parent[v as usize] != NONE)
+                .find(|&v| nodes[v as usize].try_push(u, r));
         }
         if donor.is_none() {
-            donor = (0..n).filter(|&v| v != u && parent[v as usize] != NONE).find(|&v| swap_off_tree(nodes, source, &parent, v, u));
+            donor = (0..n)
+                .filter(|&v| v != u && parent[v as usize] != NONE)
+                .find(|&v| swap_off_tree(nodes, source, &parent, v, u));
         }
         match donor {
             Some(v) => {
@@ -721,7 +736,9 @@ pub(super) fn patch_connectivity(
         }
     }
     if refused > 0 {
-        tracing::warn!("patch_connectivity: {refused} of {stranded} stranded nodes could not be attached: every candidate full, every edge on a path from the medoid");
+        tracing::warn!(
+            "patch_connectivity: {refused} of {stranded} stranded nodes could not be attached: every candidate full, every edge on a path from the medoid"
+        );
     }
     tracing::info!(
         "patch_connectivity: {stranded} stranded of {n}, attached in {:?}",
@@ -731,7 +748,13 @@ pub(super) fn patch_connectivity(
 
 /// Give `v`'s farthest edge that is not on the tree of paths (`parent`) to
 /// `u`; false when every edge of `v` is a tree edge.
-fn swap_off_tree(nodes: &mut [Node], source: &dyn VectorSource, parent: &[VecId], v: VecId, u: VecId) -> bool {
+fn swap_off_tree(
+    nodes: &mut [Node],
+    source: &dyn VectorSource,
+    parent: &[VecId],
+    v: VecId,
+    u: VecId,
+) -> bool {
     let v_vec = source.row(v);
     let spare = nodes[v as usize]
         .slice()
@@ -741,7 +764,10 @@ fn swap_off_tree(nodes: &mut [Node], source: &dyn VectorSource, parent: &[VecId]
         .max_by(|&a, &b| dist(v_vec, source.row(a)).total_cmp(&dist(v_vec, source.row(b))));
     let Some(w) = spare else { return false };
     let mut kept: SmallVec<[VecId; MAX_R]> = SmallVec::from_slice(nodes[v as usize].slice());
-    let at = kept.iter().position(|&x| x == w).expect("w is a neighbour of v");
+    let at = kept
+        .iter()
+        .position(|&x| x == w)
+        .expect("w is a neighbour of v");
     kept[at] = u;
     nodes[v as usize].set(&kept);
     true
@@ -854,17 +880,23 @@ mod tests {
     /// Unit points at `degrees` on a circle: the graph's distance is the
     /// cosine one, so nearness is the angle between them.
     fn on_circle(degrees: &[f32]) -> crate::source::InMemoryVectorSource {
-        let data = degrees.iter().flat_map(|d| [d.to_radians().cos(), d.to_radians().sin()]).collect();
+        let data = degrees
+            .iter()
+            .flat_map(|d| [d.to_radians().cos(), d.to_radians().sin()])
+            .collect();
         crate::source::InMemoryVectorSource::new(data, 2)
     }
 
     /// A graph of `edges`, every list at most `r`.
     fn graph(edges: &[&[VecId]]) -> Vec<Node> {
-        edges.iter().map(|e| {
-            let mut node = Node::new();
-            node.set(e);
-            node
-        }).collect()
+        edges
+            .iter()
+            .map(|e| {
+                let mut node = Node::new();
+                node.set(e);
+                node
+            })
+            .collect()
     }
 
     /// Every reachable node full (R = 2): the stranded node's nearest one
@@ -881,8 +913,14 @@ mod tests {
     /// neighbour.
     fn sound(nodes: &[Node], n: u32, r: usize) -> u32 {
         for (i, node) in nodes.iter().enumerate() {
-            assert!(node.slice().len() <= r, "node {i} over degree {r}: {nodes:?}");
-            assert!(!node.slice().contains(&(i as VecId)), "node {i} its own neighbour");
+            assert!(
+                node.slice().len() <= r,
+                "node {i} over degree {r}: {nodes:?}"
+            );
+            assert!(
+                !node.slice().contains(&(i as VecId)),
+                "node {i} its own neighbour"
+            );
         }
         reachable_from_medoid(nodes, n, 0).1
     }
@@ -928,25 +966,47 @@ mod tests {
     fn patched(index: &VamanaIndex, deleted: &[u64], r: usize) -> u32 {
         for (i, node) in index.nodes.iter().enumerate() {
             assert!(node.slice().len() <= r, "node {i} over degree {r}");
-            assert!(!node.slice().contains(&(i as VecId)), "node {i} its own neighbour");
+            assert!(
+                !node.slice().contains(&(i as VecId)),
+                "node {i} its own neighbour"
+            );
         }
-        assert!(deleted.iter().all(|d| !index.ids.contains(d)), "a deleted id kept");
+        assert!(
+            deleted.iter().all(|d| !index.ids.contains(d)),
+            "a deleted id kept"
+        );
         reachable_from_medoid(&index.nodes, index.n, index.medoid).1
     }
 
     fn points(degrees: &[f32]) -> Vec<f32> {
-        degrees.iter().flat_map(|d| [d.to_radians().cos(), d.to_radians().sin()]).collect()
+        degrees
+            .iter()
+            .flat_map(|d| [d.to_radians().cos(), d.to_radians().sin()])
+            .collect()
     }
 
     /// A delete-patch whose re-prune drops the survivor that only the deleted
     /// row reached: every survivor stays reachable.
     #[test]
     fn a_delete_patch_leaves_every_survivor_reachable() {
-        let cfg = VamanaConfig { r: 2, alpha2: 1.2, ..VamanaConfig::default() };
+        let cfg = VamanaConfig {
+            r: 2,
+            alpha2: 1.2,
+            ..VamanaConfig::default()
+        };
         let adj = graph(&[&[1, 4], &[2, 3], &[0, 4], &[0, 4], &[0, 2]]);
         assert_eq!(reachable_from_medoid(&adj, 5, 0).1, 5, "fixture");
         let dead = [false, true, false, false, false];
-        let index = patch_graph(points(&[0.0, 60.0, 10.0, 15.0, 5.0]), (0..5).collect(), adj, &dead, 0, 2, 16, &cfg);
+        let index = patch_graph(
+            points(&[0.0, 60.0, 10.0, 15.0, 5.0]),
+            (0..5).collect(),
+            adj,
+            &dead,
+            0,
+            2,
+            16,
+            &cfg,
+        );
         assert_eq!(index.n, 4);
         assert_eq!(patched(&index, &[1], 2), 4);
     }
@@ -955,12 +1015,34 @@ mod tests {
     /// down to a single survivor.
     #[test]
     fn a_delete_patch_of_the_medoid_leaves_every_survivor_reachable() {
-        let cfg = VamanaConfig { r: 2, alpha2: 1.2, ..VamanaConfig::default() };
+        let cfg = VamanaConfig {
+            r: 2,
+            alpha2: 1.2,
+            ..VamanaConfig::default()
+        };
         let adj = graph(&[&[1, 4], &[2, 3], &[0, 4], &[0, 4], &[0, 2]]);
         let dead = [true, false, false, false, false];
-        let index = patch_graph(points(&[0.0, 60.0, 10.0, 15.0, 5.0]), (0..5).collect(), adj, &dead, 0, 2, 16, &cfg);
+        let index = patch_graph(
+            points(&[0.0, 60.0, 10.0, 15.0, 5.0]),
+            (0..5).collect(),
+            adj,
+            &dead,
+            0,
+            2,
+            16,
+            &cfg,
+        );
         assert_eq!(patched(&index, &[0], 2), 4);
-        let one = patch_graph(points(&[0.0, 60.0]), vec![0, 1], graph(&[&[1], &[0]]), &[true, false], 0, 2, 16, &cfg);
+        let one = patch_graph(
+            points(&[0.0, 60.0]),
+            vec![0, 1],
+            graph(&[&[1], &[0]]),
+            &[true, false],
+            0,
+            2,
+            16,
+            &cfg,
+        );
         assert_eq!(patched(&one, &[0], 2), 1);
     }
 

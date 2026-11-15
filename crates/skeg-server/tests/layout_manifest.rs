@@ -163,16 +163,32 @@ fn a_legacy_store_is_not_opened_for_writing() {
     let err = LayoutManifest::open_or_migrate(dir.path(), rw(8)).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     assert!(err.to_string().contains("key space"), "{err}");
-    assert!(!dir.path().join("LAYOUT").exists(), "a refused store adopted a manifest");
+    assert!(
+        !dir.path().join("LAYOUT").exists(),
+        "a refused store adopted a manifest"
+    );
 }
 
 #[test]
 fn a_new_store_uses_the_owner_prefixed_key_space() {
     let dir = tempfile::TempDir::new().unwrap();
-    assert!(LayoutManifest::open_or_migrate(dir.path(), rw(2)).unwrap().owner_prefixed_keys());
+    assert!(
+        LayoutManifest::open_or_migrate(dir.path(), rw(2))
+            .unwrap()
+            .owner_prefixed_keys()
+    );
     legacy_store(dir.path(), 2);
-    assert!(LayoutManifest::open_or_migrate(dir.path(), OpenMode::ReadOnly).unwrap().owner_prefixed_keys());
-    assert!(LayoutManifest::open_or_migrate(dir.path(), rw(2)).unwrap().owner_prefixed_keys(), "reopened");
+    assert!(
+        LayoutManifest::open_or_migrate(dir.path(), OpenMode::ReadOnly)
+            .unwrap()
+            .owner_prefixed_keys()
+    );
+    assert!(
+        LayoutManifest::open_or_migrate(dir.path(), rw(2))
+            .unwrap()
+            .owner_prefixed_keys(),
+        "reopened"
+    );
 }
 
 /// A manifest without the key-space flag: written by a build before it.
@@ -203,7 +219,10 @@ fn a_legacy_store_is_readable_without_being_written_to() {
     legacy_store(dir.path(), 8);
     let m = LayoutManifest::open_or_migrate(dir.path(), OpenMode::ReadOnly).unwrap();
     assert_eq!(m.shard_count(), sc(8));
-    assert!(!m.owner_prefixed_keys(), "a legacy store is the old key space");
+    assert!(
+        !m.owner_prefixed_keys(),
+        "a legacy store is the old key space"
+    );
     assert!(
         !dir.path().join("LAYOUT").exists(),
         "a read-only open must leave the store exactly as it found it"

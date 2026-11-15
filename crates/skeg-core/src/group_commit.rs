@@ -138,7 +138,9 @@ impl GroupCommitter {
                 CommitterImpl::PerFile(PerFileCommitter::start(file, initial_offset, hold))
             }
             skeg_platform::DurabilityModel::DeviceGlobal => {
-                let entry = SharedCommitter::global().attach_held(file, initial_offset, hold, room).await;
+                let entry = SharedCommitter::global()
+                    .attach_held(file, initial_offset, hold, room)
+                    .await;
                 CommitterImpl::DeviceGlobal(entry)
             }
         };
@@ -150,11 +152,21 @@ impl GroupCommitter {
     /// none.
     #[must_use]
     pub fn task_cell() -> u64 {
-        fn future<F>(_: fn(Option<Box<dyn Send>>, Arc<PlatformFile>, mpsc::UnboundedReceiver<Msg>, u64, Arc<std::sync::atomic::AtomicU64>) -> F) -> u64 {
+        fn future<F>(
+            _: fn(
+                Option<Box<dyn Send>>,
+                Arc<PlatformFile>,
+                mpsc::UnboundedReceiver<Msg>,
+                u64,
+                Arc<std::sync::atomic::AtomicU64>,
+            ) -> F,
+        ) -> u64 {
             std::mem::size_of::<F>() as u64
         }
         match skeg_platform::resolve_durability_model() {
-            skeg_platform::DurabilityModel::PerFile => crate::vlog::TASK_HEADER + future(committer_task),
+            skeg_platform::DurabilityModel::PerFile => {
+                crate::vlog::TASK_HEADER + future(committer_task)
+            }
             skeg_platform::DurabilityModel::DeviceGlobal => 0,
         }
     }
@@ -173,7 +185,9 @@ impl GroupCommitter {
     /// no registration; an append is refused, a flush has nothing to do.
     #[must_use]
     pub fn read_only(frontier: u64) -> Self {
-        Self { inner: CommitterImpl::ReadOnly(frontier) }
+        Self {
+            inner: CommitterImpl::ReadOnly(frontier),
+        }
     }
 
     /// Where the next append will land: the offset this committer has reached.
@@ -232,7 +246,10 @@ impl GroupCommitter {
             CommitterImpl::DeviceGlobal(c) => c.append(data, durability, hold).await,
             CommitterImpl::ReadOnly(_) => {
                 drop((data, durability, hold));
-                Err(io::Error::new(io::ErrorKind::PermissionDenied, "an append to a store opened read-only"))
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "an append to a store opened read-only",
+                ))
             }
         }
     }

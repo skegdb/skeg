@@ -18,25 +18,25 @@ mod auth_admission;
 // `take`, `close` and `counts` serve the module's tests and the Loom and Kani
 // harnesses that compile the file on its own; shutdown here reaches waiters
 // through the server's own signal, not `close`.
-#[allow(dead_code)]
-mod password_queue;
 pub mod bind_policy;
-mod preauth_gate;
 mod capabilities;
 pub mod catalog_intent;
-pub mod convert;
 pub mod conversion_marker;
+pub mod convert;
 pub mod diag_timing;
 #[cfg(all(test, feature = "diag-timing"))]
 mod diag_timing_tests;
 pub mod failpoint;
 pub mod handler;
 pub mod ingress;
-mod native_flags;
 pub mod layout_manifest;
 pub mod memory;
+mod native_flags;
+#[allow(dead_code)]
+mod password_queue;
 pub mod payload;
 pub mod payload_disk;
+mod preauth_gate;
 pub mod quota;
 pub mod resp3_handler;
 pub mod router;
@@ -76,7 +76,8 @@ pub fn memory_on_this_platform(
     ingress: IngressSettings,
 ) -> Result<(std::sync::Arc<memory::MemoryGovernor>, IngressCap), String> {
     let governor = memory::MemoryGovernor::platform(limit, reserve)?;
-    let cap = IngressBudget::configured_cap(&governor, ingress, resp3_handler::MAX_CONN_BUFFER as u64)?;
+    let cap =
+        IngressBudget::configured_cap(&governor, ingress, resp3_handler::MAX_CONN_BUFFER as u64)?;
     Ok((std::sync::Arc::new(governor), cap))
 }
 pub use quota::{TenantLimits, TenantQos, TenantVectorQuota};
@@ -208,8 +209,20 @@ impl Server {
         mmap_graph: bool,
         tier: QuantKind,
     ) -> std::io::Result<Self> {
-        let memory = Arc::new(memory::MemoryGovernor::platform(None, None).map_err(std::io::Error::other)?);
-        Self::bind_full_governed(addr, data_dir, n_shards, workers, mmap_tier, mmap_graph, tier, memory, IngressSettings::default()).await
+        let memory =
+            Arc::new(memory::MemoryGovernor::platform(None, None).map_err(std::io::Error::other)?);
+        Self::bind_full_governed(
+            addr,
+            data_dir,
+            n_shards,
+            workers,
+            mmap_tier,
+            mmap_graph,
+            tier,
+            memory,
+            IngressSettings::default(),
+        )
+        .await
     }
 
     /// [`bind_full_mmap`](Self::bind_full_mmap) under the governor the
@@ -234,16 +247,20 @@ impl Server {
         // be served (see bind_serve_full_mmap for the phantom-stall rationale).
         // The server's runtime owns the routed writes' pool for the
         // governor's life.
-        shard::open_routed_scope(&memory, tokio::runtime::Handle::current()).map_err(std::io::Error::other)?;
+        shard::open_routed_scope(&memory, tokio::runtime::Handle::current())
+            .map_err(std::io::Error::other)?;
         let shards = ShardSet::open_mode_full_governed(
             data_dir, n_shards, false, tier, workers, mmap_tier, mmap_graph, memory,
         )?;
         let listener = TcpListener::bind(addr).await?;
-        let ingress = Arc::new(ingress::IngressBudget::configured(
-            Arc::clone(shards.memory()),
-            ingress,
-            resp3_handler::MAX_CONN_BUFFER as u64,
-        ).map_err(std::io::Error::other)?);
+        let ingress = Arc::new(
+            ingress::IngressBudget::configured(
+                Arc::clone(shards.memory()),
+                ingress,
+                resp3_handler::MAX_CONN_BUFFER as u64,
+            )
+            .map_err(std::io::Error::other)?,
+        );
         ingress.register_metrics();
         Ok(Self {
             listener,
@@ -336,7 +353,12 @@ impl Server {
     /// process's: while one with other settings is still in use, by a
     /// listener, a waiter or a job, running this server is refused.
     #[must_use]
-    pub fn with_password_queue(mut self, waiters: usize, per_source: usize, wait: Duration) -> Self {
+    pub fn with_password_queue(
+        mut self,
+        waiters: usize,
+        per_source: usize,
+        wait: Duration,
+    ) -> Self {
         self.password_queue = Some((waiters, per_source, wait));
         self
     }
@@ -411,8 +433,19 @@ impl Server {
         mmap_tier: bool,
         mmap_graph: bool,
     ) -> std::io::Result<Self> {
-        let memory = Arc::new(memory::MemoryGovernor::platform(None, None).map_err(std::io::Error::other)?);
-        Self::bind_serve_governed(addr, data_dir, tier, workers, mmap_tier, mmap_graph, memory, IngressSettings::default()).await
+        let memory =
+            Arc::new(memory::MemoryGovernor::platform(None, None).map_err(std::io::Error::other)?);
+        Self::bind_serve_governed(
+            addr,
+            data_dir,
+            tier,
+            workers,
+            mmap_tier,
+            mmap_graph,
+            memory,
+            IngressSettings::default(),
+        )
+        .await
     }
 
     /// [`bind_serve_full_mmap`](Self::bind_serve_full_mmap) under the
@@ -450,15 +483,21 @@ impl Server {
             )?;
             let n = layout.shard_count().get();
             tracing::info!("serve mode: {n} shard(s) declared by the store");
-            shard::open_routed_scope(&memory, tokio::runtime::Handle::current()).map_err(std::io::Error::other)?;
-            ShardSet::open_mode_full_governed(data_dir, n, true, tier, workers, mmap_tier, mmap_graph, memory)?
+            shard::open_routed_scope(&memory, tokio::runtime::Handle::current())
+                .map_err(std::io::Error::other)?;
+            ShardSet::open_mode_full_governed(
+                data_dir, n, true, tier, workers, mmap_tier, mmap_graph, memory,
+            )?
         };
         let listener = TcpListener::bind(addr).await?;
-        let ingress = Arc::new(ingress::IngressBudget::configured(
-            Arc::clone(shards.memory()),
-            ingress,
-            resp3_handler::MAX_CONN_BUFFER as u64,
-        ).map_err(std::io::Error::other)?);
+        let ingress = Arc::new(
+            ingress::IngressBudget::configured(
+                Arc::clone(shards.memory()),
+                ingress,
+                resp3_handler::MAX_CONN_BUFFER as u64,
+            )
+            .map_err(std::io::Error::other)?,
+        );
         ingress.register_metrics();
         Ok(Self {
             listener,
@@ -609,7 +648,11 @@ impl Server {
         // held to the end of the run: refused, with nothing served, while one
         // with other settings is still in use.
         let password_settings = match password_queue {
-            Some((waiters, per_source, wait)) => auth_admission::PasswordSettings { waiters, per_source, wait },
+            Some((waiters, per_source, wait)) => auth_admission::PasswordSettings {
+                waiters,
+                per_source,
+                wait,
+            },
             None => auth_admission::PasswordSettings {
                 waiters: DEFAULT_PASSWORD_WAITERS,
                 per_source: derived_password_waiters_per_source(DEFAULT_PASSWORD_WAITERS),
@@ -617,9 +660,10 @@ impl Server {
             },
         };
         let passwords = match (protocol, &tenant_backend) {
-            (WireProtocol::Resp3, Some(_)) => {
-                Some(auth_admission::passwords(password_settings).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?)
-            }
+            (WireProtocol::Resp3, Some(_)) => Some(
+                auth_admission::passwords(password_settings)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+            ),
             _ => None,
         };
         let fds = raise_descriptor_limit();
@@ -732,7 +776,10 @@ impl Server {
                         #[cfg(any(test, feature = "failpoints"))]
                         let _alive = RefusalAlive::new(&fp_key);
                         #[cfg(any(test, feature = "failpoints"))]
-                        crate::gate_at!(crate::failpoint::PlacementFailpoint::RefusalAnswering, &*fp_key);
+                        crate::gate_at!(
+                            crate::failpoint::PlacementFailpoint::RefusalAnswering,
+                            &*fp_key
+                        );
                         answer.await;
                     });
                     continue;
@@ -741,19 +788,32 @@ impl Server {
             // A connection to a strict backend takes its unauthenticated
             // place here, before its task exists; the task owns it from then.
             let strict = matches!(protocol, WireProtocol::Resp3)
-                && tenant_backend.as_ref().is_some_and(|b| matches!(b.anonymous_policy(), AnonymousPolicy::Strict));
+                && tenant_backend
+                    .as_ref()
+                    .is_some_and(|b| matches!(b.anonymous_policy(), AnonymousPolicy::Strict));
             let pre_auth = if strict {
                 match preauth_gate::Gate::admit(&pre_auth_gate, preauth_gate::source_of(peer)) {
-                    Ok(place) => Some(auth_admission::PreAuth::new(accepted_at + pre_auth_deadline, place)),
+                    Ok(place) => Some(auth_admission::PreAuth::new(
+                        accepted_at + pre_auth_deadline,
+                        place,
+                    )),
                     Err(refused) => {
                         skeg_telemetry::tick_counter(match refused {
-                            preauth_gate::Refused::Global => skeg_telemetry::Counter::PreAuthRefusedGlobal,
-                            preauth_gate::Refused::Source => skeg_telemetry::Counter::PreAuthRefusedSource,
+                            preauth_gate::Refused::Global => {
+                                skeg_telemetry::Counter::PreAuthRefusedGlobal
+                            }
+                            preauth_gate::Refused::Source => {
+                                skeg_telemetry::Counter::PreAuthRefusedSource
+                            }
                         });
                         drop(budget);
                         connections.spawn(async move {
                             let _permit = permit;
-                            answer_and_close(stream, format!("-{}\r\n", pre_auth_refusal(refused)).into_bytes()).await;
+                            answer_and_close(
+                                stream,
+                                format!("-{}\r\n", pre_auth_refusal(refused)).into_bytes(),
+                            )
+                            .await;
                         });
                         continue;
                     }
@@ -770,16 +830,39 @@ impl Server {
             connections.spawn(async move {
                 let _permit = permit;
                 #[cfg(any(test, feature = "failpoints"))]
-                crate::gate_at!(crate::failpoint::PlacementFailpoint::ConnectionStarting, &*fp_key);
+                crate::gate_at!(
+                    crate::failpoint::PlacementFailpoint::ConnectionStarting,
+                    &*fp_key
+                );
                 match protocol {
                     WireProtocol::Native => {
-                        auth_admission::under_server(closing, passwords, handle_connection(stream, shards, budget, fp_key, admin_channel)).await;
+                        auth_admission::under_server(
+                            closing,
+                            passwords,
+                            handle_connection(stream, shards, budget, fp_key, admin_channel),
+                        )
+                        .await;
                     }
                     WireProtocol::Resp3 => {
-                        let conn = auth_admission::under_server(closing, passwords, resp3_handler::handle_connection_resp3(stream, shards, backend, budget, fp_key, admin_channel));
+                        let conn = auth_admission::under_server(
+                            closing,
+                            passwords,
+                            resp3_handler::handle_connection_resp3(
+                                stream,
+                                shards,
+                                backend,
+                                budget,
+                                fp_key,
+                                admin_channel,
+                            ),
+                        );
                         match pre_auth {
                             Some(pre_auth) => {
-                                until_signed_in_or(auth_admission::under_pre_auth(Arc::clone(&pre_auth), conn), &pre_auth).await;
+                                until_signed_in_or(
+                                    auth_admission::under_pre_auth(Arc::clone(&pre_auth), conn),
+                                    &pre_auth,
+                                )
+                                .await;
                             }
                             None => conn.await,
                         }
@@ -945,7 +1028,9 @@ async fn answer_and_close(mut stream: TcpStream, bytes: Vec<u8>) {
 fn pre_auth_refusal(refused: preauth_gate::Refused) -> &'static str {
     match refused {
         preauth_gate::Refused::Global => "NOAUTH too many unauthenticated connections",
-        preauth_gate::Refused::Source => "NOAUTH too many unauthenticated connections from this address",
+        preauth_gate::Refused::Source => {
+            "NOAUTH too many unauthenticated connections from this address"
+        }
     }
 }
 
@@ -956,7 +1041,9 @@ struct RefusalAlive(String);
 #[cfg(any(test, feature = "failpoints"))]
 impl RefusalAlive {
     fn new(key: &str) -> Self {
-        let mut alive = crate::failpoint::REFUSAL_ANSWERS_ALIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut alive = crate::failpoint::REFUSAL_ANSWERS_ALIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *alive.entry(key.to_owned()).or_default() += 1;
         Self(key.to_owned())
     }
@@ -965,7 +1052,9 @@ impl RefusalAlive {
 #[cfg(any(test, feature = "failpoints"))]
 impl Drop for RefusalAlive {
     fn drop(&mut self) {
-        let mut alive = crate::failpoint::REFUSAL_ANSWERS_ALIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut alive = crate::failpoint::REFUSAL_ANSWERS_ALIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(n) = alive.get_mut(&self.0) {
             *n -= 1;
         }
@@ -997,7 +1086,10 @@ fn pre_auth_gate(limits: preauth_gate::Limits) -> Arc<preauth_gate::Gate<std::ne
 
 fn derived_pre_auth_limits(max_connections: usize) -> preauth_gate::Limits {
     let global = derived_pre_auth_connections(max_connections);
-    preauth_gate::Limits { global, per_source: derived_pre_auth_connections_per_source(global) }
+    preauth_gate::Limits {
+        global,
+        per_source: derived_pre_auth_connections_per_source(global),
+    }
 }
 
 // The defaults the resolver derives when a key is absent, and a server built
@@ -1078,7 +1170,10 @@ pub fn install_max_fds(fds: u64) -> Result<(), u64> {
 /// The installed drain deadline; without one, `SKEG_SHUTDOWN_TIMEOUT_MS`
 /// (above zero), else the default.
 pub fn shutdown_timeout() -> Duration {
-    SHUTDOWN_TIMEOUT.get().copied().unwrap_or_else(shutdown_timeout_from_env)
+    SHUTDOWN_TIMEOUT
+        .get()
+        .copied()
+        .unwrap_or_else(shutdown_timeout_from_env)
 }
 
 /// The installed descriptor target; without one, `SKEG_MAX_FDS`, else the
@@ -1241,7 +1336,11 @@ pub(crate) mod counting_allocator {
             }
             let watch = WATCH.load(Ordering::Acquire);
             unsafe { base.cast::<u64>().write(watch) };
-            unsafe { base.cast::<u64>().add(1).write(site_trace::made(layout.size())) };
+            unsafe {
+                base.cast::<u64>()
+                    .add(1)
+                    .write(site_trace::made(layout.size()))
+            };
             if watch != 0 {
                 margin_moved(-(layout.size() as i64), deficit_trace::ALLOC);
             }
@@ -1251,7 +1350,9 @@ pub(crate) mod counting_allocator {
 
         unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
             // A layout that was allocated was tagged once already.
-            let Some((full, head)) = tagged(layout) else { std::process::abort() };
+            let Some((full, head)) = tagged(layout) else {
+                std::process::abort()
+            };
             let base = unsafe { pointer.sub(head) };
             let watch = unsafe { base.cast::<u64>().read() };
             if watch != 0 && watch == WATCH.load(Ordering::Acquire) {
@@ -1264,7 +1365,9 @@ pub(crate) mod counting_allocator {
 
         unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
             // A layout that was allocated was tagged once already.
-            let Some((full, head)) = tagged(layout) else { std::process::abort() };
+            let Some((full, head)) = tagged(layout) else {
+                std::process::abort()
+            };
             let Some(grown) = new_size.checked_add(head) else {
                 return std::ptr::null_mut();
             };
@@ -1283,7 +1386,11 @@ pub(crate) mod counting_allocator {
             if watch != 0 {
                 // A block the watch counted moves by the difference; one
                 // from before it is new to it, whole.
-                let counted = if was == watch { layout.size() as i64 } else { 0 };
+                let counted = if was == watch {
+                    layout.size() as i64
+                } else {
+                    0
+                };
                 margin_moved(counted - new_size as i64, deficit_trace::ALLOC);
             }
             add(new_size as isize - layout.size() as isize);
@@ -1316,7 +1423,11 @@ pub(crate) mod counting_allocator {
     /// [`excess_over`], `aside` bytes counted as held from the start: the
     /// part of the credit that pays for memory this watch does not see
     /// freed, so the rest has to cover what it sees.
-    pub fn excess_over_beside(governor: &crate::memory::MemoryGovernor, aside: isize, f: impl FnOnce()) -> isize {
+    pub fn excess_over_beside(
+        governor: &crate::memory::MemoryGovernor,
+        aside: isize,
+        f: impl FnOnce(),
+    ) -> isize {
         /// Disarms the watch however the call ends, unwinding included: the
         /// governor it points to may not outlive it.
         struct Disarm;
@@ -1327,7 +1438,10 @@ pub(crate) mod counting_allocator {
         }
         // One watch at a time: a nested one would reset the excess and
         // disarm the outer watch on its way out. Refused before touching it.
-        assert!(WATCHED.with(|w| w.get().is_none()), "a watch inside a watch");
+        assert!(
+            WATCHED.with(|w| w.get().is_none()),
+            "a watch inside a watch"
+        );
         let base = LIVE.with(Cell::get) - aside;
         EXCESS.with(|e| e.set(0));
         WATCHED.with(|w| w.set(Some((std::ptr::from_ref(governor), base))));
@@ -1387,7 +1501,8 @@ pub(crate) mod counting_allocator {
 
     /// The governor a [`ProcessWatch`] checks the process against; while a
     /// watch is being set up, [`ARMING`], which matches no governor.
-    static WATCHED_GOVERNOR: AtomicPtr<crate::memory::MemoryGovernor> = AtomicPtr::new(std::ptr::null_mut());
+    static WATCHED_GOVERNOR: AtomicPtr<crate::memory::MemoryGovernor> =
+        AtomicPtr::new(std::ptr::null_mut());
     /// The watch blocks are tagged with now; zero for none.
     static WATCH: AtomicU64 = AtomicU64::new(0);
     /// The last watch's number: each one is new, so a block a finished
@@ -1429,7 +1544,10 @@ pub(crate) mod counting_allocator {
 
     impl TraceGate {
         pub const fn new() -> Self {
-            Self { armed: std::sync::atomic::AtomicBool::new(false), writers: std::sync::atomic::AtomicUsize::new(0) }
+            Self {
+                armed: std::sync::atomic::AtomicBool::new(false),
+                writers: std::sync::atomic::AtomicUsize::new(0),
+            }
         }
 
         /// Count in; `false`, counted out again, when the trace is closed.
@@ -1445,7 +1563,8 @@ pub(crate) mod counting_allocator {
 
         /// Count out, after the last write.
         fn leave(&self) {
-            self.writers.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            self.writers
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
 
         fn wait_for_writers(&self) {
@@ -1492,7 +1611,10 @@ pub(crate) mod counting_allocator {
             // thread's stack: its top and its size, plain reads.
             let (high, size) = unsafe {
                 let t = pthread_self();
-                (pthread_get_stackaddr_np(t) as usize, pthread_get_stacksize_np(t))
+                (
+                    pthread_get_stackaddr_np(t) as usize,
+                    pthread_get_stacksize_np(t),
+                )
             };
             let low = high.saturating_sub(size);
             let mut fp: usize;
@@ -1537,7 +1659,12 @@ pub(crate) mod counting_allocator {
     }
 
     fn frames_text(frames: &[usize]) -> String {
-        frames.iter().take_while(|a| **a != 0).map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(" ")
+        frames
+            .iter()
+            .take_while(|a| **a != 0)
+            .map(|a| format!("{a:#x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Where a watch's deficit grew: each time it reaches a new most, the
@@ -1691,7 +1818,9 @@ pub(crate) mod counting_allocator {
     /// `SKEG_SITE_TRACE`; a qualification runs with it closed.
     pub mod site_trace {
         use std::cell::UnsafeCell;
-        use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+        use std::sync::atomic::{
+            AtomicBool, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+        };
 
         const SITES: usize = 4096;
         const FRAMES: usize = 24;
@@ -1816,7 +1945,10 @@ pub(crate) mod counting_allocator {
             if now < T.copied_at.load(Ordering::Relaxed) + STEP || !T.gate.enter() {
                 return;
             }
-            if T.copying.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            if T.copying
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
                 if now >= T.copied_at.load(Ordering::Relaxed) + STEP {
                     for i in 0..SITES {
                         T.at_peak[i].store(T.live[i].load(Ordering::Relaxed), Ordering::Relaxed);
@@ -1839,7 +1971,12 @@ pub(crate) mod counting_allocator {
                 .map(|i| {
                     // SAFETY: closed and waited out; site `i` is ready.
                     let frames = unsafe { (*T.frames.get())[i] };
-                    (T.at_peak[i].load(Ordering::Relaxed), T.most[i].load(Ordering::Relaxed), T.live[i].load(Ordering::Relaxed), frames)
+                    (
+                        T.at_peak[i].load(Ordering::Relaxed),
+                        T.most[i].load(Ordering::Relaxed),
+                        T.live[i].load(Ordering::Relaxed),
+                        frames,
+                    )
                 })
                 .filter(|s| s.0 != 0 || s.1 != 0)
                 .collect();
@@ -1852,7 +1989,10 @@ pub(crate) mod counting_allocator {
                 T.full.load(Ordering::Relaxed)
             );
             for (at_peak, most, end, frames) in &sites {
-                eprintln!("SITE {label} at_peak={at_peak} most={most} end={end} {}", super::frames_text(frames));
+                eprintln!(
+                    "SITE {label} at_peak={at_peak} most={most} end={end} {}",
+                    super::frames_text(frames)
+                );
             }
         }
     }
@@ -1884,17 +2024,26 @@ pub(crate) mod counting_allocator {
                 tx.send(()).unwrap();
                 read
             });
-            assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "the trace closed with a writer inside its slot");
+            assert!(
+                rx.recv_timeout(Duration::from_millis(300)).is_err(),
+                "the trace closed with a writer inside its slot"
+            );
             log.hold_after_slot.store(false, Ordering::Release);
             writer.join().unwrap();
             let (events, lost) = closer.join().unwrap();
             assert_eq!(lost, 0);
             assert_eq!(events.len(), 1, "{events:?}");
-            assert_eq!((events[0].kind, events[0].deficit, events[0].bytes), (CREDIT, 7, 9));
+            assert_eq!(
+                (events[0].kind, events[0].deficit, events[0].bytes),
+                (CREDIT, 7, 9)
+            );
             // Closed: a later writer writes nothing.
             log.record(ALLOC, 1, 1);
             log.arm();
-            assert!(log.close().0.is_empty(), "a write after the close, or the reopen kept the last trace's events");
+            assert!(
+                log.close().0.is_empty(),
+                "a write after the close, or the reopen kept the last trace's events"
+            );
         }
 
         /// Past the log's room events are counted as lost, not overwritten.
@@ -1940,9 +2089,19 @@ pub(crate) mod counting_allocator {
             MARGIN.store(credit, Ordering::Release);
             LOWEST.store(credit.min(0), Ordering::Release);
             let unwatched = process_live_bytes();
-            WATCHED_GOVERNOR.store(std::sync::Arc::as_ptr(governor).cast_mut(), Ordering::Release);
-            WATCH.store(WATCHES.fetch_add(1, Ordering::AcqRel) + 1, Ordering::Release);
-            Self { _governor: std::sync::Arc::clone(governor), unwatched, credit }
+            WATCHED_GOVERNOR.store(
+                std::sync::Arc::as_ptr(governor).cast_mut(),
+                Ordering::Release,
+            );
+            WATCH.store(
+                WATCHES.fetch_add(1, Ordering::AcqRel) + 1,
+                Ordering::Release,
+            );
+            Self {
+                _governor: std::sync::Arc::clone(governor),
+                unwatched,
+                credit,
+            }
         }
 
         #[must_use]

@@ -54,7 +54,9 @@ fn fold_over_a_later_flush(case: &str) {
         .iter()
         .flat_map(|id| (0..dim).map(move |j| ((*id as usize * 8 + j) % 97) as f32 / 97.0 + 0.01))
         .collect();
-    VamanaIndex::build(vectors, ids, dim, &VamanaConfig::default()).save(&dir).unwrap();
+    VamanaIndex::build(vectors, ids, dim, &VamanaConfig::default())
+        .save(&dir)
+        .unwrap();
     let mut index = DiskVamanaIndex::open(&dir).unwrap();
     index.set_auto_flush(false);
     index.insert(1000, &[0.25; 8]).unwrap();
@@ -73,20 +75,38 @@ fn fold_over_a_later_flush(case: &str) {
         assert!(index.delete(2000).unwrap());
         live -= 1;
     }
-    index.consolidate_finish(fold.build(&dir).unwrap()).unwrap().expect_clean();
+    index
+        .consolidate_finish(fold.build(&dir).unwrap())
+        .unwrap()
+        .expect_clean();
     assert_eq!(index.live_ids().len(), live, "{case}: fixture");
     assert_eq!(index.len(), live, "{case}: live count after the fold");
     if case == "abandon" {
         drop(flush);
         index.insert(4000, &[0.9; 8]).unwrap();
         live += 1;
-        assert_eq!(index.len(), live, "{case}: live count after the flush was abandoned");
+        assert_eq!(
+            index.len(),
+            live,
+            "{case}: live count after the flush was abandoned"
+        );
     } else {
-        index.flush_finish(flush.build(&dir).unwrap()).unwrap().expect_clean();
-        assert_eq!(index.len(), live, "{case}: live count after the flush finished");
+        index
+            .flush_finish(flush.build(&dir).unwrap())
+            .unwrap()
+            .expect_clean();
+        assert_eq!(
+            index.len(),
+            live,
+            "{case}: live count after the flush finished"
+        );
     }
     drop(index);
-    assert_eq!(DiskVamanaIndex::open(&dir).unwrap().len(), live, "{case}: live count after a reopen");
+    assert_eq!(
+        DiskVamanaIndex::open(&dir).unwrap().len(),
+        live,
+        "{case}: live count after a reopen"
+    );
 }
 
 #[test]

@@ -246,8 +246,18 @@ impl VectorSource {
     }
 }
 
-fn defect(file: &Path, offset: Option<usize>, kind: DefectKind, detail: impl Into<String>) -> Defect {
-    Defect { file: file.to_path_buf(), offset: offset.map(|o| o as u64), kind, detail: detail.into() }
+fn defect(
+    file: &Path,
+    offset: Option<usize>,
+    kind: DefectKind,
+    detail: impl Into<String>,
+) -> Defect {
+    Defect {
+        file: file.to_path_buf(),
+        offset: offset.map(|o| o as u64),
+        kind,
+        detail: detail.into(),
+    }
 }
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
@@ -279,10 +289,18 @@ pub fn decode_registry(file: &Path, bytes: &[u8]) -> (Registry, Vec<Defect>) {
     } else {
         (RegistryFormat::Legacy, 0)
     };
-    let mut reg = Registry { format, entries: Vec::new() };
+    let mut reg = Registry {
+        format,
+        entries: Vec::new(),
+    };
     let mut defects = Vec::new();
     if bytes.len() < pos + 4 {
-        defects.push(defect(file, Some(pos), DefectKind::RegistryTruncated, "no entry count"));
+        defects.push(defect(
+            file,
+            Some(pos),
+            DefectKind::RegistryTruncated,
+            "no entry count",
+        ));
         return (reg, defects);
     }
     let count = u32_at(bytes, pos);
@@ -323,18 +341,38 @@ pub fn decode_registry(file: &Path, bytes: &[u8]) -> (Registry, Vec<Defect>) {
             0
         };
         let Ok(name) = std::str::from_utf8(raw) else {
-            defects.push(defect(file, Some(at), DefectKind::RegistryNameNotUtf8, format!("entry {n}")));
+            defects.push(defect(
+                file,
+                Some(at),
+                DefectKind::RegistryNameNotUtf8,
+                format!("entry {n}"),
+            ));
             continue;
         };
         if !safe_name(name) {
-            defects.push(defect(file, Some(at), DefectKind::RegistryNameUnsafe, format!("entry {n}: {name:?}")));
+            defects.push(defect(
+                file,
+                Some(at),
+                DefectKind::RegistryNameUnsafe,
+                format!("entry {n}: {name:?}"),
+            ));
             continue;
         }
         if !seen.insert(name.to_owned()) {
-            defects.push(defect(file, Some(at), DefectKind::RegistryDuplicateName, name));
+            defects.push(defect(
+                file,
+                Some(at),
+                DefectKind::RegistryDuplicateName,
+                name,
+            ));
             continue;
         }
-        reg.entries.push(RegistryEntry { name: name.to_owned(), dim, kind, generation });
+        reg.entries.push(RegistryEntry {
+            name: name.to_owned(),
+            dim,
+            kind,
+            generation,
+        });
     }
     if pos < bytes.len() {
         defects.push(defect(
@@ -350,7 +388,12 @@ pub fn decode_registry(file: &Path, bytes: &[u8]) -> (Registry, Vec<Defect>) {
 /// `(count, dim)` from a base file's header.
 fn base_header(file: &Path, bytes: &[u8], magic: u32) -> Result<(usize, usize), Defect> {
     if bytes.len() < HEADER_LEN || u32_at(bytes, 0) != magic || u32_at(bytes, 4) != FORMAT_VERSION {
-        return Err(defect(file, Some(0), DefectKind::BadHeader, "not a version-1 header of this file"));
+        return Err(defect(
+            file,
+            Some(0),
+            DefectKind::BadHeader,
+            "not a version-1 header of this file",
+        ));
     }
     let (n, dim) = (u32_at(bytes, 8) as usize, u32_at(bytes, 12) as usize);
     if dim == 0 {
@@ -361,25 +404,46 @@ fn base_header(file: &Path, bytes: &[u8], magic: u32) -> Result<(usize, usize), 
 
 /// The exact length a file must have, `None` if it cannot be computed.
 fn exact_len(parts: &[(usize, usize)]) -> Option<usize> {
-    parts.iter().try_fold(HEADER_LEN, |acc, (n, each)| n.checked_mul(*each).and_then(|b| acc.checked_add(b)))
+    parts.iter().try_fold(HEADER_LEN, |acc, (n, each)| {
+        n.checked_mul(*each).and_then(|b| acc.checked_add(b))
+    })
 }
 
 /// The base from its two files: ids from the graph, rows from the vectors,
 /// row `i` belonging to id `i`. Both files must be exactly as long as their
 /// headers say, agree with each other, and name each id once.
 #[cfg(test)]
-pub fn decode_base(graph_file: &Path, graph: &[u8], vectors_file: &Path, vectors: &[u8]) -> Result<Base, Defect> {
+pub fn decode_base(
+    graph_file: &Path,
+    graph: &[u8],
+    vectors_file: &Path,
+    vectors: &[u8],
+) -> Result<Base, Defect> {
     let (n, dim) = base_header(graph_file, graph, GRAPH_MAGIC)?;
     let (vn, vdim) = base_header(vectors_file, vectors, VECTORS_MAGIC)?;
     if vdim != dim {
-        return Err(defect(vectors_file, Some(12), DefectKind::DimMismatch, format!("dim {vdim}, the graph's {dim}")));
+        return Err(defect(
+            vectors_file,
+            Some(12),
+            DefectKind::DimMismatch,
+            format!("dim {vdim}, the graph's {dim}"),
+        ));
     }
     if vn != n {
-        return Err(defect(vectors_file, Some(8), DefectKind::CountMismatch, format!("{vn} rows, the graph's {n}")));
+        return Err(defect(
+            vectors_file,
+            Some(8),
+            DefectKind::CountMismatch,
+            format!("{vn} rows, the graph's {n}"),
+        ));
     }
     for (file, len, want) in [
         (graph_file, graph.len(), exact_len(&[(n, 8), (n, NODE_LEN)])),
-        (vectors_file, vectors.len(), dim.checked_mul(4).and_then(|row| exact_len(&[(n, row)]))),
+        (
+            vectors_file,
+            vectors.len(),
+            dim.checked_mul(4).and_then(|row| exact_len(&[(n, row)])),
+        ),
     ] {
         if want != Some(len) {
             return Err(defect(
@@ -395,12 +459,21 @@ pub fn decode_base(graph_file: &Path, graph: &[u8], vectors_file: &Path, vectors
     for i in 0..n {
         let id = u64_at(graph, HEADER_LEN + i * 8);
         if !seen.insert(id) {
-            return Err(defect(graph_file, Some(HEADER_LEN + i * 8), DefectKind::DuplicateBaseId, format!("id {id}")));
+            return Err(defect(
+                graph_file,
+                Some(HEADER_LEN + i * 8),
+                DefectKind::DuplicateBaseId,
+                format!("id {id}"),
+            ));
         }
         let at = HEADER_LEN + i * dim * 4;
         rows.push((id, (0..dim).map(|k| u32_at(vectors, at + k * 4)).collect()));
     }
-    Ok(Base { dim: dim as u32, versions: vec![0; rows.len()], rows })
+    Ok(Base {
+        dim: dim as u32,
+        versions: vec![0; rows.len()],
+        rows,
+    })
 }
 
 /// A segment's `versions.bin`: one version per row, in row order; absent,
@@ -429,7 +502,12 @@ pub fn decode_wal(file: &Path, bytes: &[u8], dim: u32) -> Result<Wal, Defect> {
     } else if bytes.starts_with(WAL_V2_HEADER) {
         (WalFormat::V2, WAL_V2_HEADER.len())
     } else if bytes.starts_with(b"SKWL") || bytes.first().is_some_and(|b| *b > WAL_DELETE) {
-        return Err(defect(file, Some(0), DefectKind::WalBadHeader, "neither a framed log nor a headerless one"));
+        return Err(defect(
+            file,
+            Some(0),
+            DefectKind::WalBadHeader,
+            "neither a framed log nor a headerless one",
+        ));
     } else {
         (WalFormat::V1, 0)
     };
@@ -437,7 +515,11 @@ pub fn decode_wal(file: &Path, bytes: &[u8], dim: u32) -> Result<Wal, Defect> {
     // id, then in V3 the version: what both ops start with after the op byte.
     let head = if v3 { 1 + 8 + 8 } else { 1 + 8 };
     let vector = (dim as usize).checked_mul(4);
-    let mut wal = Wal { format, records: Vec::new(), torn_tail: None };
+    let mut wal = Wal {
+        format,
+        records: Vec::new(),
+        torn_tail: None,
+    };
     while pos < bytes.len() {
         let left = bytes.len() - pos;
         let body = match bytes[pos] {
@@ -454,16 +536,30 @@ pub fn decode_wal(file: &Path, bytes: &[u8], dim: u32) -> Result<Wal, Defect> {
                         WAL_REF_UNCHANGED | WAL_REF_CLEARED => 1,
                         WAL_REF_BLOB => 9,
                         tag => {
-                            return Err(defect(file, Some(pos + head), DefectKind::WalUnknownRef, format!("tag {tag}")));
+                            return Err(defect(
+                                file,
+                                Some(pos + head),
+                                DefectKind::WalUnknownRef,
+                                format!("tag {tag}"),
+                            ));
                         }
                     }
                 };
                 vector
                     .and_then(|v| v.checked_add(head + reference))
-                    .ok_or_else(|| defect(file, Some(pos), DefectKind::BadHeader, "dim too large"))?
+                    .ok_or_else(|| {
+                        defect(file, Some(pos), DefectKind::BadHeader, "dim too large")
+                    })?
             }
             WAL_DELETE => head,
-            op => return Err(defect(file, Some(pos), DefectKind::WalUnknownOp, format!("op {op}"))),
+            op => {
+                return Err(defect(
+                    file,
+                    Some(pos),
+                    DefectKind::WalUnknownOp,
+                    format!("op {op}"),
+                ));
+            }
         };
         let len = body + if format == WalFormat::V1 { 0 } else { CRC_LEN };
         if left < len {
@@ -472,7 +568,12 @@ pub fn decode_wal(file: &Path, bytes: &[u8], dim: u32) -> Result<Wal, Defect> {
         }
         let rec = &bytes[pos..pos + body];
         if format != WalFormat::V1 && crc32c::crc32c(rec) != u32_at(bytes, pos + body) {
-            return Err(defect(file, Some(pos), DefectKind::WalChecksum, "checksum mismatch"));
+            return Err(defect(
+                file,
+                Some(pos),
+                DefectKind::WalChecksum,
+                "checksum mismatch",
+            ));
         }
         let id = u64_at(rec, 1);
         let version = if v3 { u64_at(rec, 9) } else { 0 };
@@ -483,11 +584,20 @@ pub fn decode_wal(file: &Path, bytes: &[u8], dim: u32) -> Result<Wal, Defect> {
         });
         let op = if rec[0] == WAL_INSERT {
             let at = body - dim as usize * 4;
-            WalOp::Insert { id, vector: (0..dim as usize).map(|k| u32_at(rec, at + k * 4)).collect() }
+            WalOp::Insert {
+                id,
+                vector: (0..dim as usize).map(|k| u32_at(rec, at + k * 4)).collect(),
+            }
         } else {
             WalOp::Delete { id }
         };
-        wal.records.push(WalRecord { offset: pos as u64, len: len as u64, op, version, payload_ref });
+        wal.records.push(WalRecord {
+            offset: pos as u64,
+            len: len as u64,
+            op,
+            version,
+            payload_ref,
+        });
         pos += len;
     }
     Ok(wal)
@@ -498,27 +608,44 @@ pub fn decode_wal(file: &Path, bytes: &[u8], dim: u32) -> Result<Wal, Defect> {
 /// lines. Anything else (bad checksum, a line that is no operation) is a
 /// defect.
 pub fn decode_intents(file: &Path, bytes: &[u8]) -> Result<Vec<String>, Defect> {
-    let bad = |why: &str| defect(file, None, DefectKind::CatalogueIntent, format!("does not read: {why}"));
+    let bad = |why: &str| {
+        defect(
+            file,
+            None,
+            DefectKind::CatalogueIntent,
+            format!("does not read: {why}"),
+        )
+    };
     let text = std::str::from_utf8(bytes).map_err(|_| bad("not UTF-8"))?;
     let body = text
         .strip_prefix(CATALOG_INTENTS_MAGIC)
         .and_then(|r| r.strip_prefix('\n'))
         .ok_or_else(|| bad("no SCI1 header"))?;
-    let (body, crc) = body.rsplit_once("crc=").ok_or_else(|| bad("no checksum line"))?;
-    let crc = crc.strip_suffix('\n').ok_or_else(|| bad("the checksum line does not end"))?;
+    let (body, crc) = body
+        .rsplit_once("crc=")
+        .ok_or_else(|| bad("no checksum line"))?;
+    let crc = crc
+        .strip_suffix('\n')
+        .ok_or_else(|| bad("the checksum line does not end"))?;
     let want = u32::from_str_radix(crc, 16).map_err(|_| bad("the checksum is not hex"))?;
     if crc32c::crc32c(body.as_bytes()) != want {
         return Err(bad("the checksum does not match"));
     }
     let mut ops = Vec::new();
     for line in body.lines() {
-        let (op, name) = line.split_once(' ').ok_or_else(|| bad("a line is not an operation and a name"))?;
+        let (op, name) = line
+            .split_once(' ')
+            .ok_or_else(|| bad("a line is not an operation and a name"))?;
         let name_ok = !name.is_empty()
             && name.len() <= 255
             && !name.contains("..")
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
         if !matches!(op, "create" | "drop") || !name_ok {
-            return Err(bad(&format!("{line:?} is not an operation on an index name")));
+            return Err(bad(&format!(
+                "{line:?} is not an operation on an index name"
+            )));
         }
         ops.push(line.to_owned());
     }
@@ -543,19 +670,28 @@ pub struct Replayed {
 /// apply. A delete leaves a versioned tombstone whether or not a layer holds
 /// the id. A newer layer must not hold a copy older than an earlier one's.
 #[cfg(test)]
-pub fn replay_versioned(file: &Path, base: &Base, runs: &[(u64, Base)], wal: &Wal) -> Result<Replayed, Defect> {
+pub fn replay_versioned(
+    file: &Path,
+    base: &Base,
+    runs: &[(u64, Base)],
+    wal: &Wal,
+) -> Result<Replayed, Defect> {
     // id -> (vector, version) of the newest layer holding it, and the
     // highest version any layer holds.
     let mut held: BTreeMap<u64, (Vec<u32>, u64)> = BTreeMap::new();
     let mut known: BTreeMap<u64, u64> = BTreeMap::new();
-    for (seq, layer) in std::iter::once((None, base)).chain(runs.iter().map(|(s, r)| (Some(*s), r))) {
+    for (seq, layer) in std::iter::once((None, base)).chain(runs.iter().map(|(s, r)| (Some(*s), r)))
+    {
         for ((id, vector), version) in layer.rows.iter().zip(&layer.versions) {
             if known.get(id).is_some_and(|k| *version < *k) {
                 return Err(defect(
                     file,
                     None,
                     DefectKind::VersionOrder,
-                    format!("id {id}: run {seq:?} holds version {version} over an older layer's {}", known[id]),
+                    format!(
+                        "id {id}: run {seq:?} holds version {version} over an older layer's {}",
+                        known[id]
+                    ),
                 ));
             }
             known.insert(*id, *version);
@@ -569,12 +705,16 @@ pub fn replay_versioned(file: &Path, base: &Base, runs: &[(u64, Base)], wal: &Wa
         let (id, v) = match &r.op {
             WalOp::Insert { id, .. } | WalOp::Delete { id } => (*id, r.version),
         };
-        let k = [known.get(&id), delta.get(&id).map(|d| &d.1), tombstones.get(&id)]
-            .into_iter()
-            .flatten()
-            .copied()
-            .max()
-            .unwrap_or(0);
+        let k = [
+            known.get(&id),
+            delta.get(&id).map(|d| &d.1),
+            tombstones.get(&id),
+        ]
+        .into_iter()
+        .flatten()
+        .copied()
+        .max()
+        .unwrap_or(0);
         if v < k {
             continue;
         }
@@ -598,7 +738,11 @@ pub fn replay_versioned(file: &Path, base: &Base, runs: &[(u64, Base)], wal: &Wa
     rows.extend(delta);
     rows.retain(|id, _| !tombstones.contains_key(id));
     refs.retain(|id, _| rows.contains_key(id));
-    Ok(Replayed { rows, tombstones, refs })
+    Ok(Replayed {
+        rows,
+        tombstones,
+        refs,
+    })
 }
 
 /// A semantic router as the routing release kept it beside the shards.
@@ -633,25 +777,42 @@ pub fn decode_router(file: &Path, bytes: &[u8], shards: usize, dim: u32) -> Resu
     };
     let (k, rdim, epoch) = (u32_at(bytes, 8), u32_at(bytes, 12), u64_at(bytes, 16));
     if k as usize != shards || rdim != dim {
-        return Err(bad(Some(8), format!("k {k} dim {rdim}, the store's {shards} shards of dim {dim}")));
+        return Err(bad(
+            Some(8),
+            format!("k {k} dim {rdim}, the store's {shards} shards of dim {dim}"),
+        ));
     }
     let size = router_size(k, rdim, head);
     let want = size.map(|(_, len)| len);
     if want != Some(bytes.len()) {
-        return Err(bad(None, format!("{} bytes, its header implies {want:?}", bytes.len())));
+        return Err(bad(
+            None,
+            format!("{} bytes, its header implies {want:?}", bytes.len()),
+        ));
     }
     let body = bytes.len() - CRC_LEN;
     if crc32c::crc32c(&bytes[..body]) != u32_at(bytes, body) {
         return Err(bad(Some(body), "checksum mismatch".into()));
     }
     let count = size.map_or(0, |(n, _)| n);
-    let centroids = (0..count).map(|i| f32::from_bits(u32_at(bytes, head + i * 4))).collect();
-    Ok(Router { k, dim: rdim, epoch, centroids })
+    let centroids = (0..count)
+        .map(|i| f32::from_bits(u32_at(bytes, head + i * 4)))
+        .collect();
+    Ok(Router {
+        k,
+        dim: rdim,
+        epoch,
+        centroids,
+    })
 }
 
 /// The router of index `name`, if the source routes it: `Ok(None)` without a
 /// sidecar, a defect for one that does not read.
-pub(crate) fn read_router(locks: &SourceLocks, name: &str, dim: u32) -> io::Result<Option<Result<Router, Defect>>> {
+pub(crate) fn read_router(
+    locks: &SourceLocks,
+    name: &str,
+    dim: u32,
+) -> io::Result<Option<Result<Router, Defect>>> {
     let rel = PathBuf::from(format!("router-{name}.bin"));
     Ok(read_file(locks, &rel)?.map(|b| decode_router(&rel, &b, locks.shards().len(), dim)))
 }
@@ -675,10 +836,14 @@ pub fn replay(base: &[(u64, Vec<u32>)], wal: &Wal) -> BTreeMap<u64, Vec<u32>> {
 /// taken for end of file; a file shorter or longer than `len` has changed.
 pub(crate) fn read_exactly(mut r: impl Read, len: u64, file: &Path) -> io::Result<Vec<u8>> {
     let changed = |how: &str| {
-        io::Error::new(io::ErrorKind::InvalidData, format!("{} changed while it was read: {how}", file.display()))
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} changed while it was read: {how}", file.display()),
+        )
     };
     // Whole file in memory; `stream` and `plan` are the bounded readers.
-    let mut buf = Vec::with_capacity(usize::try_from(len).map_err(|_| changed("too large to read"))?);
+    let mut buf =
+        Vec::with_capacity(usize::try_from(len).map_err(|_| changed("too large to read"))?);
     r.by_ref().take(len).read_to_end(&mut buf)?;
     if buf.len() as u64 != len {
         return Err(changed("shorter than its size"));
@@ -751,7 +916,10 @@ pub fn visit_vectors<A>(
             .subdir(sdir.as_os_str())?
             .entries()?
             .into_iter()
-            .filter(|(name, _)| name.as_encoded_bytes().starts_with(INDEX_DIR_PREFIX.as_bytes()))
+            .filter(|(name, _)| {
+                name.as_encoded_bytes()
+                    .starts_with(INDEX_DIR_PREFIX.as_bytes())
+            })
             .collect();
         let rel = sdir.join(REGISTRY);
         let registry = read_file(locks, &rel)?.map(|bytes| {
@@ -779,14 +947,23 @@ pub fn visit_vectors<A>(
                     }
                     drop(held);
                 }
-                Some(kind) => found(defect(&idir, None, DefectKind::NotADirectory, format!("{kind:?}"))),
+                Some(kind) => found(defect(
+                    &idir,
+                    None,
+                    DefectKind::NotADirectory,
+                    format!("{kind:?}"),
+                )),
             }
         }
         for (name, kind) in dirs {
             found(defect(
                 &sdir.join(&name),
                 None,
-                if kind == skeg_platform::Kind::Dir { DefectKind::DirectoryWithoutEntry } else { DefectKind::NotADirectory },
+                if kind == skeg_platform::Kind::Dir {
+                    DefectKind::DirectoryWithoutEntry
+                } else {
+                    DefectKind::NotADirectory
+                },
                 "no registry entry names it",
             ));
         }
@@ -795,13 +972,21 @@ pub fn visit_vectors<A>(
     // One index on every shard: a name registered on some shards and absent
     // (entry and directory) from another has rows no read reaches there. No
     // single shard can report it.
-    let names: BTreeSet<&str> = out.registries.iter().flat_map(|(_, r)| r.iter().flat_map(|r| &r.entries)).map(|e| e.name.as_str()).collect();
+    let names: BTreeSet<&str> = out
+        .registries
+        .iter()
+        .flat_map(|(_, r)| r.iter().flat_map(|r| &r.entries))
+        .map(|e| e.name.as_str())
+        .collect();
     let n = out.registries.len();
     for name in names {
         let on: Vec<usize> = out
             .registries
             .iter()
-            .filter(|(_, r)| r.as_ref().is_some_and(|r| r.entries.iter().any(|e| e.name == name)))
+            .filter(|(_, r)| {
+                r.as_ref()
+                    .is_some_and(|r| r.entries.iter().any(|e| e.name == name))
+            })
             .map(|(s, _)| *s)
             .collect();
         for (shard, _) in out.registries.iter().filter(|(s, _)| !on.contains(s)) {
@@ -809,7 +994,10 @@ pub fn visit_vectors<A>(
                 &PathBuf::from(format!("shard-{shard}")).join(REGISTRY),
                 None,
                 DefectKind::NotOnEveryShard,
-                format!("index {name} is registered on {} of {n} shards and not on shard-{shard}", on.len()),
+                format!(
+                    "index {name} is registered on {} of {n} shards and not on shard-{shard}",
+                    on.len()
+                ),
             ));
         }
     }
@@ -819,7 +1007,12 @@ pub fn visit_vectors<A>(
     if let Some(bytes) = read_file(locks, intents)? {
         match decode_intents(intents, &bytes) {
             Ok(pending) => pending.iter().for_each(|op| {
-                found(defect(intents, None, DefectKind::CatalogueIntent, format!("an unfinished catalogue operation: {op}")));
+                found(defect(
+                    intents,
+                    None,
+                    DefectKind::CatalogueIntent,
+                    format!("an unfinished catalogue operation: {op}"),
+                ));
             }),
             Err(d) => found(d),
         }
@@ -831,7 +1024,9 @@ pub fn visit_vectors<A>(
 #[cfg(test)]
 fn entries_at(locks: &SourceLocks, rel: &Path) -> io::Result<Vec<(OsString, skeg_platform::Kind)>> {
     let mut parts = rel.components();
-    let first = parts.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "an empty path"))?;
+    let first = parts
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "an empty path"))?;
     let mut dir = locks.root.subdir(first.as_os_str())?;
     for part in parts {
         dir = dir.subdir(part.as_os_str())?;
@@ -842,18 +1037,31 @@ fn entries_at(locks: &SourceLocks, rel: &Path) -> io::Result<Vec<(OsString, skeg
 /// A segment (the base, or a run) in `dir`: its graph, vectors and, if
 /// present, versions.
 #[cfg(test)]
-fn read_segment(locks: &SourceLocks, dir: &Path, defects: &mut Vec<Defect>) -> io::Result<Option<Base>> {
+fn read_segment(
+    locks: &SourceLocks,
+    dir: &Path,
+    defects: &mut Vec<Defect>,
+) -> io::Result<Option<Base>> {
     let (gp, vp, sp) = (dir.join(GRAPH), dir.join(VECTORS), dir.join(VERSIONS));
     let mut files = Vec::with_capacity(2);
     for p in [&gp, &vp] {
-        if let Some(b) = read_file(locks, p)? { files.push(b) } else {
-            defects.push(defect(p, None, DefectKind::MissingFile, "a segment always has it"));
+        if let Some(b) = read_file(locks, p)? {
+            files.push(b)
+        } else {
+            defects.push(defect(
+                p,
+                None,
+                DefectKind::MissingFile,
+                "a segment always has it",
+            ));
             return Ok(None);
         }
     }
     let (graph, vectors) = (&files[0], &files[1]);
     let versions = read_file(locks, &sp)?;
-    match decode_base(&gp, graph, &vp, vectors).and_then(|b| with_versions(b, &sp, versions.as_deref())) {
+    match decode_base(&gp, graph, &vp, vectors)
+        .and_then(|b| with_versions(b, &sp, versions.as_deref()))
+    {
         Ok(b) => Ok(Some(b)),
         Err(d) => {
             defects.push(d);
@@ -872,7 +1080,12 @@ fn read_index(
 ) -> io::Result<Option<SourceIndex>> {
     let wp = dir.join(DELTA_LOG);
     let Some(log) = read_file(locks, &wp)? else {
-        defects.push(defect(&wp, None, DefectKind::MissingFile, "an index always has it"));
+        defects.push(defect(
+            &wp,
+            None,
+            DefectKind::MissingFile,
+            "an index always has it",
+        ));
         return Ok(None);
     };
     let current = read_file(locks, &dir.join(CURRENT))?;
@@ -893,16 +1106,32 @@ fn read_index(
     // The live base: a current index's slot, or the directory itself.
     let base_dir = match &current {
         None => dir.to_path_buf(),
-        Some(b) => if let Ok(slot @ ("0" | "1")) = std::str::from_utf8(b).map(str::trim) { dir.join(format!("g{slot}")) } else {
-            defects.push(defect(&dir.join(CURRENT), Some(0), DefectKind::CurrentLayout, "names no slot"));
-            return Ok(None);
-        },
+        Some(b) => {
+            if let Ok(slot @ ("0" | "1")) = std::str::from_utf8(b).map(str::trim) {
+                dir.join(format!("g{slot}"))
+            } else {
+                defects.push(defect(
+                    &dir.join(CURRENT),
+                    Some(0),
+                    DefectKind::CurrentLayout,
+                    "names no slot",
+                ));
+                return Ok(None);
+            }
+        }
     };
     if entry.generation != 0 && !v3 {
-        defects.push(defect(&wp, Some(0), DefectKind::CurrentLayout, "a current index's log is not V3"));
+        defects.push(defect(
+            &wp,
+            Some(0),
+            DefectKind::CurrentLayout,
+            "a current index's log is not V3",
+        ));
         return Ok(None);
     }
-    let Some(base) = read_segment(locks, &base_dir, defects)? else { return Ok(None) };
+    let Some(base) = read_segment(locks, &base_dir, defects)? else {
+        return Ok(None);
+    };
     if base.dim != entry.dim {
         defects.push(defect(
             &base_dir.join(GRAPH),
@@ -917,11 +1146,16 @@ fn read_index(
     if entry.generation != 0 {
         let mut seqs: BTreeMap<u64, OsString> = BTreeMap::new();
         for (name, kind) in entries_at(locks, dir)? {
-            let Some(seq) = name.to_str().and_then(|n| n.strip_prefix(RUN_PREFIX)).and_then(|n| n.parse::<u64>().ok())
+            let Some(seq) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix(RUN_PREFIX))
+                .and_then(|n| n.parse::<u64>().ok())
             else {
                 continue;
             };
-            if kind != skeg_platform::Kind::Dir || read_file(locks, &dir.join(&name).join(RUN_OK))?.is_none() {
+            if kind != skeg_platform::Kind::Dir
+                || read_file(locks, &dir.join(&name).join(RUN_OK))?.is_none()
+            {
                 continue;
             }
             if let Some(other) = seqs.insert(seq, name.clone()) {
@@ -935,9 +1169,16 @@ fn read_index(
             }
         }
         for (seq, name) in seqs {
-            let Some(run) = read_segment(locks, &dir.join(name), defects)? else { return Ok(None) };
+            let Some(run) = read_segment(locks, &dir.join(name), defects)? else {
+                return Ok(None);
+            };
             if run.dim != base.dim {
-                defects.push(defect(dir, None, DefectKind::DimMismatch, format!("run {seq} has dim {}", run.dim)));
+                defects.push(defect(
+                    dir,
+                    None,
+                    DefectKind::DimMismatch,
+                    format!("run {seq} has dim {}", run.dim),
+                ));
                 return Ok(None);
             }
             runs.push((seq, run));
@@ -958,7 +1199,14 @@ fn read_index(
             detail: format!("{len} bytes of an incomplete record"),
         });
     }
-    Ok(Some(SourceIndex { shard, name: entry.name.clone(), generation: entry.generation, base, runs, wal }))
+    Ok(Some(SourceIndex {
+        shard,
+        name: entry.name.clone(),
+        generation: entry.generation,
+        base,
+        runs,
+        wal,
+    }))
 }
 
 #[path = "source072_stream.rs"]

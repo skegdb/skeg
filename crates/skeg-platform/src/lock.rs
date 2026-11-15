@@ -118,7 +118,10 @@ impl DirLock {
         if rc != 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                return Err(io::Error::new(io::ErrorKind::WouldBlock, "held exclusively by another process"));
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "held exclusively by another process",
+                ));
             }
             return Err(err);
         }
@@ -211,13 +214,20 @@ impl ExclusiveDirLock {
     ///
     /// As [`Self::for_dir`], or the duplication's.
     pub fn shared_for_dir(&self, dir: &Path) -> io::Result<DirLock> {
-        if identity(&std::fs::metadata(dir.join(LOCK_FILE))?) != identity(&self.lock._file.metadata()?) {
+        if identity(&std::fs::metadata(dir.join(LOCK_FILE))?)
+            != identity(&self.lock._file.metadata()?)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("the lock handed to this open is not the lock of {}", dir.display()),
+                format!(
+                    "the lock handed to this open is not the lock of {}",
+                    dir.display()
+                ),
             ));
         }
-        Ok(DirLock { _file: self.lock._file.try_clone()? })
+        Ok(DirLock {
+            _file: self.lock._file.try_clone()?,
+        })
     }
 }
 
@@ -237,7 +247,9 @@ impl ExclusiveDirLock {
                 "the lock handed to this open is not the lock of the directory held",
             ));
         }
-        Ok(DirLock { _file: self.lock._file.try_clone()? })
+        Ok(DirLock {
+            _file: self.lock._file.try_clone()?,
+        })
     }
 }
 

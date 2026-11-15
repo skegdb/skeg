@@ -21,7 +21,11 @@ fn credit(s: &ShardSet) -> crate::memory::MemoryReservation {
 
 fn converting_store() -> tempfile::TempDir {
     let d = tempfile::TempDir::new().unwrap();
-    std::fs::write(d.path().join(crate::conversion_marker::CONVERTING), b"a conversion in progress\n").unwrap();
+    std::fs::write(
+        d.path().join(crate::conversion_marker::CONVERTING),
+        b"a conversion in progress\n",
+    )
+    .unwrap();
     d
 }
 
@@ -30,8 +34,16 @@ async fn a_store_not_being_converted_takes_no_generation_and_no_version() {
     let d = tempfile::TempDir::new().unwrap();
     let s = ShardSet::open(d.path(), N).unwrap();
     s.vindex_create("docs", 2, 1, 1).await.unwrap();
-    assert!(s.vindex_create_converted("other", 2, 1, G, None).await.is_err());
-    assert!(s.vset_converted("docs", 1, vec![1.0, 0.0], 0, Some(7), None, credit(&s)).await.is_err());
+    assert!(
+        s.vindex_create_converted("other", 2, 1, G, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        s.vset_converted("docs", 1, vec![1.0, 0.0], 0, Some(7), None, credit(&s))
+            .await
+            .is_err()
+    );
     assert!(s.vdel_converted("docs", 1, 0, 7, credit(&s)).await.is_err());
     s.shutdown().await.unwrap();
 }
@@ -40,17 +52,45 @@ async fn a_store_not_being_converted_takes_no_generation_and_no_version() {
 async fn a_conversion_writes_the_generation_versions_and_tombstones_it_is_given() {
     let d = converting_store();
     {
-        let s = ShardSet::open_for_conversion(d.path(), N, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
-        s.vindex_create_converted("docs", 2, 1, G, Some(48)).await.unwrap();
-        s.vset_converted("docs", 1, vec![1.0, 0.0], 0, Some(7), Some(Bytes::from_static(b"p1")), credit(&s)).await.unwrap();
-        s.vset_converted("docs", 2, vec![0.0, 1.0], 0, Some(3), None, credit(&s)).await.unwrap();
+        let s = ShardSet::open_for_conversion(
+            d.path(),
+            N,
+            false,
+            crate::memory::MemoryGovernor::unlimited_for_tests(),
+        )
+        .unwrap();
+        s.vindex_create_converted("docs", 2, 1, G, Some(48))
+            .await
+            .unwrap();
+        s.vset_converted(
+            "docs",
+            1,
+            vec![1.0, 0.0],
+            0,
+            Some(7),
+            Some(Bytes::from_static(b"p1")),
+            credit(&s),
+        )
+        .await
+        .unwrap();
+        s.vset_converted("docs", 2, vec![0.0, 1.0], 0, Some(3), None, credit(&s))
+            .await
+            .unwrap();
         // A tombstone of an id no layer holds, and one over a held row.
         s.vdel_converted("docs", 9, 0, 5, credit(&s)).await.unwrap();
-        s.vset_converted("docs", 4, vec![1.0, 1.0], 0, Some(2), None, credit(&s)).await.unwrap();
+        s.vset_converted("docs", 4, vec![1.0, 1.0], 0, Some(2), None, credit(&s))
+            .await
+            .unwrap();
         s.vdel_converted("docs", 4, 0, 6, credit(&s)).await.unwrap();
         s.shutdown().await.unwrap();
     }
-    let s = ShardSet::open_for_conversion(d.path(), N, true, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
+    let s = ShardSet::open_for_conversion(
+        d.path(),
+        N,
+        true,
+        crate::memory::MemoryGovernor::unlimited_for_tests(),
+    )
+    .unwrap();
     let mut rows = BTreeMap::new();
     for c in s.contents().await.unwrap() {
         for ix in c.indexes {
@@ -61,7 +101,10 @@ async fn a_conversion_writes_the_generation_versions_and_tombstones_it_is_given(
         }
     }
     s.shutdown().await.unwrap();
-    assert_eq!(rows, BTreeMap::from([(1, (7, Some(b"p1".to_vec()))), (2, (3, None))]));
+    assert_eq!(
+        rows,
+        BTreeMap::from([(1, (7, Some(b"p1".to_vec()))), (2, (3, None))])
+    );
     // The tombstones, by the reader of the files.
     let locks = crate::convert::lock_reopened(d.path()).unwrap();
     let src = crate::convert::source072::read_vectors(&locks).unwrap();
@@ -69,7 +112,13 @@ async fn a_conversion_writes_the_generation_versions_and_tombstones_it_is_given(
     let mut tombstones = BTreeMap::new();
     for ix in &src.indexes {
         assert_eq!((ix.generation, ix.base.dim), (G, 2));
-        let r = crate::convert::source072::replay_versioned(std::path::Path::new("x"), &ix.base, &ix.runs, &ix.wal).unwrap();
+        let r = crate::convert::source072::replay_versioned(
+            std::path::Path::new("x"),
+            &ix.base,
+            &ix.runs,
+            &ix.wal,
+        )
+        .unwrap();
         tombstones.extend(r.tombstones);
     }
     assert_eq!(tombstones, BTreeMap::from([(4, 6), (9, 5)]));
@@ -82,13 +131,28 @@ async fn the_engine_opened_for_a_conversion_promises_on_the_run_budget() {
     let d = converting_store();
     let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
     let s = ShardSet::open_for_conversion(d.path(), N, false, budget.governor()).unwrap();
-    s.vindex_create_converted("docs", 64, 1, G, None).await.unwrap();
+    s.vindex_create_converted("docs", 64, 1, G, None)
+        .await
+        .unwrap();
     for id in 0..64 {
-        s.vset_converted("docs", id, vec![1.0; 64], 0, Some(1), Some(Bytes::from_static(b"p")), credit(&s)).await.unwrap();
+        s.vset_converted(
+            "docs",
+            id,
+            vec![1.0; 64],
+            0,
+            Some(1),
+            Some(Bytes::from_static(b"p")),
+            credit(&s),
+        )
+        .await
+        .unwrap();
     }
     let held = budget.reserved();
     s.shutdown().await.unwrap();
-    assert!(held > 0, "rows written through the engine promised nothing on the run's budget");
+    assert!(
+        held > 0,
+        "rows written through the engine promised nothing on the run's budget"
+    );
 }
 
 /// A conversion reads every value once: the engine it opens keeps no value
@@ -96,15 +160,34 @@ async fn the_engine_opened_for_a_conversion_promises_on_the_run_budget() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_engine_opened_for_a_conversion_caches_no_value() {
     let d = converting_store();
-    let s = ShardSet::open_for_conversion(d.path(), N, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
-    s.set_converted(Bytes::from_static(b"k"), Bytes::from_static(b"a value read back twice"), credit(&s)).await.unwrap();
+    let s = ShardSet::open_for_conversion(
+        d.path(),
+        N,
+        false,
+        crate::memory::MemoryGovernor::unlimited_for_tests(),
+    )
+    .unwrap();
+    s.set_converted(
+        Bytes::from_static(b"k"),
+        Bytes::from_static(b"a value read back twice"),
+        credit(&s),
+    )
+    .await
+    .unwrap();
     for _ in 0..2 {
-        assert_eq!(s.get(b"k").await.unwrap().as_deref(), Some(&b"a value read back twice"[..]));
+        assert_eq!(
+            s.get(b"k").await.unwrap().as_deref(),
+            Some(&b"a value read back twice"[..])
+        );
     }
     let stats = s.stats().await.unwrap();
     s.shutdown().await.unwrap();
     let one_byte_each = (crate::shard::CONVERSION_VALUE_CACHE * N) as u64;
-    assert_eq!((stats.cache_budget, stats.cache_bytes), (one_byte_each, 0), "{stats:?}");
+    assert_eq!(
+        (stats.cache_budget, stats.cache_bytes),
+        (one_byte_each, 0),
+        "{stats:?}"
+    );
 }
 
 /// A row or a tombstone converted at the last version there is: once the
@@ -115,10 +198,30 @@ async fn the_engine_opened_for_a_conversion_caches_no_value() {
 async fn a_write_past_the_last_version_is_refused_and_changes_nothing() {
     use crate::conversion_marker::{CONVERTED, CONVERTING, Declared, Manifest, Security};
     let d = converting_store();
-    let s = ShardSet::open_for_conversion(d.path(), N, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
-    s.vindex_create_converted("docs", 2, 1, G, None).await.unwrap();
-    s.vset_converted("docs", 1, vec![1.0, 0.0], 0, Some(u64::MAX), None, credit(&s)).await.unwrap();
-    s.vdel_converted("docs", 2, 0, u64::MAX, credit(&s)).await.unwrap();
+    let s = ShardSet::open_for_conversion(
+        d.path(),
+        N,
+        false,
+        crate::memory::MemoryGovernor::unlimited_for_tests(),
+    )
+    .unwrap();
+    s.vindex_create_converted("docs", 2, 1, G, None)
+        .await
+        .unwrap();
+    s.vset_converted(
+        "docs",
+        1,
+        vec![1.0, 0.0],
+        0,
+        Some(u64::MAX),
+        None,
+        credit(&s),
+    )
+    .await
+    .unwrap();
+    s.vdel_converted("docs", 2, 0, u64::MAX, credit(&s))
+        .await
+        .unwrap();
     s.shutdown().await.unwrap();
     drop(s);
     // Published as a conversion leaves it: the ordinary writes are the served store's.
@@ -126,21 +229,38 @@ async fn a_write_past_the_last_version_is_refused_and_changes_nothing() {
         converter: "0.8.0".into(),
         source: "ab".repeat(32),
         report: "cd".repeat(32),
-        security: Security { auth: Declared::None, quotas: Declared::None },
+        security: Security {
+            auth: Declared::None,
+            quotas: Declared::None,
+        },
     };
     std::fs::write(d.path().join(CONVERTED), manifest.encode().unwrap()).unwrap();
     std::fs::remove_file(d.path().join(CONVERTING)).unwrap();
     let s = ShardSet::open(d.path(), N).unwrap();
     for (what, r) in [
-        ("a write to the live row", s.vset("docs", 1, vec![0.0, 1.0], 0, None, None).await.err()),
-        ("a write to the deleted id", s.vset("docs", 2, vec![0.0, 1.0], 0, None, None).await.err()),
+        (
+            "a write to the live row",
+            s.vset("docs", 1, vec![0.0, 1.0], 0, None, None).await.err(),
+        ),
+        (
+            "a write to the deleted id",
+            s.vset("docs", 2, vec![0.0, 1.0], 0, None, None).await.err(),
+        ),
         ("a delete of the live row", s.vdel("docs", 1, 0).await.err()),
     ] {
         let e = r.unwrap_or_else(|| panic!("{what}: accepted"));
         assert!(e.to_string().contains("version"), "{what}: {e}");
     }
-    assert_eq!(s.vget("docs", 1).await.unwrap(), Some(vec![1.0, 0.0]), "the row changed");
-    assert_eq!(s.vget("docs", 2).await.unwrap(), None, "the deleted id came back");
+    assert_eq!(
+        s.vget("docs", 1).await.unwrap(),
+        Some(vec![1.0, 0.0]),
+        "the row changed"
+    );
+    assert_eq!(
+        s.vget("docs", 2).await.unwrap(),
+        None,
+        "the deleted id came back"
+    );
     s.shutdown().await.unwrap();
 }
 
@@ -170,18 +290,28 @@ async fn maintenance_while_converting_keeps_a_tombstone_no_layer_holds() {
     async fn after_ticks(flush_only: bool) -> u64 {
         let dir = tempfile::TempDir::new().unwrap();
         let vdir = dir.path().join("vindex-t");
-        let mut idx = DiskVamanaIndex::create_empty_with_tier(&vdir, DIM, 32, QuantKind::Int8).unwrap();
+        let mut idx =
+            DiskVamanaIndex::create_empty_with_tier(&vdir, DIM, 32, QuantKind::Int8).unwrap();
         idx.set_auto_flush(false);
-        let arc: VectorEntry =
-            std::sync::Arc::new(index_lock::IndexLock::new("t", Vindex::new(VectorBackend::Disk(Box::new(idx)), 4)));
-        arc.write().backend.delete(999_999, VectorVersion::new(5)).unwrap();
+        let arc: VectorEntry = std::sync::Arc::new(index_lock::IndexLock::new(
+            "t",
+            Vindex::new(VectorBackend::Disk(Box::new(idx)), 4),
+        ));
+        arc.write()
+            .backend
+            .delete(999_999, VectorVersion::new(5))
+            .unwrap();
         let mut next = 0u64;
         for _ in 0..12 {
             {
                 let mut g = arc.write();
                 for _ in 0..SMALL_FLUSH + 20 {
-                    let v: Vec<f32> = (0..DIM).map(|k| ((next * 7 + k as u64) % 97) as f32 / 97.0).collect();
-                    g.backend.insert(next, &v, VectorVersion::new(1), PayloadRef::Unchanged).unwrap();
+                    let v: Vec<f32> = (0..DIM)
+                        .map(|k| ((next * 7 + k as u64) % 97) as f32 / 97.0)
+                        .collect();
+                    g.backend
+                        .insert(next, &v, VectorVersion::new(1), PayloadRef::Unchanged)
+                        .unwrap();
                     next += 1;
                 }
             }
@@ -191,8 +321,16 @@ async fn maintenance_while_converting_keeps_a_tombstone_no_layer_holds() {
         }
         arc.read().backend.version_of(999_999).get()
     }
-    assert_eq!(after_ticks(true).await, 5, "a flush-only maintenance dropped the tombstone");
-    assert_eq!(after_ticks(false).await, 0, "the full ladder kept it: the test does not tell the two apart");
+    assert_eq!(
+        after_ticks(true).await,
+        5,
+        "a flush-only maintenance dropped the tombstone"
+    );
+    assert_eq!(
+        after_ticks(false).await,
+        0,
+        "the full ladder kept it: the test does not tell the two apart"
+    );
 }
 
 /// More than the engine's own promises grow by on any write here, so a
@@ -204,7 +342,11 @@ const IN_FLIGHT: u64 = 64 << 20;
 async fn settles(budget: &crate::convert::budget::Budget, ceiling: u64) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while budget.reserved() >= ceiling {
-        assert!(std::time::Instant::now() < deadline, "the credit was never released: {} reserved", budget.reserved());
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the credit was never released: {} reserved",
+            budget.reserved()
+        );
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
 }
@@ -218,7 +360,11 @@ async fn quiet(budget: &crate::convert::budget::Budget) -> u64 {
         if budget.reserved() == r {
             return r;
         }
-        assert!(std::time::Instant::now() < deadline, "the credit never settled: {} reserved", budget.reserved());
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the credit never settled: {} reserved",
+            budget.reserved()
+        );
     }
 }
 
@@ -232,16 +378,23 @@ async fn a_converted_write_holds_its_credit_until_the_shard_is_done_with_it() {
     let d = converting_store();
     let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
     let s = ShardSet::open_for_conversion(d.path(), N, false, budget.governor()).unwrap();
-    s.vindex_create_converted("held", 2, 1, G, None).await.unwrap();
+    s.vindex_create_converted("held", 2, 1, G, None)
+        .await
+        .unwrap();
     // That write's credit back once its task is reaped, before anything is
     // set against what is reserved. Measured before the write: the shard may
     // reap the task before its caller reads the reply.
     let unwritten = budget.reserved();
-    s.vset_converted("held", 2, vec![0.0, 1.0], 0, Some(1), None, credit(&s)).await.unwrap();
+    s.vset_converted("held", 2, vec![0.0, 1.0], 0, Some(1), None, credit(&s))
+        .await
+        .unwrap();
     settles(&budget, unwritten + 1).await;
     for tombstone in [false, true] {
         let before = budget.reserved();
-        let held = budget.charge("in flight", IN_FLIGHT).unwrap().into_reservation();
+        let held = budget
+            .charge("in flight", IN_FLIGHT)
+            .unwrap()
+            .into_reservation();
         arm_gate_at(HELD, "held");
         let caller = tokio::spawn({
             let s = s.clone();
@@ -249,7 +402,8 @@ async fn a_converted_write_holds_its_credit_until_the_shard_is_done_with_it() {
                 if tombstone {
                     s.vdel_converted("held", 2, 0, 5, held).await
                 } else {
-                    s.vset_converted("held", 1, vec![1.0, 0.0], 0, Some(7), None, held).await
+                    s.vset_converted("held", 1, vec![1.0, 0.0], 0, Some(7), None, held)
+                        .await
                 }
             }
         });
@@ -264,8 +418,16 @@ async fn a_converted_write_holds_its_credit_until_the_shard_is_done_with_it() {
         release_gate_at(HELD, "held");
         settles(&budget, before + IN_FLIGHT).await;
     }
-    assert_eq!(s.vget("held", 1).await.unwrap(), Some(vec![1.0, 0.0]), "the row its caller left was not written");
-    assert_eq!(s.vget("held", 2).await.unwrap(), None, "the tombstone its caller left was not written");
+    assert_eq!(
+        s.vget("held", 1).await.unwrap(),
+        Some(vec![1.0, 0.0]),
+        "the row its caller left was not written"
+    );
+    assert_eq!(
+        s.vget("held", 2).await.unwrap(),
+        None,
+        "the tombstone its caller left was not written"
+    );
     s.shutdown().await.unwrap();
 }
 
@@ -277,17 +439,35 @@ async fn a_converted_write_that_fails_releases_its_credit_once_reaped() {
     let d = converting_store();
     let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
     let s = ShardSet::open_for_conversion(d.path(), N, false, budget.governor()).unwrap();
-    s.vindex_create_converted("failing", 2, 1, G, None).await.unwrap();
+    s.vindex_create_converted("failing", 2, 1, G, None)
+        .await
+        .unwrap();
     let before = budget.reserved();
     crate::failpoint::arm_at(VectorCommit, "failing");
-    let held = budget.charge("in flight", IN_FLIGHT).unwrap().into_reservation();
-    let failed = s.vset_converted("failing", 1, vec![1.0, 0.0], 0, Some(7), Some(Bytes::from_static(b"p")), held).await;
+    let held = budget
+        .charge("in flight", IN_FLIGHT)
+        .unwrap()
+        .into_reservation();
+    let failed = s
+        .vset_converted(
+            "failing",
+            1,
+            vec![1.0, 0.0],
+            0,
+            Some(7),
+            Some(Bytes::from_static(b"p")),
+            held,
+        )
+        .await;
     assert!(crate::failpoint::fired_at(VectorCommit, "failing"));
     crate::failpoint::disarm_at(VectorCommit, "failing");
     assert!(failed.is_err());
     settles(&budget, before + IN_FLIGHT).await;
     // Refused before the shard is asked: the index is not there.
-    let held = budget.charge("in flight", IN_FLIGHT).unwrap().into_reservation();
+    let held = budget
+        .charge("in flight", IN_FLIGHT)
+        .unwrap()
+        .into_reservation();
     assert!(s.vdel_converted("absent", 1, 0, 3, held).await.is_err());
     settles(&budget, before + IN_FLIGHT).await;
     s.shutdown().await.unwrap();
@@ -300,22 +480,61 @@ async fn a_converted_write_whose_credit_falls_short_is_refused_and_writes_nothin
     let d = converting_store();
     let g = crate::memory::MemoryGovernor::unlimited_for_tests();
     let s = ShardSet::open_for_conversion(d.path(), N, false, Arc::clone(&g)).unwrap();
-    s.vindex_create_converted("short", 3, 1, G, None).await.unwrap();
+    s.vindex_create_converted("short", 3, 1, G, None)
+        .await
+        .unwrap();
     let row = crate::shard::row_write_bytes("short", 3, Some(2)).unwrap();
     let tomb = crate::shard::tombstone_write_bytes("short").unwrap();
     let payload = || Some(Bytes::from_static(b"p1"));
-    let e = s.vset_converted("short", 1, vec![1.0; 3], 0, Some(7), payload(), g.try_reserve(row - 1).unwrap()).await.unwrap_err();
+    let e = s
+        .vset_converted(
+            "short",
+            1,
+            vec![1.0; 3],
+            0,
+            Some(7),
+            payload(),
+            g.try_reserve(row - 1).unwrap(),
+        )
+        .await
+        .unwrap_err();
     assert!(e.to_string().contains("credit"), "{e}");
-    let e = s.vdel_converted("short", 2, 0, 7, g.try_reserve(tomb - 1).unwrap()).await.unwrap_err();
+    let e = s
+        .vdel_converted("short", 2, 0, 7, g.try_reserve(tomb - 1).unwrap())
+        .await
+        .unwrap_err();
     assert!(e.to_string().contains("credit"), "{e}");
     // A vector with room past its length holds that room.
     let mut wide = Vec::with_capacity(4);
     wide.extend([1.0f32; 3]);
-    let e = s.vset_converted("short", 1, wide, 0, Some(7), payload(), g.try_reserve(row).unwrap()).await.unwrap_err();
+    let e = s
+        .vset_converted(
+            "short",
+            1,
+            wide,
+            0,
+            Some(7),
+            payload(),
+            g.try_reserve(row).unwrap(),
+        )
+        .await
+        .unwrap_err();
     assert!(e.to_string().contains("credit"), "{e}");
     assert_eq!(s.vget("short", 1).await.unwrap(), None);
-    s.vset_converted("short", 1, vec![1.0; 3], 0, Some(7), payload(), g.try_reserve(row).unwrap()).await.unwrap();
-    s.vdel_converted("short", 2, 0, 7, g.try_reserve(tomb).unwrap()).await.unwrap();
+    s.vset_converted(
+        "short",
+        1,
+        vec![1.0; 3],
+        0,
+        Some(7),
+        payload(),
+        g.try_reserve(row).unwrap(),
+    )
+    .await
+    .unwrap();
+    s.vdel_converted("short", 2, 0, 7, g.try_reserve(tomb).unwrap())
+        .await
+        .unwrap();
     assert_eq!(s.vget("short", 1).await.unwrap(), Some(vec![1.0; 3]));
     s.shutdown().await.unwrap();
 }
@@ -330,18 +549,68 @@ async fn a_converted_write_on_another_authoritys_credit_is_refused_and_writes_no
     let a = crate::memory::MemoryGovernor::unlimited_for_tests();
     let b = crate::memory::MemoryGovernor::unlimited_for_tests();
     let s = ShardSet::open_for_conversion(d.path(), N, false, Arc::clone(&a)).unwrap();
-    s.vindex_create_converted("foreign", 2, 1, G, None).await.unwrap();
-    s.vset_converted("foreign", 2, vec![0.0, 1.0], 0, Some(1), None, a.try_reserve(1 << 20).unwrap()).await.unwrap();
-    let e = s.vset_converted("foreign", 1, vec![1.0, 0.0], 0, Some(7), None, b.try_reserve(1 << 20).unwrap()).await.unwrap_err();
+    s.vindex_create_converted("foreign", 2, 1, G, None)
+        .await
+        .unwrap();
+    s.vset_converted(
+        "foreign",
+        2,
+        vec![0.0, 1.0],
+        0,
+        Some(1),
+        None,
+        a.try_reserve(1 << 20).unwrap(),
+    )
+    .await
+    .unwrap();
+    let e = s
+        .vset_converted(
+            "foreign",
+            1,
+            vec![1.0, 0.0],
+            0,
+            Some(7),
+            None,
+            b.try_reserve(1 << 20).unwrap(),
+        )
+        .await
+        .unwrap_err();
     assert!(e.to_string().contains("authority"), "{e}");
-    let e = s.vdel_converted("foreign", 2, 0, 7, b.try_reserve(1 << 20).unwrap()).await.unwrap_err();
+    let e = s
+        .vdel_converted("foreign", 2, 0, 7, b.try_reserve(1 << 20).unwrap())
+        .await
+        .unwrap_err();
     assert!(e.to_string().contains("authority"), "{e}");
-    assert_eq!(b.reserved_bytes(), 0, "the refused credit was not released on its governor");
-    assert_eq!(s.vget("foreign", 1).await.unwrap(), None, "a row was written on a foreign credit");
-    assert_eq!(s.vget("foreign", 2).await.unwrap(), Some(vec![0.0, 1.0]), "a tombstone was written on a foreign credit");
+    assert_eq!(
+        b.reserved_bytes(),
+        0,
+        "the refused credit was not released on its governor"
+    );
+    assert_eq!(
+        s.vget("foreign", 1).await.unwrap(),
+        None,
+        "a row was written on a foreign credit"
+    );
+    assert_eq!(
+        s.vget("foreign", 2).await.unwrap(),
+        Some(vec![0.0, 1.0]),
+        "a tombstone was written on a foreign credit"
+    );
     let same = Arc::clone(&a);
-    s.vset_converted("foreign", 1, vec![1.0, 0.0], 0, Some(7), None, same.try_reserve(1 << 20).unwrap()).await.unwrap();
-    s.vdel_converted("foreign", 2, 0, 7, same.try_reserve(1 << 20).unwrap()).await.unwrap();
+    s.vset_converted(
+        "foreign",
+        1,
+        vec![1.0, 0.0],
+        0,
+        Some(7),
+        None,
+        same.try_reserve(1 << 20).unwrap(),
+    )
+    .await
+    .unwrap();
+    s.vdel_converted("foreign", 2, 0, 7, same.try_reserve(1 << 20).unwrap())
+        .await
+        .unwrap();
     assert_eq!(s.vget("foreign", 1).await.unwrap(), Some(vec![1.0, 0.0]));
     assert_eq!(s.vget("foreign", 2).await.unwrap(), None);
     s.shutdown().await.unwrap();
@@ -353,23 +622,47 @@ async fn a_converted_write_on_another_authoritys_credit_is_refused_and_writes_no
 #[test]
 fn the_write_sizes_refuse_what_does_not_fit_and_allocate_nothing() {
     use crate::shard::{row_write_bytes, tombstone_write_bytes};
-    for (dim, payload) in [(usize::MAX, None), (usize::MAX / 4, None), (1, Some(usize::MAX)), (1, Some(usize::MAX / 2)), (usize::MAX / 8, Some(usize::MAX / 8))] {
-        assert_eq!(row_write_bytes("n", dim, payload), None, "dim {dim} payload {payload:?}");
+    for (dim, payload) in [
+        (usize::MAX, None),
+        (usize::MAX / 4, None),
+        (1, Some(usize::MAX)),
+        (1, Some(usize::MAX / 2)),
+        (usize::MAX / 8, Some(usize::MAX / 8)),
+    ] {
+        assert_eq!(
+            row_write_bytes("n", dim, payload),
+            None,
+            "dim {dim} payload {payload:?}"
+        );
     }
-    for name in ["", "docs", "t/0123456789abcdef0123456789abcdef/a-rather-longer-index-name"] {
-        let key = payload_blob_key(u128::MAX, IndexGeneration::new(G), name, u64::MAX, u64::MAX).len();
+    for name in [
+        "",
+        "docs",
+        "t/0123456789abcdef0123456789abcdef/a-rather-longer-index-name",
+    ] {
+        let key =
+            payload_blob_key(u128::MAX, IndexGeneration::new(G), name, u64::MAX, u64::MAX).len();
         let with = row_write_bytes(name, 3, Some(10)).unwrap();
         let without = row_write_bytes(name, 3, None).unwrap();
         let record = skeg_core::record::checked_padded_record_size(key, 10).unwrap();
         assert_eq!(with - without, (key + record + 2 * 10) as u64, "{name}");
         let tomb = tombstone_write_bytes(name).unwrap();
-        assert!(tomb >= (key + skeg_core::record::checked_padded_record_size(key, 0).unwrap()) as u64, "{name}");
+        assert!(
+            tomb >= (key + skeg_core::record::checked_padded_record_size(key, 0).unwrap()) as u64,
+            "{name}"
+        );
     }
     let none = crate::memory::MemoryGovernor::unlimited_for_tests();
     let excess = crate::counting_allocator::excess_over(&none, || {
-        std::hint::black_box((row_write_bytes("docs", 128, Some(64)), tombstone_write_bytes("docs")));
+        std::hint::black_box((
+            row_write_bytes("docs", 128, Some(64)),
+            tombstone_write_bytes("docs"),
+        ));
     });
-    assert_eq!(excess, 0, "sizing a write allocated {excess} bytes outside any credit");
+    assert_eq!(
+        excess, 0,
+        "sizing a write allocated {excess} bytes outside any credit"
+    );
 }
 
 const WATCH_CHILD: &str = "SKEG_TEST_CONVERTED_WRITE_WATCH";
@@ -393,8 +686,16 @@ fn what_a_converted_write_holds_is_inside_its_credit_on_every_thread() {
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let seen: Vec<&str> = stdout.lines().filter_map(|l| l.split_once("WRITE-WATCH ").map(|(_, m)| m)).collect();
-        assert_eq!(seen.len(), 5, "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        let seen: Vec<&str> = stdout
+            .lines()
+            .filter_map(|l| l.split_once("WRITE-WATCH ").map(|(_, m)| m))
+            .collect();
+        assert_eq!(
+            seen.len(),
+            5,
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         for line in seen {
             assert!(line.contains(" deficit=0 "), "{line}");
         }
@@ -402,9 +703,13 @@ fn what_a_converted_write_holds_is_inside_its_credit_on_every_thread() {
     }
     // One write at a time, a few, and more than a shard's worker takes at
     // once - each in a store of its own.
-    for (rows, at_once, payload, parked) in
-        [(64u64, 1usize, 300, false), (512, 7, 300, false), (4096, 1500, 300, false), (600, 600, 300, true), (600, 600, 16 << 10, true)]
-    {
+    for (rows, at_once, payload, parked) in [
+        (64u64, 1usize, 300, false),
+        (512, 7, 300, false),
+        (4096, 1500, 300, false),
+        (600, 600, 300, true),
+        (600, 600, 16 << 10, true),
+    ] {
         let w = watched_writes(rows, at_once, payload, parked);
         println!(
             "WRITE-WATCH rows={rows} at_once={at_once} payload={payload} parked={parked} deficit={} unwatched={} credit={}",
@@ -418,17 +723,27 @@ fn what_a_converted_write_holds_is_inside_its_credit_on_every_thread() {
 /// and are outside it, freed there or not. `parked` holds every row in its worker until all of
 /// them are there, before the engine has promised anything of its own: the
 /// writes' credits are then all the room there is.
-fn watched_writes(rows: u64, at_once: usize, payload: usize, parked: bool) -> crate::counting_allocator::Watched {
-    use crate::failpoint::PlacementFailpoint::ConvertedWriteHeld as HELD;
+fn watched_writes(
+    rows: u64,
+    at_once: usize,
+    payload: usize,
+    parked: bool,
+) -> crate::counting_allocator::Watched {
     use crate::counting_allocator::ProcessWatch;
+    use crate::failpoint::PlacementFailpoint::ConvertedWriteHeld as HELD;
     use futures_util::StreamExt;
     const DIM: usize = 64;
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     let d = converting_store();
     let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
     let governor = budget.governor();
     let s = ShardSet::open_for_conversion(d.path(), N, false, Arc::clone(&governor)).unwrap();
-    rt.block_on(s.vindex_create_converted("watched", DIM as u32, 1, G, None)).unwrap();
+    rt.block_on(s.vindex_create_converted("watched", DIM as u32, 1, G, None))
+        .unwrap();
     // Every buffer a write carries is allocated after its credit, inside
     // the watch: one made before it would be credit with nothing to cover.
     let writes: Vec<_> = (0..rows)
@@ -436,22 +751,42 @@ fn watched_writes(rows: u64, at_once: usize, payload: usize, parked: bool) -> cr
             let (s, governor) = (s.clone(), Arc::clone(&governor));
             async move {
                 let p = (id % 2 == 0).then_some(payload);
-                let credit = governor.try_reserve(crate::shard::row_write_bytes("watched", DIM, p).unwrap()).unwrap();
+                let credit = governor
+                    .try_reserve(crate::shard::row_write_bytes("watched", DIM, p).unwrap())
+                    .unwrap();
                 let vector = vec![id as f32; DIM];
                 let blob = p.map(|n| Bytes::from(vec![b'x'; n]));
-                s.vset_converted("watched", id, vector, 0, Some(1), blob, credit).await.unwrap();
-                let credit = governor.try_reserve(crate::shard::tombstone_write_bytes("watched").unwrap()).unwrap();
-                s.vdel_converted("watched", id + 1_000_000, 0, 1, credit).await.unwrap();
+                s.vset_converted("watched", id, vector, 0, Some(1), blob, credit)
+                    .await
+                    .unwrap();
+                let credit = governor
+                    .try_reserve(crate::shard::tombstone_write_bytes("watched").unwrap())
+                    .unwrap();
+                s.vdel_converted("watched", id + 1_000_000, 0, 1, credit)
+                    .await
+                    .unwrap();
             }
         })
         .collect();
     // Charged before the watch, as a conversion charges them before it
     // writes: each shard's inbox for the writes queued at once, and the
     // test's own driver of them.
-    let inboxes = budget.charge("inboxes", crate::shard::inbox_bytes(at_once).unwrap() * N as u64).unwrap();
+    let inboxes = budget
+        .charge(
+            "inboxes",
+            crate::shard::inbox_bytes(at_once).unwrap() * N as u64,
+        )
+        .unwrap();
     // A driver's task is the future and a few words around it.
-    let driver = budget.charge("driver", (at_once * (std::mem::size_of_val(&writes[0]) + 128)) as u64).unwrap();
-    let all = futures_util::stream::iter(writes).buffer_unordered(at_once).collect::<Vec<()>>();
+    let driver = budget
+        .charge(
+            "driver",
+            (at_once * (std::mem::size_of_val(&writes[0]) + 128)) as u64,
+        )
+        .unwrap();
+    let all = futures_util::stream::iter(writes)
+        .buffer_unordered(at_once)
+        .collect::<Vec<()>>();
     if parked {
         crate::failpoint::arm_gate_at(HELD, "watched");
     }
@@ -481,7 +816,9 @@ fn an_inbox_holds_no_more_than_its_bytes_for_the_requests_queued() {
             .map(|_| ShardMsg::new(ShardReq::Stats, tokio::sync::oneshot::channel().0))
             .collect();
         let g = crate::memory::MemoryGovernor::unlimited_for_tests();
-        let credit = g.try_reserve(crate::shard::inbox_bytes(queued).unwrap()).unwrap();
+        let credit = g
+            .try_reserve(crate::shard::inbox_bytes(queued).unwrap())
+            .unwrap();
         let mut inbox = None;
         let excess = crate::counting_allocator::excess_over(&g, || {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<ShardMsg>(SHARD_INBOX_CAPACITY);
@@ -500,7 +837,6 @@ fn an_inbox_holds_no_more_than_its_bytes_for_the_requests_queued() {
     }
 }
 
-
 /// A converted KV record's credit is checked as a row's: one byte short of
 /// what it holds, or from another authority, it is refused and nothing is
 /// written; exactly what it holds is enough.
@@ -512,17 +848,43 @@ async fn a_converted_record_whose_credit_falls_short_or_is_foreign_is_refused_an
     let s = ShardSet::open_for_conversion(d.path(), N, false, Arc::clone(&g)).unwrap();
     let value = || Bytes::from_static(b"a converted value");
     let needs = crate::shard::kv_write_bytes(5, 17).unwrap();
-    let e = s.set_converted(Bytes::from_static(b"short"), value(), g.try_reserve(needs - 1).unwrap()).await.unwrap_err();
+    let e = s
+        .set_converted(
+            Bytes::from_static(b"short"),
+            value(),
+            g.try_reserve(needs - 1).unwrap(),
+        )
+        .await
+        .unwrap_err();
     assert!(e.to_string().contains("credit"), "{e}");
-    let e = s.set_converted(Bytes::from_static(b"short"), value(), other.try_reserve(needs).unwrap()).await.unwrap_err();
+    let e = s
+        .set_converted(
+            Bytes::from_static(b"short"),
+            value(),
+            other.try_reserve(needs).unwrap(),
+        )
+        .await
+        .unwrap_err();
     assert!(e.to_string().contains("authority"), "{e}");
     assert_eq!(other.reserved_bytes(), 0);
-    assert_eq!(s.get(b"short").await.unwrap(), None, "a refused record was written");
-    s.set_converted(Bytes::from_static(b"short"), value(), g.try_reserve(needs).unwrap()).await.unwrap();
-    assert_eq!(s.get(b"short").await.unwrap().as_deref(), Some(&b"a converted value"[..]));
+    assert_eq!(
+        s.get(b"short").await.unwrap(),
+        None,
+        "a refused record was written"
+    );
+    s.set_converted(
+        Bytes::from_static(b"short"),
+        value(),
+        g.try_reserve(needs).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        s.get(b"short").await.unwrap().as_deref(),
+        Some(&b"a converted value"[..])
+    );
     s.shutdown().await.unwrap();
 }
-
 
 /// A store being converted writes no snapshot of its own: none at the open,
 /// and no periodic loop started on any shard to write one later. The same
@@ -532,10 +894,26 @@ async fn a_converted_record_whose_credit_falls_short_or_is_foreign_is_refused_an
 async fn a_store_being_converted_writes_no_snapshot_of_its_own() {
     use std::sync::atomic::Ordering::Acquire;
     for converting in [false, true] {
-        let d = if converting { converting_store() } else { tempfile::TempDir::new().unwrap() };
+        let d = if converting {
+            converting_store()
+        } else {
+            tempfile::TempDir::new().unwrap()
+        };
         let s = if converting {
-            let s = ShardSet::open_for_conversion(d.path(), N, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
-            s.set_converted(Bytes::from_static(b"k"), Bytes::from_static(b"v"), credit(&s)).await.unwrap();
+            let s = ShardSet::open_for_conversion(
+                d.path(),
+                N,
+                false,
+                crate::memory::MemoryGovernor::unlimited_for_tests(),
+            )
+            .unwrap();
+            s.set_converted(
+                Bytes::from_static(b"k"),
+                Bytes::from_static(b"v"),
+                credit(&s),
+            )
+            .await
+            .unwrap();
             s
         } else {
             ShardSet::open(d.path(), N).unwrap()
@@ -545,7 +923,10 @@ async fn a_store_being_converted_writes_no_snapshot_of_its_own() {
             s.trigger_snapshot_tick_for_test();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             while s.snapshot_probe_for_test().passes.load(Acquire) == 0 {
-                assert!(std::time::Instant::now() < deadline, "no pass of the snapshot loop");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no pass of the snapshot loop"
+                );
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         }
@@ -554,12 +935,19 @@ async fn a_store_being_converted_writes_no_snapshot_of_its_own() {
         // counted by then.
         let probe = s.snapshot_probe_for_test();
         let loops = probe.loops.load(Acquire);
-        assert_eq!(loops, if converting { 0 } else { N }, "converting={converting}");
+        assert_eq!(
+            loops,
+            if converting { 0 } else { N },
+            "converting={converting}"
+        );
         if converting {
             assert_eq!(probe.passes.load(Acquire), 0);
         }
         for shard in 0..N {
-            let snapshot = d.path().join(format!("shard-{shard}")).join("index.snapshot");
+            let snapshot = d
+                .path()
+                .join(format!("shard-{shard}"))
+                .join("index.snapshot");
             assert_eq!(snapshot.exists(), !converting, "{}", snapshot.display());
         }
     }
@@ -571,13 +959,23 @@ async fn a_store_being_converted_writes_no_snapshot_of_its_own() {
 async fn compaction_due(converting: bool) -> tempfile::TempDir {
     let d = tempfile::TempDir::new().unwrap();
     // Opened once: its manifest declares the owner-prefixed key space.
-    ShardSet::open(d.path(), N).unwrap().shutdown().await.unwrap();
-    let records: Vec<(Vec<u8>, Vec<u8>)> = (0..64u8).map(|i| (b"overwritten".to_vec(), vec![i; 8 << 10])).collect();
+    ShardSet::open(d.path(), N)
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+    let records: Vec<(Vec<u8>, Vec<u8>)> = (0..64u8)
+        .map(|i| (b"overwritten".to_vec(), vec![i; 8 << 10]))
+        .collect();
     for shard in 0..N {
         crate::convert::test_store::put_within(d.path(), shard, &records, 64 << 10).await;
     }
     if converting {
-        std::fs::write(d.path().join(crate::conversion_marker::CONVERTING), b"a conversion in progress\n").unwrap();
+        std::fs::write(
+            d.path().join(crate::conversion_marker::CONVERTING),
+            b"a conversion in progress\n",
+        )
+        .unwrap();
     }
     d
 }
@@ -591,7 +989,12 @@ fn segments(root: &std::path::Path) -> Vec<(String, u64)> {
             .unwrap()
             .map(|e| e.unwrap())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".seg"))
-            .map(|e| (format!("shard-{shard}/{}", e.file_name().to_string_lossy()), e.metadata().unwrap().len()))
+            .map(|e| {
+                (
+                    format!("shard-{shard}/{}", e.file_name().to_string_lossy()),
+                    e.metadata().unwrap().len(),
+                )
+            })
             .collect();
         names.sort();
         names.pop();
@@ -605,7 +1008,10 @@ async fn compacts(s: &ShardSet) {
     use std::sync::atomic::Ordering::Acquire;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while s.compaction_probe_for_test().worked.load(Acquire) == 0 {
-        assert!(std::time::Instant::now() < deadline, "no loop compacted a segment that was due");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no loop compacted a segment that was due"
+        );
         s.trigger_compaction_tick_for_test();
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
@@ -623,14 +1029,30 @@ async fn a_store_being_converted_runs_no_compaction_though_one_is_due() {
         let before = segments(d.path());
         assert!(before.len() >= 2 * N, "no sealed segments: {before:?}");
         let s = if converting {
-            let s = ShardSet::open_for_conversion(d.path(), N, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
-            s.set_converted(Bytes::from_static(b"k"), Bytes::from_static(b"v"), credit(&s)).await.unwrap();
+            let s = ShardSet::open_for_conversion(
+                d.path(),
+                N,
+                false,
+                crate::memory::MemoryGovernor::unlimited_for_tests(),
+            )
+            .unwrap();
+            s.set_converted(
+                Bytes::from_static(b"k"),
+                Bytes::from_static(b"v"),
+                credit(&s),
+            )
+            .await
+            .unwrap();
             // Woken as an interval would, for long enough that a loop, had
             // one started, would have compacted: none is there to.
             let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
             while std::time::Instant::now() < until {
                 s.trigger_compaction_tick_for_test();
-                assert_eq!(s.compaction_probe_for_test().worked.load(Acquire), 0, "a store being converted compacted a segment");
+                assert_eq!(
+                    s.compaction_probe_for_test().worked.load(Acquire),
+                    0,
+                    "a store being converted compacted a segment"
+                );
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             s
@@ -641,11 +1063,18 @@ async fn a_store_being_converted_runs_no_compaction_though_one_is_due() {
         };
         s.shutdown().await.unwrap();
         let probe = s.compaction_probe_for_test();
-        assert_eq!(probe.loops.load(Acquire), if converting { 0 } else { N }, "converting={converting}");
+        assert_eq!(
+            probe.loops.load(Acquire),
+            if converting { 0 } else { N },
+            "converting={converting}"
+        );
         if converting {
             assert_eq!(probe.passes.load(Acquire), 0);
             let after = segments(d.path());
-            assert!(before.iter().all(|seg| after.contains(seg)), "a segment was rewritten: {before:?} -> {after:?}");
+            assert!(
+                before.iter().all(|seg| after.contains(seg)),
+                "a segment was rewritten: {before:?} -> {after:?}"
+            );
         }
     }
 }
@@ -660,18 +1089,30 @@ async fn a_conversion_left_marked_runs_no_compaction_until_published() {
     use std::sync::atomic::Ordering::Acquire;
     let d = compaction_due(true).await;
     for _ in 0..2 {
-        let s = ShardSet::open_for_conversion(d.path(), N, false, crate::memory::MemoryGovernor::unlimited_for_tests()).unwrap();
+        let s = ShardSet::open_for_conversion(
+            d.path(),
+            N,
+            false,
+            crate::memory::MemoryGovernor::unlimited_for_tests(),
+        )
+        .unwrap();
         s.trigger_compaction_tick_for_test();
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         s.shutdown().await.unwrap();
         assert_eq!(s.compaction_probe_for_test().loops.load(Acquire), 0);
-        assert!(ShardSet::open(d.path(), N).is_err(), "a store still marked opens to be served");
+        assert!(
+            ShardSet::open(d.path(), N).is_err(),
+            "a store still marked opens to be served"
+        );
     }
     let manifest = Manifest {
         converter: "0.8.0".into(),
         source: "ab".repeat(32),
         report: "cd".repeat(32),
-        security: Security { auth: Declared::None, quotas: Declared::None },
+        security: Security {
+            auth: Declared::None,
+            quotas: Declared::None,
+        },
     };
     std::fs::write(d.path().join(CONVERTED), manifest.encode().unwrap()).unwrap();
     std::fs::remove_file(d.path().join(CONVERTING)).unwrap();
@@ -688,7 +1129,16 @@ const DESTINATION_MEMORY_CHILD: &str = "SKEG_TEST_DESTINATION_MEMORY";
 async fn census(s: &ShardSet, name: &str) -> std::collections::BTreeMap<&'static str, (u64, u64)> {
     let mut out = std::collections::BTreeMap::new();
     for shard in 0..s.n_shards() {
-        match s.call_for_test(shard, ShardReq::Census { name: name.to_owned() }).await.unwrap() {
+        match s
+            .call_for_test(
+                shard,
+                ShardReq::Census {
+                    name: name.to_owned(),
+                },
+            )
+            .await
+            .unwrap()
+        {
             ShardResp::Census(v) => {
                 for (k, l, c) in v {
                     let e = out.entry(k).or_insert((0, 0));
@@ -714,12 +1164,22 @@ async fn census(s: &ShardSet, name: &str) -> std::collections::BTreeMap<&'static
 fn the_destination_alone_by_phase_and_owner() {
     if std::env::var_os(DESTINATION_MEMORY_CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["shard::conversion_tests::the_destination_alone_by_phase_and_owner", "--exact", "--include-ignored", "--nocapture", "--test-threads=1"])
+            .args([
+                "shard::conversion_tests::the_destination_alone_by_phase_and_owner",
+                "--exact",
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env(DESTINATION_MEMORY_CHILD, "1")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "the child failed\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let lines: Vec<&str> = stdout.lines().filter(|l| l.contains("DEST-MEM ")).collect();
         for l in stdout.lines().filter(|l| l.contains("DEST-MEM-ENV ")) {
             println!("{l}");
@@ -732,36 +1192,55 @@ fn the_destination_alone_by_phase_and_owner() {
     }
     use crate::counting_allocator::process_live_bytes;
     let env = |k: &str| std::env::var(k).unwrap_or_else(|_| "default".to_owned());
-    println!("DEST-MEM-ENV SKEG_ENTRY_CACHE={} SKEG_RERANK_CACHE_MB={}", env("SKEG_ENTRY_CACHE"), env("SKEG_RERANK_CACHE_MB"));
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    println!(
+        "DEST-MEM-ENV SKEG_ENTRY_CACHE={} SKEG_RERANK_CACHE_MB={}",
+        env("SKEG_ENTRY_CACHE"),
+        env("SKEG_RERANK_CACHE_MB")
+    );
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     for rows in [1_000u64, 5_000, 10_000] {
         for payload in [false, true] {
             let d = converting_store();
             let governor = crate::memory::MemoryGovernor::unlimited_for_tests();
             let base = process_live_bytes();
-            let s = ShardSet::open_for_conversion(d.path(), 3, false, Arc::clone(&governor)).unwrap();
-            let line = |phase: &str, census: &std::collections::BTreeMap<&'static str, (u64, u64)>| {
-                let structures: Vec<String> = census.iter().map(|(k, (l, c))| format!("{k}={l}/{c}")).collect();
-                println!(
-                    "DEST-MEM rows={rows} payload={payload} phase={phase} heap={} reserved={} {}",
-                    process_live_bytes() - base,
-                    governor.reserved_bytes(),
-                    structures.join(" ")
-                );
-            };
+            let s =
+                ShardSet::open_for_conversion(d.path(), 3, false, Arc::clone(&governor)).unwrap();
+            let line =
+                |phase: &str, census: &std::collections::BTreeMap<&'static str, (u64, u64)>| {
+                    let structures: Vec<String> = census
+                        .iter()
+                        .map(|(k, (l, c))| format!("{k}={l}/{c}"))
+                        .collect();
+                    println!(
+                        "DEST-MEM rows={rows} payload={payload} phase={phase} heap={} reserved={} {}",
+                        process_live_bytes() - base,
+                        governor.reserved_bytes(),
+                        structures.join(" ")
+                    );
+                };
             rt.block_on(async {
                 s.vindex_create_scoped("r", 4, 4, 1).await.unwrap();
                 line("empty", &census(&s, "r").await);
                 for id in 1..=rows {
                     let credit = governor.try_reserve(1 << 16).unwrap();
                     let p = payload.then(|| Bytes::from(id.to_le_bytes().to_vec()));
-                    s.vset_converted("r", id, vec![id as f32, 1.0, 0.0, 0.5], 0, None, p, credit).await.unwrap();
+                    s.vset_converted("r", id, vec![id as f32, 1.0, 0.0, 0.5], 0, None, p, credit)
+                        .await
+                        .unwrap();
                 }
                 line("written", &census(&s, "r").await);
                 // The server's own flush, every shard until it has none left
                 // to run: the phase is taken once it has completed.
                 for shard in 0..3 {
-                    while let ShardResp::Count(1) = s.call_for_test(shard, ShardReq::FlushNow { name: "r".into() }).await.unwrap() {}
+                    while let ShardResp::Count(1) = s
+                        .call_for_test(shard, ShardReq::FlushNow { name: "r".into() })
+                        .await
+                        .unwrap()
+                    {}
                 }
                 // A flush still building off the shard's thread: the phase
                 // waits for it to finish, nothing in the delta or flushing.
@@ -771,9 +1250,14 @@ fn the_destination_alone_by_phase_and_owner() {
                     if c["delta"].0 == 0 && c["flushing"].0 == 0 {
                         break c;
                     }
-                    assert!(std::time::Instant::now() < deadline, "the flush never finished: {c:?}");
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the flush never finished: {c:?}"
+                    );
                     for shard in 0..3 {
-                        s.call_for_test(shard, ShardReq::FlushNow { name: "r".into() }).await.unwrap();
+                        s.call_for_test(shard, ShardReq::FlushNow { name: "r".into() })
+                            .await
+                            .unwrap();
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 };
@@ -823,12 +1307,18 @@ async fn a_converted_write_s_credit_lives_until_its_task_is_reaped() {
         tokio::spawn(async move { write_row(&s, &budget, id, true).await })
     };
     wait_reached(ConvertedWriteApplied, "r").await;
-    assert!(budget.reserved() >= base + bytes, "the credit went before the write answered");
+    assert!(
+        budget.reserved() >= base + bytes,
+        "the credit went before the write answered"
+    );
     release_gate_at(ConvertedWriteApplied, "r");
     // Answered, its task not ended.
     write.await.unwrap().unwrap();
     wait_reached(ConvertedWriteAnswered, "r").await;
-    assert!(budget.reserved() >= base + bytes, "the credit went before its task ended");
+    assert!(
+        budget.reserved() >= base + bytes,
+        "the credit went before its task ended"
+    );
     release_gate_at(ConvertedWriteAnswered, "r");
     // Reaped with nothing else sent to the shard.
     settles(&budget, base + 1).await;
@@ -859,17 +1349,31 @@ fn a_converting_store_s_shards_recover_one_at_a_time() {
     let path = d.path().to_path_buf();
     let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
     let governor = budget.governor();
-    let opening = std::thread::spawn(move || ShardSet::open_for_conversion(&path, 2, false, governor).unwrap());
+    let opening = std::thread::spawn(move || {
+        ShardSet::open_for_conversion(&path, 2, false, governor).unwrap()
+    });
     let wait = std::time::Duration::from_secs(30);
-    let first = entered.recv_timeout(wait).expect("no shard reached its open");
+    let first = entered
+        .recv_timeout(wait)
+        .expect("no shard reached its open");
     // The other is held before its open for as long as the first is at its own.
-    assert!(entered.recv_timeout(std::time::Duration::from_millis(500)).is_err(), "two shards at their opens at once");
+    assert!(
+        entered
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .is_err(),
+        "two shards at their opens at once"
+    );
     releases[first].send(()).unwrap();
-    let second = entered.recv_timeout(wait).expect("the other shard never reached its open");
+    let second = entered
+        .recv_timeout(wait)
+        .expect("the other shard never reached its open");
     assert_eq!(first + second, 1);
     releases[second].send(()).unwrap();
     let s = opening.join().unwrap();
-    tokio::runtime::Runtime::new().unwrap().block_on(s.shutdown()).unwrap();
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(s.shutdown())
+        .unwrap();
 }
 
 /// A served store's shards take no turn: both reach their opens together.
@@ -894,14 +1398,21 @@ fn a_served_store_s_shards_recover_together() {
     let path = d.path().to_path_buf();
     let opening = std::thread::spawn(move || ShardSet::open(&path, 2).unwrap());
     let wait = std::time::Duration::from_secs(30);
-    let first = entered.recv_timeout(wait).expect("no shard reached its open");
-    let second = entered.recv_timeout(wait).expect("a served shard waited for another's open");
+    let first = entered
+        .recv_timeout(wait)
+        .expect("no shard reached its open");
+    let second = entered
+        .recv_timeout(wait)
+        .expect("a served shard waited for another's open");
     assert_eq!(first + second, 1);
     for r in &releases {
         r.send(()).unwrap();
     }
     let s = opening.join().unwrap();
-    tokio::runtime::Runtime::new().unwrap().block_on(s.shutdown()).unwrap();
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(s.shutdown())
+        .unwrap();
 }
 
 /// A held request that waited for a place among the shard's tasks is promised
@@ -909,10 +1420,10 @@ fn a_served_store_s_shards_recover_together() {
 /// those are reaped, their credit back, before the promise is asked.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_request_that_waited_for_a_place_finds_the_ended_tasks_reaped() {
+    use super::worker::serving::{ENDED_AT_A_PROMISE, WAITED_FOR_A_PLACE};
     use crate::failpoint::PlacementFailpoint::ConvertedWriteHeld;
     use crate::failpoint::{arm_gate_at, release_gate_at};
     use std::sync::atomic::Ordering::Acquire;
-    use super::worker::serving::{ENDED_AT_A_PROMISE, WAITED_FOR_A_PLACE};
     const NAME: &str = "reaped-before-the-promise";
     let budget = crate::convert::budget::Budget::new(1 << 34).unwrap();
     let d = converting_store();
@@ -922,19 +1433,36 @@ async fn a_held_request_that_waited_for_a_place_finds_the_ended_tasks_reaped() {
         let (s, budget) = (Arc::clone(&s), Arc::clone(&budget));
         tokio::spawn(async move {
             let bytes = crate::shard::conversion::row_write_bytes(NAME, 4, None).unwrap();
-            let credit = budget.charge("a converted row", bytes).unwrap().into_reservation();
-            s.vset_converted(NAME, id, vec![id as f32, 1.0, 0.0, 0.5], 0, None, None, credit).await
+            let credit = budget
+                .charge("a converted row", bytes)
+                .unwrap()
+                .into_reservation();
+            s.vset_converted(
+                NAME,
+                id,
+                vec![id as f32, 1.0, 0.0, 0.5],
+                0,
+                None,
+                None,
+                credit,
+            )
+            .await
         })
     };
     // Every place among the shard's tasks taken, each task parked as it starts.
     arm_gate_at(ConvertedWriteHeld, NAME);
     let waited = WAITED_FOR_A_PLACE.load(Acquire);
-    let running: Vec<_> = (0..super::MAX_INFLIGHT_PER_SHARD as u64).map(&write).collect();
+    let running: Vec<_> = (0..super::MAX_INFLIGHT_PER_SHARD as u64)
+        .map(&write)
+        .collect();
     // One more: taken from the inbox and held for a place.
     let waiting = write(super::MAX_INFLIGHT_PER_SHARD as u64);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while WAITED_FOR_A_PLACE.load(Acquire) == waited {
-        assert!(std::time::Instant::now() < deadline, "no request waited for a place: the test proves nothing");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no request waited for a place: the test proves nothing"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
     // The tasks end, each giving its place up; the one waiting gets the first.
@@ -943,7 +1471,11 @@ async fn a_held_request_that_waited_for_a_place_finds_the_ended_tasks_reaped() {
     for r in running {
         r.await.unwrap().unwrap();
     }
-    assert_eq!(ENDED_AT_A_PROMISE.load(Acquire), 0, "a task was promised beside tasks ended and not reaped");
+    assert_eq!(
+        ENDED_AT_A_PROMISE.load(Acquire),
+        0,
+        "a task was promised beside tasks ended and not reaped"
+    );
     Arc::try_unwrap(s).ok().unwrap().shutdown().await.unwrap();
 }
 
@@ -955,8 +1487,11 @@ async fn a_held_request_that_waited_for_a_place_finds_the_ended_tasks_reaped() {
 async fn an_index_s_catalogue_entries_stay_charged_beside_its_engine() {
     let budget = crate::convert::budget::Budget::new(1 << 34).unwrap();
     let (_d, s) = destination_r(3, &budget).await;
-    let entries = 3 * (crate::shard::catalog_entry_bytes("r") + skeg_vector::index_fixed_heap_bytes() as u64);
-    let beside = |c: &std::collections::BTreeMap<&str, (u64, u64)>| c["catalog_memory"].0 + c["catalogue_memory"].0;
+    let entries =
+        3 * (crate::shard::catalog_entry_bytes("r") + skeg_vector::index_fixed_heap_bytes() as u64);
+    let beside = |c: &std::collections::BTreeMap<&str, (u64, u64)>| {
+        c["catalog_memory"].0 + c["catalogue_memory"].0
+    };
     assert_eq!(beside(&census(&s, "r").await), entries, "made");
     for id in 1..=300 {
         write_row(&s, &budget, id, true).await.unwrap();
@@ -979,18 +1514,33 @@ const LEDGERS_CHILD: &str = "SKEG_TEST_LEDGERS_WATCH";
 fn a_create_s_ledgers_are_copied_within_their_promise() {
     if std::env::var_os(LEDGERS_CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["shard::conversion_tests::a_create_s_ledgers_are_copied_within_their_promise", "--exact", "--nocapture", "--test-threads=1"])
+            .args([
+                "shard::conversion_tests::a_create_s_ledgers_are_copied_within_their_promise",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env(LEDGERS_CHILD, "1")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
-        let lines: Vec<&str> = stdout.lines().filter(|l| l.contains("LEDGERS-WATCH ")).collect();
+        assert!(
+            output.status.success(),
+            "the child failed\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let lines: Vec<&str> = stdout
+            .lines()
+            .filter(|l| l.contains("LEDGERS-WATCH "))
+            .collect();
         assert_eq!(lines.len(), 1, "{stdout}");
         assert!(lines[0].contains(" deficit=0 "), "{}", lines[0]);
         return;
     }
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let d = tempfile::TempDir::new().unwrap();
     let dir = d.path();
     let vlog = rt.block_on(skeg_core::VLog::open(dir)).unwrap();
@@ -1004,18 +1554,37 @@ fn a_create_s_ledgers_are_copied_within_their_promise() {
     };
     let catalogue = parking_lot::RwLock::new(IdentityCatalogue::new());
     let mut provenance = super::provenance::Provenance::load(dir);
-    let name = |i: usize| format!("{i:03}-{}", "n".repeat(200 + i % (crate::shard::MAX_VINDEX_NAME - 203)));
+    let name = |i: usize| {
+        format!(
+            "{i:03}-{}",
+            "n".repeat(200 + i % (crate::shard::MAX_VINDEX_NAME - 203))
+        )
+    };
     let made = 64;
     for i in 0..made {
         std::fs::create_dir(dir.join(format!("vindex-{}", name(i)))).unwrap();
-        catalogue.write().insert(name(i), Cataloged::recovered(&name(i), identity(i as u128 + 1), &crate::memory::MemoryGovernor::unlimited_for_tests()));
+        catalogue.write().insert(
+            name(i),
+            Cataloged::recovered(
+                &name(i),
+                identity(i as u128 + 1),
+                &crate::memory::MemoryGovernor::unlimited_for_tests(),
+            ),
+        );
         assert!(provenance.certify(&vlog, &name(i), IndexGeneration::new(i as u128 + 1)));
     }
     super::registry::persist_registry(dir, &catalogue).unwrap();
     let new = name(made);
     std::fs::create_dir(dir.join(format!("vindex-{new}"))).unwrap();
     let ledgers = crate::shard::create_ledgers_bytes(dir, &catalogue.read(), &new);
-    catalogue.write().insert(new.clone(), Cataloged::recovered(&new, identity(made as u128 + 1), &crate::memory::MemoryGovernor::unlimited_for_tests()));
+    catalogue.write().insert(
+        new.clone(),
+        Cataloged::recovered(
+            &new,
+            identity(made as u128 + 1),
+            &crate::memory::MemoryGovernor::unlimited_for_tests(),
+        ),
+    );
     let budget = crate::convert::budget::Budget::new(1 << 34).unwrap();
     let governor = budget.governor();
     let trace = std::env::var_os("SKEG_DEFICIT_TRACE").is_some();
@@ -1027,7 +1596,10 @@ fn a_create_s_ledgers_are_copied_within_their_promise() {
     let stays = crate::shard::catalog_entry_bytes(&new);
     let before = crate::counting_allocator::live_bytes();
     let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
-    let (_held, _stays) = (governor.try_reserve(ledgers).unwrap(), governor.try_reserve(stays).unwrap());
+    let (_held, _stays) = (
+        governor.try_reserve(ledgers).unwrap(),
+        governor.try_reserve(stays).unwrap(),
+    );
     assert!(provenance.certify(&vlog, &new, IndexGeneration::new(made as u128 + 1)));
     super::registry::persist_registry(dir, &catalogue).unwrap();
     let seen = watch.finish();
@@ -1035,7 +1607,10 @@ fn a_create_s_ledgers_are_copied_within_their_promise() {
     if trace {
         crate::counting_allocator::deficit_trace::print();
     }
-    println!("LEDGERS-WATCH ledgers={ledgers} kept={kept} deficit={} ", seen.deficit);
+    println!(
+        "LEDGERS-WATCH ledgers={ledgers} kept={kept} deficit={} ",
+        seen.deficit
+    );
 }
 
 /// Making an index asks for what its making allocates before anything is
@@ -1057,7 +1632,13 @@ async fn an_index_s_making_is_refused_before_it_is_built_when_the_budget_is_shor
     let refused = s.vindex_create_scoped("r", 4, 4, 1).await;
     assert!(refused.is_err(), "made past its budget");
     for shard in 0..3 {
-        assert!(!d.path().join(format!("shard-{shard}")).join("vindex-r").exists(), "shard {shard} built the index it was refused");
+        assert!(
+            !d.path()
+                .join(format!("shard-{shard}"))
+                .join("vindex-r")
+                .exists(),
+            "shard {shard} built the index it was refused"
+        );
     }
     // Each shard's request gives its credit back when the shard reaps it,
     // just after it answered.
@@ -1087,20 +1668,33 @@ fn an_index_s_fixed_bytes_are_promised_before_they_are_allocated() {
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
-        let lines: Vec<&str> = stdout.lines().filter(|l| l.contains("CREATE-WATCH ")).collect();
+        assert!(
+            output.status.success(),
+            "the child failed\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let lines: Vec<&str> = stdout
+            .lines()
+            .filter(|l| l.contains("CREATE-WATCH "))
+            .collect();
         assert_eq!(lines.len(), 1, "{stdout}");
         assert!(lines[0].contains(" deficit=0 "), "{}", lines[0]);
         return;
     }
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     let budget = crate::convert::budget::Budget::new(1 << 34).unwrap();
     let governor = budget.governor();
     let d = converting_store();
     let s = ShardSet::open_for_conversion(d.path(), 3, false, budget.governor()).unwrap();
     // The readiness comes before each worker's last startup allocations:
     // the watch starts once all three are in their request loops.
-    let dirs: Vec<_> = (0..3).map(|n| d.path().join(format!("shard-{n}"))).collect();
+    let dirs: Vec<_> = (0..3)
+        .map(|n| d.path().join(format!("shard-{n}")))
+        .collect();
     super::worker::serving::wait(&dirs, std::time::Duration::from_secs(30));
     let trace = std::env::var_os("SKEG_DEFICIT_TRACE").is_some();
     let seen = crate::convert::unrecorded(|| {
@@ -1122,14 +1716,21 @@ fn an_index_s_fixed_bytes_are_promised_before_they_are_allocated() {
     }
     let fixed = skeg_vector::entry_cache_bytes();
     rt.block_on(s.shutdown()).unwrap();
-    println!("CREATE-WATCH fixed={fixed} deficit={} credit_after_close={}", seen.deficit, budget.reserved());
+    println!(
+        "CREATE-WATCH fixed={fixed} deficit={} credit_after_close={}",
+        seen.deficit,
+        budget.reserved()
+    );
 }
 
 const CREDIT_HELD_CHILD: &str = "SKEG_TEST_CREDIT_HELD";
 
 /// A destination of `n` shards being converted, index `r` made, on the
 /// governor of `budget`.
-async fn destination_r(n: usize, budget: &crate::convert::budget::Budget) -> (tempfile::TempDir, ShardSet) {
+async fn destination_r(
+    n: usize,
+    budget: &crate::convert::budget::Budget,
+) -> (tempfile::TempDir, ShardSet) {
     let d = converting_store();
     let s = ShardSet::open_for_conversion(d.path(), n, false, budget.governor()).unwrap();
     s.vindex_create_scoped("r", 4, 4, 1).await.unwrap();
@@ -1137,11 +1738,21 @@ async fn destination_r(n: usize, budget: &crate::convert::budget::Budget) -> (te
 }
 
 /// Row `id`'s converted write on the credit the converter takes for it.
-async fn write_row(s: &ShardSet, budget: &crate::convert::budget::Budget, id: u64, payload: bool) -> Result<(), ShardError> {
+async fn write_row(
+    s: &ShardSet,
+    budget: &crate::convert::budget::Budget,
+    id: u64,
+    payload: bool,
+) -> Result<(), ShardError> {
     let p = payload.then(|| Bytes::from(id.to_le_bytes().to_vec()));
-    let bytes = crate::shard::conversion::row_write_bytes("r", 4, p.as_ref().map(Bytes::len)).unwrap();
-    let credit = budget.charge("a converted row", bytes).unwrap().into_reservation();
-    s.vset_converted("r", id, vec![id as f32, 1.0, 0.0, 0.5], 0, None, p, credit).await
+    let bytes =
+        crate::shard::conversion::row_write_bytes("r", 4, p.as_ref().map(Bytes::len)).unwrap();
+    let credit = budget
+        .charge("a converted row", bytes)
+        .unwrap()
+        .into_reservation();
+    s.vset_converted("r", id, vec![id as f32, 1.0, 0.0, 0.5], 0, None, p, credit)
+        .await
 }
 
 /// `s`'s server flush run on every shard to completion.
@@ -1149,13 +1760,20 @@ async fn flushed(s: &ShardSet) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     loop {
         for shard in 0..s.n_shards() {
-            while let ShardResp::Count(1) = s.call_for_test(shard, ShardReq::FlushNow { name: "r".into() }).await.unwrap() {}
+            while let ShardResp::Count(1) = s
+                .call_for_test(shard, ShardReq::FlushNow { name: "r".into() })
+                .await
+                .unwrap()
+            {}
         }
         let c = census(s, "r").await;
         if c["delta"].0 == 0 && c["flushing"].0 == 0 {
             return;
         }
-        assert!(std::time::Instant::now() < deadline, "the flush never finished: {c:?}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the flush never finished: {c:?}"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
@@ -1176,23 +1794,46 @@ async fn flushed(s: &ShardSet) {
 fn the_credit_a_destination_holds_against_its_heap() {
     if std::env::var_os(CREDIT_HELD_CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["shard::conversion_tests::the_credit_a_destination_holds_against_its_heap", "--exact", "--include-ignored", "--nocapture", "--test-threads=1"])
+            .args([
+                "shard::conversion_tests::the_credit_a_destination_holds_against_its_heap",
+                "--exact",
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env(CREDIT_HELD_CHILD, "1")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "the child failed\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         for l in stdout.lines().filter(|l| l.contains("CREDIT-HELD ")) {
             println!("{l}");
         }
         return;
     }
     use crate::convert::budget::Budget;
-    use crate::counting_allocator::{ProcessWatch, process_live_bytes, process_peak_bytes, process_reset_peak};
-    use crate::failpoint::{PlacementFailpoint::{ConvertedWriteHeld, ConvertedWriteApplied}, arm_gate_at, release_gate_at, wait_entries_at};
+    use crate::counting_allocator::{
+        ProcessWatch, process_live_bytes, process_peak_bytes, process_reset_peak,
+    };
+    use crate::failpoint::{
+        PlacementFailpoint::{ConvertedWriteApplied, ConvertedWriteHeld},
+        arm_gate_at, release_gate_at, wait_entries_at,
+    };
     let env = |k: &str| std::env::var(k).unwrap_or_else(|_| "default".to_owned());
-    println!("CREDIT-HELD env SKEG_ENTRY_CACHE={} SKEG_RERANK_CACHE_MB={}", env("SKEG_ENTRY_CACHE"), env("SKEG_RERANK_CACHE_MB"));
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    println!(
+        "CREDIT-HELD env SKEG_ENTRY_CACHE={} SKEG_RERANK_CACHE_MB={}",
+        env("SKEG_ENTRY_CACHE"),
+        env("SKEG_RERANK_CACHE_MB")
+    );
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     // The credit held against the heap, written and flushed.
     for rows in [10_000u64, 40_000] {
         for (payload, floor) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -1204,7 +1845,9 @@ fn the_credit_a_destination_holds_against_its_heap() {
                 let mut tables = vec![KeyTable::default(); 3];
                 if payload {
                     for id in 1..=rows {
-                        tables[shard_for(&id.to_le_bytes(), 3)].add((crate::shard::BLOB_KEY_FIXED + 1) as u64).unwrap();
+                        tables[shard_for(&id.to_le_bytes(), 3)]
+                            .add((crate::shard::BLOB_KEY_FIXED + 1) as u64)
+                            .unwrap();
                     }
                 }
                 let f = Floor {
@@ -1213,7 +1856,9 @@ fn the_credit_a_destination_holds_against_its_heap() {
                     segments: segments(3, [rows]).unwrap(),
                     query_cache_process: skeg_vector::process_query_cache().stats().limit,
                 };
-                budget.charge("the engine's floor", floor_bytes(&f, &tables).unwrap()).unwrap()
+                budget
+                    .charge("the engine's floor", floor_bytes(&f, &tables).unwrap())
+                    .unwrap()
             });
             let (_d, s) = rt.block_on(destination_r(3, &budget));
             let (seen, heap_peak, heap_end, held_end, index) = crate::convert::unrecorded(|| {
@@ -1261,7 +1906,9 @@ fn the_credit_a_destination_holds_against_its_heap() {
                 let mut writes = Vec::new();
                 for id in 100..100 + PARKED {
                     let (s, budget) = (Arc::clone(&s), Arc::clone(&budget));
-                    writes.push(tokio::spawn(async move { write_row(&s, &budget, id, true).await }));
+                    writes.push(tokio::spawn(async move {
+                        write_row(&s, &budget, id, true).await
+                    }));
                 }
                 wait_entries_at(ConvertedWriteApplied, "r", PARKED).await;
                 let heap_parked = process_live_bytes() - before;
@@ -1271,12 +1918,15 @@ fn the_credit_a_destination_holds_against_its_heap() {
                 for w in writes {
                     w.await.unwrap().unwrap();
                 }
-                let shards: std::collections::BTreeSet<usize> = (100..100 + PARKED).map(|id| shard_for(&id.to_le_bytes(), 2)).collect();
+                let shards: std::collections::BTreeSet<usize> = (100..100 + PARKED)
+                    .map(|id| shard_for(&id.to_le_bytes(), 2))
+                    .collect();
                 (seen, heap_parked, credit_parked, shards.len())
             })
         });
         let drained = budget.reserved();
-        rt.block_on(Arc::try_unwrap(s).ok().unwrap().shutdown()).unwrap();
+        rt.block_on(Arc::try_unwrap(s).ok().unwrap().shutdown())
+            .unwrap();
         println!(
             "CREDIT-HELD case=e19 parked={PARKED} shards={shards} deficit={} heap_parked={heap_parked} credit_parked={credit_parked} credit_drained={drained} after={}",
             seen.deficit,
@@ -1289,19 +1939,34 @@ fn the_credit_a_destination_holds_against_its_heap() {
     {
         let budget = Budget::new(1 << 34).unwrap();
         let (_d, s) = rt.block_on(destination_r(2, &budget));
-        let a = (0u64..).map(|i| format!("k{i}").into_bytes()).find(|k| shard_for(k, 2) == 0).unwrap();
+        let a = (0u64..)
+            .map(|i| format!("k{i}").into_bytes())
+            .find(|k| shard_for(k, 2) == 0)
+            .unwrap();
         let bytes = crate::shard::kv_write_bytes(a.len(), 1).unwrap();
         let record = |s: Arc<ShardSet>, budget: Arc<Budget>, k: Vec<u8>| async move {
-            let credit = budget.charge("a converted record", bytes).unwrap().into_reservation();
-            s.set_converted(Bytes::from(k), Bytes::from_static(b"v"), credit).await
+            let credit = budget
+                .charge("a converted record", bytes)
+                .unwrap()
+                .into_reservation();
+            s.set_converted(Bytes::from(k), Bytes::from_static(b"v"), credit)
+                .await
         };
         let s = Arc::new(s);
-        rt.block_on(record(Arc::clone(&s), Arc::clone(&budget), a.clone())).unwrap();
+        rt.block_on(record(Arc::clone(&s), Arc::clone(&budget), a.clone()))
+            .unwrap();
         rt.block_on(settles(&budget, budget.reserved() - bytes + 1));
         // Room for one record's credit and a half, no more.
-        let filler = budget.charge("filler", budget.cap() - budget.reserved() - bytes - bytes / 2).unwrap();
+        let filler = budget
+            .charge(
+                "filler",
+                budget.cap() - budget.reserved() - bytes - bytes / 2,
+            )
+            .unwrap();
         let before = budget.reserved();
-        let _kv_gate = crate::failpoint::CONVERTED_KV_GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _kv_gate = crate::failpoint::CONVERTED_KV_GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         arm_gate_at(ConvertedWriteHeld, "");
         let (refused, given) = rt.block_on(async {
             let held = tokio::spawn(record(Arc::clone(&s), Arc::clone(&budget), a.clone()));
@@ -1314,16 +1979,25 @@ fn the_credit_a_destination_holds_against_its_heap() {
             (refused, given)
         });
         drop(filler);
-        rt.block_on(Arc::try_unwrap(s).ok().unwrap().shutdown()).unwrap();
-        println!("CREDIT-HELD case=one-authority refused={refused} given_after_drain={given} after={}", budget.reserved());
+        rt.block_on(Arc::try_unwrap(s).ok().unwrap().shutdown())
+            .unwrap();
+        println!(
+            "CREDIT-HELD case=one-authority refused={refused} given_after_drain={given} after={}",
+            budget.reserved()
+        );
     }
 }
 
 const RECORD_WATCH_CHILD: &str = "SKEG_TEST_CONVERTED_RECORD_WATCH";
 
 /// The record scenarios: records, writes in flight, value bytes, parked.
-const RECORD_SCENARIOS: [(u64, usize, usize, bool); 5] =
-    [(512, 7, 300, false), (2048, 1500, 300, false), (256, 64, 64 << 10, false), (600, 600, 300, true), (200, 200, 64 << 10, true)];
+const RECORD_SCENARIOS: [(u64, usize, usize, bool); 5] = [
+    (512, 7, 300, false),
+    (2048, 1500, 300, false),
+    (256, 64, 64 << 10, false),
+    (600, 600, 300, true),
+    (200, 200, 64 << 10, true),
+];
 
 /// Converted KV records written each on the credit its sizing asks for,
 /// every thread watched against the destination's authority - as
@@ -1344,13 +2018,28 @@ fn what_a_converted_record_holds_is_inside_its_credit_on_every_thread() {
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
-        let seen: Vec<&str> = stdout.lines().filter_map(|l| l.split_once("RECORD-WATCH ").map(|(_, m)| m)).collect();
+        assert!(
+            output.status.success(),
+            "the child failed\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let seen: Vec<&str> = stdout
+            .lines()
+            .filter_map(|l| l.split_once("RECORD-WATCH ").map(|(_, m)| m))
+            .collect();
         assert_eq!(seen.len(), RECORD_SCENARIOS.len(), "{stdout}");
         for (line, (records, at_once, value, parked)) in seen.iter().zip(RECORD_SCENARIOS) {
-            assert!(line.starts_with(&format!("records={records} at_once={at_once} value={value} parked={parked} ")), "{line}");
+            assert!(
+                line.starts_with(&format!(
+                    "records={records} at_once={at_once} value={value} parked={parked} "
+                )),
+                "{line}"
+            );
             let field = |name: &str| -> u64 {
-                let v = line.split(' ').find_map(|f| f.strip_prefix(&format!("{name}="))).unwrap_or_else(|| panic!("{name}: {line}"));
+                let v = line
+                    .split(' ')
+                    .find_map(|f| f.strip_prefix(&format!("{name}=")))
+                    .unwrap_or_else(|| panic!("{name}: {line}"));
                 v.parse().unwrap_or_else(|_| panic!("{name}: {line}"))
             };
             assert_eq!(field("deficit"), 0, "{line}");
@@ -1360,7 +2049,8 @@ fn what_a_converted_record_holds_is_inside_its_credit_on_every_thread() {
         return;
     }
     for (records, at_once, value, parked) in RECORD_SCENARIOS {
-        let (w, heap_peak, credit_peak, reserved) = watched_records(records, at_once, value, parked);
+        let (w, heap_peak, credit_peak, reserved) =
+            watched_records(records, at_once, value, parked);
         println!(
             "RECORD-WATCH records={records} at_once={at_once} value={value} parked={parked} deficit={} unwatched={} credit={} heap_peak={heap_peak} credit_peak={credit_peak} reserved={reserved}",
             w.deficit, w.unwatched, w.credit
@@ -1371,11 +2061,20 @@ fn what_a_converted_record_holds_is_inside_its_credit_on_every_thread() {
 /// `records` KV records, `at_once` in flight, `value` bytes each: what the
 /// watch saw, the heap's peak and the credit's, and what the budget held
 /// once the destination was closed.
-fn watched_records(records: u64, at_once: usize, value: usize, parked: bool) -> (crate::counting_allocator::Watched, u64, u64, u64) {
+fn watched_records(
+    records: u64,
+    at_once: usize,
+    value: usize,
+    parked: bool,
+) -> (crate::counting_allocator::Watched, u64, u64, u64) {
     use crate::counting_allocator::ProcessWatch;
     use crate::failpoint::PlacementFailpoint::ConvertedWriteHeld as HELD;
     use futures_util::StreamExt;
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     let d = converting_store();
     let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
     let governor = budget.governor();
@@ -1385,8 +2084,13 @@ fn watched_records(records: u64, at_once: usize, value: usize, parked: bool) -> 
         .map(|i| {
             let (s, governor) = (s.clone(), Arc::clone(&governor));
             async move {
-                let credit = governor.try_reserve(crate::shard::kv_write_bytes(KEY, value).unwrap()).unwrap();
-                let key = Bytes::from(skeg_core::keyspace::stored(0, format!("k{i:08}").as_bytes()));
+                let credit = governor
+                    .try_reserve(crate::shard::kv_write_bytes(KEY, value).unwrap())
+                    .unwrap();
+                let key = Bytes::from(skeg_core::keyspace::stored(
+                    0,
+                    format!("k{i:08}").as_bytes(),
+                ));
                 let v = Bytes::from(vec![b'v'; value]);
                 s.set_converted(key, v, credit).await.unwrap();
             }
@@ -1395,16 +2099,38 @@ fn watched_records(records: u64, at_once: usize, value: usize, parked: bool) -> 
     // Charged before the watch, as a conversion charges them: each shard's
     // inbox, each shard's key index for the records it holds (part of the
     // floor), and the test's own driver.
-    let inboxes = budget.charge("inboxes", crate::shard::inbox_bytes(at_once).unwrap() * N as u64).unwrap();
+    let inboxes = budget
+        .charge(
+            "inboxes",
+            crate::shard::inbox_bytes(at_once).unwrap() * N as u64,
+        )
+        .unwrap();
     let mut on = [0u64; N];
     for i in 0..records {
-        on[shard_for(&skeg_core::keyspace::stored(0, format!("k{i:08}").as_bytes()), N)] += 1;
+        on[shard_for(
+            &skeg_core::keyspace::stored(0, format!("k{i:08}").as_bytes()),
+            N,
+        )] += 1;
     }
-    let index: u64 = on.iter().map(|&k| crate::convert::budget::key_index_bytes(k, k * KEY as u64).unwrap()).sum();
+    let index: u64 = on
+        .iter()
+        .map(|&k| crate::convert::budget::key_index_bytes(k, k * KEY as u64).unwrap())
+        .sum();
     let keys = budget.charge("the destination's key index", index).unwrap();
-    let driver = budget.charge("driver", (at_once * (std::mem::size_of_val(&writes[0]) + 128)) as u64).unwrap();
-    let all = futures_util::stream::iter(writes).buffer_unordered(at_once).collect::<Vec<()>>();
-    let _kv_gate = parked.then(|| crate::failpoint::CONVERTED_KV_GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    let driver = budget
+        .charge(
+            "driver",
+            (at_once * (std::mem::size_of_val(&writes[0]) + 128)) as u64,
+        )
+        .unwrap();
+    let all = futures_util::stream::iter(writes)
+        .buffer_unordered(at_once)
+        .collect::<Vec<()>>();
+    let _kv_gate = parked.then(|| {
+        crate::failpoint::CONVERTED_KV_GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    });
     if parked {
         crate::failpoint::arm_gate_at(HELD, "");
     }
@@ -1420,7 +2146,8 @@ fn watched_records(records: u64, at_once: usize, value: usize, parked: bool) -> 
         };
         futures_util::future::join(all, release).await
     });
-    let heap_peak = u64::try_from(crate::counting_allocator::process_peak_bytes() - heap_before).unwrap();
+    let heap_peak =
+        u64::try_from(crate::counting_allocator::process_peak_bytes() - heap_before).unwrap();
     let seen = watch.finish();
     drop((inboxes, keys, driver));
     rt.block_on(s.shutdown()).unwrap();
@@ -1459,9 +2186,14 @@ fn derived_key_index(keys: u64, key_bytes: u64, overlap: bool) -> u64 {
         4..8 => 8,
         n => (n * 8 / 7).next_power_of_two(),
     };
-    let slot = (std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<skeg_core::IndexEntry>()) as u64;
+    let slot =
+        (std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<skeg_core::IndexEntry>()) as u64;
     let table = |b: u64| b * (slot + 1) + 16;
-    let previous = if overlap && buckets > 4 { table(buckets / 2) } else { 0 };
+    let previous = if overlap && buckets > 4 {
+        table(buckets / 2)
+    } else {
+        0
+    };
     table(buckets) + previous + key_bytes
 }
 
@@ -1486,21 +2218,38 @@ fn each_part_of_the_key_index_term_is_seen_or_not_on_the_write_path() {
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
-        let seen: Vec<&str> = stdout.lines().filter_map(|l| l.split_once("KEY-INDEX ").map(|(_, m)| m)).collect();
-        assert_eq!(seen.len(), KEY_INDEX_SCENARIOS.len() * KEY_INDEX_VARIANTS.len(), "{stdout}");
+        assert!(
+            output.status.success(),
+            "the child failed\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let seen: Vec<&str> = stdout
+            .lines()
+            .filter_map(|l| l.split_once("KEY-INDEX ").map(|(_, m)| m))
+            .collect();
+        assert_eq!(
+            seen.len(),
+            KEY_INDEX_SCENARIOS.len() * KEY_INDEX_VARIANTS.len(),
+            "{stdout}"
+        );
         for line in &seen {
             println!("KEY-INDEX {line}");
         }
         for line in &seen {
             let field = |name: &str| -> &str {
-                line.split(' ').find_map(|f| f.strip_prefix(&format!("{name}="))).unwrap_or_else(|| panic!("{name}: {line}"))
+                line.split(' ')
+                    .find_map(|f| f.strip_prefix(&format!("{name}=")))
+                    .unwrap_or_else(|| panic!("{name}: {line}"))
             };
             let deficit: i64 = field("deficit").parse().unwrap();
             assert_eq!(field("reserved"), "0", "{line}");
             match (field("variant"), field("case")) {
-                ("no-overlap", "one") | ("current" | "derived", _) => assert_eq!(deficit, 0, "{line}"),
-                ("no-overlap", _) => assert!(deficit > 0, "the table a growth replaces is held: {line}"),
+                ("no-overlap", "one") | ("current" | "derived", _) => {
+                    assert_eq!(deficit, 0, "{line}")
+                }
+                ("no-overlap", _) => {
+                    assert!(deficit > 0, "the table a growth replaces is held: {line}")
+                }
                 _ => unreachable!("{line}"),
             }
         }
@@ -1520,7 +2269,12 @@ fn each_part_of_the_key_index_term_is_seen_or_not_on_the_write_path() {
 /// One scenario of the key index term under one charge: what the watch
 /// saw, the heap's peak, the key index charged, and what the budget held
 /// once the destination was closed.
-fn watched_key_index(n: usize, key_len: usize, counts: &[u64], variant: &str) -> (crate::counting_allocator::Watched, u64, u64, u64) {
+fn watched_key_index(
+    n: usize,
+    key_len: usize,
+    counts: &[u64],
+    variant: &str,
+) -> (crate::counting_allocator::Watched, u64, u64, u64) {
     use crate::counting_allocator::ProcessWatch;
     const VALUE: usize = 1;
     let key = |i: u64| -> Vec<u8> {
@@ -1541,7 +2295,11 @@ fn watched_key_index(n: usize, key_len: usize, counts: &[u64], variant: &str) ->
             next += 1;
         }
     }
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     let d = converting_store();
     let budget = crate::convert::budget::Budget::new(1 << 32).unwrap();
     let governor = budget.governor();
@@ -1556,18 +2314,27 @@ fn watched_key_index(n: usize, key_len: usize, counts: &[u64], variant: &str) ->
             _ => unreachable!("{variant}"),
         })
         .sum();
-    let inboxes = budget.charge("inboxes", crate::shard::inbox_bytes(1).unwrap() * n as u64).unwrap();
-    let keys = budget.charge("the destination's key index", charged).unwrap();
+    let inboxes = budget
+        .charge("inboxes", crate::shard::inbox_bytes(1).unwrap() * n as u64)
+        .unwrap();
+    let keys = budget
+        .charge("the destination's key index", charged)
+        .unwrap();
     let watch = ProcessWatch::arm(&governor);
     let heap_before = crate::counting_allocator::process_live_bytes();
     crate::counting_allocator::process_reset_peak();
     rt.block_on(async {
         for &i in &order {
-            let credit = governor.try_reserve(crate::shard::kv_write_bytes(key_len, VALUE).unwrap()).unwrap();
-            s.set_converted(Bytes::from(key(i)), Bytes::from(vec![b'v'; VALUE]), credit).await.unwrap();
+            let credit = governor
+                .try_reserve(crate::shard::kv_write_bytes(key_len, VALUE).unwrap())
+                .unwrap();
+            s.set_converted(Bytes::from(key(i)), Bytes::from(vec![b'v'; VALUE]), credit)
+                .await
+                .unwrap();
         }
     });
-    let heap_peak = u64::try_from(crate::counting_allocator::process_peak_bytes() - heap_before).unwrap();
+    let heap_peak =
+        u64::try_from(crate::counting_allocator::process_peak_bytes() - heap_before).unwrap();
     let seen = watch.finish();
     drop((inboxes, keys));
     rt.block_on(s.shutdown()).unwrap();
@@ -1585,18 +2352,32 @@ fn an_answer_lets_what_it_holds_go_before_its_credit() {
         let credit = g.try_reserve(1 << 20).unwrap();
         let mut records = Vec::with_capacity(64);
         records.extend((0..64).map(|_| crate::shard::Record::Key(Bytes::from(vec![7u8; 4096]))));
-        drop(super::conversion::Window { records, next: crate::shard::Next::End, _credit: credit });
+        drop(super::conversion::Window {
+            records,
+            next: crate::shard::Next::End,
+            _credit: credit,
+        });
     });
     let answered = crate::counting_allocator::excess_over(&g, || {
         let credit = g.try_reserve(1 << 20).unwrap();
         let resp = ShardResp::Vector(Some(vec![0.5f32; 64 << 10]));
-        drop(super::conversion::Answered { resp, _credit: credit });
+        drop(super::conversion::Answered {
+            resp,
+            _credit: credit,
+        });
     });
     let read_back = crate::counting_allocator::excess_over(&g, || {
         let credit = g.try_reserve(1 << 20).unwrap();
-        drop(super::conversion::ReadBack { value: Some(vec![0.5f32; 64 << 10]), _credit: credit });
+        drop(super::conversion::ReadBack {
+            value: Some(vec![0.5f32; 64 << 10]),
+            _credit: credit,
+        });
     });
-    assert_eq!((window, answered, read_back), (0, 0, 0), "a credit went before what it covers: window, answer, record read back");
+    assert_eq!(
+        (window, answered, read_back),
+        (0, 0, 0),
+        "a credit went before what it covers: window, answer, record read back"
+    );
     // The watch sees the other order: a credit let go under what it covers.
     let swapped = crate::counting_allocator::excess_over(&g, || {
         let credit = g.try_reserve(1 << 20).unwrap();
@@ -1604,7 +2385,10 @@ fn an_answer_lets_what_it_holds_go_before_its_credit() {
         drop(credit);
         drop(data);
     });
-    assert!(swapped >= 256 << 10, "a credit released under live data, unseen: {swapped}");
+    assert!(
+        swapped >= 256 << 10,
+        "a credit released under live data, unseen: {swapped}"
+    );
 }
 
 const REQUEST_WATCH_CHILD: &str = "SKEG_TEST_REQUEST_WATCH";
@@ -1617,25 +2401,47 @@ const REQUEST_WATCH_CHILD: &str = "SKEG_TEST_REQUEST_WATCH";
 fn a_request_s_task_is_covered_from_before_it_is_spawned() {
     if std::env::var_os(REQUEST_WATCH_CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["shard::conversion_tests::a_request_s_task_is_covered_from_before_it_is_spawned", "--exact", "--nocapture", "--test-threads=1"])
+            .args([
+                "shard::conversion_tests::a_request_s_task_is_covered_from_before_it_is_spawned",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env(REQUEST_WATCH_CHILD, "1")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "the child failed\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let deficit: i64 = stdout
             .lines()
-            .find_map(|l| l.split_once("REQUEST-WATCH deficit=").map(|(_, d)| d.trim().parse().unwrap()))
+            .find_map(|l| {
+                l.split_once("REQUEST-WATCH deficit=")
+                    .map(|(_, d)| d.trim().parse().unwrap())
+            })
             .unwrap_or_else(|| panic!("no watch\n{stdout}"));
-        assert_eq!(deficit, 0, "a request's task was allocated past the credit taken for it");
+        assert_eq!(
+            deficit, 0,
+            "a request's task was allocated past the credit taken for it"
+        );
         return;
     }
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     let budget = crate::convert::budget::Budget::new(1 << 34).unwrap();
     let governor = budget.governor();
     let d = converting_store();
     let s = ShardSet::open_for_conversion(d.path(), 1, false, budget.governor()).unwrap();
-    super::worker::serving::wait(&[d.path().join("shard-0")], std::time::Duration::from_secs(30));
+    super::worker::serving::wait(
+        &[d.path().join("shard-0")],
+        std::time::Duration::from_secs(30),
+    );
     let ask = || ShardReq::VindexExists { name: "r".into() };
     rt.block_on(s.call_for_test(0, ask())).unwrap();
     // Built before the watch: a request's own fields are its caller's to
@@ -1663,16 +2469,31 @@ const BOOKKEEPING_CHILD: &str = "SKEG_TEST_TASK_BOOKKEEPING";
 fn a_task_s_bookkeeping_is_within_its_bound() {
     if std::env::var_os(BOOKKEEPING_CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["shard::conversion_tests::a_task_s_bookkeeping_is_within_its_bound", "--exact", "--nocapture", "--test-threads=1"])
+            .args([
+                "shard::conversion_tests::a_task_s_bookkeeping_is_within_its_bound",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env(BOOKKEEPING_CHILD, "1")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
-        let deficits: Vec<&str> = stdout.lines().filter(|l| l.contains("BOOKKEEPING ")).collect();
+        assert!(
+            output.status.success(),
+            "the child failed\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let deficits: Vec<&str> = stdout
+            .lines()
+            .filter(|l| l.contains("BOOKKEEPING "))
+            .collect();
         assert_eq!(deficits.len(), 4, "{stdout}");
         for l in deficits {
-            assert!(l.ends_with(" deficit=0"), "the runtime's bookkeeping is past TASK_BOOKKEEPING: {l}");
+            assert!(
+                l.ends_with(" deficit=0"),
+                "the runtime's bookkeeping is past TASK_BOOKKEEPING: {l}"
+            );
         }
         return;
     }
@@ -1681,7 +2502,10 @@ fn a_task_s_bookkeeping_is_within_its_bound() {
         tokio::task::yield_now().await;
         std::hint::black_box(&held).len()
     }
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let local = tokio::task::LocalSet::new();
     let governor = crate::memory::MemoryGovernor::unlimited_for_tests();
     local.block_on(&rt, async {
@@ -1696,7 +2520,9 @@ fn a_task_s_bookkeeping_is_within_its_bound() {
                 let task = holding::<$n>();
                 let bytes = std::mem::size_of_val(&task);
                 let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
-                let credit = governor.try_reserve(super::worker::admitted_bytes(bytes)).unwrap();
+                let credit = governor
+                    .try_reserve(super::worker::admitted_bytes(bytes))
+                    .unwrap();
                 super::worker::spawn_admitted(&mut set, task, credit);
                 let done = set.join_next().await.unwrap().unwrap();
                 drop(done);
@@ -1733,32 +2559,57 @@ fn a_reply_left_after_the_reap_is_still_covered() {
 fn reply_after_the_reap(test: &str, take: bool) {
     if std::env::var_os(REPLY_WATCH_CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([&format!("shard::conversion_tests::{test}"), "--exact", "--nocapture", "--test-threads=1"])
+            .args([
+                &format!("shard::conversion_tests::{test}"),
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env(REPLY_WATCH_CHILD, "1")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "the child failed\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let deficit: i64 = stdout
             .lines()
-            .find_map(|l| l.split_once("REPLY-WATCH deficit=").map(|(_, d)| d.trim().parse().unwrap()))
+            .find_map(|l| {
+                l.split_once("REPLY-WATCH deficit=")
+                    .map(|(_, d)| d.trim().parse().unwrap())
+            })
             .unwrap_or_else(|| panic!("no watch\n{stdout}"));
-        assert_eq!(deficit, 0, "the reply channel outlived the credit that covered it");
+        assert_eq!(
+            deficit, 0,
+            "the reply channel outlived the credit that covered it"
+        );
         return;
     }
     use std::future::Future;
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     let budget = crate::convert::budget::Budget::new(1 << 34).unwrap();
     let governor = budget.governor();
     let d = converting_store();
     let s = ShardSet::open_for_conversion(d.path(), 1, false, budget.governor()).unwrap();
-    super::worker::serving::wait(&[d.path().join("shard-0")], std::time::Duration::from_secs(30));
+    super::worker::serving::wait(
+        &[d.path().join("shard-0")],
+        std::time::Duration::from_secs(30),
+    );
     let ask = || ShardReq::VindexExists { name: "r".into() };
     rt.block_on(s.call_for_test(0, ask())).unwrap();
     let settled = || {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while governor.reserved_bytes() != 0 {
-            assert!(std::time::Instant::now() < deadline, "a request was never reaped");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a request was never reaped"
+            );
             std::thread::yield_now();
         }
     };
@@ -1783,11 +2634,16 @@ fn reply_after_the_reap(test: &str, take: bool) {
         // credit but the caller's own is back.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while governor.reserved_bytes() > super::reply_bytes() {
-            assert!(std::time::Instant::now() < deadline, "the shard never reaped the request");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the shard never reaped the request"
+            );
             std::thread::yield_now();
         }
         if take {
-            let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut cx) else { panic!("not answered after the reap") };
+            let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut cx) else {
+                panic!("not answered after the reap")
+            };
             answer.unwrap();
         }
         drop(call);
@@ -1807,13 +2663,25 @@ const REPLY_CHANNEL_CHILD: &str = "SKEG_TEST_REPLY_CHANNEL";
 fn a_reply_channel_is_within_its_bound() {
     if std::env::var_os(REPLY_CHANNEL_CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["shard::conversion_tests::a_reply_channel_is_within_its_bound", "--exact", "--nocapture", "--test-threads=1"])
+            .args([
+                "shard::conversion_tests::a_reply_channel_is_within_its_bound",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env(REPLY_CHANNEL_CHILD, "1")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "the child failed\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
-        assert!(stdout.contains("REPLY-CHANNEL deficit=0"), "the reply channel is past reply_bytes: {stdout}");
+        assert!(
+            output.status.success(),
+            "the child failed\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("REPLY-CHANNEL deficit=0"),
+            "the reply channel is past reply_bytes: {stdout}"
+        );
         return;
     }
     let governor = crate::memory::MemoryGovernor::unlimited_for_tests();

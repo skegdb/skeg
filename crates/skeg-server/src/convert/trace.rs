@@ -27,7 +27,9 @@ use crate::memory::MemoryGovernor;
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SKEG_CONVERT_TRACE").is_some_and(|v| !v.is_empty() && v != "0"))
+    *ON.get_or_init(|| {
+        std::env::var_os("SKEG_CONVERT_TRACE").is_some_and(|v| !v.is_empty() && v != "0")
+    })
 }
 
 /// Once a phase's writes have returned, wait for the shards to reap their
@@ -41,7 +43,11 @@ pub(crate) async fn drained(budget: &super::budget::Budget) {
     let deadline = Instant::now() + std::time::Duration::from_secs(10);
     let (mut last, mut still) = (budget.reserved(), 0);
     while still < STILL {
-        assert!(Instant::now() < deadline, "the phase's reservations never settled: {} reserved", budget.reserved());
+        assert!(
+            Instant::now() < deadline,
+            "the phase's reservations never settled: {} reserved",
+            budget.reserved()
+        );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         let now = budget.reserved();
         still = if now == last { still + 1 } else { 0 };
@@ -56,7 +62,9 @@ pub(crate) fn traced_run() -> bool {
 }
 
 fn unix_ms() -> u128 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis())
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
 }
 
 /// One phase, open until dropped.
@@ -91,12 +99,16 @@ pub(crate) fn phase<'a>(name: &'static str, governor: Option<&'a MemoryGovernor>
     #[cfg(test)]
     skeg_vector::query_cache::probe::mark(format!("phase {name} start"));
     let outer_peak = governor.map_or(0, MemoryGovernor::peak_reserved_bytes);
-    if on() && let Some(g) = governor {
+    if on()
+        && let Some(g) = governor
+    {
         g.reset_peak();
     }
     #[cfg(test)]
     let heap = {
-        use crate::counting_allocator::{process_live_bytes, process_peak_bytes, process_reset_peak};
+        use crate::counting_allocator::{
+            process_live_bytes, process_peak_bytes, process_reset_peak,
+        };
         let outer = process_peak_bytes();
         if on() {
             process_reset_peak();
@@ -153,7 +165,9 @@ impl Drop for Phase<'_> {
         if !on() {
             return;
         }
-        let (reserved, peak) = self.governor.map_or((0, 0), |g| (g.reserved_bytes(), g.peak_reserved_bytes()));
+        let (reserved, peak) = self
+            .governor
+            .map_or((0, 0), |g| (g.reserved_bytes(), g.peak_reserved_bytes()));
         let mut line = format!(
             "convert-phase name={} start_ms={} end_ms={} ms={} reserved={reserved} peak={peak} outcome={}",
             self.name,
@@ -178,7 +192,11 @@ impl Drop for Phase<'_> {
         {
             use crate::counting_allocator::{process_peak_bytes, process_raise_peak};
             let peak = process_peak_bytes();
-            line.push_str(&format!(" heap_peak={} heap_start={}", peak - self.heap.0, self.heap.0));
+            line.push_str(&format!(
+                " heap_peak={} heap_start={}",
+                peak - self.heap.0,
+                self.heap.0
+            ));
             process_raise_peak(self.heap.1.max(peak));
         }
         // After the phase's peak is read: printing the sites allocates, which

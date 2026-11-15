@@ -475,7 +475,10 @@ pub fn stats_held(
 }
 
 fn refused(bytes: u64) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::OutOfMemory, format!("holding {bytes} bytes was refused"))
+    std::io::Error::new(
+        std::io::ErrorKind::OutOfMemory,
+        format!("holding {bytes} bytes was refused"),
+    )
 }
 
 /// The snapshot beneath `dir`, opened; `None` when there is none.
@@ -501,7 +504,9 @@ pub fn open_beneath(dir: &skeg_platform::Dir) -> std::io::Result<Option<std::fs:
 /// As [`open_beneath`], and the read's own error.
 pub fn read_beneath(dir: &skeg_platform::Dir) -> std::io::Result<Option<Snapshot>> {
     use std::io::Read;
-    let Some(mut f) = open_beneath(dir)? else { return Ok(None) };
+    let Some(mut f) = open_beneath(dir)? else {
+        return Ok(None);
+    };
     // Exactly the file, as `std::fs::read` sizes it: no growth on the way.
     let len = usize::try_from(f.metadata()?.len()).map_err(std::io::Error::other)?;
     let mut raw = Vec::with_capacity(len);
@@ -528,7 +533,9 @@ fn stats_of(
     let mut reader = std::io::BufReader::with_capacity(STATS_BUFFER, &mut f);
     let mut crc = 0u32;
     let mut at = 0u64;
-    let mut take = |reader: &mut std::io::BufReader<&mut std::fs::File>, buf: &mut [u8]| -> std::io::Result<bool> {
+    let mut take = |reader: &mut std::io::BufReader<&mut std::fs::File>,
+                    buf: &mut [u8]|
+     -> std::io::Result<bool> {
         if at + buf.len() as u64 > body {
             return Ok(false);
         }
@@ -546,7 +553,9 @@ fn stats_of(
     }
     let hwm = u16::from_le_bytes(head[5..7].try_into().expect("2 bytes"));
     let hwm_offset = u64::from_le_bytes(head[7..15].try_into().expect("8 bytes"));
-    let n = u64::from(u32::from_le_bytes(head[23..27].try_into().expect("4 bytes")));
+    let n = u64::from(u32::from_le_bytes(
+        head[23..27].try_into().expect("4 bytes"),
+    ));
     let mut key_bytes = 0u64;
     // One bit per segment id: fixed, whatever the entries.
     let mut named = vec![0u64; 1 << 10];
@@ -594,8 +603,16 @@ fn stats_of(
         return Err(refused(listed));
     }
     let mut segments = Vec::with_capacity(count);
-    segments.extend((0..=u16::MAX).filter(|&id| named[usize::from(id) / 64] & (1 << (id % 64)) != 0));
-    Ok(Some(Stats { file_bytes, entries: n, key_bytes, hwm, hwm_offset, segments }))
+    segments
+        .extend((0..=u16::MAX).filter(|&id| named[usize::from(id) / 64] & (1 << (id % 64)) != 0));
+    Ok(Some(Stats {
+        file_bytes,
+        entries: n,
+        key_bytes,
+        hwm,
+        hwm_offset,
+        segments,
+    }))
 }
 
 /// The snapshot `f` holds, its header: `(hwm, hwm_offset)`, or `None`
@@ -615,7 +632,10 @@ pub(crate) fn header_at(f: &std::fs::File) -> std::io::Result<Option<(u16, u64)>
     if u32::from_le_bytes(head[0..4].try_into().expect("4 bytes")) != MAGIC || head[4] != VERSION {
         return Ok(None);
     }
-    Ok(Some((u16::from_le_bytes(head[5..7].try_into().expect("2 bytes")), u64::from_le_bytes(head[7..15].try_into().expect("8 bytes")))))
+    Ok(Some((
+        u16::from_le_bytes(head[5..7].try_into().expect("2 bytes")),
+        u64::from_le_bytes(head[7..15].try_into().expect("8 bytes")),
+    )))
 }
 
 /// Every entry of the snapshot `f`, in the file's order, read through a
@@ -633,7 +653,10 @@ pub(crate) fn for_each_entry_at(
     f: &std::fs::File,
     each: &mut dyn FnMut(u64, u64, u32, u16, u32, u32) -> std::io::Result<()>,
 ) -> std::io::Result<bool> {
-    Ok(walk(f, false, &mut |e| each(e.ordinal, e.key_at, e.klen, e.segment, e.offset, e.size))?.is_some())
+    Ok(walk(f, false, &mut |e| {
+        each(e.ordinal, e.key_at, e.klen, e.segment, e.offset, e.size)
+    })?
+    .is_some())
 }
 
 /// One entry as [`walk`] finds it.
@@ -652,7 +675,11 @@ struct Walked {
 /// [`for_each_entry_at`]'s walk: the header once the whole file is found a
 /// snapshot, `None` otherwise. With `hashing`, each key is hashed as it
 /// passes through the buffer.
-fn walk(f: &std::fs::File, hashing: bool, each: &mut dyn FnMut(Walked) -> std::io::Result<()>) -> std::io::Result<Option<[u8; HEADER_LEN]>> {
+fn walk(
+    f: &std::fs::File,
+    hashing: bool,
+    each: &mut dyn FnMut(Walked) -> std::io::Result<()>,
+) -> std::io::Result<Option<[u8; HEADER_LEN]>> {
     use std::io::Read;
     let file_bytes = f.metadata()?.len();
     if file_bytes < (HEADER_LEN + 4) as u64 {
@@ -662,7 +689,9 @@ fn walk(f: &std::fs::File, hashing: bool, each: &mut dyn FnMut(Walked) -> std::i
     let mut reader = std::io::BufReader::with_capacity(STATS_BUFFER, f);
     let mut crc = 0u32;
     let mut at = 0u64;
-    let mut take = |reader: &mut std::io::BufReader<&std::fs::File>, buf: &mut [u8]| -> std::io::Result<bool> {
+    let mut take = |reader: &mut std::io::BufReader<&std::fs::File>,
+                    buf: &mut [u8]|
+     -> std::io::Result<bool> {
         if at + buf.len() as u64 > body {
             return Ok(false);
         }
@@ -678,7 +707,9 @@ fn walk(f: &std::fs::File, hashing: bool, each: &mut dyn FnMut(Walked) -> std::i
     if u32::from_le_bytes(head[0..4].try_into().expect("4 bytes")) != MAGIC || head[4] != VERSION {
         return Ok(None);
     }
-    let n = u64::from(u32::from_le_bytes(head[23..27].try_into().expect("4 bytes")));
+    let n = u64::from(u32::from_le_bytes(
+        head[23..27].try_into().expect("4 bytes"),
+    ));
     let mut chunk = [0u8; 4096];
     // Where the next entry starts, kept beside the reader's own count.
     let mut entry_at = HEADER_LEN as u64;
@@ -739,7 +770,12 @@ pub const READ_PART_WORKING: u64 = (STATS_BUFFER + 4096) as u64;
 /// # Errors
 ///
 /// A read's error; more entries than `expected`.
-pub fn read_part(f: &std::fs::File, part: KeyPartition, expected: usize, segment_ok: &dyn Fn(u16) -> bool) -> std::io::Result<Option<Snapshot>> {
+pub fn read_part(
+    f: &std::fs::File,
+    part: KeyPartition,
+    expected: usize,
+    segment_ok: &dyn Fn(u16) -> bool,
+) -> std::io::Result<Option<Snapshot>> {
     use std::os::unix::fs::FileExt;
     let mut entries: Vec<(Vec<u8>, IndexEntry)> = Vec::with_capacity(expected);
     let mut usable = true;
@@ -749,14 +785,30 @@ pub fn read_part(f: &std::fs::File, part: KeyPartition, expected: usize, segment
             return Ok(());
         }
         if entries.len() == expected {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("a snapshot holds more than the {expected} entries measured in its partition")));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "a snapshot holds more than the {expected} entries measured in its partition"
+                ),
+            ));
         }
         let mut key = vec![0u8; e.klen as usize];
         f.read_exact_at(&mut key, e.key_at)?;
-        entries.push((key, IndexEntry { fingerprint: e.fingerprint, segment_id: e.segment, _pad: 0, offset: e.offset, size: e.size }));
+        entries.push((
+            key,
+            IndexEntry {
+                fingerprint: e.fingerprint,
+                segment_id: e.segment,
+                _pad: 0,
+                offset: e.offset,
+                size: e.size,
+            },
+        ));
         Ok(())
     })?;
-    let Some(head) = head.filter(|_| usable) else { return Ok(None) };
+    let Some(head) = head.filter(|_| usable) else {
+        return Ok(None);
+    };
     Ok(Some(Snapshot {
         hwm: u16::from_le_bytes(head[5..7].try_into().expect("2 bytes")),
         hwm_offset: u64::from_le_bytes(head[7..15].try_into().expect("8 bytes")),
@@ -1062,8 +1114,7 @@ mod tests {
                 "the write was supposed to fail once it had written a buffer"
             );
         }
-        let half = std::fs::metadata(snapshot_tmp_path(dir.path()))
-            .map_or(0, |m| m.len());
+        let half = std::fs::metadata(snapshot_tmp_path(dir.path())).map_or(0, |m| m.len());
         assert!(
             half >= STREAM_BUFFER as u64,
             "the temporary file holds {half} bytes: the failure did not come \

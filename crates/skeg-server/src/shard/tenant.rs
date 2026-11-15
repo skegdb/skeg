@@ -69,7 +69,10 @@ impl ShardSet {
     /// The key `TenantErase` is armed under for `tenant` on this store: the
     /// store's own, so tests removing the same tenant elsewhere are not hit.
     pub(crate) fn erase_key(&self, tenant: u128) -> String {
-        format!("{:x}:{tenant:032x}", std::sync::Arc::as_ptr(&self.inner) as usize)
+        format!(
+            "{:x}:{tenant:032x}",
+            std::sync::Arc::as_ptr(&self.inner) as usize
+        )
     }
 
     /// Erase every trace of `tenant`: its vindexes (payload blobs and vector
@@ -99,7 +102,9 @@ impl ShardSet {
         crate::fp_at!(
             crate::failpoint::WriteFailpoint::TenantErase,
             &self.erase_key(tenant),
-            Err(ShardError::Storage("failpoint: tenant erase refused".to_owned()))
+            Err(ShardError::Storage(
+                "failpoint: tenant erase refused".to_owned()
+            ))
         );
         let (mut vindexes, mut keys) = (0u64, 0u64);
         for shard in 0..self.inner.n {

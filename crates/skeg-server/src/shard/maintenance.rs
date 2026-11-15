@@ -16,8 +16,8 @@ use std::sync::atomic::Ordering;
 use tracing::error;
 
 use super::{
-    DELETE_PATCH_DEAD_DIVISOR, DELETE_PATCH_MIN_BASE, IDLE_CONSOLIDATE_MIN,
-    RUNS_MERGE_TRIGGER, VectorBackend, VectorEntry,
+    DELETE_PATCH_DEAD_DIVISOR, DELETE_PATCH_MIN_BASE, IDLE_CONSOLIDATE_MIN, RUNS_MERGE_TRIGGER,
+    VectorBackend, VectorEntry,
 };
 
 /// One maintenance decision for one vindex, off the request path.
@@ -282,7 +282,13 @@ pub(super) async fn maintenance_tick_of(
 /// giving up the tick when another job holds it: the ladder's own choice,
 /// taken whatever else is folding.
 #[cfg(test)]
-pub(super) async fn maintenance_tick_waiting(arc: &VectorEntry, vdir: &Path, shard_id: usize, idle: bool, flush_rows: usize) -> Option<Rung> {
+pub(super) async fn maintenance_tick_waiting(
+    arc: &VectorEntry,
+    vdir: &Path,
+    shard_id: usize,
+    idle: bool,
+    flush_rows: usize,
+) -> Option<Rung> {
     maintenance_tick_admitted(arc, vdir, shard_id, idle, flush_rows, false, true).await
 }
 
@@ -433,7 +439,9 @@ async fn maintenance_tick_admitted(
                     None => {}
                     Some(Ok(outcome)) => {
                         if let Some(e) = outcome.cleanup_error() {
-                            skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceCleanupFailures);
+                            skeg_telemetry::tick_counter(
+                                skeg_telemetry::Counter::MaintenanceCleanupFailures,
+                            );
                             tracing::error!(job = "compact-wal", error = %e, "the WAL was rewritten, its directory not synced");
                         }
                         return Some(Rung::CompactWal);
@@ -518,8 +526,15 @@ pub fn fold_concurrency() -> usize {
         // process-wide permits would be contended for the whole run,
         // starving every tick-outcome assertion. The parking behaviour is
         // still proven by the test that drains all permits explicitly.
-        let default = if cfg!(test) { 64 } else { DEFAULT_FOLD_CONCURRENCY };
-        valid_fold_concurrency(std::env::var("SKEG_FOLD_CONCURRENCY").ok().as_deref(), default)
+        let default = if cfg!(test) {
+            64
+        } else {
+            DEFAULT_FOLD_CONCURRENCY
+        };
+        valid_fold_concurrency(
+            std::env::var("SKEG_FOLD_CONCURRENCY").ok().as_deref(),
+            default,
+        )
     })
 }
 
@@ -561,9 +576,18 @@ pub(super) fn converted_flushes() -> &'static tokio::sync::Semaphore {
 /// by the build with what it built, given up by the finish. A caller that
 /// goes away while the build runs leaves the permit to the build, so no
 /// other conversion flush begins until that build is done.
-pub(super) async fn converted_flush(arc: &VectorEntry, vdir: &Path, shard_id: usize, wait: bool, at_least: usize) -> MaintenanceOutcome {
+pub(super) async fn converted_flush(
+    arc: &VectorEntry,
+    vdir: &Path,
+    shard_id: usize,
+    wait: bool,
+    at_least: usize,
+) -> MaintenanceOutcome {
     let one = if wait {
-        converted_flushes().acquire().await.expect("the conversion's flush is never closed")
+        converted_flushes()
+            .acquire()
+            .await
+            .expect("the conversion's flush is never closed")
     } else {
         match converted_flushes().try_acquire() {
             Ok(p) => p,
@@ -583,12 +607,18 @@ pub(super) async fn converted_flush(arc: &VectorEntry, vdir: &Path, shard_id: us
         "converted-flush",
         shard_id,
         false,
-        move |b| Ok(b.flush_begin_at_most(super::CONVERSION_FLUSH_ROWS)?.map(|job| (job, one))),
+        move |b| {
+            Ok(b.flush_begin_at_most(super::CONVERSION_FLUSH_ROWS)?
+                .map(|job| (job, one)))
+        },
         move |(job, one)| job.build(&d).map(|built| (built, one)),
         |b, (built, _one)| b.flush_finish(built),
     )
     .await;
-    arc.read_async().await.converted_flushing.store(false, Ordering::Release);
+    arc.read_async()
+        .await
+        .converted_flushing
+        .store(false, Ordering::Release);
     outcome
 }
 
@@ -601,15 +631,32 @@ pub(super) async fn converted_flush(arc: &VectorEntry, vdir: &Path, shard_id: us
 ///
 /// The index's directory is made only for a flush: a write that goes on
 /// allocates nothing here.
-pub(super) async fn converted_write_gate(arc: &VectorEntry, shard_dir: &Path, name: &str, shard_id: usize, row: bool) -> Result<(), super::ShardError> {
+pub(super) async fn converted_write_gate(
+    arc: &VectorEntry,
+    shard_dir: &Path,
+    name: &str,
+    shard_id: usize,
+    row: bool,
+) -> Result<(), super::ShardError> {
     let limit = super::CONVERSION_FLUSH_ROWS;
     loop {
-        if arc.read_async().await.converted_flushing.load(Ordering::Acquire) {
+        if arc
+            .read_async()
+            .await
+            .converted_flushing
+            .load(Ordering::Acquire)
+        {
             // The flush holds the conversion's one permit until it is done.
             // Had its caller gone, the flag outlives it: with the permit
             // held here, no flush is working, and the flag is cleared.
-            let _done = converted_flushes().acquire().await.expect("the conversion's flush is never closed");
-            arc.read_async().await.converted_flushing.store(false, Ordering::Release);
+            let _done = converted_flushes()
+                .acquire()
+                .await
+                .expect("the conversion's flush is never closed");
+            arc.read_async()
+                .await
+                .converted_flushing
+                .store(false, Ordering::Release);
             continue;
         }
         if !row {
@@ -619,13 +666,24 @@ pub(super) async fn converted_write_gate(arc: &VectorEntry, shard_dir: &Path, na
         if delta < limit {
             break;
         }
-        match converted_flush(arc, &shard_dir.join(format!("vindex-{name}")), shard_id, true, limit).await {
+        match converted_flush(
+            arc,
+            &shard_dir.join(format!("vindex-{name}")),
+            shard_id,
+            true,
+            limit,
+        )
+        .await
+        {
             MaintenanceOutcome::Ran => {}
             // Taken by another flush while this one waited, or not begun at
             // all: only the second stops the write.
             MaintenanceOutcome::NotNeeded => {
                 if arc.read_async().await.backend.delta_len() >= limit {
-                    return Err(super::ShardError::Storage(format!("index {}: the flush its converted rows wait on did not begin", arc.name())));
+                    return Err(super::ShardError::Storage(format!(
+                        "index {}: the flush its converted rows wait on did not begin",
+                        arc.name()
+                    )));
                 }
             }
             MaintenanceOutcome::BudgetBusy => {
@@ -638,7 +696,10 @@ pub(super) async fn converted_write_gate(arc: &VectorEntry, shard_dir: &Path, na
                 }
             }
             MaintenanceOutcome::Failed => {
-                return Err(super::ShardError::Storage(format!("index {}: a flush of its converted rows failed", arc.name())));
+                return Err(super::ShardError::Storage(format!(
+                    "index {}: a flush of its converted rows failed",
+                    arc.name()
+                )));
             }
         }
     }
@@ -756,9 +817,17 @@ pub(super) fn install_blob_log(vlog: &skeg_core::VLog, shard: usize) {
 /// the job only awaits its handle.
 async fn payload_barrier(name: &str) -> Result<(), String> {
     let Some((vlog, _shard)) = BLOB_LOG.with(|b| b.borrow().clone()) else {
-        return if cfg!(test) { Ok(()) } else { Err("no value log on this thread".to_owned()) };
+        return if cfg!(test) {
+            Ok(())
+        } else {
+            Err("no value log on this thread".to_owned())
+        };
     };
-    crate::fp_at!(crate::failpoint::WriteFailpoint::PayloadBarrier, name, Err("failpoint: payload barrier refused".to_owned()));
+    crate::fp_at!(
+        crate::failpoint::WriteFailpoint::PayloadBarrier,
+        name,
+        Err("failpoint: payload barrier refused".to_owned())
+    );
     tokio::task::spawn_local(async move { vlog.flush().await.map_err(|e| e.to_string()) })
         .await
         .map_err(|e| format!("barrier task: {e}"))??;
@@ -782,11 +851,13 @@ pub(super) struct Noted {
 /// Test probe: each shard directory opened, with its value log's active
 /// segment, the key its commit failpoints are armed by.
 #[cfg(test)]
-pub(super) static VLOG_FILE_KEYS: parking_lot::Mutex<Vec<(std::path::PathBuf, u64)>> = parking_lot::Mutex::new(Vec::new());
+pub(super) static VLOG_FILE_KEYS: parking_lot::Mutex<Vec<(std::path::PathBuf, u64)>> =
+    parking_lot::Mutex::new(Vec::new());
 
 /// Test probe: the events, in the order they ran.
 #[cfg(test)]
-pub(super) static PUBLISH_ORDER: parking_lot::Mutex<Vec<Noted>> = parking_lot::Mutex::new(Vec::new());
+pub(super) static PUBLISH_ORDER: parking_lot::Mutex<Vec<Noted>> =
+    parking_lot::Mutex::new(Vec::new());
 
 #[cfg(test)]
 static PUBLISH_WATCHES: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
@@ -809,7 +880,10 @@ impl Drop for PublishWatch {
         // Always lock watches before events, as note does, so a late event
         // cannot be appended after the last observer has removed its data.
         let mut watches = PUBLISH_WATCHES.lock();
-        let at = watches.iter().position(|name| name == &self.0).expect("registered observer");
+        let at = watches
+            .iter()
+            .position(|name| name == &self.0)
+            .expect("registered observer");
         watches.swap_remove(at);
         if !watches.iter().any(|name| name == &self.0) {
             PUBLISH_ORDER.lock().retain(|event| event.index != self.0);
@@ -824,7 +898,12 @@ pub(super) fn note(index: &str, what: &'static str, row: Option<(u64, u64)>) {
         return;
     }
     let shard = BLOB_LOG.with(|b| b.borrow().as_ref().map(|(_, s)| *s));
-    PUBLISH_ORDER.lock().push(Noted { index: index.to_owned(), what, shard, row });
+    PUBLISH_ORDER.lock().push(Noted {
+        index: index.to_owned(),
+        what,
+        shard,
+        row,
+    });
 }
 
 pub(super) async fn try_off_thread_maintenance_with_abort_and_budget<T, B>(
@@ -864,13 +943,17 @@ where
                 .await
                 .expect("per-vindex heavy semaphore is never closed"),
         ),
-        Some(s) => if let Ok(p) = s.try_acquire_owned() { Some(p) } else {
-            // Another heavy job owns this vindex. Same contract as a busy
-            // global budget: do not consume the tick, let the flush run.
-            skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
-            trace.end("refused: index busy");
-            return Ok(MaintenanceOutcome::BudgetBusy);
-        },
+        Some(s) => {
+            if let Ok(p) = s.try_acquire_owned() {
+                Some(p)
+            } else {
+                // Another heavy job owns this vindex. Same contract as a busy
+                // global budget: do not consume the tick, let the flush run.
+                skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
+                trace.end("refused: index busy");
+                return Ok(MaintenanceOutcome::BudgetBusy);
+            }
+        }
         None => None,
     };
     // Then the global budget - still before the snapshot. `begin` is not free -
@@ -887,7 +970,9 @@ where
             skeg_telemetry::decr_gauge(skeg_telemetry::Gauge::FoldsWaiting);
             Some(p.expect("fold budget semaphore is never closed"))
         } else {
-            if let Ok(p) = fold_budget.try_acquire() { Some(p) } else {
+            if let Ok(p) = fold_budget.try_acquire() {
+                Some(p)
+            } else {
                 skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
                 trace.end("refused: fold budget");
                 return Ok(MaintenanceOutcome::BudgetBusy);
@@ -999,11 +1084,20 @@ where
     // row durable while its blob is still only in the page cache.
     if let Err(e) = payload_barrier(arc.name()).await {
         trace.end("failed");
-        arc.with_write(|idx| abort.take().expect("abort callback is consumed only on failure")(&mut idx.backend))
-            .await;
-        return Err(format!("{label}: payload blobs not made durable before publishing: {e}"));
+        arc.with_write(|idx| {
+            abort
+                .take()
+                .expect("abort callback is consumed only on failure")(&mut idx.backend)
+        })
+        .await;
+        return Err(format!(
+            "{label}: payload blobs not made durable before publishing: {e}"
+        ));
     }
-    crate::gate_at!(crate::failpoint::PlacementFailpoint::AfterPayloadBarrier, arc.name());
+    crate::gate_at!(
+        crate::failpoint::PlacementFailpoint::AfterPayloadBarrier,
+        arc.name()
+    );
     let cleanup = {
         let mut g = arc.write_async().await;
         trace.finish_lock();
@@ -1092,7 +1186,8 @@ where
     T: Send + 'static,
     B: Send + 'static,
 {
-    off_thread_maintenance_with_abort(arc, label, shard_id, false, begin, build, finish, |_| {}).await
+    off_thread_maintenance_with_abort(arc, label, shard_id, false, begin, build, finish, |_| {})
+        .await
 }
 
 /// [`off_thread_maintenance`], waiting for the fold budget when `wait`
@@ -1110,7 +1205,8 @@ where
     T: Send + 'static,
     B: Send + 'static,
 {
-    off_thread_maintenance_with_abort(arc, label, shard_id, wait, begin, build, finish, |_| {}).await
+    off_thread_maintenance_with_abort(arc, label, shard_id, wait, begin, build, finish, |_| {})
+        .await
 }
 
 async fn off_thread_maintenance_with_abort<T, B>(
@@ -1129,7 +1225,15 @@ where
 {
     match crate::diag_timing::with_shard(
         shard_id,
-        try_off_thread_maintenance_with_abort(arc, label, wait_for_budget, begin, build, finish, abort),
+        try_off_thread_maintenance_with_abort(
+            arc,
+            label,
+            wait_for_budget,
+            begin,
+            build,
+            finish,
+            abort,
+        ),
     )
     .await
     {

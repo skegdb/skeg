@@ -9,8 +9,8 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use skeg_server::{AnonymousPolicy, Server, TenantBackend, TenantId};
@@ -45,7 +45,10 @@ impl TenantBackend for Parked {
 }
 
 fn parked() -> Arc<Parked> {
-    Arc::new(Parked { inside: AtomicUsize::new(0), released: AtomicBool::new(false) })
+    Arc::new(Parked {
+        inside: AtomicUsize::new(0),
+        released: AtomicBool::new(false),
+    })
 }
 
 /// Releases parked verifications when the test ends, failed or not.
@@ -86,7 +89,9 @@ impl Running {
         let run = self.task.await.expect("the listener's task panicked");
         match (&ends, &run) {
             (Ends::Drained, Ok(())) => {}
-            (Ends::Cut, Err(e)) if e.to_string().starts_with("connection drain deadline expired") => {}
+            (Ends::Cut, Err(e))
+                if e.to_string()
+                    .starts_with("connection drain deadline expired") => {}
             _ => panic!("the listener's run ended as {run:?}, expected {ends:?}"),
         }
     }
@@ -95,7 +100,13 @@ impl Running {
 /// Long enough for connections the scenario closed to end on their own.
 const DRAIN: Duration = Duration::from_secs(2);
 
-async fn listener(bind: &str, backend: Arc<Parked>, queue: Queue, places: (usize, usize), pre_auth: Duration) -> Running {
+async fn listener(
+    bind: &str,
+    backend: Arc<Parked>,
+    queue: Queue,
+    places: (usize, usize),
+    pre_auth: Duration,
+) -> Running {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::bind_with_shards(bind, dir.path(), 1, 0)
         .await
@@ -118,7 +129,12 @@ async fn listener(bind: &str, backend: Arc<Parked>, queue: Queue, places: (usize
             )
             .await
     });
-    Running { addr, stop, task, _dir: dir }
+    Running {
+        addr,
+        stop,
+        task,
+        _dir: dir,
+    }
 }
 
 fn command(args: &[&str]) -> Vec<u8> {
@@ -135,7 +151,8 @@ fn connect(ip: &str, port: u16) -> TcpStream {
 
 fn login(ip: &str, port: u16) -> TcpStream {
     let mut s = connect(ip, port);
-    s.write_all(&command(&["HELLO", "3", "AUTH", "u", "right"])).unwrap();
+    s.write_all(&command(&["HELLO", "3", "AUTH", "u", "right"]))
+        .unwrap();
     s
 }
 
@@ -143,7 +160,11 @@ fn line(s: &mut TcpStream, within: Duration) -> String {
     s.set_read_timeout(Some(within)).unwrap();
     let mut buf = [0u8; 512];
     let n = s.read(&mut buf).unwrap_or(0);
-    String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_owned()
+    String::from_utf8_lossy(&buf[..n])
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_owned()
 }
 
 fn wait(what: &str, until: impl Fn() -> bool) {
@@ -162,7 +183,11 @@ impl Since {
         Self(counters.iter().map(|c| (*c, counter_value(*c))).collect())
     }
     fn delta(&self, c: Counter) -> u64 {
-        let (_, at) = self.0.iter().find(|(k, _)| *k == c).expect("counter not taken at the start");
+        let (_, at) = self
+            .0
+            .iter()
+            .find(|(k, _)| *k == c)
+            .expect("counter not taken at the start");
         counter_value(c) - at
     }
 }
@@ -173,16 +198,32 @@ const LONG: Duration = Duration::from_secs(10);
 /// settings joins it, one with other settings is refused before it accepts.
 #[test]
 fn listeners_share_one_password_queue_or_are_refused() {
-    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
     rt.block_on(async {
         let backend = parked();
         let _release = Release(Arc::clone(&backend));
         let x: Queue = (8, 2, Duration::from_millis(1000));
         let a = listener("127.0.0.1:0", Arc::clone(&backend), x, (16, 16), LONG).await;
         let b = listener("127.0.0.1:0", Arc::clone(&backend), x, (16, 16), LONG).await;
-        let other = listener("127.0.0.1:0", Arc::clone(&backend), (9, 2, Duration::from_millis(1000)), (16, 16), LONG).await;
-        let refused = tokio::time::timeout(Duration::from_secs(5), other.task).await.expect("a listener with other queue settings kept running").unwrap();
+        let other = listener(
+            "127.0.0.1:0",
+            Arc::clone(&backend),
+            (9, 2, Duration::from_millis(1000)),
+            (16, 16),
+            LONG,
+        )
+        .await;
+        let refused = tokio::time::timeout(Duration::from_secs(5), other.task)
+            .await
+            .expect("a listener with other queue settings kept running")
+            .unwrap();
         let e = refused.expect_err("a listener with other queue settings ran");
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
         assert!(e.to_string().contains("password"), "{e}");
@@ -196,16 +237,26 @@ fn listeners_share_one_password_queue_or_are_refused() {
         })
         .await
         .unwrap();
-        tokio::task::spawn_blocking(|| wait("two jobs and one waiter", || gauge_value(Gauge::PasswordJobsHolding) == 2 && gauge_value(Gauge::PasswordWaiters) == 1))
-            .await
-            .unwrap();
+        tokio::task::spawn_blocking(|| {
+            wait("two jobs and one waiter", || {
+                gauge_value(Gauge::PasswordJobsHolding) == 2
+                    && gauge_value(Gauge::PasswordWaiters) == 1
+            })
+        })
+        .await
+        .unwrap();
         backend.released.store(true, Ordering::Release);
         drop(held);
         a.stop(Ends::Drained).await;
         b.stop(Ends::Drained).await;
-        tokio::task::spawn_blocking(|| wait("drained", || gauge_value(Gauge::PasswordJobsHolding) == 0 && gauge_value(Gauge::PasswordWaiters) == 0))
-            .await
-            .unwrap();
+        tokio::task::spawn_blocking(|| {
+            wait("drained", || {
+                gauge_value(Gauge::PasswordJobsHolding) == 0
+                    && gauge_value(Gauge::PasswordWaiters) == 0
+            })
+        })
+        .await
+        .unwrap();
     });
 }
 
@@ -215,12 +266,21 @@ fn listeners_share_one_password_queue_or_are_refused() {
 /// ended; then it is taken. Two queues never run side by side.
 #[test]
 fn the_queue_outlives_its_listeners_while_a_job_runs() {
-    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
     rt.block_on(async {
         let backend = parked();
         let _release = Release(Arc::clone(&backend));
-        let (x, y): (Queue, Queue) = ((8, 2, Duration::from_millis(1000)), (9, 2, Duration::from_millis(1000)));
+        let (x, y): (Queue, Queue) = (
+            (8, 2, Duration::from_millis(1000)),
+            (9, 2, Duration::from_millis(1000)),
+        );
         let a = listener("127.0.0.1:0", Arc::clone(&backend), x, (16, 16), LONG).await;
         let port = a.addr.port();
         let b = Arc::clone(&backend);
@@ -234,18 +294,38 @@ fn the_queue_outlives_its_listeners_while_a_job_runs() {
         // Its connection waits on the parked job: the drain is cut short.
         a.stop(Ends::Cut).await;
         drop(held);
-        assert_eq!(gauge_value(Gauge::PasswordJobsHolding), 1, "the job did not outlive its listener");
+        assert_eq!(
+            gauge_value(Gauge::PasswordJobsHolding),
+            1,
+            "the job did not outlive its listener"
+        );
         for _ in 0..3 {
             let other = listener("127.0.0.1:0", Arc::clone(&backend), y, (16, 16), LONG).await;
-            let r = tokio::time::timeout(Duration::from_secs(5), other.task).await.expect("other settings ran beside a running job").unwrap();
-            assert_eq!(r.expect_err("other settings ran beside a running job").kind(), std::io::ErrorKind::InvalidInput);
+            let r = tokio::time::timeout(Duration::from_secs(5), other.task)
+                .await
+                .expect("other settings ran beside a running job")
+                .unwrap();
+            assert_eq!(
+                r.expect_err("other settings ran beside a running job")
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         backend.released.store(true, Ordering::Release);
-        tokio::task::spawn_blocking(|| wait("the job ended", || gauge_value(Gauge::PasswordJobsHolding) == 0)).await.unwrap();
+        tokio::task::spawn_blocking(|| {
+            wait("the job ended", || {
+                gauge_value(Gauge::PasswordJobsHolding) == 0
+            })
+        })
+        .await
+        .unwrap();
         let later = listener("127.0.0.1:0", Arc::clone(&backend), y, (16, 16), LONG).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!later.task.is_finished(), "other settings refused after the last job ended");
+        assert!(
+            !later.task.is_finished(),
+            "other settings refused after the last job ended"
+        );
         later.stop(Ends::Drained).await;
     });
 }
@@ -254,13 +334,30 @@ fn the_queue_outlives_its_listeners_while_a_job_runs() {
 /// cap, closes at the deadline, and the places gauge back to zero.
 #[test]
 fn the_pre_auth_counters_move_once_per_event() {
-    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
     rt.block_on(async {
         let backend = parked();
         backend.released.store(true, Ordering::Release);
-        let since = Since::now(&[Counter::PreAuthRefusedGlobal, Counter::PreAuthRefusedSource, Counter::PreAuthDeadlineCloses]);
-        let server = listener("[::]:0", backend, (64, 4, Duration::from_millis(2000)), (2, 1), Duration::from_millis(300)).await;
+        let since = Since::now(&[
+            Counter::PreAuthRefusedGlobal,
+            Counter::PreAuthRefusedSource,
+            Counter::PreAuthDeadlineCloses,
+        ]);
+        let server = listener(
+            "[::]:0",
+            backend,
+            (64, 4, Duration::from_millis(2000)),
+            (2, 1),
+            Duration::from_millis(300),
+        )
+        .await;
         let port = server.addr.port();
         tokio::task::spawn_blocking(move || {
             let a = connect("127.0.0.1", port);
@@ -271,8 +368,12 @@ fn the_pre_auth_counters_move_once_per_event() {
             let _ = line(&mut connect("::1", port), Duration::from_secs(5));
             assert_eq!(since.delta(Counter::PreAuthRefusedSource), 1);
             assert_eq!(since.delta(Counter::PreAuthRefusedGlobal), 1);
-            wait("both closed at the deadline", || since.delta(Counter::PreAuthDeadlineCloses) == 2);
-            wait("the gauge back to zero", || gauge_value(Gauge::PreAuthConnections) == 0);
+            wait("both closed at the deadline", || {
+                since.delta(Counter::PreAuthDeadlineCloses) == 2
+            });
+            wait("the gauge back to zero", || {
+                gauge_value(Gauge::PreAuthConnections) == 0
+            });
             drop((a, b));
             // A disconnect is not a deadline close.
             drop(connect("127.0.0.1", port));
@@ -290,13 +391,31 @@ fn the_pre_auth_counters_move_once_per_event() {
 /// to zero after the drain.
 #[test]
 fn the_queue_counters_keep_global_source_and_expiry_apart() {
-    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
     rt.block_on(async {
         let backend = parked();
         let _release = Release(Arc::clone(&backend));
-        let since = Since::now(&[Counter::PasswordWaitRefusedGlobal, Counter::PasswordWaitRefusedSource, Counter::PasswordWaitRefusedNoWait, Counter::PasswordWaitExpired]);
-        let server = listener("[::]:0", Arc::clone(&backend), (2, 1, Duration::from_millis(300)), (16, 16), LONG).await;
+        let since = Since::now(&[
+            Counter::PasswordWaitRefusedGlobal,
+            Counter::PasswordWaitRefusedSource,
+            Counter::PasswordWaitRefusedNoWait,
+            Counter::PasswordWaitExpired,
+        ]);
+        let server = listener(
+            "[::]:0",
+            Arc::clone(&backend),
+            (2, 1, Duration::from_millis(300)),
+            (16, 16),
+            LONG,
+        )
+        .await;
         let port = server.addr.port();
         let b = Arc::clone(&backend);
         tokio::task::spawn_blocking(move || {
@@ -314,7 +433,11 @@ fn the_queue_counters_keep_global_source_and_expiry_apart() {
             let mut full = login("127.0.0.1", port);
             assert!(line(&mut full, Duration::from_secs(5)).starts_with("-BACKPRESSURE"));
             assert_eq!(since.delta(Counter::PasswordWaitRefusedGlobal), 1);
-            assert_eq!(since.delta(Counter::PasswordWaitRefusedSource), 1, "a refusal with both caps full counted by source");
+            assert_eq!(
+                since.delta(Counter::PasswordWaitRefusedSource),
+                1,
+                "a refusal with both caps full counted by source"
+            );
             assert!(line(&mut w1, Duration::from_secs(5)).starts_with("-BACKPRESSURE"));
             assert!(line(&mut w2, Duration::from_secs(5)).starts_with("-BACKPRESSURE"));
             assert_eq!(since.delta(Counter::PasswordWaitExpired), 2);
@@ -322,10 +445,15 @@ fn the_queue_counters_keep_global_source_and_expiry_apart() {
             assert_eq!(gauge_value(Gauge::PasswordWaiters), 0);
             b.released.store(true, Ordering::Release);
             drop(jobs);
-            wait("no job left", || gauge_value(Gauge::PasswordJobsHolding) == 0 && gauge_value(Gauge::PasswordVerificationsRunning) == 0);
+            wait("no job left", || {
+                gauge_value(Gauge::PasswordJobsHolding) == 0
+                    && gauge_value(Gauge::PasswordVerificationsRunning) == 0
+            });
             // Places of the signed-in and of the refused alike back.
             drop((w1, w2, same, full));
-            wait("no pre-auth place left", || gauge_value(Gauge::PreAuthConnections) == 0);
+            wait("no pre-auth place left", || {
+                gauge_value(Gauge::PreAuthConnections) == 0
+            });
         })
         .await
         .unwrap();
@@ -337,13 +465,30 @@ fn the_queue_counters_keep_global_source_and_expiry_apart() {
 /// a no-wait refusal and not as a full queue.
 #[test]
 fn a_zero_wait_refusal_is_its_own_counter() {
-    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
     rt.block_on(async {
         let backend = parked();
         let _release = Release(Arc::clone(&backend));
-        let since = Since::now(&[Counter::PasswordWaitRefusedGlobal, Counter::PasswordWaitRefusedSource, Counter::PasswordWaitRefusedNoWait]);
-        let server = listener("127.0.0.1:0", Arc::clone(&backend), (8, 4, Duration::ZERO), (16, 16), LONG).await;
+        let since = Since::now(&[
+            Counter::PasswordWaitRefusedGlobal,
+            Counter::PasswordWaitRefusedSource,
+            Counter::PasswordWaitRefusedNoWait,
+        ]);
+        let server = listener(
+            "127.0.0.1:0",
+            Arc::clone(&backend),
+            (8, 4, Duration::ZERO),
+            (16, 16),
+            LONG,
+        )
+        .await;
         let port = server.addr.port();
         let b = Arc::clone(&backend);
         tokio::task::spawn_blocking(move || {
@@ -352,7 +497,11 @@ fn a_zero_wait_refusal_is_its_own_counter() {
             let mut third = login("127.0.0.1", port);
             assert!(line(&mut third, Duration::from_secs(5)).starts_with("-BACKPRESSURE"));
             assert_eq!(since.delta(Counter::PasswordWaitRefusedNoWait), 1);
-            assert_eq!(since.delta(Counter::PasswordWaitRefusedGlobal) + since.delta(Counter::PasswordWaitRefusedSource), 0);
+            assert_eq!(
+                since.delta(Counter::PasswordWaitRefusedGlobal)
+                    + since.delta(Counter::PasswordWaitRefusedSource),
+                0
+            );
             b.released.store(true, Ordering::Release);
             drop(jobs);
         })
@@ -369,14 +518,31 @@ fn a_zero_wait_refusal_is_its_own_counter() {
 /// and claims only what holds whatever else is queued.
 #[test]
 fn a_job_waiting_for_a_blocking_thread_holds_but_does_not_run() {
-    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(1).enable_all().build().unwrap();
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
     rt.block_on(async {
         let backend = parked();
         let _release = Release(Arc::clone(&backend));
-        let server = listener("127.0.0.1:0", Arc::clone(&backend), (64, 4, Duration::from_millis(2000)), (16, 16), LONG).await;
+        let server = listener(
+            "127.0.0.1:0",
+            Arc::clone(&backend),
+            (64, 4, Duration::from_millis(2000)),
+            (16, 16),
+            LONG,
+        )
+        .await;
         let port = server.addr.port();
-        let (pool_free, occupied) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (pool_free, occupied) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
         let occupier = tokio::task::spawn_blocking({
             let (pool_free, occupied) = (Arc::clone(&pool_free), Arc::clone(&occupied));
             move || {
@@ -392,16 +558,30 @@ fn a_job_waiting_for_a_blocking_thread_holds_but_does_not_run() {
         let pf = Arc::clone(&pool_free);
         let taken = Arc::clone(&occupied);
         let checker = std::thread::spawn(move || {
-            wait("the test holds the pool's thread", || taken.load(Ordering::Acquire));
+            wait("the test holds the pool's thread", || {
+                taken.load(Ordering::Acquire)
+            });
             let s = login("127.0.0.1", port);
-            wait("the job holds its slot", || gauge_value(Gauge::PasswordJobsHolding) == 1);
+            wait("the job holds its slot", || {
+                gauge_value(Gauge::PasswordJobsHolding) == 1
+            });
             std::thread::sleep(Duration::from_millis(100));
-            assert_eq!(gauge_value(Gauge::PasswordVerificationsRunning), 0, "a job waiting for a thread counted running");
+            assert_eq!(
+                gauge_value(Gauge::PasswordVerificationsRunning),
+                0,
+                "a job waiting for a thread counted running"
+            );
             pf.store(true, Ordering::Release);
             // Other work queued meanwhile may run first: eventually, not at once.
-            wait("it runs", || gauge_value(Gauge::PasswordVerificationsRunning) == 1 && b.inside.load(Ordering::SeqCst) == 1);
+            wait("it runs", || {
+                gauge_value(Gauge::PasswordVerificationsRunning) == 1
+                    && b.inside.load(Ordering::SeqCst) == 1
+            });
             b.released.store(true, Ordering::Release);
-            wait("drained", || gauge_value(Gauge::PasswordJobsHolding) == 0 && gauge_value(Gauge::PasswordVerificationsRunning) == 0);
+            wait("drained", || {
+                gauge_value(Gauge::PasswordJobsHolding) == 0
+                    && gauge_value(Gauge::PasswordVerificationsRunning) == 0
+            });
             s
         });
         while !checker.is_finished() {

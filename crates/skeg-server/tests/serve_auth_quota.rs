@@ -151,7 +151,10 @@ impl Conn {
     }
     fn login(&mut self, user: &str) {
         let reply = self.call(&["HELLO", "3", "AUTH", user, "pw"]);
-        assert!(matches!(reply, Reply::Map(_)), "authenticated HELLO must succeed: {reply:?}");
+        assert!(
+            matches!(reply, Reply::Map(_)),
+            "authenticated HELLO must succeed: {reply:?}"
+        );
     }
 }
 
@@ -353,8 +356,17 @@ fn lease_is_all_the_open_made(auth: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let lease = auth.with_file_name("auth.kdb.lock");
     let m = std::fs::symlink_metadata(&lease).expect("the writer's lease");
-    assert!(m.is_file() && m.len() == 0, "{} not an empty file", lease.display());
-    assert_eq!(m.permissions().mode() & 0o777, 0o600, "{} mode", lease.display());
+    assert!(
+        m.is_file() && m.len() == 0,
+        "{} not an empty file",
+        lease.display()
+    );
+    assert_eq!(
+        m.permissions().mode() & 0o777,
+        0o600,
+        "{} mode",
+        lease.display()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -102,7 +102,10 @@ tokio::task_local! {
 
 /// `work`, every credit it takes counted on `ledger` too.
 #[cfg(test)]
-pub(crate) async fn ledgered<F: std::future::Future>(ledger: Arc<std::sync::atomic::AtomicU64>, work: F) -> F::Output {
+pub(crate) async fn ledgered<F: std::future::Future>(
+    ledger: Arc<std::sync::atomic::AtomicU64>,
+    work: F,
+) -> F::Output {
     LEDGER.scope(ledger, work).await
 }
 

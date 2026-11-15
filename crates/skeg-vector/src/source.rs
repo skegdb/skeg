@@ -95,12 +95,7 @@ impl MmapVectorSource {
     /// # Panics
     ///
     /// Panics if `dim == 0`.
-    pub fn open(
-        path: &Path,
-        byte_offset: usize,
-        n: usize,
-        dim: usize,
-    ) -> io::Result<Self> {
+    pub fn open(path: &Path, byte_offset: usize, n: usize, dim: usize) -> io::Result<Self> {
         assert!(dim > 0, "dim must be positive");
         let overflow =
             || io::Error::new(io::ErrorKind::InvalidInput, "vector payload size overflow");

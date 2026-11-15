@@ -35,7 +35,9 @@ impl LimitsStore {
     ///
     /// Returns an IO error on read failure or a malformed line.
     #[cfg(test)]
-    pub(crate) fn open_identified(path: impl AsRef<Path>) -> io::Result<(Self, Option<std::fs::File>)> {
+    pub(crate) fn open_identified(
+        path: impl AsRef<Path>,
+    ) -> io::Result<(Self, Option<std::fs::File>)> {
         use std::io::Read;
         let path = path.as_ref().to_path_buf();
         let mut by_tenant = HashMap::new();
@@ -56,7 +58,10 @@ impl LimitsStore {
 
     /// No limits for `path`, nothing read: see `AuthStore::empty`.
     pub(crate) fn empty(path: impl AsRef<Path>) -> Self {
-        Self { path: path.as_ref().to_path_buf(), by_tenant: HashMap::new() }
+        Self {
+            path: path.as_ref().to_path_buf(),
+            by_tenant: HashMap::new(),
+        }
     }
 
     /// The limits `file` holds, read through that descriptor - never by
@@ -71,7 +76,10 @@ impl LimitsStore {
         use std::io::Read;
         let mut text = String::new();
         file.read_to_string(&mut text)?;
-        Ok(Self { path: path.as_ref().to_path_buf(), by_tenant: parse_limits(&text)? })
+        Ok(Self {
+            path: path.as_ref().to_path_buf(),
+            by_tenant: parse_limits(&text)?,
+        })
     }
 
     /// Every row, by tenant: what a test compares with the rows it expects.
@@ -130,7 +138,10 @@ fn parse_limits(text: &str) -> io::Result<HashMap<[u8; 16], Limits>> {
         let (Some(t), Some(mv), Some(md), None) = (f.next(), f.next(), f.next(), f.next()) else {
             return Err(bad("malformed quota line"));
         };
-        let tid = t.parse::<u128>().map_err(|_| bad("bad tenant id"))?.to_le_bytes();
+        let tid = t
+            .parse::<u128>()
+            .map_err(|_| bad("bad tenant id"))?
+            .to_le_bytes();
         by_tenant.insert(tid, (parse_opt(mv)?, parse_opt(md)?));
     }
     Ok(by_tenant)
@@ -167,8 +178,14 @@ mod tests {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
         let opened = LimitsStore::open_identified(&p);
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(opened.is_err(), "an unreadable quota file opened as an empty store");
-        assert!(LimitsStore::open_identified(dir.path().join("missing")).is_ok(), "a missing file is empty");
+        assert!(
+            opened.is_err(),
+            "an unreadable quota file opened as an empty store"
+        );
+        assert!(
+            LimitsStore::open_identified(dir.path().join("missing")).is_ok(),
+            "a missing file is empty"
+        );
     }
 
     /// Malformed content is an error too, never degraded to fewer limits.
@@ -176,7 +193,13 @@ mod tests {
     fn a_malformed_quota_file_is_an_error_not_an_empty_store() {
         let dir = TempDir::new().unwrap();
         let p = dir.path().join("auth.kdb.quotas");
-        for bad in ["1 10\n", "x 10 *\n", "1 ten *\n", "1 10 * extra\n", "1 10 *\n2 -3 *\n"] {
+        for bad in [
+            "1 10\n",
+            "x 10 *\n",
+            "1 ten *\n",
+            "1 10 * extra\n",
+            "1 10 *\n2 -3 *\n",
+        ] {
             std::fs::write(&p, bad).unwrap();
             assert!(LimitsStore::open_identified(&p).is_err(), "{bad:?} opened");
         }
@@ -210,7 +233,9 @@ mod tests {
     #[test]
     fn missing_file_is_empty() {
         let dir = TempDir::new().unwrap();
-        let s = LimitsStore::open_identified(dir.path().join("nope.quotas")).unwrap().0;
+        let s = LimitsStore::open_identified(dir.path().join("nope.quotas"))
+            .unwrap()
+            .0;
         assert_eq!(s.get([1u8; 16]), (None, None));
     }
 
@@ -229,7 +254,14 @@ mod tests {
         let removed = store.remove(t);
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(set.is_err() && removed.is_err(), "fixture: the saves fail");
-        assert_eq!(store.get(t), (Some(10), Some(100)), "limits lifted in memory by a change not saved");
-        assert_eq!(LimitsStore::open_identified(&p).unwrap().0.get(t), (Some(10), Some(100)));
+        assert_eq!(
+            store.get(t),
+            (Some(10), Some(100)),
+            "limits lifted in memory by a change not saved"
+        );
+        assert_eq!(
+            LimitsStore::open_identified(&p).unwrap().0.get(t),
+            (Some(10), Some(100))
+        );
     }
 }
