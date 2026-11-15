@@ -275,7 +275,7 @@ impl DiskVamanaIndex {
     /// exists. A router that was built but whose sidecar was not durably
     /// published comes back as [`FinishOutcome::CommittedCleanupFailed`]: it
     /// is live for this process, and the error says which window failed and
-    /// so what the next open finds (see [`SidecarPublish`]).
+    /// so what the next open finds (see `SidecarPublish`).
     pub fn build_ivf(&mut self, n_cells: usize, iters: usize) -> FinishResult {
         let n = self.base.main_n;
         if n == 0 {

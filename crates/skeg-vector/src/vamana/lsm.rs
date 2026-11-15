@@ -1138,11 +1138,17 @@ impl DiskVamanaIndex {
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if opening the merged run or deleting a dir fails.
+    /// Before the commit: the job is not this index's, the index directory no
+    /// longer holds this index, a run taken is no longer served, or the merged
+    /// run cannot be named or made durable. Nothing is published. A merged
+    /// run whose marker failed stays pending retirement, so the next plan is
+    /// [`MergeBlocked::PendingRetirements`] until
+    /// [`Self::retry_retirements`] retires it. Removing the folded runs after
+    /// the commit is not an error: [`FinishOutcome::CommittedCleanupFailed`].
     pub fn merge_runs_finish(&mut self, built: RunMergeBuilt) -> FinishResult {
         // PRE-COMMIT. The merged run replaces marked runs; it must be marked
         // itself or a reopen would drop it AND find no WAL rows to rebuild it
-        // from. A failure here means nothing has changed yet.
+        // from. A failure here publishes nothing.
         self.release_heavy_slot(&built.lease)?;
         self.check_incarnation()?;
         self.check_merge_sources(&built.sources)?;

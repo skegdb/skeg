@@ -2734,15 +2734,12 @@ impl RunMergeJob {
 ///
 /// Every maintenance job has a COMMIT POINT - the atomic rename that publishes
 /// a new base generation, the marker that makes a run survive a reopen, the
-/// splice that makes it live in memory. Before it, a failure means nothing
-/// happened and the job may be rolled back. After it, the change is visible
-/// and the work is done; what can still fail is reclaiming what it replaced.
-///
-/// Collapsing the two into `io::Result<()>` made the caller undo, or report as
-/// failed, operations that had already taken effect. Same mistake as failing a
-/// DROP whose registry entry is published, or telling a client that a
-/// committed write did not happen: after the commit point, "failed" is not a
-/// description of the operation, only of the leftovers.
+/// splice that makes it live in memory. Before it, a failure publishes
+/// nothing: reads see the index as it was. Files the job left on disk (a run
+/// named but not marked, or marked but not served) are the engine's to recover
+/// or retire; the caller has nothing to undo. After it, the change is visible
+/// and the work is done; what can still fail is reclaiming what it replaced,
+/// and that is reported beside the commit, never as the job failing.
 #[derive(Debug)]
 #[must_use = "a cleanup failure has to be reported, not dropped"]
 pub enum FinishOutcome {
@@ -2777,8 +2774,8 @@ impl FinishOutcome {
     }
 }
 
-/// A `*_finish` result. `Err` means the job failed BEFORE its commit point and
-/// may be rolled back.
+/// A `*_finish` result. `Err` means the job failed BEFORE its commit point:
+/// nothing is published.
 pub type FinishResult = io::Result<FinishOutcome>;
 
 /// The reservation of a slot of an index by one maintenance job: the flush
@@ -3260,7 +3257,7 @@ pub enum MaintenanceKind {
 /// holder promises it beside that estimate, for as long as the index lives.
 const INDEX_FIXED_HEAP: usize = 768;
 
-/// [`INDEX_FIXED_HEAP`]: what a holder promises for an index beside its
+/// `INDEX_FIXED_HEAP`: what a holder promises for an index beside its
 /// resident bytes.
 pub fn index_fixed_heap_bytes() -> usize {
     INDEX_FIXED_HEAP

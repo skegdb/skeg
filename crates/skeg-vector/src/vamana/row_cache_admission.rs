@@ -40,7 +40,7 @@ pub(super) fn row_bytes(dim: usize) -> usize {
 
 /// The most the row cache of a segment of `rows` rows of `dim` floats holds
 /// from the query-cache budget: its table and every row in it, each at
-/// [`per_row`]. A segment's slots are never more than its rows. `None` past
+/// `per_row`. A segment's slots are never more than its rows. `None` past
 /// a `u64`. Readers retaining evicted rows are outside it.
 #[must_use]
 pub fn row_cache_bound(rows: u64, dim: usize) -> Option<u64> {

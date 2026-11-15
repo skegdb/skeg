@@ -362,7 +362,7 @@ fn encode_wal_body(format: DeltaWalFormat, op: &DeltaWalOp) -> Vec<u8> {
     }
 }
 
-/// The most bytes [`encode_wal_record`] allocates for an insert of `dim`
+/// The most bytes `encode_wal_record` allocates for an insert of `dim`
 /// floats, in any format a log is written in; `None` on overflow.
 #[must_use]
 pub fn insert_record_bytes(dim: usize) -> Option<usize> {
