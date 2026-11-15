@@ -71,24 +71,3 @@ fn offline_build_refuses_the_same_oversized_dimension() {
     assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
     assert!(err.to_string().contains("65536"), "{err}");
 }
-
-#[test]
-fn quiver_checks_the_dimension_before_touching_the_dataset() {
-    let panic = match std::panic::catch_unwind(|| {
-        VamanaIndex::build_quiver_tq1(
-            Vec::new(),
-            vec![7],
-            MAX_VECTOR_DIM + 8,
-            &VamanaConfig::default(),
-        )
-    }) {
-        Ok(_) => panic!("an oversized QuIVer build must refuse before reading its rows"),
-        Err(panic) => panic,
-    };
-    let message = panic
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| panic.downcast_ref::<&str>().copied())
-        .unwrap_or("non-string panic");
-    assert!(message.contains("65536"), "wrong first failure: {message}");
-}

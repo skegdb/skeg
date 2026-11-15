@@ -422,19 +422,6 @@ fn check_build_config(config: &VamanaConfig) -> io::Result<()> {
 }
 
 /// Build config for `DiskVamana`'s internal rebuilds (flush, consolidate). The
-/// Disk-path build width. Default 48 (down from the in-RAM default 64): the
-/// `l_build` sweep (`benches/l_build_sweep.rs`, mxbai 100k tq2) showed 48 holds
-/// recall@10 (0.994 vs 0.9955 at 64) while cutting the graph build ~24% - and
-/// the build dominates consolidate/ingest (~90%, measured). `SKEG_L_BUILD`
-/// overrides it (32 -> 0.991 recall, ~40% faster; for build-critical loads).
-/// DIAGNOSTIC ONLY - do NOT ship. Navigates the walk with EXACT f32 distances
-/// (read from vectors.bin) instead of the tq1 proxy. It PROVED the true
-/// neighbours are reachable in the graph (glove r@100 0.58->0.95) - the 1-bit
-/// proxy just can't steer to them at low dim. But it VIOLATES the whole point of
-/// tq1 (minimal RAM): navigating on f32 means either holding f32 in RAM or one
-/// positioned read per walked node (the ~5-6x latency measured). The
-/// RAM-preserving fix for low-dim is `wide` (deep walk - costs latency, not
-/// RAM), not this. Kept flag-gated (`SKEG_TQ1_NAV_F32`) purely as a measurement.
 /// Opt-in adaptive rerank (efficiency knob, off by default). In best-by-proxy
 /// order, skip a candidate's disk read when its proxy-estimated cosine plus a
 /// per-vector `RaBitQ` bound `C*sqrt(1-g^2)` (g = code reconstruction quality, 1/scale)
@@ -492,35 +479,6 @@ fn no_rerank() -> bool {
     *V.get_or_init(|| {
         matches!(
             std::env::var("SKEG_TQ1_NO_RERANK").ok().as_deref(),
-            Some("on" | "1" | "true")
-        )
-    })
-}
-
-fn nav_f32_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        matches!(
-            std::env::var("SKEG_TQ1_NAV_F32").ok().as_deref(),
-            Some("on" | "1" | "true")
-        )
-    })
-}
-
-/// `QuIVer` opt-in: build the 1-bit tq1 graph on the popcount metric. Off by
-/// default (exact-f32 build). Env `SKEG_TQ1_QUIVER=on|1`. Read once.
-///
-/// MEASURED NULL RESULT (2026-07-04, mxbai-100k / qwen3-20k, hybrid default):
-/// recall@100 moved 0.8934->0.8915 and 0.9383->0.9388 - within noise, no gain.
-/// skeg's f32 graph is already popcount-navigable; the recall@100 limiter is
-/// the popcount metric mis-RANKING candidates in the beam (fixed by asymmetric
-/// navigation), not the topology (which `QuIVer` co-designs). Kept flag-gated for
-/// reproducibility; do not enable expecting a win.
-fn quiver_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        matches!(
-            std::env::var("SKEG_TQ1_QUIVER").ok().as_deref(),
             Some("on" | "1" | "true")
         )
     })
@@ -660,37 +618,6 @@ impl VamanaIndex {
         Self::try_build_from_source_with_metric(Box::new(source), None, ids, config)
     }
 
-    /// `QuIVer` build for the 1-bit `TurboQuant` tier: construct the graph on the
-    /// popcount metric (rotated sign vectors) so the cheap popcount walk can
-    /// follow its edges, while keeping the f32 `vectors` for rerank. Falls back
-    /// to identical topology as [`build`](Self::build) only in the sense that
-    /// storage is unchanged; the edges differ (that is the point).
-    ///
-    /// # Panics
-    ///
-    /// Panics if a [`VamanaConfig`] bound is invalid or `dim` is outside
-    /// `1..=`[`MAX_VECTOR_DIM`], before the dataset is read, and for the inputs
-    /// [`build_from_source_with_metric`](Self::build_from_source_with_metric)
-    /// rejects.
-    #[must_use]
-    pub fn build_quiver_tq1(
-        vectors: Vec<f32>,
-        ids: Vec<u64>,
-        dim: usize,
-        config: &VamanaConfig,
-    ) -> Self {
-        // The shared check runs again in the root build; here it runs before
-        // the metric pass rotates and sign-quantises the whole dataset.
-        check_build_config(config).unwrap_or_else(|e| panic!("{e}"));
-        QuantKind::TurboQuant { bits: 1 }
-            .validate_dim(dim)
-            .unwrap_or_else(|e| panic!("{e}"));
-        let metric = crate::quant::tq1_sign_metric_vectors(&vectors, ids.len(), dim);
-        let storage: Box<dyn VectorSource> = Box::new(InMemoryVectorSource::new(vectors, dim));
-        let metric_src: Box<dyn VectorSource> = Box::new(InMemoryVectorSource::new(metric, dim));
-        Self::build_from_source_with_metric(storage, Some(metric_src), ids, config)
-    }
-
     /// Build a Vamana index, drawing the f32 vectors from `source`. The source
     /// is kept by the index so [`save`](Self::save) and [`search`](Self::search)
     /// can read vectors after the build, without ever copying the dataset into
@@ -715,9 +642,7 @@ impl VamanaIndex {
     /// constructed using distances from `metric` (when `Some`) rather than the
     /// stored `vectors`. `metric` must have the same length/order as `vectors`.
     /// The index still holds `vectors` for `save`/rerank; only edge selection
-    /// uses `metric`. This is the hook for `QuIVer` (build on the 1-bit popcount
-    /// metric via [`build_quiver_tq1`](Self::build_quiver_tq1)); passing `None`
-    /// reproduces the exact-f32 build.
+    /// uses `metric`; passing `None` reproduces the exact-f32 build.
     ///
     /// # Panics
     ///
@@ -1681,8 +1606,8 @@ fn tier_open_bytes(n: u64, dim: usize, tier: QuantKind, workers: u64) -> u64 {
                 .saturating_add(mul(3, mul(n, code.saturating_add(4))).saturating_add(88))
                 .saturating_add(mul(workers, mul(4, d).saturating_add(mul(8, padded)).saturating_add(code)))
                 .saturating_add(chunk);
-            // The anisotropic and QuIVer opt-ins of 1-bit codes: a sample
-            // and a buffer of rows, and a full f32 copy.
+            // The 1-bit calibration opt-ins: a sample and a buffer of rows,
+            // and a full f32 copy.
             if bits == 1 {
                 t = t.saturating_add(mul(2, mul(rows, mul(4, d)))).saturating_add(mul(n, mul(4, d)));
             }
@@ -2181,7 +2106,8 @@ mod crash_model;
 // sit on the timed path.
 #[cfg(all(test, not(feature = "bench-jemalloc")))]
 mod filtered_trace;
-#[cfg(test)]
+// Used only by the filtered-search probe's fixtures.
+#[cfg(all(test, not(feature = "bench-jemalloc")))]
 mod ref_model;
 
 /// The row out of its shared handle, copying it only if someone else still
@@ -2486,12 +2412,11 @@ impl ConsolidateJob {
         // Confine it to a bounded pool so the foreground keeps making progress.
         let was_patched = patch.is_some();
         let build = move || match patch {
-            // Keep the surviving base edges, insert only what is new. The
-            // QuIVer tq1 variant applies only to the from-scratch route: edge
-            // repair on the patched route stays on f32, the choice the recall
-            // measurements forced (int8 pruning scored 0.31 on real data).
+            // Keep the surviving base edges, insert only what is new. Edge
+            // repair stays on f32, the choice the recall measurements forced
+            // (int8 pruning scored 0.31 on real data).
             Some(pb) => build_patched_graph(pb, vectors, ids, &base_origin, dim, &cfg),
-            None => build_disk_graph(tier, vectors, ids, dim, &cfg),
+            None => build_disk_graph(vectors, ids, dim, &cfg),
         };
         let rebuilt = match consolidate_thread_cap(pace)
             .and_then(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().ok())
@@ -2777,7 +2702,7 @@ impl RunMergeJob {
             // Edge repair on the patched route stays on f32 (int8 pruning
             // scored 0.31 recall on real data - the standing constraint).
             Some(pb) => build_patched_graph(pb, vectors, ids, &base_origin, dim, &cfg),
-            None => build_disk_graph(tier, vectors, ids, dim, &cfg),
+            None => build_disk_graph(vectors, ids, dim, &cfg),
         };
         let rebuilt = match consolidate_thread_cap(ConsolidatePace::Serving)
             .and_then(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().ok())
@@ -2983,8 +2908,8 @@ impl FlushJob {
         let rebuilt = match consolidate_thread_cap(ConsolidatePace::Serving)
             .and_then(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().ok())
         {
-            Some(pool) => pool.install(move || build_disk_graph(tier, vectors, ids, dim, &cfg)),
-            None => build_disk_graph(tier, vectors, ids, dim, &cfg),
+            Some(pool) => pool.install(move || build_disk_graph(vectors, ids, dim, &cfg)),
+            None => build_disk_graph(vectors, ids, dim, &cfg),
         };
         save_segment(&rebuilt, &dir, &versions)?;
         let run = DiskVamanaIndex::open_placed(&dir, tier, placement)?.base;
@@ -3451,8 +3376,7 @@ impl DiskVamanaIndex {
     /// This deliberately over-counts. At the peak a graph rewrite can retain
     /// the snapshot, contiguous f32 rows, mutable graph, saved graph reopened
     /// for serving, quantised tier and per-worker visited bitsets at once.
-    /// `12 * dim` covers three full f32 copies (including the optional `QuIVer`
-    /// metric); four `Node` copies cover snapshot/mutable/result/reopen; the
+    /// `12 * dim` covers three full f32 copies; four `Node` copies cover snapshot/mutable/result/reopen; the
     /// metadata allowance covers ids, versions, origins and hash tables. The
     /// fixed allowance covers bounded I/O buffers and allocator/rayon slack.
     /// Saturating arithmetic turns an unrepresentable shape into an

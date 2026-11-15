@@ -19,13 +19,12 @@ use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
 use smallvec::SmallVec;
 
-use crate::QuantKind;
 use crate::source::{InMemoryVectorSource, VectorSource};
 use crate::visited::VisitedBitset;
 
 use super::{
     EarlyTerm, Int8WalkProxy, MAX_R, Node, PatchBase, VamanaConfig, VamanaIndex, VecId, dist,
-    quiver_enabled, top_k_signature,
+    top_k_signature,
 };
 
 /// Bounded sorted candidate list for `GreedySearch`: keeps the `capacity`
@@ -207,20 +206,9 @@ fn robust_prune(
     result
 }
 
-/// Pick the graph builder for a disk rebuild: `QuIVer` popcount-metric build when
-/// enabled and the tier is 1-bit tq1, else the exact-f32 build.
-pub(super) fn build_disk_graph(
-    tier: QuantKind,
-    vectors: Vec<f32>,
-    ids: Vec<u64>,
-    dim: usize,
-    config: &VamanaConfig,
-) -> VamanaIndex {
-    if quiver_enabled() && matches!(tier, QuantKind::TurboQuant { bits: 1 }) {
-        VamanaIndex::build_quiver_tq1(vectors, ids, dim, config)
-    } else {
-        VamanaIndex::build(vectors, ids, dim, config)
-    }
+/// The graph of a disk rebuild: the exact-f32 build.
+pub(super) fn build_disk_graph(vectors: Vec<f32>, ids: Vec<u64>, dim: usize, config: &VamanaConfig) -> VamanaIndex {
+    VamanaIndex::build(vectors, ids, dim, config)
 }
 
 /// Fold the base, runs, and delta into one graph WITHOUT rebuilding the base.
@@ -368,6 +356,9 @@ pub(super) fn build_patched_graph(
 /// before this argument existed: the first consolidate put every index
 /// back to 100.
 pub(super) fn disk_build_config(l_search: usize) -> VamanaConfig {
+    // 48, not the in-RAM 64: the `l_build` sweep (`benches/l_build_sweep.rs`,
+    // mxbai 100k tq2) held recall@10 (0.994 vs 0.9955) for a build ~24%
+    // shorter, and the build is ~90% of a consolidate.
     let mut cfg = VamanaConfig {
         l_build: 48,
         l_search,

@@ -260,21 +260,3 @@ fn the_infallible_build_panics_past_the_ceiling_instead_of_building() {
     };
     let _ = VamanaIndex::build(vectors, vec![0, 1, 2, 3], DIM, &past);
 }
-
-#[test]
-#[should_panic(expected = "l_search")]
-fn the_quiver_build_refuses_l_past_the_ceiling_before_it_reads_the_input() {
-    // Reported: the QuIVer wrapper rotated and sign-quantised
-    // the whole dataset and built both sources before the shared check
-    // ran. The input here is one the transformation itself cannot
-    // accept, a dimension of zero: the sign quantiser chunks the dataset
-    // by `dim` and panics on a zero chunk, so the L message is the proof
-    // that the input was not touched (measured: the panic was
-    // the rotation's "dim must be positive").
-    use skeg_vector::{VamanaConfig, VamanaIndex};
-    let past = VamanaConfig {
-        l_search: skeg_vector::MAX_L_SEARCH + 1,
-        ..VamanaConfig::default()
-    };
-    let _ = VamanaIndex::build_quiver_tq1(vec![1.0; 8], vec![0], 0, &past);
-}

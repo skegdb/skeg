@@ -74,7 +74,6 @@ impl DiskVamanaIndex {
         let run_dir = self.dir.join(format!("run-{seq}"));
         self.run_seq += 1;
         let rebuilt = build_disk_graph(
-            self.tier,
             vectors,
             ids,
             self.dim,

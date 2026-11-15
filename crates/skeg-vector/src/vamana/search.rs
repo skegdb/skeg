@@ -21,7 +21,7 @@ use crate::visited::VisitedBitset;
 use super::build::greedy_search;
 use super::{
     DiskVamanaIndex, EarlyTerm, MAX_R, RUN_DEBT_FALLBACK, Segment, Tq1ProxyController,
-    Tq1ProxyMode, VecId, adaptive_rr, adaptive_rr_tq24, cosine_f32, nav_f32_enabled, no_rerank,
+    Tq1ProxyMode, VecId, adaptive_rr, adaptive_rr_tq24, no_rerank,
     normalized, query_sketch, rerank_floor, rerank_mult, speed_enabled, speed_window,
 };
 
@@ -437,19 +437,7 @@ impl DiskVamanaIndex {
                     None => stats.entry_cache = EntryCache::Miss,
                 }
             }
-            // Prototype nav: exact f32 (read from disk) steers the walk when
-            // enabled; otherwise the cheap tq1 proxy. Storage is tq1 either way.
-            let nav_f32 = nav_f32_enabled();
-            let dist = |id: VecId| -> f32 {
-                if nav_f32 {
-                    match self.read_vector(seg, id) {
-                        Ok(v) => -cosine_f32(query, &v),
-                        Err(_) => -(seg.quant.proxy(id as usize, &code) as f32),
-                    }
-                } else {
-                    -(seg.quant.proxy(id as usize, &code) as f32)
-                }
-            };
+            let dist = |id: VecId| -> f32 { -(seg.quant.proxy(id as usize, &code) as f32) };
             let nbrs = |id: VecId| -> SmallVec<[VecId; MAX_R]> {
                 seg.nodes[id as usize].slice().iter().copied().collect()
             };
@@ -1126,6 +1114,7 @@ impl DiskVamanaIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vamana::cosine_f32;
     use crate::vamana::tests::{fill_past_flush, random_vectors, row};
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};

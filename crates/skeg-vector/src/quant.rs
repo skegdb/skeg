@@ -597,32 +597,6 @@ fn normalize_into(v: &[f32], out: &mut [f32]) {
     }
 }
 
-/// `QuIVer`: rotated-sign metric vectors for graph construction. Each row is the
-/// tq1 sign pattern (`+/-1`) of `FastRotation(unit(v))` - the *same* signs the
-/// 1-bit code stores. Squared-L2 on `{+/-1}` vectors is `4*Hamming`, so f32
-/// cosine/L2 distance on these ranks monotone in the popcount distance the
-/// 1-bit walk navigates with. Building the Vamana graph on this metric (instead
-/// of exact f32) co-designs the topology with the quantizer, so the cheap
-/// popcount walk can actually follow its edges (`QuIVer`, arXiv 2605.02171).
-/// Data-oblivious rotation (seed [`TQ_ROTATION_SEED`]) - no dependence on the
-/// quant tier, computed straight from the f32 rows at build time.
-#[must_use]
-pub fn tq1_sign_metric_vectors(vectors: &[f32], n: usize, dim: usize) -> Vec<f32> {
-    let rotation = FastRotation::new(dim, TQ_ROTATION_SEED);
-    let mut out = vec![0.0f32; n * dim];
-    out.par_chunks_mut(dim)
-        .zip(vectors.par_chunks(dim))
-        .for_each(|(o, row)| {
-            let mut unit = vec![0.0f32; dim];
-            normalize_into(row, &mut unit);
-            let rot = rotation.apply_alloc(&unit);
-            for (oi, &r) in o.iter_mut().zip(&rot) {
-                *oi = if r >= 0.0 { 1.0 } else { -1.0 };
-            }
-        });
-    out
-}
-
 /// Lloyd's k-means over `n` rows of `dim` (flat `points`), `k` centroids,
 /// `iters` iterations, deterministic xorshift init. Empty clusters reseed to
 /// a random point. Returns the `k * dim` centroids.
