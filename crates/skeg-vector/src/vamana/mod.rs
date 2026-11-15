@@ -287,27 +287,43 @@ pub fn set_speed_enabled(enable: bool) -> Result<(), SpeedAlreadySet> {
     SPEED_FLAG.set(enable).map_err(|_| SpeedAlreadySet)
 }
 
+/// Default of [`speed_window`].
+pub const DEFAULT_SPEED_WINDOW: usize = 5;
+
+/// The speed window in force: installed once, or read at the first search.
+static SPEED_WINDOW: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// Set the process's speed window (`search.speed_window`), once, before the
+/// first search. `Err` with the window already in force when they differ.
+/// Without it the first search reads `SKEG_SPEED_WINDOW` (at least 1, else
+/// the default), as before.
+pub fn install_speed_window(window: usize) -> Result<(), usize> {
+    match *SPEED_WINDOW.get_or_init(|| window) {
+        held if held == window => Ok(()),
+        held => Err(held),
+    }
+}
+
+/// Stability window for the early-terminated walk: stop after this many
+/// consecutive expansions leave the top-`k` signature unchanged. The recall
+/// vs walk-time knob: 5 measured -1,4pt recall for walk/3 at 150k mxbai;
+/// wider windows trade time back for recall.
+pub fn speed_window() -> usize {
+    *SPEED_WINDOW.get_or_init(|| {
+        std::env::var("SKEG_SPEED_WINDOW")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&w| w >= 1)
+            .unwrap_or(DEFAULT_SPEED_WINDOW)
+    })
+}
+
 /// Opt-in early-termination toggle. Trades 0.3-0.7% recall@10 /
 /// 1.3-2.8% recall@100 for +40-60% QPS (dual-distribution gate
 /// 2026-05-21). Off by default. The CLI sets the flag via
 /// [`set_speed_enabled`]; `SKEG_SPEED` env var is a fallback for tests
 /// and ad-hoc invocations that have no Rust API access (e.g. running a
 /// bench harness against an externally built server).
-/// Stability window for the early-terminated walk: stop after this many
-/// consecutive expansions leave the top-`k` signature unchanged. The recall
-/// vs walk-time knob: 5 measured -1,4pt recall for walk/3 at 150k mxbai;
-/// wider windows trade time back for recall. `SKEG_SPEED_WINDOW` overrides.
-fn speed_window() -> usize {
-    static W: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *W.get_or_init(|| {
-        std::env::var("SKEG_SPEED_WINDOW")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|&w| w >= 1)
-            .unwrap_or(5)
-    })
-}
-
 fn speed_enabled() -> bool {
     *SPEED_FLAG.get_or_init(|| {
         matches!(
@@ -1282,16 +1298,40 @@ const VACUUM_MIN_ROWS: usize = 4_096;
 /// 89 -> 117 MB while idle) were nearly reported as a measurement.
 ///
 /// Clean run: `garbage_ratio` 0.0. Half stale: 0.5. The number means what it
-/// says, and a vacuum that runs drives it down.
+/// says, and a vacuum that runs drives it down. At 0 a run is vacuumed once
+/// it holds `VACUUM_MIN_ROWS` (4096) dead rows, whatever its size.
 pub fn run_vacuum_debt() -> f32 {
-    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
+    *VACUUM_GARBAGE.get_or_init(|| {
         std::env::var("SKEG_VACUUM_GARBAGE")
             .ok()
             .and_then(|v| v.parse().ok())
-            .filter(|&x: &f32| x > 0.0 && x <= 1.0)
-            .unwrap_or(0.25)
+            .filter(valid_vacuum_garbage)
+            .unwrap_or(DEFAULT_VACUUM_GARBAGE)
     })
+}
+
+/// Default of [`run_vacuum_debt`].
+pub const DEFAULT_VACUUM_GARBAGE: f32 = 0.25;
+
+/// The vacuum ratio in force: installed once, or read at the first use.
+static VACUUM_GARBAGE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+
+fn valid_vacuum_garbage(ratio: &f32) -> bool {
+    (0.0..=1.0).contains(ratio)
+}
+
+/// Set the process's vacuum ratio (`maintenance.vacuum_garbage`, 0 to 1),
+/// once, before the first maintenance. `Err` with the ratio already in force
+/// when they differ, or with `ratio` itself when it is out of range. Without
+/// it the first use reads `SKEG_VACUUM_GARBAGE` (out of range: the default).
+pub fn install_vacuum_garbage(ratio: f32) -> Result<(), f32> {
+    if !valid_vacuum_garbage(&ratio) {
+        return Err(ratio);
+    }
+    match *VACUUM_GARBAGE.get_or_init(|| ratio) {
+        held if held == ratio => Ok(()),
+        held => Err(held),
+    }
 }
 
 /// Which generation slot holds the live base. There are exactly two, and
@@ -2492,15 +2532,6 @@ impl ConsolidateJob {
     }
 }
 
-/// Rayon thread cap for a background consolidate build, or `None` to use every
-/// core. Default: a fixed FRACTION of the machine's cores (three quarters),
-/// reserving the rest for the foreground (streaming writes and queries) so a
-/// background rebuild does not collapse ingest throughput while it runs. Being
-/// proportional means it scales with any core count (4 cores -> 3 build / 1
-/// foreground; 64 -> 48 / 16) rather than a fixed reserve that starves either
-/// side at the extremes. Override the fraction's numerator with
-/// `SKEG_CONSOLIDATE_THREADS` (an absolute thread count; 0 or >= parallelism
-/// means "all cores"). Machines with 1-2 cores are left uncapped.
 /// How much of the machine a rebuild may take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConsolidatePace {
@@ -2512,24 +2543,68 @@ pub enum ConsolidatePace {
     Idle,
 }
 
+/// The threads a rebuild takes while serving, once installed:
+/// `None` is `auto`.
+static CONSOLIDATE_THREADS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+
+/// Set the process's rebuild threads while serving
+/// (`maintenance.consolidate_threads`), once, before the first rebuild:
+/// `None` for `auto` (a quarter of the cores, at least one), `Some(n)` for
+/// at most `n` threads, where 0, or `n` at or past the cores, is no cap.
+/// `Err` with the setting already installed when they differ. Without it
+/// each rebuild reads `SKEG_CONSOLIDATE_THREADS` (a count; anything else is
+/// `auto`), as before.
+pub fn install_consolidate_threads(threads: Option<usize>) -> Result<(), Option<usize>> {
+    match *CONSOLIDATE_THREADS.get_or_init(|| threads) {
+        held if held == threads => Ok(()),
+        held => Err(held),
+    }
+}
+
+/// The rebuild threads in force while serving: `None` is `auto`.
+pub fn consolidate_threads() -> Option<usize> {
+    match CONSOLIDATE_THREADS.get() {
+        Some(installed) => *installed,
+        None => std::env::var("SKEG_CONSOLIDATE_THREADS").ok().and_then(|s| s.parse::<usize>().ok()),
+    }
+}
+
+/// Rayon thread cap for a rebuild, or `None` to use every core. An idle one
+/// takes every core; a serving one [`consolidate_threads`].
 fn consolidate_thread_cap(pace: ConsolidatePace) -> Option<usize> {
+    let avail = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get);
+    match pace {
+        ConsolidatePace::Idle => None,
+        ConsolidatePace::Serving => serving_thread_cap(consolidate_threads(), avail),
+    }
+}
+
+/// The cap a serving rebuild takes out of `avail` cores.
+fn serving_thread_cap(threads: Option<usize>, avail: usize) -> Option<usize> {
     /// Cores a rebuild takes while queries are being served, out of every 4.
     /// Low on purpose: the build scales poorly with threads, so the ones above
     /// this buy little build speed and cost the query tail a lot.
     const SERVING_NUM: usize = 1;
     const SERVING_DEN: usize = 4;
-    let avail = std::thread::available_parallelism()
-        .map_or(4, std::num::NonZeroUsize::get);
-    // The override, when set, applies to the serving case: it exists to protect
-    // queries, and there are none to protect when idle.
-    let n = match pace {
-        ConsolidatePace::Idle => avail,
-        ConsolidatePace::Serving => std::env::var("SKEG_CONSOLIDATE_THREADS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or_else(|| (avail * SERVING_NUM / SERVING_DEN).max(1)),
-    };
+    let n = threads.unwrap_or_else(|| (avail * SERVING_NUM / SERVING_DEN).max(1));
     (n >= 1 && n < avail).then_some(n)
+}
+
+#[cfg(test)]
+mod thread_cap_tests {
+    use super::serving_thread_cap as cap;
+
+    #[test]
+    fn auto_takes_a_quarter_and_zero_or_every_core_is_no_cap() {
+        assert_eq!(cap(None, 16), Some(4));
+        assert_eq!(cap(None, 2), Some(1));
+        assert_eq!(cap(None, 1), None);
+        assert_eq!(cap(Some(3), 8), Some(3));
+        assert_eq!(cap(Some(0), 8), None);
+        assert_eq!(cap(Some(8), 8), None);
+        assert_eq!(cap(Some(100), 8), None);
+    }
 }
 
 /// The physical rows an index answers for on disk.

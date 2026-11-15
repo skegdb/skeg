@@ -5,15 +5,15 @@
 //!
 //! Gated behind the `tracing-otlp` cargo feature so the default build
 //! does not link the `opentelemetry*` crates. When the feature is on
-//! AND the env var `SKEG_TRACE_OTLP_ENDPOINT` is set, this module
-//! returns a `tracing_subscriber::Layer` that ships spans to the
-//! configured OTLP/gRPC collector.
+//! AND an endpoint is set (`observability.trace_otlp_endpoint`, or
+//! `SKEG_TRACE_OTLP_ENDPOINT` for [`install`]), this module returns a
+//! `tracing_subscriber::Layer` that ships spans to that OTLP/gRPC
+//! collector.
 //!
 //! Sampling: head-based. `SKEG_TRACE_SAMPLE_RATE=0.05` keeps 5% of
 //! traces. Default 1.0 (sample all). The sampler runs once at span
 //! creation, so the cost on non-sampled spans is one rng draw.
 
-use std::str::FromStr;
 use std::sync::OnceLock;
 
 use opentelemetry::trace::TracerProvider as _;
@@ -24,6 +24,8 @@ use tracing::Subscriber;
 use tracing_opentelemetry::OpenTelemetryLayer;
 use tracing_subscriber::registry::LookupSpan;
 
+pub use crate::trace_settings::OtlpSettings;
+
 /// Stash the provider so [`shutdown`] can drain its batch queue on
 /// clean exit. `OnceLock` rejects re-installation, which keeps the
 /// lifecycle obvious if some test ends up calling `install` twice.
@@ -31,16 +33,13 @@ static PROVIDER: OnceLock<SdkTracerProvider> = OnceLock::new();
 
 const SERVICE_NAME: &str = "skeg";
 const TRACER_NAME: &str = "skeg-server";
-const ENV_ENDPOINT: &str = "SKEG_TRACE_OTLP_ENDPOINT";
-const ENV_SAMPLE_RATE: &str = "SKEG_TRACE_SAMPLE_RATE";
-const ENV_RESOURCE_ATTRS: &str = "SKEG_TRACE_RESOURCE_ATTRS";
 
 /// If `SKEG_TRACE_OTLP_ENDPOINT` is set, build an OTLP/gRPC exporter,
 /// install a batched span processor, and return a `tracing-opentelemetry`
 /// layer ready to be `.with()`-chained onto the subscriber registry.
 ///
-/// Returns `None` (and logs a `tracing::info`) when the env var is
-/// absent so the caller can chain `.with(install(...))` unconditionally.
+/// Returns `None` when the env var is absent so the caller can chain
+/// `.with(install(...))` unconditionally.
 ///
 /// # Errors
 ///
@@ -53,23 +52,33 @@ pub fn install<S>()
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    let Ok(endpoint) = std::env::var(ENV_ENDPOINT) else {
+    install_with(&OtlpSettings::from_env())
+}
+
+/// [`install`] with explicit settings, as the server resolves them.
+///
+/// # Errors
+///
+/// As [`install`].
+pub fn install_with<S>(
+    settings: &OtlpSettings,
+) -> Result<Option<OpenTelemetryLayer<S, opentelemetry_sdk::trace::Tracer>>, OtlpError>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    let Some(endpoint) = settings.endpoint.as_deref().filter(|e| !e.is_empty()) else {
         return Ok(None);
     };
-    if endpoint.is_empty() {
-        return Ok(None);
-    }
-
-    let sample_rate = sample_rate_from_env();
+    let sample_rate = settings.sample_rate;
 
     let exporter = SpanExporter::builder()
         .with_tonic()
-        .with_endpoint(&endpoint)
+        .with_endpoint(endpoint)
         .with_protocol(Protocol::Grpc)
         .build()
         .map_err(OtlpError::Exporter)?;
 
-    let resource = build_resource();
+    let resource = build_resource(&settings.resource_attrs);
 
     let provider = SdkTracerProvider::builder()
         .with_batch_exporter(exporter)
@@ -83,13 +92,6 @@ where
     // still observe the same tracer, and stash a clone for shutdown.
     opentelemetry::global::set_tracer_provider(provider.clone());
     let _ = PROVIDER.set(provider);
-
-    tracing::info!(
-        target: "skeg::tracing_otlp",
-        endpoint = %endpoint,
-        sample_rate,
-        "OTLP/gRPC tracing exporter installed"
-    );
 
     Ok(Some(tracing_opentelemetry::layer().with_tracer(tracer)))
 }
@@ -106,35 +108,17 @@ pub fn shutdown() {
     }
 }
 
-fn sample_rate_from_env() -> f64 {
-    let Ok(raw) = std::env::var(ENV_SAMPLE_RATE) else {
-        return 1.0;
-    };
-    f64::from_str(&raw).map_or(1.0, |v| v.clamp(0.0, 1.0))
-}
-
-fn build_resource() -> Resource {
+fn build_resource(attrs: &[(String, String)]) -> Resource {
     let mut builder = Resource::builder()
         .with_service_name(SERVICE_NAME)
         .with_attribute(opentelemetry::KeyValue::new(
             "service.version",
             env!("CARGO_PKG_VERSION"),
         ));
-
-    // `SKEG_TRACE_RESOURCE_ATTRS=key1=v1,key2=v2` lets operators inject
-    // per-deployment labels (host, region, tenant) without recompiling.
-    if let Ok(raw) = std::env::var(ENV_RESOURCE_ATTRS) {
-        for pair in raw.split(',') {
-            if let Some((k, v)) = pair.split_once('=') {
-                let k = k.trim().to_owned();
-                let v = v.trim().to_owned();
-                if !k.is_empty() && !v.is_empty() {
-                    builder = builder.with_attribute(opentelemetry::KeyValue::new(k, v));
-                }
-            }
-        }
+    // Per-deployment labels (host, region, tenant) without recompiling.
+    for (k, v) in attrs {
+        builder = builder.with_attribute(opentelemetry::KeyValue::new(k.clone(), v.clone()));
     }
-
     builder.build()
 }
 

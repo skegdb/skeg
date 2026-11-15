@@ -1,5 +1,8 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A maintenance profile for an embedded index of 10^6 rows at dimension 384
-//! (Knot's `Q1`), driven as Knot drives its own: `create_empty`, L 64, the
+//! (Knot's first measured profile), driven as Knot drives its own: `create_empty`, L 64, the
 //! caller flushing at 4096 delta rows and running the bounded runs merge
 //! itself, one job at a time. The profile's limits come from structures and
 //! the budget; the run measures them.
@@ -24,7 +27,7 @@ use crate::counting_allocator::{process_live_bytes, process_peak_bytes, process_
 const DIM: usize = 384;
 /// Delta rows one flush takes.
 const F: usize = 4096;
-/// Knot's process budget and the reserve it measured for itself at `Q1`
+/// Knot's process budget and the reserve it measured for itself in that profile
 /// without the index (`knot-index-targets-on-c1-2026-11-09`).
 const KNOT_PROCESS: u64 = 3 << 30;
 const KNOT_RESERVE: u64 = 1_911_260_447;
@@ -409,7 +412,7 @@ impl Driver<'_> {
         assert_eq!(self.idx.len(), live, "{phase}: live rows");
         let s = &self.s;
         println!(
-            "Q1-PROFILE {{\"phase\":\"{phase}\",\"seconds\":{secs:.1},\"live\":{live},\"served\":{},\"pending\":{:?},\"runs\":{},\"tombstones\":{},\"delta\":{},\"wal_records\":{},\"heap\":{},\"resident_est\":{},\"bound_now\":{},\"max_rss\":{},\"flushes\":{},\"flushed_rows\":{},\"flush_peak_max\":{},\"flushes_over_bound\":{},\"merges\":{},\"vacuums\":{},\"pressure_jobs\":{},\"rewritten_rows\":{},\"dropped_rows\":{},\"stale_plans\":{},\"wal_compactions\":{},\"cleanup_failures\":{},\"largest_job\":{{\"rows\":{},\"plan_bytes\":{},\"peak\":{},\"vacuum\":{},\"pressure\":{}}},\"jobs_over_plan\":{},\"max_runs\":{},\"max_served\":{},\"max_tombstones\":{},\"max_resident_est\":{},\"max_heap\":{},\"max_heap_bound\":{},\"heap_over_bound\":{},\"refusals\":{:?}}}",
+            "PROFILE {{\"phase\":\"{phase}\",\"seconds\":{secs:.1},\"live\":{live},\"served\":{},\"pending\":{:?},\"runs\":{},\"tombstones\":{},\"delta\":{},\"wal_records\":{},\"heap\":{},\"resident_est\":{},\"bound_now\":{},\"max_rss\":{},\"flushes\":{},\"flushed_rows\":{},\"flush_peak_max\":{},\"flushes_over_bound\":{},\"merges\":{},\"vacuums\":{},\"pressure_jobs\":{},\"rewritten_rows\":{},\"dropped_rows\":{},\"stale_plans\":{},\"wal_compactions\":{},\"cleanup_failures\":{},\"largest_job\":{{\"rows\":{},\"plan_bytes\":{},\"peak\":{},\"vacuum\":{},\"pressure\":{}}},\"jobs_over_plan\":{},\"max_runs\":{},\"max_served\":{},\"max_tombstones\":{},\"max_resident_est\":{},\"max_heap\":{},\"max_heap_bound\":{},\"heap_over_bound\":{},\"refusals\":{:?}}}",
             pr.served,
             pr.pending,
             self.idx.run_count(),
@@ -477,7 +480,7 @@ fn q1_profile() {
     let (h, rw_f, rw_r) = (prof.r / 2, idx.rewrite_working_set_bytes(F), idx.rewrite_working_set_bytes(prof.r));
     let at_cap = resident_bound(p_max, t_max, prof.k);
     println!(
-        "Q1-PROFILE {{\"phase\":\"profile\",\"dim\":{DIM},\"live\":{rows},\"F\":{F},\"R\":{},\"H\":{h},\"P_max\":{},\"T_max\":{},\"S\":{},\"B\":{},\"K\":{},\"left\":{},\"resident_cap\":{RESIDENT_CAP},\"resident_bound_at_cap\":{at_cap},\"rw_F\":{rw_f},\"rw_R\":{rw_r},\"invariant\":{},\"row\":{ROW},\"tombstone\":{TOMBSTONE},\"delta_row\":{DELTA_ROW},\"run\":{RUN},\"query_cache\":{DEFAULT_QUERY_CACHE_BYTES},\"rows\":{rows},\"churn\":{churn}}}",
+        "PROFILE {{\"phase\":\"profile\",\"dim\":{DIM},\"live\":{rows},\"F\":{F},\"R\":{},\"H\":{h},\"P_max\":{},\"T_max\":{},\"S\":{},\"B\":{},\"K\":{},\"left\":{},\"resident_cap\":{RESIDENT_CAP},\"resident_bound_at_cap\":{at_cap},\"rw_F\":{rw_f},\"rw_R\":{rw_r},\"invariant\":{},\"row\":{ROW},\"tombstone\":{TOMBSTONE},\"delta_row\":{DELTA_ROW},\"run\":{RUN},\"query_cache\":{DEFAULT_QUERY_CACHE_BYTES},\"rows\":{rows},\"churn\":{churn}}}",
         prof.r,
         prof.p_max,
         prof.t_max,
@@ -533,7 +536,7 @@ fn q1_profile() {
 
     let s = &d.s;
     println!(
-        "Q1-CHECKS {{\"jobs\":{},\"reservations_over\":{},\"publish_errors\":{},\"cleanup_failures\":{},\"max_pending_rows\":{},\"blocked_plans\":{},\"retries\":{},\"pending_now\":{:?},\"pressure_p\":{},\"pressure_t\":{},\"pressure_k\":{},\"pressure_jobs\":{},\"refusals\":{:?}}}",
+        "PROFILE-CHECKS {{\"jobs\":{},\"reservations_over\":{},\"publish_errors\":{},\"cleanup_failures\":{},\"max_pending_rows\":{},\"blocked_plans\":{},\"retries\":{},\"pending_now\":{:?},\"pressure_p\":{},\"pressure_t\":{},\"pressure_k\":{},\"pressure_jobs\":{},\"refusals\":{:?}}}",
         d.jobs,
         s.reservations_over,
         s.publish_errors,
@@ -569,7 +572,7 @@ fn q1_profile() {
 
 /// The heap a run holds beside its rows, fresh and after a reopen (Knot
 /// measures an index it reopened): the same 65 536 rows in sixteen runs,
-/// then in one, with 576 delta rows on top as `Q1` had, the row caches set
+/// then in one, with 576 delta rows on top as Knot's profile had, the row caches set
 /// apart (they come out of the query-cache budget). Equal id-map buckets
 /// either way: 16 tables of 8192 buckets, or one of 131 072. One line per
 /// state with the engine's breakdown, and the per-run differences.

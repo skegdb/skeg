@@ -145,6 +145,7 @@ mod maintenance;
 pub(crate) mod memory_report;
 mod payload_budget;
 pub use payload_budget::{DEFAULT_READ_SLOTS as DEFAULT_PAYLOAD_READ_SLOTS, install_read_slots as install_payload_read_slots};
+pub use maintenance::{DEFAULT_FOLD_CONCURRENCY, fold_concurrency, install_fold_concurrency};
 #[cfg(test)]
 use maintenance::Rung;
 use maintenance::{MaintenanceOutcome, maintenance_tick_of, try_off_thread_maintenance};
@@ -231,26 +232,59 @@ const COMPACTION_INTERVAL: Duration = Duration::from_secs(60);
 /// How often each shard writes an index snapshot for fast recovery.
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(300);
 
+/// Default of `search.deadline_ms`.
+pub const DEFAULT_VSEARCH_DEADLINE: Duration = Duration::from_secs(30);
+/// Default of `maintenance.idle_interval_ms`.
+pub const DEFAULT_IDLE_MAINT_INTERVAL: Duration = Duration::from_secs(10);
+
+static VSEARCH_DEADLINE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+static IDLE_MAINT_INTERVAL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+
+/// Set the process's VSEARCH deadline (`search.deadline_ms`), once, before
+/// the first search. `Err` with the deadline already installed when they
+/// differ.
+pub fn install_vsearch_deadline(deadline: Duration) -> Result<(), Duration> {
+    install_once(&VSEARCH_DEADLINE, deadline)
+}
+
+/// Set how often shards check their disk vindexes for maintenance
+/// (`maintenance.idle_interval_ms`), once, before the shards start. `Err`
+/// with the interval already installed when they differ.
+pub fn install_idle_maint_interval(interval: Duration) -> Result<(), Duration> {
+    install_once(&IDLE_MAINT_INTERVAL, interval)
+}
+
+fn install_once<T: Copy + PartialEq>(cell: &std::sync::OnceLock<T>, value: T) -> Result<(), T> {
+    match *cell.get_or_init(|| value) {
+        held if held == value => Ok(()),
+        held => Err(held),
+    }
+}
+
 /// How long a VSEARCH waits for any one shard before it fails closed. Not a
 /// latency target - searches answer in milliseconds - but the bound that
 /// turns "a shard never answered" from a search held open forever, permit
-/// and all, into a named error. Default 30 s; `SKEG_VSEARCH_DEADLINE_MS`
-/// overrides.
-fn vsearch_deadline() -> Duration {
-    std::env::var("SKEG_VSEARCH_DEADLINE_MS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .map_or(Duration::from_secs(30), Duration::from_millis)
+/// and all, into a named error. The installed value; without one,
+/// `SKEG_VSEARCH_DEADLINE_MS` at each search, else the default.
+pub fn vsearch_deadline() -> Duration {
+    VSEARCH_DEADLINE.get().copied().unwrap_or_else(|| {
+        std::env::var("SKEG_VSEARCH_DEADLINE_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .map_or(DEFAULT_VSEARCH_DEADLINE, Duration::from_millis)
+    })
 }
 
 /// How often a shard checks its disk vindexes for maintenance (runs-merge /
-/// delete-patch / idle consolidate). Default 10 s; `SKEG_IDLE_MAINT_MS`
-/// overrides (tuning knob, and lets a stress test crank it low).
-fn idle_maint_interval() -> Duration {
-    std::env::var("SKEG_IDLE_MAINT_MS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .map_or(Duration::from_secs(10), Duration::from_millis)
+/// delete-patch / idle consolidate). The installed value; without one,
+/// `SKEG_IDLE_MAINT_MS` at each check, else the default.
+pub fn idle_maint_interval() -> Duration {
+    IDLE_MAINT_INTERVAL.get().copied().unwrap_or_else(|| {
+        std::env::var("SKEG_IDLE_MAINT_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .map_or(DEFAULT_IDLE_MAINT_INTERVAL, Duration::from_millis)
+    })
 }
 
 /// Only fold an idle delta once it is at least this large; below this the flat

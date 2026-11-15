@@ -160,6 +160,19 @@ ENV:      SKEG_SHARDS=<N> overrides the shard count (default: performance cores)
           SKEG_INGRESS_STALL_MS) is how long a connection waits for room. File:
           memory.ingress_fraction, ingress_budget_bytes, ingress_stall_ms.
           A value that does not parse or falls out of range refuses the start.
+          Read at start, changed by a restart; file key, then its 0.8 name:
+          search.deadline_ms (SKEG_VSEARCH_DEADLINE_MS, 30000),
+          search.speed_window (SKEG_SPEED_WINDOW, 5),
+          maintenance.idle_interval_ms (SKEG_IDLE_MAINT_MS, 10000),
+          maintenance.fold_concurrency (SKEG_FOLD_CONCURRENCY, 2),
+          maintenance.consolidate_threads (SKEG_CONSOLIDATE_THREADS, auto = a
+          quarter of the cores while serving; 0 = no cap),
+          maintenance.vacuum_garbage (SKEG_VACUUM_GARBAGE, 0 to 1, 0.25),
+          server.max_fds (SKEG_MAX_FDS, 65536),
+          server.shutdown_timeout_ms (SKEG_SHUTDOWN_TIMEOUT_MS, 30000),
+          observability.trace_otlp_endpoint, trace_sample_rate,
+          trace_resource_attrs (SKEG_TRACE_OTLP_ENDPOINT, SKEG_TRACE_SAMPLE_RATE,
+          SKEG_TRACE_RESOURCE_ATTRS=k=v,k=v).
 WIRES:    resp3 is the application API. native v1 supports f32, int8, binary;
           native v2 adds tq1, tq2, tq4 after NativeHello.
 DOCS:     https://github.com/skegdb/skeg
@@ -170,21 +183,33 @@ DOCS:     https://github.com/skegdb/skeg
 /// is on AND `SKEG_TRACE_OTLP_ENDPOINT` is set) chain the OTLP span
 /// exporter on top. The fmt layer always emits to stdout via the env
 /// filter from `RUST_LOG`.
-fn init_tracing() -> Result<(), Box<dyn std::error::Error>> {
+fn init_tracing(otlp: &skeg_server::trace_settings::OtlpSettings) -> Result<(), Box<dyn std::error::Error>> {
     let env_filter = EnvFilter::from_default_env();
     let fmt_layer = tracing_subscriber::fmt::layer();
 
     #[cfg(feature = "tracing-otlp")]
     {
-        let otlp_layer = skeg_server::tracing_otlp::install()?;
+        let otlp_layer = skeg_server::tracing_otlp::install_with(otlp)?;
+        let installed = otlp_layer.is_some();
         tracing_subscriber::registry()
             .with(env_filter)
             .with(fmt_layer)
             .with(otlp_layer)
             .init();
+        // Once the subscriber is up, or the line goes nowhere. The endpoint
+        // may carry credentials.
+        if installed {
+            tracing::info!(
+                target: "skeg::tracing_otlp",
+                endpoint = %skeg_server::trace_settings::redact_endpoint(otlp.endpoint.as_deref().unwrap_or_default()),
+                sample_rate = otlp.sample_rate,
+                "OTLP/gRPC tracing exporter installed"
+            );
+        }
     }
     #[cfg(not(feature = "tracing-otlp"))]
     {
+        let _ = otlp;
         tracing_subscriber::registry()
             .with(env_filter)
             .with(fmt_layer)
@@ -475,8 +500,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    init_tracing()?;
-
+    // Resolved before the subscriber exists: the exporter's settings are
+    // among the configuration's.
     let cfg = match Config::parse(args.into_iter()) {
         Ok(cfg) => cfg,
         Err(msg) => {
@@ -484,6 +509,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     };
+    init_tracing(&cfg.process.otlp)?;
     tracing::info!(
         "data_dir {} ({}){}{}",
         cfg.data_dir,
@@ -526,6 +552,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(held) = skeg_server::shard::install_payload_read_slots(cfg.limits.payload_read_slots) {
         eprintln!("payload read slots: {held} already in force, {} not applied", cfg.limits.payload_read_slots);
         std::process::exit(1);
+    }
+    // Before anything reads them: the shards, the router, a rebuild, a bind.
+    match cfg.process.install() {
+        Ok(applied) => tracing::info!("process settings: {applied}"),
+        Err(msg) => {
+            eprintln!("{msg}, not applied");
+            std::process::exit(1);
+        }
     }
     if cfg.speed {
         // Latch the opt-in into skeg-vector's process-wide flag. Has to
@@ -1029,6 +1063,143 @@ struct Config {
     memory_reserve: Option<u64>,
     /// `memory.ingress_*`.
     ingress: skeg_server::IngressSettings,
+    /// Search, maintenance, process and tracing settings, read at start.
+    process: ProcessSettings,
+}
+
+/// Settings each installed once at start into the component that reads it.
+#[derive(Clone, Debug)]
+struct ProcessSettings {
+    /// `search.deadline_ms`.
+    deadline_ms: u64,
+    /// `search.speed_window`.
+    speed_window: u64,
+    /// `maintenance.idle_interval_ms`.
+    idle_interval_ms: u64,
+    /// `maintenance.fold_concurrency`.
+    fold_concurrency: u64,
+    /// `maintenance.consolidate_threads`: `None` is `auto`.
+    consolidate_threads: Option<u64>,
+    /// `maintenance.vacuum_garbage`.
+    vacuum_garbage: f64,
+    /// `server.max_fds`.
+    max_fds: u64,
+    /// `server.shutdown_timeout_ms`.
+    shutdown_timeout_ms: u64,
+    /// `observability.trace_*`.
+    otlp: skeg_server::trace_settings::OtlpSettings,
+}
+
+/// `maintenance.consolidate_threads`: `auto`, or a count where 0 is no cap.
+fn parse_threads(name: &str, v: &str) -> Result<Option<u64>, String> {
+    if v == "auto" {
+        return Ok(None);
+    }
+    v.parse::<u64>()
+        .ok()
+        .filter(|&n| n <= u64::from(u32::MAX))
+        .map(Some)
+        .ok_or_else(|| format!("{name}={v}: expected auto or a thread count, 0 for no cap"))
+}
+
+/// A ratio in `0..=1`.
+fn parse_ratio(name: &str, v: &str) -> Result<f64, String> {
+    v.parse::<f64>()
+        .ok()
+        .filter(|r| (0.0..=1.0).contains(r))
+        .ok_or_else(|| format!("{name}={v}: expected a number from 0 to 1"))
+}
+
+impl ProcessSettings {
+    /// Each from the environment (canonical name, then the 0.8 one), else the
+    /// file, else the default. A value that does not parse, or falls out of
+    /// the schema's range, refuses the start.
+    fn resolve(file: &FileLayer) -> Result<Self, String> {
+        let uint = |key: &str, legacy: &str, lo: u64, hi: u64, default: u64| -> Result<u64, String> {
+            Ok(uint_setting(key, legacy, lo, hi, file)?.unwrap_or(default))
+        };
+        let millis = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let u32_max = u64::from(u32::MAX);
+        let consolidate_threads = match env_layer("maintenance.consolidate_threads", &["SKEG_CONSOLIDATE_THREADS"], |name, v| {
+            if v.is_empty() { Ok(None) } else { parse_threads(name, &v).map(Some) }
+        })? {
+            Some(threads) => threads,
+            None => match file.settings.get("maintenance.consolidate_threads") {
+                Some(serde_json::Value::String(s)) => parse_threads("maintenance.consolidate_threads", s)?,
+                Some(v) => v.as_u64(),
+                None => None,
+            },
+        };
+        let vacuum_garbage = match env_layer("maintenance.vacuum_garbage", &["SKEG_VACUUM_GARBAGE"], |name, v| {
+            if v.is_empty() { Ok(None) } else { parse_ratio(name, &v).map(Some) }
+        })? {
+            Some(r) => r,
+            None => file
+                .settings
+                .get("maintenance.vacuum_garbage")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(f64::from(skeg_vector::DEFAULT_VACUUM_GARBAGE)),
+        };
+        let text = |_: &str, v: String| Ok(if v.is_empty() { None } else { Some(v) });
+        let endpoint = env_layer("observability.trace_otlp_endpoint", &["SKEG_TRACE_OTLP_ENDPOINT"], text)?
+            .or_else(|| file.str("observability.trace_otlp_endpoint"));
+        let sample_rate = match env_layer("observability.trace_sample_rate", &["SKEG_TRACE_SAMPLE_RATE"], |name, v| {
+            if v.is_empty() { Ok(None) } else { parse_ratio(name, &v).map(Some) }
+        })? {
+            Some(r) => r,
+            None => file.settings.get("observability.trace_sample_rate").and_then(serde_json::Value::as_f64).unwrap_or(1.0),
+        };
+        let resource_attrs = match env_layer("observability.trace_resource_attrs", &["SKEG_TRACE_RESOURCE_ATTRS"], text)? {
+            Some(raw) => skeg_server::trace_settings::parse_resource_attrs(&raw),
+            None => file
+                .settings
+                .get("observability.trace_resource_attrs")
+                .and_then(serde_json::Value::as_object)
+                .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect())
+                .unwrap_or_default(),
+        };
+        Ok(Self {
+            deadline_ms: uint("search.deadline_ms", "SKEG_VSEARCH_DEADLINE_MS", 1, u64::MAX, millis(skeg_server::shard::DEFAULT_VSEARCH_DEADLINE))?,
+            speed_window: uint("search.speed_window", "SKEG_SPEED_WINDOW", 1, u32_max, skeg_vector::DEFAULT_SPEED_WINDOW as u64)?,
+            idle_interval_ms: uint("maintenance.idle_interval_ms", "SKEG_IDLE_MAINT_MS", 1, u64::MAX, millis(skeg_server::shard::DEFAULT_IDLE_MAINT_INTERVAL))?,
+            fold_concurrency: uint("maintenance.fold_concurrency", "SKEG_FOLD_CONCURRENCY", 1, u32_max, skeg_server::shard::DEFAULT_FOLD_CONCURRENCY as u64)?,
+            consolidate_threads,
+            vacuum_garbage,
+            max_fds: uint("server.max_fds", "SKEG_MAX_FDS", 1, u32_max, skeg_server::DEFAULT_MAX_FDS)?,
+            shutdown_timeout_ms: uint("server.shutdown_timeout_ms", "SKEG_SHUTDOWN_TIMEOUT_MS", 1, u64::MAX, millis(skeg_server::DEFAULT_SHUTDOWN_TIMEOUT))?,
+            otlp: skeg_server::trace_settings::OtlpSettings { endpoint, sample_rate, resource_attrs },
+        })
+    }
+
+    /// Hand each value to the component that reads it, before any of them
+    /// does; then read each back from there, for the start's log.
+    fn install(&self) -> Result<String, String> {
+        use std::time::Duration;
+        let held = |key: &str, held: &dyn std::fmt::Debug| format!("{key}: {held:?} already in force");
+        skeg_server::shard::install_vsearch_deadline(Duration::from_millis(self.deadline_ms)).map_err(|h| held("search.deadline_ms", &h))?;
+        skeg_vector::install_speed_window(self.speed_window as usize).map_err(|h| held("search.speed_window", &h))?;
+        skeg_server::shard::install_idle_maint_interval(Duration::from_millis(self.idle_interval_ms))
+            .map_err(|h| held("maintenance.idle_interval_ms", &h))?;
+        skeg_server::shard::install_fold_concurrency(self.fold_concurrency as usize).map_err(|h| held("maintenance.fold_concurrency", &h))?;
+        skeg_vector::install_consolidate_threads(self.consolidate_threads.map(|n| n as usize))
+            .map_err(|h| held("maintenance.consolidate_threads", &h))?;
+        skeg_vector::install_vacuum_garbage(self.vacuum_garbage as f32).map_err(|h| held("maintenance.vacuum_garbage", &h))?;
+        skeg_server::install_max_fds(self.max_fds).map_err(|h| held("server.max_fds", &h))?;
+        skeg_server::install_shutdown_timeout(Duration::from_millis(self.shutdown_timeout_ms))
+            .map_err(|h| held("server.shutdown_timeout_ms", &h))?;
+        Ok(format!(
+            "search.deadline_ms={} search.speed_window={} maintenance.idle_interval_ms={} maintenance.fold_concurrency={} \
+             maintenance.consolidate_threads={} maintenance.vacuum_garbage={} server.max_fds={} server.shutdown_timeout_ms={}",
+            skeg_server::shard::vsearch_deadline().as_millis(),
+            skeg_vector::speed_window(),
+            skeg_server::shard::idle_maint_interval().as_millis(),
+            skeg_server::shard::fold_concurrency(),
+            skeg_vector::consolidate_threads().map_or("auto".to_owned(), |n| n.to_string()),
+            skeg_vector::run_vacuum_debt(),
+            skeg_server::max_fds(),
+            skeg_server::shutdown_timeout().as_millis(),
+        ))
+    }
 }
 
 /// What the command line said, and nothing else: every flag validated, no
@@ -1152,11 +1323,11 @@ fn query_cache_bytes(flag: Option<u64>, file: &FileLayer, profile: MemoryProfile
     Ok(file.uint("memory.query_cache_bytes").unwrap_or(profile.query_cache_bytes()))
 }
 
-/// A `memory.*` number in `lo..=hi`: the environment (its canonical name, then
+/// A number setting in `lo..=hi`: the environment (its canonical name, then
 /// the 0.8 `legacy` one), else the file, else no opinion. A value that does
 /// not parse, or falls outside the range, refuses the start: read as absent, a
 /// bad limit would leave the process with no ceiling at all.
-fn memory_uint(key: &str, legacy: &str, lo: u64, hi: u64, file: &FileLayer) -> Result<Option<u64>, String> {
+fn uint_setting(key: &str, legacy: &str, lo: u64, hi: u64, file: &FileLayer) -> Result<Option<u64>, String> {
     let parse = |name: &str, v: String| -> Result<Option<u64>, String> {
         if v.is_empty() {
             return Ok(None);
@@ -1557,13 +1728,14 @@ impl Config {
             limits: Limits::resolve(&cli.limits, &file)?,
             query_cache_bytes: query_cache_bytes(cli.query_cache_bytes, &file, profile)?,
             memory_profile: profile,
-            memory_limit: memory_uint("memory.limit_bytes", "SKEG_MEMORY_LIMIT_BYTES", 1, u64::MAX, &file)?,
-            memory_reserve: memory_uint("memory.reserve_bytes", "SKEG_MEMORY_RESERVE_BYTES", 0, u64::MAX, &file)?,
+            memory_limit: uint_setting("memory.limit_bytes", "SKEG_MEMORY_LIMIT_BYTES", 1, u64::MAX, &file)?,
+            memory_reserve: uint_setting("memory.reserve_bytes", "SKEG_MEMORY_RESERVE_BYTES", 0, u64::MAX, &file)?,
             ingress: skeg_server::IngressSettings {
-                fraction_percent: memory_uint("memory.ingress_fraction", "SKEG_INGRESS_FRACTION", 1, 100, &file)?,
-                budget_bytes: memory_uint("memory.ingress_budget_bytes", "SKEG_INGRESS_BUDGET_BYTES", skeg_server::ingress::FLOOR_BYTES, u64::MAX, &file)?,
-                stall_ms: memory_uint("memory.ingress_stall_ms", "SKEG_INGRESS_STALL_MS", 0, u64::MAX, &file)?,
+                fraction_percent: uint_setting("memory.ingress_fraction", "SKEG_INGRESS_FRACTION", 1, 100, &file)?,
+                budget_bytes: uint_setting("memory.ingress_budget_bytes", "SKEG_INGRESS_BUDGET_BYTES", skeg_server::ingress::FLOOR_BYTES, u64::MAX, &file)?,
+                stall_ms: uint_setting("memory.ingress_stall_ms", "SKEG_INGRESS_STALL_MS", 0, u64::MAX, &file)?,
             },
+            process: ProcessSettings::resolve(&file)?,
         };
         // The reserve the governor will hold, named or not.
         let held = cfg.memory_limit.map(|limit| (limit, skeg_server::memory::effective_reserve(cfg.memory_reserve, Some(limit))));
@@ -1683,6 +1855,17 @@ const FILE_APPLIED: &[&str] = &[
     "memory.ingress_fraction",
     "memory.ingress_budget_bytes",
     "memory.ingress_stall_ms",
+    "search.deadline_ms",
+    "search.speed_window",
+    "maintenance.idle_interval_ms",
+    "maintenance.fold_concurrency",
+    "maintenance.consolidate_threads",
+    "maintenance.vacuum_garbage",
+    "server.max_fds",
+    "server.shutdown_timeout_ms",
+    "observability.trace_otlp_endpoint",
+    "observability.trace_sample_rate",
+    "observability.trace_resource_attrs",
 ];
 
 impl FileLayer {
@@ -1836,6 +2019,12 @@ fn unsupported_by_this_build(cfg: &Config) -> Result<(), String> {
                     --admin-tenant are not available. Rebuild with the `tenant-auth` feature."
             .to_owned());
     }
+    #[cfg(not(feature = "tracing-otlp"))]
+    if cfg.process.otlp.endpoint.as_deref().is_some_and(|e| !e.is_empty()) {
+        return Err("observability.trace_otlp_endpoint: this build has no `tracing-otlp` feature; rebuild with it, \
+                    or unset the endpoint"
+            .to_owned());
+    }
     #[cfg(not(feature = "metrics-http"))]
     if let Some(port) = cfg.metrics_port {
         return Err(format!(
@@ -1893,6 +2082,8 @@ fn origins(cfg: &Config, cli: &Cli, file: &FileLayer, auto: &serde_json::Map<Str
         None => Value::Null,
     };
     let yes = |b: bool| b.then(|| "true".to_owned());
+    let p = &cfg.process;
+    let redact = skeg_server::trace_settings::redact_endpoint;
     // key, flag, the flag's raw value, legacy env names, whether resolution
     // takes an empty variable as no opinion, effective
     type Row<'a> = (&'static str, &'a str, Option<String>, &'a [&'a str], bool, Value);
@@ -1921,6 +2112,24 @@ fn origins(cfg: &Config, cli: &Cli, file: &FileLayer, auto: &serde_json::Map<Str
         ("memory.ingress_fraction", "", None, &["SKEG_INGRESS_FRACTION"], true, json!(cfg.ingress.fraction_percent)),
         ("memory.ingress_budget_bytes", "", None, &["SKEG_INGRESS_BUDGET_BYTES"], true, json!(cfg.ingress.budget_bytes)),
         ("memory.ingress_stall_ms", "", None, &["SKEG_INGRESS_STALL_MS"], true, json!(cfg.ingress.stall_ms)),
+        ("search.deadline_ms", "", None, &["SKEG_VSEARCH_DEADLINE_MS"], true, json!(p.deadline_ms)),
+        ("search.speed_window", "", None, &["SKEG_SPEED_WINDOW"], true, json!(p.speed_window)),
+        ("maintenance.idle_interval_ms", "", None, &["SKEG_IDLE_MAINT_MS"], true, json!(p.idle_interval_ms)),
+        ("maintenance.fold_concurrency", "", None, &["SKEG_FOLD_CONCURRENCY"], true, json!(p.fold_concurrency)),
+        ("maintenance.consolidate_threads", "", None, &["SKEG_CONSOLIDATE_THREADS"], true, p.consolidate_threads.map_or(json!("auto"), |n| json!(n))),
+        ("maintenance.vacuum_garbage", "", None, &["SKEG_VACUUM_GARBAGE"], true, json!(p.vacuum_garbage)),
+        ("server.max_fds", "", None, &["SKEG_MAX_FDS"], true, json!(p.max_fds)),
+        ("server.shutdown_timeout_ms", "", None, &["SKEG_SHUTDOWN_TIMEOUT_MS"], true, json!(p.shutdown_timeout_ms)),
+        ("observability.trace_otlp_endpoint", "", None, &["SKEG_TRACE_OTLP_ENDPOINT"], true, p.otlp.endpoint.as_deref().map_or(Value::Null, |e| json!(redact(e)))),
+        ("observability.trace_sample_rate", "", None, &["SKEG_TRACE_SAMPLE_RATE"], true, json!(p.otlp.sample_rate)),
+        (
+            "observability.trace_resource_attrs",
+            "",
+            None,
+            &["SKEG_TRACE_RESOURCE_ATTRS"],
+            true,
+            Value::Object(p.otlp.resource_attrs.iter().map(|(k, v)| (k.clone(), json!(v))).collect()),
+        ),
     ];
     let l = &cfg.limits;
     let mut rows = rows;
@@ -1973,6 +2182,10 @@ fn origins(cfg: &Config, cli: &Cli, file: &FileLayer, auto: &serde_json::Map<Str
             (Some(l), "observability.metrics_port") => listener_origin(o, &l.metrics_port, |p| p.map_or("null".to_owned(), |p| p.to_string()), auto_label),
             // A budget replaces the fraction: its default is not in force.
             (_, "memory.ingress_fraction") if cfg.ingress.budget_bytes.is_some() => Origin { value: Value::Null, ..o },
+            // An endpoint may carry credentials: no layer's raw value is shown.
+            (_, "observability.trace_otlp_endpoint") => {
+                Origin { chain: o.chain.iter().map(|(at, raw)| (at.clone(), redact(raw))).collect(), ..o }
+            }
             _ => o,
         })
         .collect()

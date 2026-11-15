@@ -146,6 +146,10 @@ pub use vamana::{
     VamanaIndex, build_phase_times_ns, delta_log_records_versions,
     insert_record_bytes, reset_build_phase_times, run_vacuum_debt, set_speed_enabled,
 };
+pub use vamana::{
+    DEFAULT_SPEED_WINDOW, DEFAULT_VACUUM_GARBAGE, consolidate_threads, install_consolidate_threads, install_speed_window,
+    install_vacuum_garbage, speed_window,
+};
 pub use query_cache::{
     Credit, DEFAULT_QUERY_CACHE_BYTES, QueryCacheGovernor, QueryCacheStats, install_query_cache_budget,
     process_query_cache,

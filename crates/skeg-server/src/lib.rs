@@ -44,6 +44,7 @@ pub mod shard;
 pub mod tenant;
 #[cfg(feature = "tenant-auth")]
 pub mod tenant_auth;
+pub mod trace_settings;
 #[cfg(feature = "tracing-otlp")]
 pub mod tracing_otlp;
 
@@ -512,7 +513,7 @@ impl Server {
     where
         F: Future<Output = io::Result<()>>,
     {
-        self.run_until_with_timeout(shutdown, shutdown_timeout_from_env())
+        self.run_until_with_timeout(shutdown, shutdown_timeout())
             .await
     }
 
@@ -542,7 +543,7 @@ impl Server {
     where
         F: Future<Output = io::Result<()>>,
     {
-        self.run_resp3_until_with_timeout(shutdown, shutdown_timeout_from_env())
+        self.run_resp3_until_with_timeout(shutdown, shutdown_timeout())
             .await
     }
 
@@ -873,10 +874,7 @@ fn accept_retry_wait(n: u32) -> Duration {
 }
 
 fn raise_descriptor_limit() -> u64 {
-    let want_fds = std::env::var("SKEG_MAX_FDS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(65_536);
+    let want_fds = max_fds();
     let fds = skeg_platform::raise_fd_limit(want_fds);
     if fds < want_fds {
         warn!(
@@ -1050,6 +1048,48 @@ pub fn valid_max_connections(n: usize) -> Option<usize> {
 
 fn bounded_max_connections(n: usize) -> usize {
     n.clamp(1, tokio::sync::Semaphore::MAX_PERMITS)
+}
+
+static SHUTDOWN_TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+static MAX_FDS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// Default of `server.max_fds`.
+pub const DEFAULT_MAX_FDS: u64 = 65_536;
+
+/// Set the connection-drain deadline of [`Server::run_until`] and
+/// [`Server::run_resp3_until`] (`server.shutdown_timeout_ms`), once. `Err`
+/// with the deadline already installed when they differ.
+pub fn install_shutdown_timeout(timeout: Duration) -> Result<(), Duration> {
+    match *SHUTDOWN_TIMEOUT.get_or_init(|| timeout) {
+        held if held == timeout => Ok(()),
+        held => Err(held),
+    }
+}
+
+/// Set the descriptor limit a bind raises toward (`server.max_fds`), once.
+/// `Err` with the limit already installed when they differ.
+pub fn install_max_fds(fds: u64) -> Result<(), u64> {
+    match *MAX_FDS.get_or_init(|| fds) {
+        held if held == fds => Ok(()),
+        held => Err(held),
+    }
+}
+
+/// The installed drain deadline; without one, `SKEG_SHUTDOWN_TIMEOUT_MS`
+/// (above zero), else the default.
+pub fn shutdown_timeout() -> Duration {
+    SHUTDOWN_TIMEOUT.get().copied().unwrap_or_else(shutdown_timeout_from_env)
+}
+
+/// The installed descriptor target; without one, `SKEG_MAX_FDS`, else the
+/// default.
+pub fn max_fds() -> u64 {
+    MAX_FDS.get().copied().unwrap_or_else(|| {
+        std::env::var("SKEG_MAX_FDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_MAX_FDS)
+    })
 }
 
 fn shutdown_timeout_from_env() -> Duration {

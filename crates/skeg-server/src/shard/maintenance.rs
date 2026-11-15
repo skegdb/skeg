@@ -487,23 +487,45 @@ pub(super) fn fold_budget_for_tests() -> &'static tokio::sync::Semaphore {
 /// How many permits the fold budget holds in the test binary.
 #[cfg(test)]
 pub(super) fn fold_budget_size_for_tests() -> usize {
-    valid_fold_concurrency(std::env::var("SKEG_FOLD_CONCURRENCY").ok().as_deref(), 64)
+    fold_concurrency()
 }
 
-fn fold_budget() -> &'static tokio::sync::Semaphore {
-    static BUDGET: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-    BUDGET.get_or_init(|| {
+/// Default of `maintenance.fold_concurrency`.
+pub const DEFAULT_FOLD_CONCURRENCY: usize = 2;
+
+/// The folds in force: installed once, or read when the budget is made.
+static FOLD_CONCURRENCY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// Set how many folds the process runs at once
+/// (`maintenance.fold_concurrency`), once, before the first fold. `Err` with
+/// the count already in force when they differ, or with `n` itself when it
+/// is not a semaphore's count.
+pub fn install_fold_concurrency(n: usize) -> Result<(), usize> {
+    if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&n) {
+        return Err(n);
+    }
+    match *FOLD_CONCURRENCY.get_or_init(|| n) {
+        held if held == n => Ok(()),
+        held => Err(held),
+    }
+}
+
+/// The folds the process runs at once: installed, else
+/// `SKEG_FOLD_CONCURRENCY`, else the default.
+pub fn fold_concurrency() -> usize {
+    *FOLD_CONCURRENCY.get_or_init(|| {
         // In the test binary dozens of tests fold in parallel and two
         // process-wide permits would be contended for the whole run,
         // starving every tick-outcome assertion. The parking behaviour is
         // still proven by the test that drains all permits explicitly.
-        let default = if cfg!(test) { 64 } else { 2 };
-        let n = valid_fold_concurrency(
-            std::env::var("SKEG_FOLD_CONCURRENCY").ok().as_deref(),
-            default,
-        );
-        tokio::sync::Semaphore::new(n)
+        let default = if cfg!(test) { 64 } else { DEFAULT_FOLD_CONCURRENCY };
+        valid_fold_concurrency(std::env::var("SKEG_FOLD_CONCURRENCY").ok().as_deref(), default)
     })
+}
+
+fn fold_budget() -> &'static tokio::sync::Semaphore {
+    static BUDGET: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    BUDGET.get_or_init(|| tokio::sync::Semaphore::new(fold_concurrency()))
 }
 
 fn valid_fold_concurrency(raw: Option<&str>, default: usize) -> usize {
