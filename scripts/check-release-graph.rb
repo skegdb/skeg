@@ -58,6 +58,8 @@ fails << 'build-binaries is not a matrix build' unless jobs['build-binaries'].di
 fails << "docker-publish build job does not skip on stage=promote" unless dp.dig('jobs', 'build', 'if').to_s.include?("inputs.stage != 'promote'")
 fails << "docker-publish merge job does not skip on stage=build" unless dp.dig('jobs', 'merge', 'if').to_s.include?("inputs.stage != 'build'")
 fails << "docker-publish still fires on v* tags by itself" if Array(dp.dig(true, 'push', 'tags') || dp.dig('on', 'push', 'tags')).any?
+# Moving a branch publishes nothing: no push trigger at all.
+fails << "docker-publish fires on a push" if dp.dig(true, 'push') || dp.dig('on', 'push')
 
 # Gate contents, not only their job names. A standalone publisher must enforce
 # the same memory contract as the tag path.

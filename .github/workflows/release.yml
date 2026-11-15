@@ -95,7 +95,11 @@ jobs:
           fetch-depth: 0
       - name: exact ecosystem candidate
         run: bash scripts/checkout-ecosystem.sh
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          # Fixed, not the moving `stable`: the multi-package `cargo package`
+          # and `cargo publish` below were checked with this one (1.88 refuses them).
+          toolchain: '1.96.0'
       - name: changed crates carry unpublished versions; the tag names the product version
         # On a tag push the tag must be exactly v<skeg-server version>: every
         # other artefact (image tag, GitHub Release, Homebrew formula) is
@@ -107,6 +111,13 @@ jobs:
           else
             python3 scripts/check-release-versions.py
           fi
+      - name: the crates to publish resolve on the committed lockfile
+        # The resolution publish-crates will use, checked before any build:
+        # the same crates, packaged together with `--locked`, no upload.
+        run: >-
+          cargo package --locked --no-verify
+          -p skeg-proto -p skeg-simd -p skeg-platform -p skeg-config -p skeg-telemetry -p skeg-resp3
+          -p skeg-core -p skeg-vector -p skeg-tenant -p skeg-server -p skeg-server-tenant
       - name: release notes exist for the tag
         # Checked here, before any build or promotion: a tag whose notes are
         # missing, empty, of another version or over GitHub's size limit
@@ -118,7 +129,8 @@ jobs:
   test:
     needs: [guard, version-gate]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The same budget as ci.yml's suite; not a measured duration.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: exact ecosystem candidate
@@ -164,70 +176,60 @@ jobs:
           fetch-depth: 0
       - name: exact ecosystem candidate
         run: bash scripts/checkout-ecosystem.sh
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          # Fixed, not the moving `stable`: the multi-package `cargo package`
+          # and `cargo publish` below were checked with this one (1.88 refuses them).
+          toolchain: '1.96.0'
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-      - name: publish changed crates in dep order
-        # Per-crate versioning: each crate carries its own `version` and
-        # is published only when its source tree changed since the
-        # previous tag. Unchanged crates are skipped without invoking
-        # `cargo publish` (avoids version-bump noise on crates.io when a
-        # release touches only some crates).
+      - name: publish changed crates on the committed lockfile
+        # One `cargo publish --locked` over every crate to ship: cargo orders
+        # them by dependency, verifies each against the others through a
+        # local overlay, and resolves every other dependency from the
+        # committed Cargo.lock - the resolution `version-gate` checked with
+        # `cargo package --locked` and the staging run verified. A lockfile
+        # that would change fails the publish before anything is uploaded.
         #
-        # Failure modes still covered:
-        # - First tag (no previous): every crate is published.
-        # - Re-run of a partially-failed publish: the "already exists on
-        #   crates.io index" branch skips crates this run already shipped.
-        #   That branch is safe only because `version-gate` proved, before
-        #   anything was published, that no changed crate was already on
-        #   the index - so "already exists" here can only mean "published
-        #   earlier in this run", never "forgot to bump". Re-run failed
-        #   jobs, not the whole workflow: a fresh run would fail the gate
-        #   on the crates the first run did ship.
-        # NOT `--locked`: the committed Cargo.lock pins sibling crates to
-        # their previous registry versions (pulled in transitively by
-        # already-published deps), so a crate using a just-bumped sibling's
-        # new API would verify against the OLD sibling and fail. Publishing
-        # unlocked re-resolves each crate against the live index; the
-        # `sleep 30` after each publish lets the new version propagate
-        # before the next crate resolves it.
+        # A crate is shipped only when its source tree changed since the
+        # previous tag. The lock fixes the resolution, not the completion: a
+        # publish can stop after uploading some crates. A run that finds any
+        # crate of the train already on the index stops, lists what is there,
+        # and publishes nothing: resuming a partial train is a manual
+        # procedure (inventory, the missing versions, a dry run, then the
+        # publish of those), never an automatic retry.
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           set -eo pipefail
-          # Find the previous release tag (excluding HEAD). On the very
-          # first release, `prev_tag` is empty and every crate publishes.
           # Only tags REACHABLE from this commit count: a tag created later
-          # on another branch (a hotfix on `release` this line never merged)
-          # is newer by date and would make the diff lie about what changed.
+          # on another branch would make the diff lie about what changed.
           prev_tag=$(git tag --merged HEAD --sort=-creatordate | grep -E '^v[0-9]' | grep -v "^${GITHUB_REF_NAME}\$" | head -n 1 || true)
-          if [ -n "$prev_tag" ]; then
-            echo "diffing against previous tag: $prev_tag"
-          else
-            echo "no previous tag found; will publish every crate"
-          fi
+          echo "previous tag: ${prev_tag:-none}"
           # skeg-multi-tenant is NOT published by this release: its registry
           # dependency skeg-rigging-skeg 0.1.4 requires skeg-vector ^0.1, so a
           # published copy would embed the previous engine (the P0.7 defect
           # again). It ships once skeg-rigging-skeg depends on skeg-vector 0.2.
+          args=""; present=""
           for crate in skeg-proto skeg-simd skeg-platform skeg-config skeg-telemetry skeg-resp3 skeg-core skeg-vector skeg-tenant skeg-server skeg-server-tenant; do
-            echo "::group::publish $crate"
             if [ -n "$prev_tag" ] && git diff --quiet "$prev_tag" HEAD -- "crates/$crate"; then
-              echo "$crate: no changes since $prev_tag, skipping cargo publish"
-              echo "::endgroup::"
+              echo "$crate: no changes since $prev_tag, not published"
               continue
             fi
-            if out=$(cd crates/$crate && cargo publish 2>&1); then
-              echo "$out"
-              sleep 30
-            elif echo "$out" | grep -q "already exists on crates.io index"; then
-              echo "$out"
-              echo "$crate: already on crates.io, continuing"
-            else
-              echo "$out"
-              exit 1
+            version=$(cargo metadata --no-deps --format-version 1 --locked | python3 -c "import json,sys; print(next(p['version'] for p in json.load(sys.stdin)['packages'] if p['name'] == sys.argv[1]))" "$crate")
+            path=$(echo "$crate" | cut -c1-2)/$(echo "$crate" | cut -c3-4)/$crate
+            if curl -sf "https://index.crates.io/$path" | grep -q "\"vers\":\"$version\""; then
+              echo "$crate $version: already on crates.io"
+              present="$present $crate@$version"
             fi
-            echo "::endgroup::"
+            args="$args -p $crate"
           done
+          if [ -n "$present" ]; then
+            echo "::error::already on crates.io:$present. A partial train is resumed by hand: inventory, the missing versions, cargo publish --dry-run --locked on them, then their publish."
+            exit 1
+          fi
+          if [ -z "$args" ]; then echo "nothing to publish"; exit 0; fi
+          echo "publishing:$args"
+          cargo publish --locked $args
 
   build-binaries:
     strategy:

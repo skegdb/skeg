@@ -2,9 +2,8 @@ name: Docker publish
 
 # Publishes a container image to ghcr.io on every release-track event.
 #
-# - push to `release` → publishes `:release-edge` and `:sha-<short>`
-#   (this is the staging build that follows main into release; users who
-#   want "what is about to ship" pull this tag)
+# - push to `release` → nothing. Moving the branch has no public effect; an
+#   edge image is a manual dispatch with `tag: release-edge`.
 # - tag `v*`          → publishes the version tag (e.g. `:0.3.3`) plus
 #   `:latest`. Not a trigger of its own: release.yml calls this workflow
 #   (`workflow_call`) twice - `stage: build` alongside the binary builds,
@@ -14,8 +13,7 @@ name: Docker publish
 #   short SHA), useful for back-publishing a stable image for a code state
 #   that has already shipped under crates.io / brew.
 #
-# Pushes to feature branches and to `main` do NOT trigger an image
-# publish. Iteration on main happens via the CI workflow alone; the
+# No push to any branch triggers an image publish. Iteration on main happens via the CI workflow alone; the
 # Docker layer is intentionally gated to the release track to keep
 # ghcr storage tidy and avoid noise on the public image listing.
 on:
@@ -51,16 +49,6 @@ on:
         required: false
         type: string
         default: all
-  push:
-    branches: [release]
-    paths:
-      - 'Dockerfile'
-      - 'docker/**'
-      - '.dockerignore'
-      - 'crates/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/docker-publish.yml'
   workflow_dispatch:
     inputs:
       tag:
@@ -88,9 +76,8 @@ jobs:
   # `release`) could still reach this workflow via its own `tags: ['v*']`
   # trigger and publish `:<version>` / `:latest` to ghcr.io.
   # Every manual dispatch publishes something (a custom tag and `sha-*` at
-  # least), so its ref gets the same check. On `release` pushes and dry runs
-  # this job is a no-op that still succeeds, so `needs: guard` resolves to
-  # "ok".
+  # least), so its ref gets the same check. On dry runs this job is a no-op
+  # that still succeeds, so `needs: guard` resolves to "ok".
   guard:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -114,15 +101,15 @@ jobs:
 
   # Same gate as release.yml's `test` job (duplicated for the same reason as
   # `guard`): an image is a shipped artefact like a crate, so nothing is
-  # pushed to ghcr.io - `:<version>`, `:latest`, `:release-edge`, or a manual
-  # tag - unless fmt, clippy and the workspace suite are green on this commit.
-  # `release` gets no ci.yml run of its own, so this is the only test gate
-  # `release-edge` ever sees. Skipped when release.yml calls in with
-  # `gated: true`: it has just run the identical job on the same commit.
+  # pushed to ghcr.io - `:<version>`, `:latest`, or a manual tag such as
+  # `release-edge` - unless fmt, clippy and the workspace suite are green on
+  # this commit. Skipped when release.yml calls in with `gated: true`: it has
+  # just run the identical job on the same commit.
   test:
     if: ${{ !inputs.gated }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The same budget as ci.yml's suite; not a measured duration.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: exact ecosystem candidate
@@ -192,8 +179,8 @@ jobs:
               *)   TAGS="${TAGS}\nghcr.io/skegdb/skeg:latest" ;;
             esac
           else
-            # Push to the `release` branch: staging-edge build.
-            TAGS="ghcr.io/skegdb/skeg:release-edge\nghcr.io/skegdb/skeg:sha-${SHA_SHORT}"
+            # A release.yml dry run (`dry_run`): built, never pushed.
+            TAGS="ghcr.io/skegdb/skeg:sha-${SHA_SHORT}"
           fi
           {
             echo "tags<<EOF"
