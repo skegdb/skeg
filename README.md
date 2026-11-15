@@ -1,12 +1,12 @@
 <!-- markdownlint-disable MD033 MD041 -->
 <p align="center">
-  <img src="assets/skeg-logo.webp" alt="skeg" width="480">
+  <img src="https://raw.githubusercontent.com/skegdb/skeg/v0.8.0/assets/skeg-logo.webp" alt="skeg" width="480">
 </p>
 
 <p align="center">
   <strong>The vector database that fits.</strong><br>
-  Recall 1.0 without holding the corpus in RAM.<br>
-  Tenants isolated by construction, vectors and key-value in one process.
+  Quantized search with full-precision reranking from disk.<br>
+  Tenant-scoped vectors and key-value in one process.
 </p>
 
 <p align="center">
@@ -29,23 +29,32 @@ skeg is a vector database and key-value store in one process, speaking the Redis
 protocol. The full vectors stay on SSD and only a small quantized working set
 sits in RAM, so memory grows far more slowly than the corpus it serves.
 
-[Documentation](docs/) &middot;
+[Documentation](https://github.com/skegdb/skeg/tree/v0.8.0/docs) &middot;
 [Benchmarks](https://skegdb.github.io/bench/) &middot;
-[Getting started](docs/getting-started.md) &middot;
-[Roadmap](docs/roadmap.md)
+[Getting started](https://github.com/skegdb/skeg/blob/v0.8.0/docs/getting-started.md)
 
 ## Quickstart
 
 ```sh
-docker run -d --name skeg -p 6379:6379 -v skeg-data:/var/lib/skeg \
-  --entrypoint /usr/local/bin/skeg-resp3 ghcr.io/skegdb/skeg:latest \
-  --addr 0.0.0.0:6379
+docker run -d --name skeg -p 127.0.0.1:6379:6379 -v skeg-data:/var/lib/skeg \
+  -e SKEG_ALLOW_UNAUTHENTICATED_NETWORK=1 \
+  ghcr.io/skegdb/skeg:latest
 ```
 
-`--addr` is not optional here: that binary defaults to `127.0.0.1:6379`, which
-inside a container only the container can reach.
+The image entrypoint is `skeg` (RESP3 by default; `--protocol native` for the
+binary wire) and its container default is `0.0.0.0:6379`. This server has no
+authentication - anyone who can reach it can read, write and drop indices -
+so binding `0.0.0.0` needs the explicit opt-in above; the same command
+without it fails fast with an operator-facing message instead of starting
+unprotected. The port is then published on the host's loopback interface
+only. For network exposure, run the same `skeg` with
+`--tenant-auth <auth.kdb> --tenant-strict` - its authenticated multi-tenant
+profile - or put an authenticating proxy in front, instead of publishing the
+port directly.
 
-It is a Redis server, so any Redis client works:
+It speaks RESP2/RESP3 and supports a documented Redis command subset, not a
+drop-in replacement for Redis. Use a client that sends supported commands;
+see [Redis compatibility](https://github.com/skegdb/skeg/blob/v0.8.0/docs/reference.md#redis-compatibility).
 
 ```console
 $ redis-cli -3 SET greeting "hello"
@@ -74,30 +83,42 @@ r.execute_command("SKEG.VSEARCH", "docs", 2, 32, vec(1.0, 0.0, 0.0, 0.0))
 
 `tq2` is the 2-bit TurboQuant tier, `disk` the on-disk graph. That pairing is
 what the benchmarks below measure. The full command reference and the filter
-grammar are in [`docs/getting-started.md`](docs/getting-started.md).
+grammar are in [`docs/getting-started.md`](https://github.com/skegdb/skeg/blob/v0.8.0/docs/getting-started.md).
+For the same path through the Python, Rust and CLI clients, with a login and
+a restart, follow the [quickstart](https://github.com/skegdb/skeg/blob/v0.8.0/docs/quickstart.md).
 
 ## Why skeg
 
-**Recall 1.000, without the corpus in RAM.** A quantized proxy walks the graph
-and the shortlist is re-ranked from disk at full precision, so the ranking is
-exact where it decides the answer while memory tracks the working set rather
-than the corpus. That is what puts a vector store where it did not fit: many
+**Disk-backed search with a quantized working set.** A quantized
+proxy walks the graph and the shortlist is re-ranked from disk at full
+precision. Reranking is exact within that shortlist, not an exact global
+nearest-neighbour guarantee. Historical measurements on real embeddings:
+r@10 and r@100 at or above 0.993 from 100k to 400k across the tq2, tq1 and
+int8 tiers. A
+semantically resharded set trades a little of that for locality - 0.988 at the
+production beam - which is a real number and stated as one. That is what puts a vector store where it did not fit: many
 tenants on one machine, or a RAG index beside the model answering from it.
 
-- **Tenants that cannot leak into each other.** One index per tenant, so a query
-  has no physical path to another tenant's vectors. Not a filter someone has to
-  remember to apply. See [Multi-tenancy](#multi-tenancy).
-- **Filters that hold up as the corpus grows.** Payloads on the vectors, a
-  grammar with ranges, sets and boolean composition, and a planner that reads
-  the size of the match set and picks the cheapest correct strategy. Work scales
-  with the shortlist, not with the number of matches.
+- **Storage-level tenant isolation.** Tenant-scoped KV and vector indexes,
+  exercised by cross-tenant tests. CPU, filesystem and process resources are
+  still shared; namespace isolation is not a guarantee against every side
+  channel or noisy neighbour. See [Multi-tenancy](#multi-tenancy).
+- **Payload filters with bounded reranking.** Ranges, sets and boolean
+  composition restrict eligible IDs. Disk search uses a quantized scan or
+  an IVF shortlist followed by f32 reranking: eligible results are filtered,
+  but nearest-neighbour recall is approximate. Materialising the match set
+  still has a cost. Local 0.8 int8 planner tests on 100k real embeddings and
+  200 held-out queries measured recall@10 0.958--1.000 across the nonempty
+  grammar cases, not universal recall 1.0.
 - **Vectors and key-value in the same process.** One protocol, one thing to
   deploy, one thing to back up. No cache in front, no second database beside it.
 - **Six tiers, chosen per index.** Exact `f32` down to 1-bit, so a hot index and
   a cold archive can share a server at the memory each deserves.
 
-100K vectors at 1024 dimensions, recall against exact brute force, every engine
-at its default configuration, LanceDB tuned to recall 1.0:
+Historical Apple Silicon comparison: 100K vectors at 1024 dimensions,
+recall against exact brute force, default configurations except LanceDB
+tuning. This is not a refreshed 0.8 comparison or a comparison of each
+competitor's memory-optimized profile:
 
 | engine | serve RAM | recall@10 | p50 latency |
 | --- | ---: | ---: | ---: |
@@ -110,7 +131,9 @@ at its default configuration, LanceDB tuned to recall 1.0:
 
 The same latency band as the fastest servers there, at a fraction of the memory.
 Which is what makes co-residency work: a 3B LLM answering RAG over 1M vectors,
-both on one M1 Pro (16 GiB), index on SSD, resident set flat.
+both on one M1 Pro (16 GiB), index on SSD, with the resident set flat under
+read traffic. Under sustained WRITE churn it is not flat: the delta and the
+runs are memory, and the figures below are read-side.
 
 | Co-resident, 1M vectors | backend RSS p50 | backend RSS max |
 | --- | ---: | ---: |
@@ -119,13 +142,14 @@ both on one M1 Pro (16 GiB), index on SSD, resident set flat.
 
 <!-- markdownlint-disable MD033 MD041 -->
 <p align="center">
-  <img src="assets/coresidence-rss.svg" alt="Backend RSS while a 3B LLM serves RAG, swept from 10K to 1M vectors on an M1 Pro 16 GiB. skeg stays under 80 MiB; Qdrant climbs into multi-GiB territory." width="760">
+  <img src="https://raw.githubusercontent.com/skegdb/skeg/v0.8.0/assets/coresidence-rss.svg" alt="Backend RSS while a 3B LLM serves RAG, swept from 10K to 1M vectors on an M1 Pro 16 GiB. skeg stays under 80 MiB; Qdrant climbs into multi-GiB territory." width="760">
 </p>
 <!-- markdownlint-enable MD033 MD041 -->
 
 Every number is reproducible from [`skeg-bench`](https://github.com/skegdb/skeg-bench):
 public harness, real embeddings, brute-force ground truth. Measured
-single-machine on Apple Silicon; the RAM ratios are hardware-independent. The
+single-machine on Apple Silicon; memory ratios depend on configuration,
+hardware, cache accounting and workload. The
 full matrix, plus the multi-tenant and container-OOM runs, is on the
 [dashboard](https://skegdb.github.io/bench/).
 
@@ -140,28 +164,38 @@ full matrix, plus the multi-tenant and container-OOM runs, is on the
   streaming into a finished one, so the first load costs more than the writes
   that follow it.
 
-If memory is not the resource you are short of, none of this costs you anything:
-you still get recall 1.0 at competitive latency. You just will not notice the
-part skeg is built for.
+If memory is not your limiting resource, benchmark alternatives at matched
+recall and workload. Skeg does not promise recall 1.0 for every corpus.
 
 ## Multi-tenancy
 
 Tenancy is a property of the storage layout, not a filter convention. Each
 tenant gets its own index, and an adversarial leak-fuzz holds it to that: query
 one tenant's index with another tenant's exact vector, and zero rows cross the
-boundary, every time.
+boundary in the tested cases. This is evidence for those isolation invariants,
+not a proof against every possible leak.
 
 - Hard quotas: `max_vectors` and `max_disk_bytes`, set and read at runtime
-  through `SKEG.QUOTA.SET` / `SKEG.QUOTA.GET`.
+  through `SKEG.QUOTA.SET` / `SKEG.QUOTA.GET`. `max_disk_bytes` bounds the
+  tenant's live vLog bytes - KV values and vector payload blobs, one counter
+  shared across shards - and it bounds them against internal maintenance as
+  well as client writes: a boundary replica that would not fit is skipped
+  rather than written. It does not cover the vector index files themselves,
+  which `max_vectors` bounds instead, nor dead records still waiting for
+  compaction. [What is inside the number, and what is
+  not.](https://github.com/skegdb/skeg/blob/v0.8.0/docs/multi-tenancy.md#per-tenant-quotas)
 - Fair eviction, so a noisy tenant cannot starve a quiet one out of the cache.
-- Authentication via `HELLO 3 AUTH user pass` (argon2id), with prefix-routed
+- Authentication via `HELLO 2|3 AUTH user pass` (argon2id), with prefix-routed
   namespaces.
 
-Details in [`docs/multi-tenancy.md`](docs/multi-tenancy.md).
+Details in [`docs/multi-tenancy.md`](https://github.com/skegdb/skeg/blob/v0.8.0/docs/multi-tenancy.md).
 
 ## Install
 
 The quickstart above pulls the container. The other routes:
+
+Published tags and packages may predate this checkout. Pin a released
+version or image digest before deployment.
 
 ```sh
 brew tap skegdb/tap && brew install skeg     # macOS and Linux ARM
@@ -185,13 +219,15 @@ Or from a checkout:
 
 ```sh
 git clone https://github.com/skegdb/skeg && cd skeg
-cargo build --release --bin skeg --bin skeg-resp3
+cargo build --release --bin skeg -p skeg-server --features tenant-auth
 ```
 
-The image carries both binaries. Its default entrypoint is `skeg`, the native
-protocol, already bound to `0.0.0.0:7379`; the quickstart overrides that for
-RESP3. An Ollama companion setup lives in
-[`docker-compose.example.yml`](docker-compose.example.yml).
+The image and the tarball carry the same one binary: RESP3 by default,
+`--protocol native` for the binary wire, single-tenant without tenant flags and
+strict multi-tenant with `--tenant-auth` plus `--tenant-strict` (the RESP wire,
+not the native one). An
+Ollama companion setup lives in
+[`docker-compose.example.yml`](https://github.com/skegdb/skeg/blob/v0.8.0/docker-compose.example.yml).
 
 ## Platforms
 
@@ -214,7 +250,7 @@ need Rust 1.89 while the rest of the project builds on 1.88. They sit behind a
 feature flag so the lower toolchain keeps working:
 
 ```sh
-cargo build --release --bin skeg --bin skeg-resp3 --features skeg-server/avx512
+cargo build --release --bin skeg -p skeg-server --features skeg-server/avx512
 ```
 
 Which kernel runs on which instruction set, and why some are built but
@@ -239,13 +275,14 @@ mask it gets back. No v1 byte changed meaning, so existing clients keep working.
 
 ## Documentation
 
-- [`getting-started.md`](docs/getting-started.md): run it, command reference, filter grammar.
-- [`architecture.md`](docs/architecture.md): on-disk index, tiers, filtered-search planner.
-- [`multi-tenancy.md`](docs/multi-tenancy.md): tenants, key scoping, quotas, fair eviction.
-- [`filtered-search.md`](docs/filtered-search.md): payloads, filter grammar, the planner.
-- [`observability.md`](docs/observability.md): Prometheus, OTel, tracing.
-- [`ecosystem.md`](docs/ecosystem.md): federation (hansa) and ingest pipelines.
-- [`roadmap.md`](docs/roadmap.md): planned, conditional, and deliberately not.
+- [`getting-started.md`](https://github.com/skegdb/skeg/blob/v0.8.0/docs/getting-started.md): run it, command reference, filter grammar.
+- [`architecture.md`](https://github.com/skegdb/skeg/blob/v0.8.0/docs/architecture.md): on-disk index, tiers, filtered-search planner.
+- [`multi-tenancy.md`](https://github.com/skegdb/skeg/blob/v0.8.0/docs/multi-tenancy.md): tenants, key scoping, quotas, fair eviction.
+- [`filtered-search.md`](https://github.com/skegdb/skeg/blob/v0.8.0/docs/filtered-search.md): payloads, filter grammar, the planner.
+- [`configuration.md`](https://github.com/skegdb/skeg/blob/v0.8.0/docs/configuration.md): the configuration file, its sources, `skeg config check|show`.
+- [`observability.md`](https://github.com/skegdb/skeg/blob/v0.8.0/docs/observability.md): Prometheus, OTel, tracing.
+- [`operations.md`](https://github.com/skegdb/skeg/blob/v0.8.0/docs/operations.md): memory limits, graceful stop, Docker/systemd runbook.
+- [`ecosystem.md`](https://github.com/skegdb/skeg/blob/v0.8.0/docs/ecosystem.md): federation and ingest pipelines.
 
 Long-form design and benchmark write-ups are on the
 [project blog](https://amanitaproject.com/): *Constraints as Method*, *Seven More
@@ -253,23 +290,26 @@ Hypotheses*, *The Substrate*, *What Was Measured*.
 
 Published crates: `skeg-proto`, `skeg-simd`, `skeg-platform`, `skeg-telemetry`,
 `skeg-resp3`, `skeg-core`, `skeg-vector`, `skeg-server`, `skeg-tenant`,
-`skeg-server-tenant`, `skeg-multi-tenant`. Network adapters live in
+`skeg-server-tenant` (a compatibility shim; the multi-tenant profile is
+served by `skeg` itself), `skeg-multi-tenant`. Network adapters live in
 [`skeg-rigging`](https://github.com/skegdb/skeg-rigging) and
 [`skeg-rigging-net`](https://github.com/skegdb/skeg-rigging-net).
 
 ## Contributing
 
 Bug reports, design discussions, and pull requests are welcome. Before opening a
-PR run `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and
-`cargo test --workspace`. The pre-push hook at `.githooks/pre-push` runs the same
-three; enable it with `git config core.hooksPath .githooks` (a docs-only push can
-skip it with `SKIP_PREPUSH=1`).
+PR run `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`,
+`scripts/check-rustdoc.sh` (rustdoc at `-D warnings`, per crate, with and
+without features), and `cargo test --workspace`. The pre-push hook at
+`.githooks/pre-push` runs the same four; enable it with
+`git config core.hooksPath .githooks` (a docs-only push can skip it with
+`SKIP_PREPUSH=1`).
 
 ## Security
 
-Report security issues by opening an issue with a brief description and a request
-to take the conversation private. See [`SECURITY.md`](SECURITY.md).
+Report vulnerabilities through [private vulnerability reporting](https://github.com/skegdb/skeg/security/advisories/new).
+See [`SECURITY.md`](https://github.com/skegdb/skeg/blob/v0.8.0/SECURITY.md) and the [deployment runbook](https://github.com/skegdb/skeg/blob/v0.8.0/docs/deployment.md).
 
 ## License
 
-[Apache-2.0](LICENSE). See [`NOTICE`](NOTICE) for attribution.
+[Apache-2.0](https://github.com/skegdb/skeg/blob/v0.8.0/LICENSE). See [`NOTICE`](https://github.com/skegdb/skeg/blob/v0.8.0/NOTICE) for attribution.
