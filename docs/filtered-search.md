@@ -24,8 +24,16 @@ OK
   anything else is a `keyword`. Datetimes fit as an integer such as `20240115`.
 - A field repeated in one payload is multi-valued: `tag=a tag=b` makes the
   vector match both `tag = a` and `tag = b`.
-- A `VSET` without `PAYLOAD` stores no blob and does no extra work. Overwriting a
-  vector with a new payload replaces its indexed fields; `VDEL` drops them.
+- A payload is a flat list of fields. Each predicate of a filter is matched
+  against all the values of its field, independently of the others: flattening
+  a list of objects loses which values belonged together. With
+  `color=red size=1 color=blue size=2`, the filter `color = red AND size = 2`
+  matches, although no single object was red and of size 2. To filter on such
+  a pair, store it as one field, for example `variant=red-2`.
+- A `VSET` without `PAYLOAD` on a new id stores no blob and does no extra work.
+  On an id that already has a payload it replaces the vector and keeps that
+  payload and its indexed fields. A `VSET` with `PAYLOAD` replaces both; `VDEL`
+  drops the vector, its payload and its fields.
 
 The blob lives in the KV vLog under a reserved, tenant-scoped key, not in the
 vector index, so the quantized graph stays dense and the payload inherits the
@@ -47,6 +55,40 @@ trailing modifiers are optional and may appear in either order.
 
 Without `FILTER` (and `WITHPAYLOAD`) the search is the ordinary nearest-neighbour
 path, unchanged.
+
+## Search breadth, latency and upgrades
+
+For graph search, `l_search` controls search breadth; `k` controls the number of
+results requested. A broader search can improve recall at the cost of additional
+work. The same requested `l_search` is not a guarantee of identical work across
+versions: visits, distance calculations and reranking can differ. Filtered search
+can also select a different execution strategy, so tune filtered and unfiltered
+queries separately.
+
+When upgrading from 0.7 to 0.8, compare explicit search settings as well as the
+default path. A more efficient engine can still answer more slowly if the
+effective search breadth is larger. Do not assume that an existing index, a newly
+created index and a rebuilt index have the same defaults. In the Rust graph API,
+`search(q, k)` selects the index default; `search_with_l(q, k, l_search)` accepts
+an explicit override when `l_search` is nonzero.
+
+To choose a setting for your workload:
+
+1. Keep the dataset, query set, `k`, tier, filters and payload-return settings
+   fixed. Record the index's creation settings and distinguish warm and cold runs.
+2. Compare several explicit `l_search` values supported by the API, for example
+   64, 128 and 256 for an initial `k=10` graph-search experiment. These are sweep
+   points, not recommended defaults for every workload.
+3. Measure recall against exact results and latency on representative queries.
+   Choose the lowest measured cost that meets your required recall, then validate
+   it at the expected concurrency and request rate.
+4. Keep that setting explicit in the application if predictable search breadth
+   matters across upgrades. Recheck after rebuilding the index or changing filters.
+
+Do not lower `l_search` merely to reproduce an older latency number: that can
+discard the recall improvement you wanted from the upgrade. Conversely, a
+higher-recall default is not necessarily the right operating point for every
+application. Single-client sequential QPS is not server capacity under load.
 
 ## Filter grammar
 
@@ -113,8 +155,11 @@ selectivities and metadata shapes; the final result is always f32-exact.
 
 ## Scope
 
-- RESP3 only; the native binary protocol is payload and filter free.
+- The RESP wire only (RESP2 or RESP3); the native binary protocol is payload
+  and filter free.
 - Field types are `keyword` and `i64` (datetimes as integers). Floating-point
   fields, geo, and full-text are not indexed.
+- Fields are flat. Nested objects are not indexed as objects, and a filter
+  cannot require that several values come from the same element of a list.
 - Per-tenant indices keep filters scoped per tenant; see
   [`multi-tenancy.md`](multi-tenancy.md).
