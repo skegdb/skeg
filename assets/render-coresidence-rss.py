@@ -1,3 +1,6 @@
+# Copyright 2026 skeg contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Render the co-residence backend-RSS comparison chart for the README.
 
 Reads slice-d.json from the skegdb.github.io repo, plots p50 backend
