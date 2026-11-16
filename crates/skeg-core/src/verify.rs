@@ -284,21 +284,31 @@ fn zeros_read(pf: &PlatformFile, from: u64, to: u64, buf: &mut Vec<u8>) -> io::R
     let mut at = from;
     while at < to {
         let want = usize::try_from((to - at).min(width)).expect("bounded by the buffer");
-        buf.clear();
-        buf.resize(want, 0);
-        let n = pf.pread_sync(at, buf)?;
+        // Filled once and only read into after: re-zeroing a wide buffer for
+        // every read costs as much as the read in an unoptimized build.
+        if buf.len() < want {
+            buf.resize(want, 0);
+        }
+        let n = pf.pread_sync(at, &mut buf[..want])?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "segment shorter than its length",
             ));
         }
-        if buf[..n].iter().any(|&b| b != 0) {
+        if !all_zero(&buf[..n]) {
             return Ok(false);
         }
         at += n as u64;
     }
     Ok(true)
+}
+
+/// Whether every byte of `bytes` is zero, compared block by block against a
+/// zero block (a `memcmp`, fast in any build) rather than byte by byte.
+fn all_zero(bytes: &[u8]) -> bool {
+    const ZERO: [u8; 4096] = [0; 4096];
+    bytes.chunks(ZERO.len()).all(|c| c == &ZERO[..c.len()])
 }
 
 /// The buffer [`zeros`] takes for `[from, to)`.
