@@ -1700,8 +1700,14 @@ impl DiskVamanaIndex {
     /// live tombstone, one insert per delta row. Written to a temp file and
     /// renamed, then the append handle is reopened on the new inode.
     fn compact_wal(&mut self) -> FinishResult {
+        self.compact_wal_without(|_| false)
+    }
+
+    /// [`Self::compact_wal`] leaving out the tombstones of the ids `dropped`
+    /// names, which the caller removes from memory once this has committed.
+    fn compact_wal_without(&mut self, dropped: impl Fn(u64) -> bool) -> FinishResult {
         let mut ops: Vec<DeltaWalOp> = Vec::with_capacity(self.tombstones.len() + self.delta.len());
-        for (&id, &version) in &self.tombstones {
+        for (&id, &version) in self.tombstones.iter().filter(|&(&id, _)| !dropped(id)) {
             ops.push(DeltaWalOp::Delete {
                 id,
                 version: VectorVersion::new(version),
@@ -1742,8 +1748,29 @@ impl DiskVamanaIndex {
         if self.flush_slot.take().is_some() {
             self.return_flushing();
         }
-        self.prune_tombstones();
-        Some(self.compact_wal())
+        // The log is written without the tombstones that mask nothing, and they
+        // leave memory only once it has been replaced: a refused rewrite leaves
+        // the old log whole, deletes included, and a tombstone gone from memory
+        // takes its version with it.
+        let pending = self.pruning_by_coverage();
+        let (base, runs) = (&self.base, &self.runs);
+        let masks_nothing: AHashSet<u64> = match &pending {
+            Some(pending) => self
+                .tombstones
+                .keys()
+                .copied()
+                .filter(|&id| !covers(base, runs, pending, id))
+                .collect(),
+            None => AHashSet::new(),
+        };
+        let written = self.compact_wal_without(|id| masks_nothing.contains(&id));
+        if matches!(
+            written,
+            Ok(FinishOutcome::Committed | FinishOutcome::CommittedCleanupFailed(_))
+        ) {
+            self.tombstones.retain(|id, _| !masks_nothing.contains(id));
+        }
+        Some(written)
     }
 
     /// Replace the delta WAL with exactly `ops`, atomically, and take the new
@@ -1768,6 +1795,9 @@ impl DiskVamanaIndex {
         write_framed_wal(&tmp, ops)?;
         let new_log = super::fsx::open_append(&tmp)?;
         new_log.sync_all()?;
+        // The replaced log is synced whole, and it is the log from here on.
+        #[cfg(test)]
+        super::WAL_SYNCED_LEN.set(Some(new_log.metadata()?.len()));
         let new_len = new_log.metadata()?.len();
         crate::fp!(
             crate::failpoint::WriteFailpoint::WalReplaceBeforeRename,
@@ -1880,8 +1910,10 @@ impl DiskVamanaIndex {
     }
 
     /// Swap the patched base in (short, exclusive). The patch touched only the
-    /// base graph, so - unlike `consolidate_finish` - runs, delta, tombstones,
-    /// and the WAL are all left as they are. That is safe across a restart: every
+    /// base graph, so - unlike `consolidate_finish` - runs and the delta are
+    /// left as they are, and so are the tombstones and the WAL until the
+    /// idle compaction at the end drops the ones that mask nothing from both.
+    /// Leaving them is safe across a restart: every
     /// row the patch removed was either tombstoned (the WAL still re-tombstones
     /// it) or shadowed by a run (the WAL still holds the newer copy), so a plain
     /// reopen reconstructs the same live set. The patched base's `vectors.bin`
@@ -1900,16 +1932,23 @@ impl DiskVamanaIndex {
         let committed = install_base_generation(&dir, &built.staging.path)?;
         self.base_uncertified = matches!(committed, Installed::Uncertified(_));
         self.adopt_base(new_base);
-        // The tombstones stay, covering something or not. The WAL is left
-        // whole and replays every delete it holds at a restart, so a tombstone
-        // gone from memory takes its version with it: the next write to the
-        // id is given a version below the delete the reopen replays, and is
-        // dropped there. They leave with a rewrite of the WAL (the idle
-        // compaction, a flush or a fold), which settles both together.
+        // The tombstones that mask nothing leave memory only together with the
+        // WAL records that hold them: the log is left whole by this patch and
+        // replays every delete it holds at a restart, so a tombstone gone from
+        // memory alone takes its version with it, and the next write to the id
+        // is given a version below the delete the reopen replays. The idle
+        // compaction does both, once, and does nothing while a flush, a heavy
+        // job or a pending retirement may still need those records; the
+        // tombstones then stay until it can.
         let retry_error = self.settle_retirements(Vec::new());
-        // Post-commit, both: the install's own certification and a retry
-        // that left a retirement pending are cleanup to report.
-        Ok(match committed.error().or(retry_error) {
+        let compacted = self.compact_wal_when_idle().and_then(|r| match r {
+            Ok(FinishOutcome::Committed) => None,
+            Ok(FinishOutcome::CommittedCleanupFailed(e)) | Err(e) => Some(e),
+        });
+        // Post-commit, all: the install's own certification, a retry that
+        // left a retirement pending, and the rewrite of the log are cleanup
+        // to report.
+        Ok(match committed.error().or(retry_error).or(compacted) {
             None => FinishOutcome::Committed,
             Some(e) => FinishOutcome::CommittedCleanupFailed(e),
         })
@@ -3486,6 +3525,49 @@ mod tests {
             re.get(7).unwrap(),
             Some(vec![7.0f32; 16]),
             "the write acknowledged after the patch was lost at the reopen (version {version})"
+        );
+    }
+
+    /// A refused rewrite of the WAL by the idle compaction must not cost the
+    /// version of a deleted row.
+    ///
+    /// The compaction drops the tombstones that mask nothing, then rewrites the
+    /// log. Refused, the old log stays whole and replays every delete it holds,
+    /// so a tombstone already gone from memory takes its version with it: the
+    /// next write to the id is given version 1, under the delete's, and the
+    /// reopen drops it.
+    #[test]
+    fn a_row_written_again_after_a_refused_wal_compaction_survives_a_reopen() {
+        use crate::failpoint::{self, WriteFailpoint};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tier = QuantKind::TurboQuant { bits: 2 };
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), 16, 64, tier).unwrap();
+        idx.set_auto_flush(false);
+        for id in 0..300u64 {
+            idx.insert_versioned(id, &[id as f32 + 1.0; 16], VectorVersion::new(1))
+                .unwrap();
+        }
+        idx.consolidate().unwrap().expect_clean();
+        // Inserted and deleted inside the delta: the tombstone masks no layer.
+        idx.insert_versioned(900, &[9.0f32; 16], VectorVersion::new(1))
+            .unwrap();
+        assert!(idx.delete_versioned(900, VectorVersion::new(2)).unwrap());
+        failpoint::arm(WriteFailpoint::WalReplaceBeforeRename);
+        let refused = idx
+            .compact_wal_when_idle()
+            .expect("an idle index compacts its log");
+        failpoint::disarm_all();
+        assert!(refused.is_err(), "the failpoint refused the rewrite");
+
+        let version = idx.version_of(900).next();
+        idx.insert_versioned(900, &[7.0f32; 16], version).unwrap();
+        drop(idx);
+
+        let re = DiskVamanaIndex::open_with_tier(tmp.path(), tier).unwrap();
+        assert_eq!(
+            re.get(900).unwrap(),
+            Some(vec![7.0f32; 16]),
+            "the write acknowledged after the refused compaction was lost at the reopen (version {version})"
         );
     }
 
