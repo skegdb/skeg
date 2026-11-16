@@ -261,10 +261,13 @@ fn decode_wal_op(format: DeltaWalFormat, body: &[u8]) -> DeltaWalOp {
 /// The records of `payload`, and how many of its bytes they take.
 ///
 /// Only a final record cut short ends the decode early: one too short to
-/// size, or shorter than its size. Those bytes are what an interrupted
-/// append leaves, and they are not counted. Anything else that does not
-/// decode - an opcode or a payload tag naming nothing, a checksum that does
-/// not match - is an error, wherever it is.
+/// size, or shorter than its size, or, in a checksummed format, one whose
+/// bytes from some point on, its whole checksum included, are zero to the end
+/// of the log (a power cut that kept the length and lost the last page).
+/// Those bytes are what an interrupted append leaves, and they are not
+/// counted. Anything else that does not decode - an opcode or a payload tag
+/// naming nothing, a checksum that does not match - is an error, wherever it
+/// is.
 pub(super) fn decode_wal_payload(
     format: DeltaWalFormat,
     payload: &[u8],
@@ -292,6 +295,15 @@ pub(super) fn decode_wal_payload(
             );
             let actual = crc32c(body);
             if stored != actual {
+                // A power cut can keep the log's length and lose its last page:
+                // the final append reads as zeros from some byte on. That is a
+                // torn append, cut like a short one, only when the zeros run
+                // from inside this record, over its whole checksum, to the end
+                // of the log. Anything else that does not match - a flipped
+                // byte, zeros followed by more records - stays an error.
+                if payload[pos + body_len..].iter().all(|&b| b == 0) {
+                    break;
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("vector WAL checksum mismatch at byte {pos}"),
@@ -580,6 +592,119 @@ mod tests {
                         "{what}: nothing of the cut record is left"
                     );
                 }
+            }
+        }
+    }
+
+    /// A power cut can leave the log's length on disk and not its last
+    /// page: the final record, from some byte on, and everything after it
+    /// read as zeros. That is an append that did not land, cut like a short
+    /// one, in every checksummed format, whether the zeros start at the
+    /// record's first byte or inside it, and whatever zeros follow it.
+    #[test]
+    fn a_final_record_left_zero_by_a_power_cut_is_cut_like_a_short_one() {
+        for format in FORMATS.into_iter().filter(|f| f.checksum_len() != 0) {
+            let mut head = format.magic().to_vec();
+            head.extend_from_slice(&encode_wal_record(format, &insert_op(1, 1.0)));
+            let full = encode_wal_record(format, &insert_op(2, 2.0));
+            for zero_from in [0, 1, full.len() / 2, full.len() - format.checksum_len()] {
+                for trailing in [0, 1, 4096] {
+                    let what = format!(
+                        "{format:?} zeros from {zero_from}/{} then {trailing}",
+                        full.len()
+                    );
+                    let mut bytes = head.clone();
+                    bytes.extend_from_slice(&full[..zero_from]);
+                    bytes.resize(head.len() + full.len() + trailing, 0);
+                    let (tmp, log) = index_with_wal(&bytes);
+                    let idx = open_read_only(tmp.path())
+                        .unwrap_or_else(|e| panic!("{what}: read-only open: {e}"));
+                    assert!(idx.get(1).unwrap().is_some(), "{what}: the complete record");
+                    assert!(
+                        idx.get(2).unwrap().is_none(),
+                        "{what}: the record that did not land"
+                    );
+                    drop(idx);
+                    let mut idx = DiskVamanaIndex::open(tmp.path())
+                        .unwrap_or_else(|e| panic!("{what}: open: {e}"));
+                    idx.insert(3, &[3.0; 4]).expect(&what);
+                    drop(idx);
+                    let idx = DiskVamanaIndex::open(tmp.path())
+                        .unwrap_or_else(|e| panic!("{what}: second open: {e}"));
+                    assert_eq!(
+                        idx.get(3).unwrap(),
+                        Some(vec![3.0; 4]),
+                        "{what}: the new append"
+                    );
+                    assert!(idx.get(2).unwrap().is_none(), "{what}");
+                    let mut want = head.clone();
+                    want.extend_from_slice(&encode_wal_record(
+                        format,
+                        &DeltaWalOp::Insert {
+                            id: 3,
+                            version: idx.version_of(3),
+                            payload_ref: PayloadRef::Unchanged,
+                            vector: vec![3.0; 4],
+                        },
+                    ));
+                    assert_eq!(
+                        std::fs::read(&log).unwrap(),
+                        want,
+                        "{what}: nothing of the zeros is left"
+                    );
+                }
+            }
+        }
+    }
+
+    /// What a power cut cannot leave stays an error, and the open leaves the
+    /// log as it was: zeros or a flipped byte in a record followed by a good
+    /// one, and a final record whose zeros stop short of its checksum.
+    #[test]
+    fn damage_before_the_tail_is_refused_even_where_it_reads_as_zeros() {
+        for format in FORMATS.into_iter().filter(|f| f.checksum_len() != 0) {
+            let one = encode_wal_record(format, &insert_op(1, 1.0));
+            let two = encode_wal_record(format, &insert_op(2, 2.0));
+            let three = encode_wal_record(format, &insert_op(3, 3.0));
+            let log = |mid: &[u8], last: &[u8]| {
+                let mut b = format.magic().to_vec();
+                b.extend_from_slice(&one);
+                b.extend_from_slice(mid);
+                b.extend_from_slice(last);
+                b
+            };
+            let mut flipped = two.clone();
+            flipped[format.record_head() + 2] ^= 0x40;
+            let mut body_zero = two.clone();
+            let body_len = two.len() - format.checksum_len();
+            body_zero[..body_len].fill(0);
+            let cases = [
+                (
+                    "a zeroed record before a good one",
+                    log(&vec![0; two.len()], &three),
+                ),
+                ("a flipped byte before a good one", log(&flipped, &three)),
+                (
+                    "a final record zero but for its checksum",
+                    log(&body_zero, &[]),
+                ),
+            ];
+            for (what, bytes) in cases {
+                let what = format!("{format:?} {what}");
+                let (tmp, log) = index_with_wal(&bytes);
+                assert!(
+                    open_read_only(tmp.path()).is_err(),
+                    "{what}: read-only open accepted it"
+                );
+                assert!(
+                    DiskVamanaIndex::open(tmp.path()).is_err(),
+                    "{what}: open accepted it"
+                );
+                assert_eq!(
+                    std::fs::read(&log).unwrap(),
+                    bytes,
+                    "{what}: the log was changed"
+                );
             }
         }
     }
