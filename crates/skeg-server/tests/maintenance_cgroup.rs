@@ -1722,22 +1722,34 @@ mod the_measurement {
         // Shared with the sampler task, which is why these are `Arc`s: the
         // watch samples from its own thread, exactly as the cases do.
         let calls = Arc::new(AtomicUsize::new(0));
+        // The sampler takes a reading as soon as it starts and again every tick
+        // until the work is over, so how many it takes is the clock's. A script
+        // that runs out repeats its last reading: one more sample of the same
+        // kind never changes a verdict, where an error would.
+        let script: Vec<_> = script.into_iter().collect();
+        let last = script.last().cloned();
         let script = Arc::new(std::sync::Mutex::new(script.into_iter()));
         let reading = {
             let calls = Arc::clone(&calls);
             let script = Arc::clone(&script);
             Arc::new(move || {
                 calls.fetch_add(1, Ordering::SeqCst);
-                script
-                    .lock()
-                    .expect("not poisoned")
-                    .next()
-                    .or_else(|| Some(Err("the script ran out of readings".to_owned())))
+                script.lock().expect("not poisoned").next().or(last.clone())
             })
         };
         let mut emitted = Vec::new();
-        let verdict = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+        // With no sample wanted during the work, the sampler must not run
+        // before it ends: on one thread it cannot, as the work is ready at its
+        // first poll. Beside it, on another worker, it could take its first
+        // reading before the work is over, and that is a sample during it.
+        let mut runtime = if during == 0 {
+            tokio::runtime::Builder::new_current_thread()
+        } else {
+            let mut b = tokio::runtime::Builder::new_multi_thread();
+            b.worker_threads(2);
+            b
+        };
+        let verdict = runtime
             .enable_time()
             .build()
             .expect("a runtime")
@@ -1807,7 +1819,14 @@ mod the_measurement {
             verdict.is_ok(),
             "one sample during the work is a watch: {verdict:?}"
         );
-        assert!(emitted.iter().any(|line| line.contains("during=1")));
+        // At least one: the sampler keeps its own clock, and a slow host lets it
+        // take a second before the work notices the first.
+        assert!(
+            emitted
+                .iter()
+                .any(|line| line.contains("during=") && !line.contains("during=0")),
+            "{emitted:?}"
+        );
     }
 
     #[test]
