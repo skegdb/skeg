@@ -590,6 +590,12 @@ impl DiskVamanaIndex {
         } else {
             suffix_ops
         };
+        // Whether this fold's own rewrite replaced the WAL. Tombstones may leave
+        // memory only if it did: a WAL kept whole still holds their deletes, and
+        // a tombstone gone from memory takes its version with it, so the next
+        // write to the id is given a version below the delete the reopen will
+        // replay, and is dropped there.
+        let mut wal_rewritten = false;
         if may_drop_folded_wal(&self.retiring, !self.base_uncertified) {
             // Atomically, through the one path that rewrites this file. A
             // truncate-in-place here would fail straight into the gap this
@@ -597,8 +603,15 @@ impl DiskVamanaIndex {
             // record of what the fold deleted, and half of it is worse than
             // either version of it.
             note(match self.replace_wal(&suffix_ops) {
-                Ok(FinishOutcome::Committed) => Ok(()),
-                Ok(FinishOutcome::CommittedCleanupFailed(e)) | Err(e) => Err(e),
+                Ok(FinishOutcome::Committed) => {
+                    wal_rewritten = true;
+                    Ok(())
+                }
+                Ok(FinishOutcome::CommittedCleanupFailed(e)) => {
+                    wal_rewritten = true;
+                    Err(e)
+                }
+                Err(e) => Err(e),
             });
         }
         // Surgical swap: install the prebuilt base (tier already built
@@ -620,8 +633,12 @@ impl DiskVamanaIndex {
         // are settled, before the suffix replay below. A tombstone in memory
         // is an id whose latest operation is a delete; the replay re-applies
         // the suffix's deletes and inserts in order, so nothing it does can
-        // need a tombstone this dropped.
-        self.prune_tombstones();
+        // need a tombstone this dropped - when the WAL it replays is the
+        // rewritten suffix. A WAL left whole replays every delete it ever
+        // held, so every tombstone stays until a rewrite settles both.
+        if wal_rewritten {
+            self.prune_tombstones();
+        }
         // The live count the replay below starts from, by the same rule as
         // `is_live`: the ids the base and the surviving runs hold, minus the
         // ones a kept tombstone masks. The replay then moves it one operation
@@ -1883,12 +1900,13 @@ impl DiskVamanaIndex {
         let committed = install_base_generation(&dir, &built.staging.path)?;
         self.base_uncertified = matches!(committed, Installed::Uncertified(_));
         self.adopt_base(new_base);
-        // Drop tombstones that no longer cover anything (their only copy was a
-        // base row just removed); the WAL still carries them for a restart,
-        // and the next consolidate clears them for good. Keeps the live filter
-        // from growing without bound under sustained delete-patching.
+        // The tombstones stay, covering something or not. The WAL is left
+        // whole and replays every delete it holds at a restart, so a tombstone
+        // gone from memory takes its version with it: the next write to the
+        // id is given a version below the delete the reopen replays, and is
+        // dropped there. They leave with a rewrite of the WAL (the idle
+        // compaction, a flush or a fold), which settles both together.
         let retry_error = self.settle_retirements(Vec::new());
-        self.prune_tombstones();
         // Post-commit, both: the install's own certification and a retry
         // that left a retirement pending are cleanup to report.
         Ok(match committed.error().or(retry_error) {
@@ -3381,6 +3399,94 @@ mod tests {
                 "id {id} survived the process but not the reopen"
             );
         }
+    }
+
+    /// A write acknowledged after a fold that left the old WAL whole must
+    /// survive a reopen.
+    ///
+    /// The fold below leaves a retirement pending (its run's directory will
+    /// not unlink), so it keeps the WAL whole, the delete of id 900 in it. The
+    /// tombstone of 900 masks nothing in the layers, so the fold also prunes
+    /// it from memory. The next write to 900 is then given the version the
+    /// server gives it, one above what the index knows for the id: 1. At the
+    /// reopen the WAL replays the old delete, at version 2, and drops that
+    /// write as older than it.
+    #[test]
+    fn a_row_written_again_after_a_fold_that_kept_the_wal_survives_a_reopen() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tier = QuantKind::TurboQuant { bits: 2 };
+        let (mut idx, _doomed, _live) = folded_fixture(tmp.path(), tier);
+        // Inserted and deleted again inside the delta: a tombstone, version 2,
+        // that masks no layer.
+        idx.insert_versioned(900, &[9.0f32; 16], VectorVersion::new(1))
+            .unwrap();
+        idx.delete_versioned(900, VectorVersion::new(2)).unwrap();
+        assert_eq!(idx.version_of(900).get(), 2, "the delete's version");
+
+        let run = tmp.path().join("run-0");
+        let saved = std::fs::metadata(&run).unwrap().permissions();
+        std::fs::set_permissions(&run, PermissionsExt::from_mode(0o555)).unwrap();
+        let outcome = idx.consolidate().unwrap();
+        std::fs::set_permissions(&run, saved).unwrap();
+        assert!(
+            outcome.cleanup_error().is_some(),
+            "the fixture must actually leave a retirement pending"
+        );
+
+        // What the server does for a write: one above what the index knows.
+        let version = idx.version_of(900).next();
+        idx.insert_versioned(900, &[7.0f32; 16], version).unwrap();
+        assert!(idx.get(900).unwrap().is_some(), "acknowledged, live");
+        drop(idx);
+
+        let re = DiskVamanaIndex::open_with_tier(tmp.path(), tier).unwrap();
+        assert_eq!(
+            re.get(900).unwrap(),
+            Some(vec![7.0f32; 16]),
+            "the write acknowledged after the fold was lost at the reopen (version {version})"
+        );
+    }
+
+    /// A row written again after a delete patch must survive a reopen.
+    ///
+    /// The patch removes the deleted row from the base, so its tombstone covers
+    /// nothing and is pruned from memory, while the WAL keeps the delete for a
+    /// restart. The next write to the id is given one above what the index
+    /// knows, which is nothing now: version 1, under the delete's version 2
+    /// that the reopen replays.
+    #[test]
+    fn a_row_written_again_after_a_delete_patch_survives_a_reopen() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tier = QuantKind::TurboQuant { bits: 2 };
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(tmp.path(), 16, 64, tier).unwrap();
+        idx.set_auto_flush(false);
+        for id in 0..300u64 {
+            idx.insert_versioned(id, &[id as f32 + 1.0; 16], VectorVersion::new(1))
+                .unwrap();
+        }
+        idx.consolidate().unwrap().expect_clean();
+        assert!(idx.delete_versioned(7, VectorVersion::new(2)).unwrap());
+        let job = idx
+            .delete_patch_begin()
+            .unwrap()
+            .expect("a dead base row to reclaim");
+        idx.delete_patch_finish(job.build(tmp.path()).unwrap())
+            .unwrap()
+            .expect_clean();
+
+        // What the server does for a write: one above what the index knows.
+        let version = idx.version_of(7).next();
+        idx.insert_versioned(7, &[7.0f32; 16], version).unwrap();
+        assert!(idx.get(7).unwrap().is_some(), "acknowledged, live");
+        drop(idx);
+
+        let re = DiskVamanaIndex::open_with_tier(tmp.path(), tier).unwrap();
+        assert_eq!(
+            re.get(7).unwrap(),
+            Some(vec![7.0f32; 16]),
+            "the write acknowledged after the patch was lost at the reopen (version {version})"
+        );
     }
 
     /// The INLINE fold must obey the same rules as the background one.
