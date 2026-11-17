@@ -225,6 +225,8 @@ fn dribbled_command_head(declared: usize) -> Vec<u8> {
 /// pass on a server that had briefly pinned everything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn n_connections_mid_frame_pin_at_most_the_budget() {
+    // The replies refused while the class is held full move the over-budget counter, so this test takes its turn like the readers of it.
+    let _turn = REPLY_OVER_BUDGET_COUNTER_TESTS.lock().await;
     let cap = 16 * CHUNK_BYTES;
     let ingress = budget(cap, Duration::from_millis(50));
     let (addr, fx) = resp3_server(&ingress, 64).await;
@@ -500,11 +502,13 @@ async fn a_refused_growth_stalls_then_refuses_the_frame_by_name() {
     let k = key(addr);
     arm_ingress_at(IngressFailpoint::GrowRefusedMidFrame, &k);
 
+    // The server's stall clock cannot start before the connection exists, so the measurement starts before it is opened: started after
+    // the connect or the head's write returns, it can begin later than the server's clock and read less than the stall.
+    let started = Instant::now();
     let mut s = TcpStream::connect(addr).await.expect("connect");
     s.write_all(&dribbled_command_head(4 << 20))
         .await
         .expect("head");
-    let started = Instant::now();
     let mut writer = s;
     let reply = tokio::time::timeout(Duration::from_secs(20), async move {
         let chunk = vec![b'x'; 64 * 1024];
@@ -1991,6 +1995,15 @@ async fn a_connection_waits_for_the_capacity_another_lets_go_and_is_charged_once
     );
 
     // A frame past the allowance, refused: its charge alone goes back.
+    // The connection that waited is back at its floor only once the server has written the reply and then shrunk its buffer, so the
+    // figure read at the reply can still fall. The two holders left keep two chunks each, the waiting and the idle connection a floor.
+    let settled = 2 * 2 * CHUNK_BYTES + 2 * FLOOR_BYTES;
+    until(
+        "the waiting connection to be back at its floor",
+        Duration::from_secs(5),
+        || ingress.held_bytes() == settled,
+    )
+    .await;
     let before = ingress.held_bytes();
     // Its bytes past what the connection may buffer: refused once they arrive.
     let past = (ingress.per_connection_max() / PARSE_FACTOR) as usize + buffer;

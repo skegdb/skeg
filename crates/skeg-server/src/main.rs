@@ -150,7 +150,8 @@ OPTIONS:
     -h, --help             Print this help.
     -V, --version          Print the version.
 
-ENV:      SKEG_SHARDS=<N> overrides the shard count (default: performance cores).
+ENV:      SKEG_SHARDS=<N> overrides server.shards.count, the shard count of the file
+          (auto = performance cores, 1 to 32). A store keeps the count it was written with.
           SKEG_MEMORY__LIMIT_BYTES=<N> (0.8: SKEG_MEMORY_LIMIT_BYTES) caps the memory
           budget; SKEG_MEMORY__RESERVE_BYTES=<N> (0.8: SKEG_MEMORY_RESERVE_BYTES) is
           the margin held back from it. File: memory.limit_bytes, reserve_bytes.
@@ -936,8 +937,22 @@ async fn print_startup_summary(server: &Server, cfg: &Config) {
         env!("CARGO_PKG_VERSION"),
         cfg.protocol
     ));
+    // How many shards were opened and why: what the store declares when it is
+    // read-only, else the setting that decided the count.
+    let opened = server.n_shards();
+    let how = if cfg.serve {
+        match cfg.shards {
+            Some(asked) if asked != opened => format!(
+                "declared by the store; server.shards.count {asked} is not used in serve mode"
+            ),
+            _ => "declared by the store".to_owned(),
+        }
+    } else {
+        cfg.shards_source.clone()
+    };
+    let plural = if opened == 1 { "shard" } else { "shards" };
     say(&format!(
-        "data-dir {}: {store}, legacy index code {tier}",
+        "data-dir {}: {store}, {opened} {plural} ({how}), legacy index code {tier}",
         cfg.data_dir
     ));
     say(&next);
@@ -1142,9 +1157,14 @@ struct Config {
     /// Who is the operator without a backend; `None` when neither flag nor
     /// env named one (the policy's default). Env var `SKEG_ADMIN_CHANNEL`.
     admin_channel: Option<skeg_server::AdminChannel>,
-    /// Shard count override for read-write mode; `None` is the
-    /// performance-core count. Env var `SKEG_SHARDS`, at least 1.
+    /// `server.shards.count` for read-write mode: `None` is `auto`, the
+    /// performance-core count. The environment (`SKEG_SERVER__SHARDS__COUNT`,
+    /// or `SKEG_SHARDS` as it was before the file had the setting) is over the
+    /// file. A store keeps the layout it was written with: a count that
+    /// disagrees with it refuses the open.
     shards: Option<usize>,
+    /// How `shards` was decided, as the start says it.
+    shards_source: String,
     /// Connections, pre-auth and the password queue.
     limits: Limits,
     /// The process budget every query cache draws from, in bytes.
@@ -1195,6 +1215,53 @@ fn parse_threads(name: &str, v: &str) -> Result<Option<u64>, String> {
         .filter(|&n| n <= u64::from(u32::MAX))
         .map(Some)
         .ok_or_else(|| format!("{name}={v}: expected auto or a thread count, 0 for no cap"))
+}
+
+/// `server.shards.count`: `auto`, or a count the engine can run.
+fn parse_shard_count(name: &str, v: &str) -> Result<Option<usize>, String> {
+    let max = skeg_server::layout_manifest::MAX_SHARDS;
+    if v == "auto" {
+        return Ok(None);
+    }
+    v.parse::<usize>()
+        .ok()
+        .filter(|n| (1..=max).contains(n))
+        .map(Some)
+        .ok_or_else(|| format!("{name}={v}: expected auto or a shard count from 1 to {max}"))
+}
+
+/// The shard count, the environment over the file over `auto`, and how it was
+/// decided. An empty variable is no opinion. Two names that disagree refuse
+/// the start. The file's own value was checked against the schema when it was
+/// read; it is read again here with the same rule.
+fn resolve_shards(file: &FileLayer) -> Result<(Option<usize>, String), String> {
+    const KEY: &str = "server.shards.count";
+    let from_env = env_layer_named(KEY, &["SKEG_SHARDS"], |name, raw| {
+        if raw.is_empty() {
+            Ok(None)
+        } else {
+            parse_shard_count(name, &raw).map(Some)
+        }
+    })?;
+    if let Some((name, count)) = from_env {
+        let how = count.map_or_else(
+            || format!("{name}=auto: the performance-core count"),
+            |_| name.clone(),
+        );
+        return Ok((count, how));
+    }
+    match file.settings.get(KEY) {
+        None => Ok((None, "auto: the performance-core count".to_owned())),
+        Some(value) => {
+            let raw = match value {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let count = parse_shard_count(KEY, &raw)?;
+            let at = file.path.as_deref().unwrap_or("the configuration");
+            Ok((count, format!("{KEY} in {at}")))
+        }
+    }
 }
 
 /// A ratio in `0..=1`.
@@ -1968,6 +2035,7 @@ impl Config {
         let (auto_settings, auto_revision) = auto_layer(std::path::Path::new(&data_dir))?;
         let auto_alone = auto_settings.clone();
         let file = file.under(auto_settings);
+        let (shards, shards_source) = resolve_shards(&file)?;
 
         // Protocol, address and metrics port through the one listener
         // resolver: protocol first, the default address derived from it
@@ -2076,10 +2144,8 @@ impl Config {
             )?,
             admin_tenant,
             admin_channel,
-            shards: match env_parsed::<usize>("SKEG_SHARDS")? {
-                Some(0) => return Err("SKEG_SHARDS=0: at least one shard".to_owned()),
-                other => other,
-            },
+            shards,
+            shards_source,
             limits: Limits::resolve(&cli.limits, &file)?,
             query_cache_bytes: query_cache_bytes(cli.query_cache_bytes, &file, profile)?,
             memory_profile: profile,
@@ -2251,6 +2317,7 @@ const FILE_APPLIED: &[&str] = &[
     "server.addr",
     "server.data_dir",
     "server.mode",
+    "server.shards.count",
     "server.workers",
     "auth.tenant_auth",
     "auth.tenant_strict",
@@ -2650,6 +2717,17 @@ fn origins(
             &["SKEG_MODE"],
             false,
             json!(if cfg.serve { "serve" } else { "rw" }),
+        ),
+        (
+            "server.shards.count",
+            "",
+            None,
+            &["SKEG_SHARDS"],
+            true,
+            json!(
+                cfg.shards
+                    .unwrap_or_else(skeg_platform::num_performance_cores)
+            ),
         ),
         (
             "server.workers",

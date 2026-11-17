@@ -203,8 +203,8 @@ fn a_setting_this_build_does_not_apply_is_refused_before_anything_opens() {
             "templates is not applied by this build",
         ),
         (
-            "version: 1\nserver:\n  shards:\n    count: 2\n",
-            "server.shards.count is not applied by this build",
+            "version: 1\nserver:\n  shards:\n    on_core_mismatch: refuse\n",
+            "server.shards.on_core_mismatch is not applied by this build",
         ),
     ] {
         let config = file(d.path(), text);

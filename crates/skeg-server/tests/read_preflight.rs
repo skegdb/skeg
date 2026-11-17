@@ -908,6 +908,18 @@ async fn a_wide_mget_is_refused_before_the_shard_measures_it() {
 
 // ------------------------------------------------- cancelled serial reads
 
+/// Poll the budget's held figure until `ok` holds, or fail after five seconds naming what was awaited and the last figure.
+async fn wait_held(what: &str, ingress: &IngressBudget, ok: impl Fn(u64) -> bool) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
+        if ok(ingress.held_bytes()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("timed out waiting for {what}: held {}", ingress.held_bytes());
+}
+
 /// One KV read whose listener ends while the shard holds the read: `native`
 /// picks the wire, `keys` how many the read names (one for a `GET`), `at`
 /// where the shard holds - at the read or with the reply built and unsent,
@@ -920,6 +932,9 @@ async fn a_cancelled_read_keeps_its_credit(
     keys: usize,
     at: skeg_server::failpoint::SearchFailpoint,
 ) {
+    // A cancelled GET or MGET still has its value fetched by the shard, which moves the fetched-bytes counter the counter tests
+    // assert a delta on: it takes its turn with them.
+    let _turn = COUNTER_TESTS.lock().await;
     use skeg_server::failpoint::{
         SearchFailpoint::ShardHoldsTheSizes, arm_search_gate_at, release_search_gate_at,
         wait_search_reached,
@@ -962,9 +977,13 @@ async fn a_cancelled_read_keeps_its_credit(
             );
         }
     }
+    // The seeder's credit goes with its connection task on the server, after the client has dropped it. Read `idle` only once
+    // that has happened and the new connection holds its own credit, or the two can offset each other in the total.
     drop(seeder);
+    wait_held("the seeder's credit to go", &ingress, |held| held == 0).await;
     let gate = Gate(at, String::from_utf8(names[0].clone()).unwrap());
     let mut s = TcpStream::connect(addr).await.expect("connect");
+    wait_held("the new connection to hold its credit", &ingress, |held| held > 0).await;
     let idle = ingress.held_bytes();
 
     arm_search_gate_at(at, &gate.1);

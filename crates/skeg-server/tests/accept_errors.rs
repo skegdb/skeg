@@ -102,6 +102,30 @@ impl Running {
         }
     }
 
+    /// Wait until every shard has finished the snapshot it writes after opening: its temporary file is closed and the snapshot is in
+    /// place. Until then the shard holds a descriptor it will give back, which is one more than a test that fills the table
+    /// can count on.
+    async fn wait_for_the_startup_snapshots(&self) {
+        let root = self._dir.path().to_path_buf();
+        let settled = || {
+            let shards: Vec<_> = std::fs::read_dir(&root)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with("shard-"))
+                .map(|e| e.path())
+                .collect();
+            !shards.is_empty()
+                && shards
+                    .iter()
+                    .all(|s| s.join("index.snapshot").is_file() && !s.join("index.snapshot.tmp").exists())
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !settled() {
+            assert!(Instant::now() < deadline, "the shards did not finish their startup snapshots");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     fn key(&self) -> String {
         self.addr.port().to_string()
     }
@@ -405,6 +429,7 @@ fn emfile_child() {
         let ingress = budget();
         let srv = Running::start(&ingress, &[]).await;
         let key = srv.key();
+        srv.wait_for_the_startup_snapshots().await;
         // Fill the table, then give one descriptor back for the client.
         let mut filler = Vec::new();
         while let Ok(f) = std::fs::File::open("/dev/null") {
