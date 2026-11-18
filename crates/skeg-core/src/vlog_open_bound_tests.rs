@@ -265,8 +265,9 @@ fn a_scan_window_is_no_wider_than_what_is_left_of_the_file() {
     }
 }
 
-/// The winners' cache holds a slot per key offered, rounded up, never past
-/// its ceiling, and nothing before the first; versions of one key add none.
+/// The winners' cache holds a slot per key offered whose timestamp the table
+/// cannot carry, rounded up, never past its ceiling, and nothing before the
+/// first; versions of one key add none. A carried timestamp needs no cache.
 #[test]
 fn the_winners_cache_grows_with_the_records_offered() {
     let entry = |i: u32| IndexEntry {
@@ -288,7 +289,7 @@ fn the_winners_cache_grows_with_the_records_offered() {
             w.offer(
                 format!("k{i}").as_bytes(),
                 entry(i),
-                1,
+                RECOVERY_CARRIED_TS_LIMIT,
                 RecordKind::Scalar,
                 &[],
             )
@@ -306,7 +307,8 @@ fn the_winners_cache_grows_with_the_records_offered() {
     }
     // The held version's time comes from the cache: no segment is read.
     let mut w = RecoveryWinners::new(RECOVERY_META_SLOTS);
-    for (i, ts) in [(0u32, 1u64), (1, 2), (2, 3)] {
+    let base = RECOVERY_CARRIED_TS_LIMIT;
+    for (i, ts) in [(0u32, base + 1), (1, base + 2), (2, base + 3)] {
         w.offer(b"k0", entry(i), ts, RecordKind::Scalar, &[])
             .unwrap();
     }
@@ -315,6 +317,13 @@ fn the_winners_cache_grows_with_the_records_offered() {
         recovery_cache_slots(1, RECOVERY_META_SLOTS),
         "a second version grew the cache"
     );
+    // A timestamp the table carries is never looked up, so nothing is kept.
+    let mut w = RecoveryWinners::new(RECOVERY_META_SLOTS);
+    for (i, ts) in [(0u32, 1u64), (1, 2)] {
+        w.offer(b"k0", entry(i), ts, RecordKind::Scalar, &[])
+            .unwrap();
+    }
+    assert_eq!(w.meta.slots.len(), 0, "a carried timestamp was remembered");
 }
 
 /// A store with no segment is opened without a scan: no window, no cache -

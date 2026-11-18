@@ -606,7 +606,7 @@ async fn a_snapshot_over_a_sync_that_fails(
 }
 
 #[cfg(target_os = "macos")]
-#[ignore = "red while a snapshot is written without a sync of what it names; serial (process-wide durability model)"]
+#[ignore = "forces the process-wide durability model; run serially"]
 #[tokio::test]
 async fn a_snapshot_is_not_written_over_a_failed_sync_of_the_active_segment() {
     a_snapshot_over_a_sync_that_fails(skeg_platform::durability::DurabilityModel::PerFile, false)
@@ -614,7 +614,7 @@ async fn a_snapshot_is_not_written_over_a_failed_sync_of_the_active_segment() {
 }
 
 #[cfg(target_os = "macos")]
-#[ignore = "red while a snapshot is written without a sync of what it names; serial (process-wide durability model)"]
+#[ignore = "forces the process-wide durability model; run serially"]
 #[tokio::test]
 async fn a_snapshot_is_not_written_over_a_failed_sync_of_a_sealed_segment() {
     a_snapshot_over_a_sync_that_fails(skeg_platform::durability::DurabilityModel::PerFile, true)
@@ -622,7 +622,7 @@ async fn a_snapshot_is_not_written_over_a_failed_sync_of_a_sealed_segment() {
 }
 
 #[cfg(target_os = "macos")]
-#[ignore = "red while a snapshot is written without a sync of what it names; serial (process-wide durability model)"]
+#[ignore = "forces the process-wide durability model; run serially"]
 #[tokio::test]
 async fn a_snapshot_is_not_written_over_a_failed_shared_sync() {
     a_snapshot_over_a_sync_that_fails(
