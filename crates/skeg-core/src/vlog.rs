@@ -416,6 +416,9 @@ struct VLogInner {
     /// that named a segment which has since gone is no better than one whose
     /// index has moved.
     layout_revision: Cell<u64>,
+    /// Signalled once a compaction has retired a segment and removed the
+    /// snapshot that named it; see [`VLog::segment_retired`].
+    retired_signal: tokio::sync::Notify,
     /// Segments retired by a compaction, counted: a snapshot whose capture
     /// predates one may name it.
     retired: Cell<u64>,
@@ -2557,6 +2560,7 @@ impl VLog {
                 publication: tokio::sync::RwLock::new(()),
                 rotate_lock: Arc::new(tokio::sync::Mutex::new(())),
                 layout_revision: Cell::new(0),
+                retired_signal: tokio::sync::Notify::new(),
                 retired: Cell::new(0),
                 snapshot_io: tokio::sync::Mutex::new(()),
                 pins: Arc::new(Mutex::new(crate::backup::Pins::new(max_seg_size))),
@@ -3505,6 +3509,26 @@ impl VLog {
     #[must_use]
     pub fn last_snapshot_stamp(&self) -> Option<(u64, u64)> {
         self.inner.snapshotted.get().map(|saved| saved.stamp)
+    }
+
+    /// True when the snapshot on disk describes the index and the segments as
+    /// they are now.
+    #[must_use]
+    pub fn snapshot_is_current(&self) -> bool {
+        self.inner
+            .snapshotted
+            .get()
+            .is_some_and(|saved| saved.covers == self.revision())
+    }
+
+    /// Resolves once a compaction has retired a segment. The retirement
+    /// removes the snapshot file, so until a new one is written a crash opens
+    /// by reading every segment.
+    ///
+    /// One waiter. A retirement that happens while nobody waits is kept, so a
+    /// pass that was busy still sees it afterwards; several in a row are one.
+    pub async fn segment_retired(&self) {
+        self.inner.retired_signal.notified().await;
     }
 
     /// Write a snapshot unless one already describes this exact state.
@@ -4696,6 +4720,7 @@ impl VLog {
             .set(self.inner.layout_revision.get() + 1);
         self.inner.retired.set(self.inner.retired.get() + 1);
         drop(io);
+        self.inner.retired_signal.notify_one();
         // The source is gone, so now the segment is finished and its dead
         // bytes are given back.
         tally.completed(source_bytes, moved_bytes);
@@ -6552,6 +6577,55 @@ mod tests {
             v.write_snapshot_if_changed().await.unwrap().is_some(),
             "a segment was retired and the periodic pass called it no change"
         );
+    }
+
+    /// A retired segment takes the snapshot with it, and whoever owns the
+    /// periodic pass has to be told: the next regular pass can be minutes away
+    /// and a crash in between opens by reading every segment.
+    #[tokio::test]
+    async fn a_retired_segment_is_announced_and_leaves_the_snapshot_stale() {
+        let dir = TempDir::new().unwrap();
+        let value = [2u8; 256 << 10];
+        let v = VLog::open_with_max_segment(dir.path(), 1 << 20)
+            .await
+            .unwrap();
+        for i in 0..6u32 {
+            v.set(format!("k{i}").as_bytes(), &value, Durability::Relaxed)
+                .await
+                .unwrap();
+        }
+        for i in 0..6u32 {
+            v.set(format!("k{i}").as_bytes(), b"small", Durability::Relaxed)
+                .await
+                .unwrap();
+        }
+        v.flush().await.unwrap();
+        v.write_snapshot_if_changed().await.unwrap();
+        assert!(v.snapshot_is_current(), "settled before the compaction");
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                v.segment_retired()
+            )
+            .await
+            .is_err(),
+            "nothing was retired yet, so nothing is announced"
+        );
+
+        let target = list_segments(dir.path()).unwrap()[0];
+        v.compact_segment(target).await.unwrap();
+        assert!(
+            !crate::snapshot::snapshot_path(dir.path()).exists(),
+            "the retirement removes the snapshot file"
+        );
+        assert!(!v.snapshot_is_current());
+        tokio::time::timeout(std::time::Duration::from_secs(5), v.segment_retired())
+            .await
+            .expect("a retired segment is announced");
+
+        v.write_snapshot_if_changed().await.unwrap();
+        assert!(v.snapshot_is_current());
+        assert!(crate::snapshot::snapshot_path(dir.path()).exists());
     }
 
     /// A change that arrives while the snapshot is being written is the next
