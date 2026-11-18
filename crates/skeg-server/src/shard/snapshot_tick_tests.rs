@@ -667,3 +667,67 @@ async fn a_stop_during_the_delay_ends_the_pass_without_writing() {
     .await;
     assert_eq!(passes, 0);
 }
+
+/// A write that arrives between the capture of the post-retirement snapshot and
+/// its file landing is not in that file, stays pending after it, and is in the
+/// next one.
+///
+/// The gate holds the first pass after its capture; the write is made while it
+/// is held. The delay before a pass is far longer than the poll that watches
+/// for the first file, so the state between the two files is looked at before
+/// the second pass can start.
+#[tokio::test]
+async fn a_write_during_the_pass_after_a_retirement_is_not_taken_for_saved() {
+    use skeg_core::failpoint::snapshot_gate::{Point, close, entered};
+    const DELAY: Duration = Duration::from_millis(400);
+    let dir = TempDir::new().unwrap();
+    let (vlog, target) = store_with_a_dead_segment(&dir).await;
+    let indexes = RwLock::new(HashMap::new());
+    let mut written = HashMap::new();
+    let (_keep, mut stop) = tokio::sync::watch::channel(false);
+
+    let gate = close(dir.path(), Point::BeforeLock);
+    let parked = entered(dir.path(), Point::BeforeLock);
+    let (attempts, ()) = tokio::join!(
+        async {
+            vlog.segment_retired().await;
+            snapshot_after_retirement(&vlog, &indexes, dir.path(), 0, &mut written, DELAY, &mut stop)
+                .await
+        },
+        async {
+            vlog.compact_segment(target).await.unwrap();
+            assert!(skeg_core::snapshot::read(dir.path()).is_none());
+            while entered(dir.path(), Point::BeforeLock) == parked {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            vlog.set(b"late", b"v", skeg_core::Durability::Kernel)
+                .await
+                .unwrap();
+            drop(gate);
+
+            // The first file lands: it was captured before the write.
+            let first = loop {
+                if let Some(snapshot) = skeg_core::snapshot::read(dir.path()) {
+                    break snapshot;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            };
+            assert!(
+                !first.entries.iter().any(|(k, _)| k == b"late"),
+                "the first file holds a write made after its capture"
+            );
+            assert!(
+                !vlog.snapshot_is_current(),
+                "the write made after the capture was taken for saved"
+            );
+        }
+    );
+
+    assert_eq!(attempts, 2, "a second pass was owed and made");
+    assert!(vlog.snapshot_is_current());
+    let landed = skeg_core::snapshot::read(dir.path()).expect("a snapshot landed");
+    assert!(
+        landed.entries.iter().any(|(k, _)| k == b"late"),
+        "the write made during the first pass is missing from the file that ended the work"
+    );
+}

@@ -11788,6 +11788,64 @@ mod tests {
         );
     }
 
+    /// A store killed after a compaction removed its snapshot and before a new
+    /// one was written opens by reading every segment, and it opens to what
+    /// the live store held: overwrites across segments, deletions, and records
+    /// the compaction moved to a later segment with their old timestamps.
+    ///
+    /// The kill is modelled as the death of the process, not a loss of power:
+    /// `flush` has synced everything written, every call of the store has been
+    /// awaited to its end and the store starts no task of its own, so nothing
+    /// moves while the files are copied. The copy is what the process leaves
+    /// behind; it says nothing about bytes that were never synced.
+    #[tokio::test]
+    async fn a_kill_after_a_retirement_and_before_the_new_snapshot_recovers_the_same_state() {
+        let dir = TempDir::new().unwrap();
+        let v = VLog::open_with_max_segment(dir.path(), 1024).await.unwrap();
+        for i in 0u64..30 {
+            v.set(format!("k{i}").as_bytes(), b"first", Durability::Kernel)
+                .await
+                .unwrap();
+        }
+        v.write_snapshot().await.unwrap();
+        for i in (0u64..30).step_by(2) {
+            v.set(format!("k{i}").as_bytes(), b"second", Durability::Kernel)
+                .await
+                .unwrap();
+        }
+        for i in (0u64..30).step_by(5) {
+            assert!(v.del(format!("k{i}").as_bytes(), Durability::Kernel).await.unwrap());
+        }
+        v.flush().await.unwrap();
+        v.compact_segment(0).await.unwrap();
+        assert!(
+            crate::snapshot::read(dir.path()).is_none(),
+            "the retirement removed the snapshot and nothing wrote another"
+        );
+
+        let killed = TempDir::new().unwrap();
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                std::fs::copy(entry.path(), killed.path().join(entry.file_name())).unwrap();
+            }
+        }
+        let reopened = VLog::open_with_max_segment(killed.path(), 1024).await.unwrap();
+        assert!(reopened.recovery_cost().full_scan, "no snapshot, so a full scan");
+        assert_eq!(reopened.len(), v.len());
+        for i in 0u64..30 {
+            let key = format!("k{i}");
+            assert_eq!(
+                reopened.get(key.as_bytes()).await.unwrap(),
+                v.get(key.as_bytes()).await.unwrap(),
+                "{key} recovered differently"
+            );
+        }
+        for i in (0u64..30).step_by(5) {
+            assert_eq!(reopened.get(format!("k{i}").as_bytes()).await.unwrap(), None);
+        }
+    }
+
     #[tokio::test]
     async fn test_snapshot_invalidated_by_compaction() {
         let dir = TempDir::new().unwrap();
