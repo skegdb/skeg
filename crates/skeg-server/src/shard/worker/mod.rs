@@ -599,24 +599,45 @@ pub(super) fn run_shard(
                                 HashMap::new();
                             loop {
                                 #[cfg(test)]
-                                let tick = tokio::select! {
-                                    () = tokio::time::sleep(SNAPSHOT_INTERVAL) => true,
-                                    () = snapshot_tick.tick.notified() => true,
+                                let wake = tokio::select! {
+                                    () = tokio::time::sleep(SNAPSHOT_INTERVAL) => Some(false),
+                                    () = snapshot_tick.tick.notified() => Some(false),
+                                    () = svlog.segment_retired() => Some(true),
                                     changed = stop.changed() => {
                                         let _ = changed;
-                                        false
+                                        None
                                     }
                                 };
                                 #[cfg(not(test))]
-                                let tick = tokio::select! {
-                                    () = tokio::time::sleep(SNAPSHOT_INTERVAL) => true,
+                                let wake = tokio::select! {
+                                    () = tokio::time::sleep(SNAPSHOT_INTERVAL) => Some(false),
+                                    () = svlog.segment_retired() => Some(true),
                                     changed = stop.changed() => {
                                         let _ = changed;
-                                        false
+                                        None
                                     }
                                 };
-                                if !tick {
-                                    break;
+                                match wake {
+                                    None => break,
+                                    Some(true) => {
+                                        let passes = crate::shard::snapshot_after_retirement(
+                                            &svlog,
+                                            &svindexes,
+                                            &sdir,
+                                            shard_id,
+                                            &mut written,
+                                            crate::shard::RETIRED_SNAPSHOT_DELAY,
+                                            &mut stop,
+                                        )
+                                        .await;
+                                        // The stop signal was consumed on the way: the
+                                        // next wait would not see it again.
+                                        if passes == 0 {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    Some(false) => {}
                                 }
                                 snapshot_and_payload_indexes(
                                     &svlog,

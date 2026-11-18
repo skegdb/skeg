@@ -240,6 +240,21 @@ const COMPACTION_INTERVAL: Duration = Duration::from_secs(60);
 /// How often each shard writes an index snapshot for fast recovery.
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(300);
 
+/// How long after a compaction retired a segment the snapshot is written
+/// again. The retirement removes the snapshot, and a store that is killed
+/// before the next regular pass opens by reading every segment. Retirements
+/// that follow one another inside the delay share one pass.
+const RETIRED_SNAPSHOT_DELAY: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    Duration::from_secs(30)
+};
+
+/// Passes tried for one retirement, the delay apart, when writing fails. Past
+/// that the regular pass is the only retry: a disk that refuses is not asked
+/// again every half minute.
+const RETIRED_SNAPSHOT_ATTEMPTS: u32 = 3;
+
 /// Default of `search.deadline_ms`.
 pub const DEFAULT_VSEARCH_DEADLINE: Duration = Duration::from_secs(30);
 /// Default of `maintenance.idle_interval_ms`.
@@ -4463,6 +4478,36 @@ fn refuse_fold(
             memo.refusals
         );
     }
+}
+
+/// The snapshot owed after a segment was retired: wait out `delay`, then write,
+/// trying again while it does not take. Returns the passes made, `0` if the
+/// shard stopped first.
+///
+/// A pass counts as taken when the snapshot is current or a newer one was
+/// written, since writes that arrive during the pass make the file stale again
+/// without the pass having failed.
+async fn snapshot_after_retirement(
+    vlog: &VLog,
+    vindexes: &RwLock<VindexSet>,
+    dir: &Path,
+    shard_id: usize,
+    written: &mut HashMap<String, PayloadMemo>,
+    delay: Duration,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+) -> u32 {
+    for attempt in 1..=RETIRED_SNAPSHOT_ATTEMPTS {
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            _ = stop.changed() => return 0,
+        }
+        let before = vlog.last_snapshot_stamp();
+        snapshot_and_payload_indexes(vlog, vindexes, dir, shard_id, written, false).await;
+        if vlog.snapshot_is_current() || vlog.last_snapshot_stamp() != before {
+            return attempt;
+        }
+    }
+    RETIRED_SNAPSHOT_ATTEMPTS
 }
 
 async fn snapshot_and_payload_indexes(

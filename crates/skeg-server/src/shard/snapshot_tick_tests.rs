@@ -494,3 +494,176 @@ async fn explicit_force_rewrites_the_log_snapshot_of_an_unchanged_store() {
         "an explicit request left the snapshot it was asked to write"
     );
 }
+
+/// A store whose first segment holds nothing live: compacting it retires the
+/// segment and removes the snapshot, with the index untouched.
+async fn store_with_a_dead_segment(dir: &TempDir) -> (VLog, u16) {
+    let value = [2u8; 256 << 10];
+    let vlog = VLog::open_with_max_segment(dir.path(), 1 << 20)
+        .await
+        .unwrap();
+    for i in 0..6u32 {
+        vlog.set(
+            format!("k{i}").as_bytes(),
+            &value,
+            skeg_core::Durability::Relaxed,
+        )
+        .await
+        .unwrap();
+    }
+    for i in 0..6u32 {
+        vlog.set(
+            format!("k{i}").as_bytes(),
+            b"small",
+            skeg_core::Durability::Relaxed,
+        )
+        .await
+        .unwrap();
+    }
+    vlog.flush().await.unwrap();
+    vlog.write_snapshot().await.unwrap();
+    let target = skeg_core::segment::list_segments(dir.path()).unwrap()[0];
+    (vlog, target)
+}
+
+const SOON: Duration = Duration::from_millis(5);
+
+/// After a compaction retires a segment the snapshot is back without waiting
+/// for the periodic pass, and one pass is enough when nothing fails.
+#[tokio::test]
+async fn a_retired_segment_is_followed_by_a_snapshot_without_the_periodic_pass() {
+    let dir = TempDir::new().unwrap();
+    let (vlog, target) = store_with_a_dead_segment(&dir).await;
+    let indexes = RwLock::new(HashMap::new());
+    let mut written = HashMap::new();
+    let (_keep, mut stop) = tokio::sync::watch::channel(false);
+
+    let (attempts, _) = tokio::join!(
+        async {
+            vlog.segment_retired().await;
+            snapshot_after_retirement(&vlog, &indexes, dir.path(), 0, &mut written, SOON, &mut stop)
+                .await
+        },
+        async {
+            vlog.compact_segment(target).await.unwrap();
+        }
+    );
+
+    assert_eq!(attempts, 1);
+    assert!(vlog.snapshot_is_current());
+    assert!(
+        skeg_core::snapshot::read(dir.path()).is_some(),
+        "the snapshot is on disk and valid again"
+    );
+}
+
+/// A pass that fails is tried again, a bounded number of times: the periodic
+/// pass stays the fallback, and a disk that refuses is not hammered.
+#[tokio::test]
+async fn a_failed_snapshot_after_a_retirement_is_retried_a_bounded_number_of_times() {
+    let dir = TempDir::new().unwrap();
+    let (vlog, target) = store_with_a_dead_segment(&dir).await;
+    let indexes = RwLock::new(HashMap::new());
+    let mut written = HashMap::new();
+    let (_keep, mut stop) = tokio::sync::watch::channel(false);
+
+    let attempts = {
+        let _armed = skeg_core::snapshot::fail_after::bytes(dir.path(), 0);
+        let (attempts, _) = tokio::join!(
+            async {
+                vlog.segment_retired().await;
+                snapshot_after_retirement(
+                    &vlog,
+                    &indexes,
+                    dir.path(),
+                    0,
+                    &mut written,
+                    SOON,
+                    &mut stop,
+                )
+                .await
+            },
+            async {
+                vlog.compact_segment(target).await.unwrap();
+            }
+        );
+        attempts
+    };
+
+    assert_eq!(attempts, RETIRED_SNAPSHOT_ATTEMPTS);
+    assert!(!vlog.snapshot_is_current());
+    vlog.write_snapshot_if_changed().await.unwrap();
+    assert!(vlog.snapshot_is_current(), "the periodic pass still mends it");
+}
+
+/// The running shard writes the snapshot again soon after a reclaim retired a
+/// segment, without the periodic tick: the regular interval is minutes.
+#[tokio::test]
+async fn a_reclaim_on_a_running_shard_is_followed_by_a_new_snapshot() {
+    const TENANT: u128 = 9;
+    let dir = TempDir::new().unwrap();
+    let shards = ShardSet::open(dir.path(), 1).unwrap();
+    let mut k = TENANT.to_le_bytes().to_vec();
+    k.extend_from_slice(b"subject/doc");
+    shards
+        .set_scoped(&k, b"secret", skeg_core::Durability::Kernel, TENANT, None)
+        .await
+        .unwrap();
+    for i in 0u32..50 {
+        let mut fk = TENANT.to_le_bytes().to_vec();
+        fk.extend_from_slice(format!("filler/{i}").as_bytes());
+        shards
+            .set_scoped(&fk, b"x", skeg_core::Durability::Kernel, TENANT, None)
+            .await
+            .unwrap();
+    }
+    shards
+        .erase_prefix(TENANT, b"subject/", skeg_core::Durability::Kernel)
+        .await
+        .unwrap();
+    shards.write_snapshot_and_payload_indexes().await;
+    let path = skeg_core::snapshot::snapshot_path(&dir.path().join("shard-0"));
+    let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+    let freed = shards.reclaim().await.unwrap();
+    assert!(freed > 0, "this fixture has to retire a segment");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let rewritten = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|m| m > before);
+        if rewritten && skeg_core::snapshot::read(&dir.path().join("shard-0")).is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the snapshot a reclaim removed was not written again"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A shard that stops while the snapshot owed after a retirement is waiting
+/// out its delay makes no pass and says so, so its loop can end.
+#[tokio::test]
+async fn a_stop_during_the_delay_ends_the_pass_without_writing() {
+    let dir = TempDir::new().unwrap();
+    let (vlog, _) = store_with_a_dead_segment(&dir).await;
+    let indexes = RwLock::new(HashMap::new());
+    let mut written = HashMap::new();
+    let (tx, mut stop) = tokio::sync::watch::channel(false);
+    tx.send(true).unwrap();
+
+    let passes = snapshot_after_retirement(
+        &vlog,
+        &indexes,
+        dir.path(),
+        0,
+        &mut written,
+        Duration::from_secs(3600),
+        &mut stop,
+    )
+    .await;
+    assert_eq!(passes, 0);
+}
