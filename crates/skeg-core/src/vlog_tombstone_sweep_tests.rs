@@ -185,3 +185,59 @@ async fn the_share_of_tombstones_is_what_a_reclaim_brings_to_nothing() {
     v.reclaim_all_dead().await.unwrap();
     assert_eq!(v.tombstone_bytes().0, 0);
 }
+
+#[test]
+fn a_sweep_drops_what_was_stamped_before_the_reclaim_and_keeps_what_came_after() {
+    let mut tally = ReclaimTally::reclaim();
+    tally.sweep_before = Some(100);
+    assert!(
+        !tally.carries_tombstone(false, b"gone", 99, 1, 0),
+        "a tombstone older than the reclaim, for a key still deleted, buries nothing"
+    );
+    assert!(
+        tally.carries_tombstone(false, b"gone", 100, 1, 0),
+        "stamped at the reclaim's start: its value may be in a segment never read"
+    );
+    assert!(
+        tally.carries_tombstone(false, b"gone", 5_000, 9, 0),
+        "a delete made while the reclaim ran keeps its tombstone"
+    );
+    assert!(
+        !tally.carries_tombstone(true, b"back", 5_000, 9, 0),
+        "a key that came back needs no tombstone, whenever it was stamped"
+    );
+}
+
+#[test]
+fn outside_a_sweep_the_newest_tombstone_of_a_deleted_key_is_still_carried() {
+    let mut tally = ReclaimTally::reclaim();
+    tally.note_tombstone(b"gone", 10, 1, 0);
+    tally.note_tombstone(b"gone", 20, 2, 0);
+    assert!(tally.carries_tombstone(false, b"gone", 20, 2, 0));
+    assert!(!tally.carries_tombstone(false, b"gone", 10, 1, 0));
+}
+
+#[tokio::test]
+async fn a_key_deleted_while_a_reclaim_runs_stays_deleted() {
+    let dir = TempDir::new().unwrap();
+    let v = deleted_thrice_in_four(dir.path()).await;
+    // The first half has run; a kept key is deleted before the second does:
+    // its value is on disk and its tombstone is newer than the reclaim.
+    let (mut tally, started_at) = v.reclaim_rewrite().await.unwrap();
+    // The values the rewrite kept are in a segment of their own, so that the
+    // delete's tombstone lands in another: a sweep that took the tombstone
+    // without the value leaves the value to come back.
+    v.maybe_rotate(SEGMENT).await.unwrap();
+    assert!(v.del(&key(0), Durability::Relaxed).await.unwrap());
+    v.reclaim_sweep(&mut tally, started_at).await.unwrap();
+    v.flush().await.unwrap();
+    let copy = TempDir::new().unwrap();
+    copy_dir(dir.path(), copy.path());
+    let mut expected = want();
+    expected.remove(&key(0));
+    assert_eq!(
+        recovered_from_the_log(copy.path()).await,
+        expected,
+        "the delete made during the reclaim was swept with the rest"
+    );
+}

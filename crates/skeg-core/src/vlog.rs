@@ -4425,6 +4425,17 @@ impl VLog {
     }
 
     async fn reclaim_all_dead_with(&self, sweep_tombstones: bool) -> Result<ReclaimStats> {
+        let (mut tally, started_at) = self.reclaim_rewrite().await?;
+        if sweep_tombstones {
+            self.reclaim_sweep(&mut tally, started_at).await?;
+        }
+        Ok(tally.stats())
+    }
+
+    /// The first half of a reclaim: every dead value in the segments there
+    /// are when it starts is read, and the segments that hold one rewritten
+    /// without it. Returns what it decided and the clock it started at.
+    async fn reclaim_rewrite(&self) -> Result<(ReclaimTally, u64)> {
         self.refuse_if_read_only()?;
         // Seal the active segment so its own dead bytes become compactable
         // (the active segment is never a compaction candidate). A huge
@@ -4479,23 +4490,25 @@ impl VLog {
             // returns no receipt for them.
             self.compact_segment_counted(id, &mut tally).await?;
         }
-        // Every dead value the targets held is gone, and the removals are
-        // durable: the tombstones left for keys that stay deleted bury
-        // nothing, and each one carried forward is a key recovery has to
-        // hold for as long as the store lives. A failure above never gets
-        // here, so a value still on disk keeps its tombstone.
-        if !sweep_tombstones {
-            return Ok(tally.stats());
-        }
+        Ok((tally, started_at))
+    }
+
+    /// The second half: every dead value the first half found is gone, and
+    /// the removals are durable, so a tombstone stamped before `started_at`,
+    /// for a key that stays deleted, buries nothing. Each one carried forward
+    /// is a key a recovery has to hold for as long as the store lives. It
+    /// runs only after the first half returned: a failure there leaves a
+    /// value on disk, and its tombstone with it.
+    async fn reclaim_sweep(&self, tally: &mut ReclaimTally, started_at: u64) -> Result<()> {
         self.maybe_rotate(self.inner.max_seg_size).await?;
         tally.sweep_before = Some(started_at);
         let mut sweep = self.reclaim_targets();
         sweep.retain(|&id| self.may_hold_a_tombstone(id));
         sweep.sort_unstable_by(|a, b| b.cmp(a));
         for id in sweep {
-            self.compact_segment_counted(id, &mut tally).await?;
+            self.compact_segment_counted(id, tally).await?;
         }
-        Ok(tally.stats())
+        Ok(())
     }
 
     /// Tombstone bytes and total bytes of the sealed segments this process has
@@ -11009,10 +11022,10 @@ mod tests {
         }
         v.flush().await.unwrap();
 
-        let first = v.reclaim_all_dead_stats().await.unwrap();
+        let first = v.reclaim_rewrite_phase_stats().await.unwrap();
         assert!(first.reclaimed_bytes > 0, "{first:?}");
 
-        let second = v.reclaim_all_dead_stats().await.unwrap();
+        let second = v.reclaim_rewrite_phase_stats().await.unwrap();
         assert_eq!(second.reclaimed_bytes, 0, "{second:?}");
         assert_eq!(second.completed_segments, 0, "{second:?}");
 
@@ -11021,7 +11034,7 @@ mod tests {
         // and is reported as work.
         drop(v);
         let v = VLog::open_with_max_segment(dir.path(), 256).await.unwrap();
-        let reopened = v.reclaim_all_dead_stats().await.unwrap();
+        let reopened = v.reclaim_rewrite_phase_stats().await.unwrap();
         assert_eq!(reopened.reclaimed_bytes, 0, "{reopened:?}");
         assert_eq!(reopened.completed_segments, 0, "{reopened:?}");
         assert!(
