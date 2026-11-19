@@ -193,3 +193,129 @@ fn winners_past_their_limit_say_so_and_stop_growing() {
         .unwrap();
     assert_eq!(winners.len(), held, "an overflowed table takes no more");
 }
+
+/// A credit that lends up to `cap` bytes in all and records the most it held at once.
+struct Lender {
+    cap: u64,
+    asked_most: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Loans opened and not yet dropped.
+    open_loans: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Resizes asked of the loans, granted or not.
+    asks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct Loan {
+    cap: u64,
+    asked_most: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    open_loans: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    asks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for Loan {
+    fn drop(&mut self) {
+        self.open_loans.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl ScanLoan for Loan {
+    fn resize(&mut self, bytes: u64) -> std::io::Result<()> {
+        self.asks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if bytes > self.cap {
+            return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "no room"));
+        }
+        self.asked_most.fetch_max(bytes, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+fn lent_by(lender: &Lender) -> SharedTenantDisk {
+    let disk = new_shared_disk();
+    let (cap, asked_most, open_loans, asks) = (lender.cap, lender.asked_most.clone(), lender.open_loans.clone(), lender.asks.clone());
+    disk.lock().set_scan_credit(std::sync::Arc::new(move || {
+        open_loans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::new(Loan { cap, asked_most: asked_most.clone(), open_loans: open_loans.clone(), asks: asks.clone() }) as Box<dyn ScanLoan>
+    }));
+    disk
+}
+
+#[tokio::test]
+async fn a_scan_asks_its_credit_for_what_it_holds_and_not_for_its_limit() {
+    let dir = TempDir::new().unwrap();
+    churned(dir.path()).await;
+    let lender = Lender { cap: u64::MAX, asked_most: Default::default(), open_loans: Default::default(), asks: Default::default() };
+    let disk = lent_by(&lender);
+    let v = VLog::open_shared_mode(dir.path(), SEGMENT, disk, false, None).await.unwrap();
+    let asked = lender.asked_most.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(asked > 0, "a scan that holds a table asked for nothing");
+    assert!(
+        asked < 256 * 1024,
+        "{asked} bytes asked for a store of 340 keys: the default limit is {DEFAULT_SCAN_LIMIT}"
+    );
+    assert_eq!(v.recovery_cost().passes, 1);
+}
+
+#[tokio::test]
+async fn a_credit_that_lends_little_makes_the_scan_take_more_passes_to_the_same_index() {
+    let dir = TempDir::new().unwrap();
+    churned(dir.path()).await;
+    let want = state(&open_limited(dir.path(), None).await.unwrap()).await;
+    let lender = Lender { cap: 24 * 1024, asked_most: Default::default(), open_loans: Default::default(), asks: Default::default() };
+    let v = VLog::open_shared_mode(dir.path(), SEGMENT, lent_by(&lender), false, None)
+        .await
+        .unwrap();
+    assert!(v.recovery_cost().passes > 1, "{:?}", v.recovery_cost());
+    assert!(lender.asked_most.load(std::sync::atomic::Ordering::SeqCst) <= 24 * 1024 + 4096);
+    assert_eq!(state(&v).await, want);
+}
+
+#[tokio::test]
+async fn a_credit_that_lends_nothing_refuses_the_open_with_its_numbers() {
+    let dir = TempDir::new().unwrap();
+    churned(dir.path()).await;
+    let lender = Lender { cap: 0, asked_most: Default::default(), open_loans: Default::default(), asks: Default::default() };
+    let Err(refused) = VLog::open_shared_mode(dir.path(), SEGMENT, lent_by(&lender), false, None).await else {
+        panic!("the open went on with no memory lent");
+    };
+    let Error::Io(e) = refused else { panic!("{refused:?}") };
+    assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory);
+    assert!(e.to_string().contains("recovery refused"), "{e}");
+}
+
+#[tokio::test]
+async fn a_loan_is_given_back_whether_the_open_succeeds_or_is_refused() {
+    let dir = TempDir::new().unwrap();
+    churned(dir.path()).await;
+    for cap in [u64::MAX, 24 * 1024, 0] {
+        let lender = Lender { cap, asked_most: Default::default(), open_loans: Default::default(), asks: Default::default() };
+        let opened = VLog::open_shared_mode(dir.path(), SEGMENT, lent_by(&lender), false, None).await;
+        assert_eq!(opened.is_ok(), cap != 0, "cap {cap}");
+        // The store stays open: what the scan held is not the store's to keep.
+        assert_eq!(
+            lender.open_loans.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "cap {cap}: the loan was still held after the open ({})",
+            if opened.is_ok() { "opened" } else { "refused" }
+        );
+        drop(opened);
+    }
+}
+
+#[tokio::test]
+async fn a_loan_grows_by_doubling_and_not_by_the_key() {
+    let dir = TempDir::new().unwrap();
+    {
+        let v = VLog::open_with_max_segment(dir.path(), SEGMENT).await.unwrap();
+        for i in 0..4000 {
+            v.set(&key(i), b"v", Durability::Relaxed).await.unwrap();
+        }
+        v.flush().await.unwrap();
+    }
+    let lender = Lender { cap: u64::MAX, asked_most: Default::default(), open_loans: Default::default(), asks: Default::default() };
+    let v = VLog::open_shared_mode(dir.path(), SEGMENT, lent_by(&lender), false, None).await.unwrap();
+    assert_eq!(v.recovery_cost().passes, 1);
+    let asks = lender.asks.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        (2..=12).contains(&asks),
+        "{asks} asks for a table of 4000 keys: it is asked for by doubling, a few times"
+    );
+}

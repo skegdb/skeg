@@ -119,10 +119,8 @@ async fn the_counters_follow_the_work_and_only_the_work() {
 
     // A verification scan is work too.  After a restart every segment that
     // holds a tombstone is deliberately read once to decide whether the key
-    // came back before shutdown.  When the tombstone is still needed, the
-    // source is left in place and no bytes are reclaimed, but the bytes read
-    // must still advance the scan counter: otherwise the advertised scan
-    // amplification hides exactly the restart cost it documents.
+    // came back before shutdown, and those bytes are counted as the reclaim
+    // reports them.
     let tomb_dir = TempDir::new().unwrap();
     let tombs = VLog::open_with_max_segment(tomb_dir.path(), 256)
         .await
@@ -138,24 +136,55 @@ async fn the_counters_follow_the_work_and_only_the_work() {
             .unwrap()
     );
     tombs.flush().await.unwrap();
-    let first = tombs.reclaim_all_dead_stats().await.unwrap();
-    assert!(first.reclaimed_bytes > 0, "fixture must remove the value");
     drop(tombs);
 
     let tombs = VLog::open_with_max_segment(tomb_dir.path(), 256)
         .await
         .unwrap();
-    let before_verify = counters();
-    let verified = tombs.reclaim_all_dead_stats().await.unwrap();
-    let after_verify = counters();
-    assert_eq!(verified.reclaimed_bytes, 0, "the tombstone is still needed");
-    assert!(
-        after_verify.1 > before_verify.1,
-        "the post-restart tombstone verification read bytes but the scan counter did not move"
+    let before_sweep = counters();
+    let swept = tombs.reclaim_all_dead_stats().await.unwrap();
+    let scanned = counters().1 - before_sweep.1;
+    assert!(swept.reclaimed_bytes > 0, "the reclaim gives the value back");
+    assert!(swept.scanned_bytes > 0);
+    assert_eq!(
+        scanned, swept.scanned_bytes,
+        "the counter follows the bytes the reclaim reports reading"
     );
 
     #[cfg(feature = "failpoints")]
+    a_restart_verification_that_frees_nothing_is_still_counted().await;
+    #[cfg(feature = "failpoints")]
     a_pass_that_fails_part_way_credits_only_what_finished().await;
+}
+
+/// Needs `--features failpoints`, which also compiles in the rewrite half of
+/// a reclaim on its own: the only way to keep a tombstone that is still
+/// needed, since a full reclaim sweeps it. After a restart its segment is
+/// read once, nothing is freed, and the bytes read still advance the counter.
+#[cfg(feature = "failpoints")]
+async fn a_restart_verification_that_frees_nothing_is_still_counted() {
+    let dir = TempDir::new().unwrap();
+    let v = VLog::open_with_max_segment(dir.path(), 256).await.unwrap();
+    v.set(b"still-deleted", b"value", Durability::Kernel)
+        .await
+        .unwrap();
+    assert!(v.del(b"still-deleted", Durability::Kernel).await.unwrap());
+    v.flush().await.unwrap();
+    let first = v.reclaim_rewrite_phase_stats().await.unwrap();
+    assert!(first.reclaimed_bytes > 0, "fixture must remove the value");
+    drop(v);
+
+    let v = VLog::open_with_max_segment(dir.path(), 256).await.unwrap();
+    let before = counters();
+    let verified = v.reclaim_rewrite_phase_stats().await.unwrap();
+    let delta = counters().1 - before.1;
+    assert_eq!(verified.reclaimed_bytes, 0, "the tombstone is still needed");
+    assert!(
+        v.tombstone_bytes().0 > 0,
+        "the verification must have found the tombstone it kept"
+    );
+    assert!(delta > 0, "the verification read bytes the counter missed");
+    assert_eq!(delta, verified.scanned_bytes);
 }
 
 /// Needs `--features failpoints`: arming the unlink failure is what makes

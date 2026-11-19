@@ -637,7 +637,7 @@ impl RecordMetaCache {
 /// what the entry carries is compared through the record, read or remembered.
 /// Transferring the result is a move, not a copy into a second table of the
 /// same size.
-struct RecoveryWinners {
+struct RecoveryWinners<'a> {
     winners: AHashMap<Vec<u8>, IndexEntry>,
     meta: RecordMetaCache,
     /// The most bytes the table, its keys and the cache may hold, with the
@@ -648,6 +648,9 @@ struct RecoveryWinners {
     key_bytes: u64,
     peak: u64,
     overflow: bool,
+    /// Asked, with the bytes the table would then need, before a key is
+    /// refused for want of room: the new limit when it can be had.
+    extend: Option<Box<dyn FnMut(u64) -> Option<u64> + 'a>>,
     /// What the comparisons cost, for the caller to report: records re-read,
     /// the bytes those reads moved, and the lookups the cache answered instead.
     reads: u64,
@@ -697,7 +700,7 @@ pub struct RecoveryCost {
     pub scanned_bytes: u64,
 }
 
-impl RecoveryWinners {
+impl<'a> RecoveryWinners<'a> {
     fn new(meta_slots: usize) -> Self {
         Self {
             winners: AHashMap::new(),
@@ -706,6 +709,7 @@ impl RecoveryWinners {
             key_bytes: 0,
             peak: 0,
             overflow: false,
+            extend: None,
             reads: 0,
             read_bytes: 0,
             hits: 0,
@@ -714,6 +718,12 @@ impl RecoveryWinners {
 
     fn set_limit(&mut self, bytes: u64) {
         self.limit = bytes;
+    }
+
+    /// Let the table's limit grow, by what `ask` is lent, rather than start
+    /// at a limit that is only a ceiling.
+    fn set_extend(&mut self, ask: impl FnMut(u64) -> Option<u64> + 'a) {
+        self.extend = Some(Box::new(ask));
     }
 
     /// Whether a key was refused for want of room: what this table holds is
@@ -811,8 +821,13 @@ impl RecoveryWinners {
                 }
                 let projected = self.projected(key.len());
                 if projected > self.limit {
-                    self.overflow = true;
-                    return Ok(());
+                    match self.extend.as_mut().and_then(|ask| ask(projected)) {
+                        Some(limit) if projected <= limit => self.limit = limit,
+                        _ => {
+                            self.overflow = true;
+                            return Ok(());
+                        }
+                    }
                 }
                 self.peak = self.peak.max(projected);
                 self.key_bytes += key_block_bytes(key.len());
@@ -1581,14 +1596,24 @@ pub struct TenantDisk {
     scan_credit: Option<ScanCredit>,
 }
 
-/// Lends a full scan the bytes it asks for, or refuses; what it returns is
-/// held until the scan is over. The shards of a set open at once and the
-/// source is shared by them, so what they hold together is what it lends.
-pub type ScanCredit =
-    Arc<dyn Fn(u64) -> std::io::Result<Box<dyn std::any::Any + Send>> + Send + Sync>;
+/// What a full scan holds on loan: the bytes it has asked for in all, given
+/// back when the loan is dropped.
+pub trait ScanLoan: Send {
+    /// Hold `bytes` in all, more or fewer than before. An error refuses the
+    /// growth and leaves what was held as it was.
+    ///
+    /// # Errors
+    ///
+    /// The lender has no room for `bytes`.
+    fn resize(&mut self, bytes: u64) -> std::io::Result<()>;
+}
 
-/// The least a full scan is lent before the open is refused.
-const SCAN_FLOOR: u64 = 1 << 20;
+/// Opens a loan for one full scan. The shards of a set open at once and the
+/// source is shared by them, so what they hold together is what it lends.
+pub type ScanCredit = Arc<dyn Fn() -> Box<dyn ScanLoan> + Send + Sync>;
+
+/// The smallest step the loan grows by.
+const SCAN_STEP: u64 = 64 << 10;
 
 /// What a full-scan recovery may hold for its winners when nobody says.
 pub const DEFAULT_SCAN_LIMIT: u64 = 1 << 30;
@@ -2706,25 +2731,12 @@ impl VLog {
                 let disk = tenant_disk.lock();
                 (disk.scan_limit(), disk.scan_max_passes(), disk.scan_credit.clone())
             };
-            // Asked for in halves until it is lent, and held to the end of the
-            // scan: what the scan may use is what the process could spare.
-            let (limit, _lent) = match credit {
-                None => (wanted, None),
-                Some(credit) => {
-                    let mut ask = wanted;
-                    loop {
-                        match credit(ask) {
-                            Ok(lent) => break (ask, Some(lent)),
-                            Err(_) if ask / 2 >= SCAN_FLOOR => ask /= 2,
-                            Err(e) => {
-                                return Err(scan_refused(format!(
-                                    "the memory the recovery may use is not there, not even {SCAN_FLOOR} bytes: {e}"
-                                )));
-                            }
-                        }
-                    }
-                }
-            };
+            // The loan grows with what the scan holds, never to its ceiling:
+            // `wanted` is the most it may be lent, not what is asked for, and
+            // a store that needs a few kilobytes asks for them. Held to the
+            // end of the scan.
+            let mut loan = credit.map(|open| open());
+            let granted = std::cell::Cell::new(0u64);
             let mut todo = vec![HashSlice::WHOLE];
             let mut live: Vec<(Vec<u8>, IndexEntry)> = Vec::new();
             let mut live_bytes = 0u64;
@@ -2737,7 +2749,7 @@ impl VLog {
                 cost.passes += 1;
                 if cost.passes > max_passes {
                     return Err(scan_refused(format!(
-                        "the log needed more than {max_passes} passes under a limit of {limit} bytes: \
+                        "the log needed more than {max_passes} passes under a limit of {wanted} bytes: \
                          raise the memory the recovery may use or reduce the log with a reclaim"
                     )));
                 }
@@ -2745,7 +2757,31 @@ impl VLog {
                 // make take, before this share's table asks for anything.
                 let set_aside = live_bytes.saturating_add(table_bytes_for(live.len()));
                 let mut winners = RecoveryWinners::new(RECOVERY_META_SLOTS);
-                winners.set_limit(limit.saturating_sub(set_aside));
+                match loan.as_mut() {
+                    None => winners.set_limit(wanted.saturating_sub(set_aside)),
+                    Some(loan) => {
+                        winners.set_limit(granted.get().saturating_sub(set_aside));
+                        let granted = &granted;
+                        winners.set_extend(move |needed| {
+                            // What is held already, what the table would need,
+                            // and room to grow by doubling so that the asking
+                            // is a few times, not once a key.
+                            let total = set_aside.saturating_add(needed);
+                            let ask = total
+                                .max(granted.get().saturating_mul(2))
+                                .max(SCAN_STEP)
+                                .min(wanted);
+                            if ask < total {
+                                return None;
+                            }
+                            // The room to grow by when it is lent, what the
+                            // table needs when only that is.
+                            let got = [ask, total].into_iter().find(|&bytes| loan.resize(bytes).is_ok())?;
+                            granted.set(got);
+                            Some(got - set_aside)
+                        });
+                    }
+                }
                 for seg in &read_segments {
                     // Counted again by every pass: a pass that stops early
                     // leaves partial numbers that the pass after it replaces.
@@ -2835,15 +2871,15 @@ impl VLog {
                     // but a limit with no room left beside what is held.
                     if winners.len() == 0 {
                         return Err(scan_refused(format!(
-                            "the live index alone needs {set_aside} bytes after {} keys, and the limit of {limit} \
-                             leaves {} for the next share: raise the memory the recovery may use",
+                            "the live index alone needs {set_aside} bytes after {} keys, and of the limit of {wanted} \
+                             {} bytes are lent: not room for the next share. Raise the memory the recovery may use",
                             live.len(),
-                            limit.saturating_sub(set_aside)
+                            granted.get(),
                         )));
                     }
                     let Some((low, high)) = slice.halves() else {
                         return Err(scan_refused(format!(
-                            "{} keys of one hash prefix do not fit a limit of {limit} bytes",
+                            "{} keys of one hash prefix do not fit a limit of {wanted} bytes",
                             winners.len()
                         )));
                     };
@@ -2854,7 +2890,7 @@ impl VLog {
                 if slice == HashSlice::WHOLE {
                     // One pass held everything: the table is the index, moved
                     // and then given back whatever room the tombstones made.
-                    winners_index = Some(winners.finish(limit.saturating_sub(set_aside)));
+                    winners_index = Some(winners.finish(wanted.saturating_sub(set_aside)));
                 } else {
                     winners.finish_into(&mut live, &mut live_bytes);
                 }
@@ -4418,9 +4454,10 @@ impl VLog {
 
     /// The reclaim without its closing sweep: every dead value gone, and
     /// each deleted key's newest tombstone still carried. What the tests
-    /// of that choice read.
-    #[cfg(test)]
-    async fn reclaim_rewrite_phase_stats(&self) -> Result<ReclaimStats> {
+    /// of that choice read; tests outside the crate reach it through the
+    /// `failpoints` feature.
+    #[cfg(any(test, feature = "failpoints"))]
+    pub async fn reclaim_rewrite_phase_stats(&self) -> Result<ReclaimStats> {
         self.reclaim_all_dead_with(false).await
     }
 

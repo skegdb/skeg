@@ -202,6 +202,26 @@ pub(in crate::shard) async fn idle_maintenance_sweep_of(
 // compaction and snapshots: the `--mode serve` path over an offline-built
 // index.
 #[allow(clippy::needless_pass_by_value)]
+/// A full scan's loan of the governor's memory: the reservation it holds, grown
+/// as the scan asks and returned when the scan is over.
+struct GovernorLoan {
+    memory: Arc<crate::memory::MemoryGovernor>,
+    held: Option<crate::memory::MemoryReservation>,
+}
+
+impl skeg_core::ScanLoan for GovernorLoan {
+    fn resize(&mut self, bytes: u64) -> std::io::Result<()> {
+        let refused = |why| std::io::Error::new(std::io::ErrorKind::OutOfMemory, why);
+        match self.held.as_mut() {
+            Some(held) => held.resize(bytes).map_err(refused),
+            None => {
+                self.held = Some(self.memory.try_reserve(bytes).map_err(refused)?);
+                Ok(())
+            }
+        }
+    }
+}
+
 pub(super) fn run_shard(
     shard_id: usize,
     dir: PathBuf,
@@ -293,17 +313,17 @@ pub(super) fn run_shard(
         // A full-scan recovery holds what the governor lends it: the shards
         // of a set open together, so what they hold together is what it
         // can spare, and an open that cannot be done within it is refused
-        // before the process runs out of memory.
-        {
+        // before the process runs out of memory. A conversion's destination
+        // is not asked: its open was measured and is charged to the
+        // conversion's own budget before it starts.
+        if !converting {
             let memory = Arc::clone(&memory);
-            disk_counter
-                .lock()
-                .set_scan_credit(Arc::new(move |bytes| {
-                    memory
-                        .try_reserve(bytes)
-                        .map(|credit| Box::new(credit) as Box<dyn std::any::Any + Send>)
-                        .map_err(|why| std::io::Error::new(std::io::ErrorKind::OutOfMemory, why))
-                }));
+            disk_counter.lock().set_scan_credit(Arc::new(move || {
+                Box::new(GovernorLoan {
+                    memory: Arc::clone(&memory),
+                    held: None,
+                }) as Box<dyn skeg_core::ScanLoan>
+            }));
         }
         let opened = match (read_only, lock) {
             (true, _) => VLog::open_read_only_with_shared_disk(&dir, disk_counter).await,
