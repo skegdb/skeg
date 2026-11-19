@@ -250,6 +250,49 @@ const RETIRED_SNAPSHOT_DELAY: Duration = if cfg!(test) {
     Duration::from_secs(30)
 };
 
+/// The least a reclaim for tombstones is worth asking for: below it the
+/// tombstones a recovery holds are too few to matter.
+const TOMBSTONE_RECLAIM_MIN_BYTES: u64 = if cfg!(test) { 1 } else { 64 << 20 };
+
+/// How long after one reclaim for tombstones the next may start.
+const TOMBSTONE_RECLAIM_INTERVAL: Duration = Duration::from_secs(600);
+
+/// What one turn of a shard's background compaction did.
+#[derive(Debug, PartialEq, Eq)]
+enum CompactionTurn {
+    /// A segment below the live ratio was rewritten and removed.
+    Compacted(u16),
+    /// Tombstones were a quarter of the log or more, and the reclaim that
+    /// takes out the ones that bury nothing ran.
+    Reclaimed,
+    Idle,
+}
+
+/// One turn of the compaction loop: the segment below the live ratio, if
+/// there is one; otherwise, when a quarter of what the shard has read is
+/// tombstones and the last reclaim for them is old enough, a reclaim.
+///
+/// The compactor alone cannot take a tombstone out - it cannot see every
+/// segment a key's older values may be in - so a store that deletes keys it
+/// never writes again keeps one tombstone for each, and every restart
+/// without a snapshot has to hold them.
+async fn compaction_turn(
+    vlog: &VLog,
+    last_reclaim: &mut Option<std::time::Instant>,
+) -> Result<CompactionTurn, skeg_core::Error> {
+    if let Some(segment) = vlog.maybe_compact().await? {
+        return Ok(CompactionTurn::Compacted(segment));
+    }
+    let (tombstones, used) = vlog.tombstone_bytes();
+    let due = last_reclaim.is_none_or(|at| at.elapsed() >= TOMBSTONE_RECLAIM_INTERVAL);
+    if due && tombstones >= TOMBSTONE_RECLAIM_MIN_BYTES && tombstones.saturating_mul(4) >= used {
+        *last_reclaim = Some(std::time::Instant::now());
+        vlog.reclaim_all_dead().await?;
+        return Ok(CompactionTurn::Reclaimed);
+    }
+    Ok(CompactionTurn::Idle)
+}
+
 /// Passes tried for one retirement, the delay apart, when writing fails. Past
 /// that the regular pass is the only retry: a disk that refuses is not asked
 /// again every half minute.
@@ -8358,6 +8401,8 @@ mod reshard_page_tests;
 #[path = "router_protocol_tests.rs"]
 mod router_protocol_tests;
 
+#[cfg(test)]
+mod compaction_turn_tests;
 #[cfg(test)]
 mod snapshot_tick_tests;
 

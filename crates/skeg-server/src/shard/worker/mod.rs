@@ -565,6 +565,7 @@ pub(super) fn run_shard(
                             .loops
                             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         background.spawn_local(async move {
+                            let mut last_reclaim: Option<std::time::Instant> = None;
                             loop {
                                 #[cfg(test)]
                                 tokio::select! {
@@ -583,8 +584,8 @@ pub(super) fn run_shard(
                                         break;
                                     }
                                 }
-                                match cvlog.maybe_compact().await {
-                                    Ok(Some(_seg_id)) => {
+                                match super::compaction_turn(&cvlog, &mut last_reclaim).await {
+                                    Ok(super::CompactionTurn::Compacted(_)) => {
                                         #[cfg(test)]
                                         compaction_tick
                                             .worked
@@ -593,7 +594,13 @@ pub(super) fn run_shard(
                                             skeg_telemetry::Counter::CompactionRunsTotal,
                                         );
                                     }
-                                    Ok(None) => { /* nothing to compact this tick */ }
+                                    Ok(super::CompactionTurn::Reclaimed) => {
+                                        #[cfg(test)]
+                                        compaction_tick
+                                            .worked
+                                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                    }
+                                    Ok(super::CompactionTurn::Idle) => { /* nothing to do this tick */ }
                                     Err(e) => {
                                         error!("shard {shard_id}: compaction failed: {e}");
                                     }

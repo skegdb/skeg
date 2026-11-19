@@ -4498,6 +4498,25 @@ impl VLog {
         Ok(tally.stats())
     }
 
+    /// Tombstone bytes and total bytes of the sealed segments this process has
+    /// read to their end: what a reclaim could bring to nothing, and what it
+    /// would have to read. A segment not read yet is in neither.
+    #[must_use]
+    pub fn tombstone_bytes(&self) -> (u64, u64) {
+        let active_id = self.inner.active.borrow().id;
+        self.inner
+            .read_segments
+            .borrow()
+            .iter()
+            .filter(|s| s.id != active_id && s.verified.get())
+            .fold((0u64, 0u64), |(tombs, used), s| {
+                (
+                    tombs.saturating_add(s.tombs.get()),
+                    used.saturating_add(s.used.get()),
+                )
+            })
+    }
+
     /// What this process knew of a segment's contents no longer holds: its
     /// counts are a reading's again, not a fact.
     fn unverify(&self, seg_id: u16) {

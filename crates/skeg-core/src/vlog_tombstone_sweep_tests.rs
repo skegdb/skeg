@@ -171,3 +171,17 @@ async fn a_key_written_again_after_its_delete_survives_the_drop_of_its_tombstone
     expected.insert(key(1));
     assert_eq!(recovered_from_the_log(dir.path()).await, expected);
 }
+
+#[tokio::test]
+async fn the_share_of_tombstones_is_what_a_reclaim_brings_to_nothing() {
+    let dir = TempDir::new().unwrap();
+    let v = deleted_thrice_in_four(dir.path()).await;
+    let (tombs, used) = v.tombstone_bytes();
+    assert!(tombs > 0 && used > tombs, "{tombs} of {used}");
+    assert!(
+        tombs * 4 > used,
+        "three keys in four deleted: a quarter of the log at least is tombstones ({tombs} of {used})"
+    );
+    v.reclaim_all_dead().await.unwrap();
+    assert_eq!(v.tombstone_bytes().0, 0);
+}
