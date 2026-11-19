@@ -36,6 +36,16 @@ async fn a_store_that_is_mostly_tombstones_is_reclaimed_by_a_turn() {
     let (before, _) = vlog.tombstone_bytes();
     assert!(before > 0);
     let mut last = None;
+    // The values of the deleted keys are dead in their segments, below the
+    // live ratio: that is the first thing a turn does, before any reclaim.
+    assert!(
+        matches!(
+            compaction_turn(&vlog, &mut last).await.unwrap(),
+            CompactionTurn::Compacted(_)
+        ),
+        "a segment below the live ratio waited for the reclaim"
+    );
+    assert!(last.is_none(), "a compaction armed the reclaim's interval");
     let mut turns = 0;
     // A turn compacts one segment below the ratio before it reclaims: the
     // loop gets to the reclaim on its own, within the segments there are.
@@ -47,6 +57,7 @@ async fn a_store_that_is_mostly_tombstones_is_reclaimed_by_a_turn() {
         }
     };
     assert!(reclaimed);
+    assert!(last.is_some(), "a reclaim did not arm its interval");
     assert_eq!(vlog.tombstone_bytes().0, 0, "the reclaim left tombstones");
     assert_eq!(vlog.len(), (KEYS / 4) as usize);
 }
@@ -67,17 +78,42 @@ async fn a_store_with_few_tombstones_is_left_to_the_compactor() {
     vlog.del(b"k00001", skeg_core::Durability::Relaxed)
         .await
         .unwrap();
-    vlog.flush().await.unwrap();
-    let mut last = None;
-    for _ in 0..4 {
-        assert!(
-            !matches!(
-                compaction_turn(&vlog, &mut last).await.unwrap(),
-                CompactionTurn::Reclaimed
-            ),
-            "one tombstone in a log of live values asked for a reclaim"
-        );
+    // Written over, so that the tombstone's segment is sealed: tombstones are
+    // counted in sealed segments only, and the share is what is under test.
+    for i in (0..KEYS).filter(|i| *i != 1) {
+        vlog.set(
+            format!("k{i:05}").as_bytes(),
+            b"live-again",
+            skeg_core::Durability::Relaxed,
+        )
+        .await
+        .unwrap();
     }
+    vlog.flush().await.unwrap();
+    let (tombstones, used) = vlog.tombstone_bytes();
+    assert!(
+        tombstones > 0 && tombstones * 4 < used,
+        "the fixture needs a sealed tombstone under a quarter of the log: {tombstones} of {used}"
+    );
+    let mut last = None;
+    // The compactor first: every segment below the live ratio goes, a turn
+    // at a time, and what is left is for the reclaim to refuse.
+    let mut turns = 0;
+    loop {
+        turns += 1;
+        assert!(turns < 64, "the compactor never ran out of segments");
+        match compaction_turn(&vlog, &mut last).await.unwrap() {
+            CompactionTurn::Compacted(_) => {}
+            CompactionTurn::Idle => break,
+            CompactionTurn::Reclaimed => {
+                panic!("one tombstone in a log of live values asked for a reclaim")
+            }
+        }
+    }
+    assert_eq!(
+        compaction_turn(&vlog, &mut last).await.unwrap(),
+        CompactionTurn::Idle
+    );
 }
 
 #[tokio::test]
