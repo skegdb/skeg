@@ -290,6 +290,21 @@ pub(super) fn run_shard(
         };
         #[cfg(test)]
         crate::shard::open_probe(&dir);
+        // A full-scan recovery holds what the governor lends it: the shards
+        // of a set open together, so what they hold together is what it
+        // can spare, and an open that cannot be done within it is refused
+        // before the process runs out of memory.
+        {
+            let memory = Arc::clone(&memory);
+            disk_counter
+                .lock()
+                .set_scan_credit(Arc::new(move |bytes| {
+                    memory
+                        .try_reserve(bytes)
+                        .map(|credit| Box::new(credit) as Box<dyn std::any::Any + Send>)
+                        .map_err(|why| std::io::Error::new(std::io::ErrorKind::OutOfMemory, why))
+                }));
+        }
         let opened = match (read_only, lock) {
             (true, _) => VLog::open_read_only_with_shared_disk(&dir, disk_counter).await,
             (false, Some(lock)) => {
@@ -308,6 +323,18 @@ pub(super) fn run_shard(
                 return Err(msg);
             }
         };
+        let recovery = vlog.recovery_cost();
+        if recovery.full_scan {
+            tracing::warn!(
+                shard = shard_id,
+                passes = recovery.passes,
+                peak_bytes = recovery.peak_bytes,
+                scanned_bytes = recovery.scanned_bytes,
+                rereads = recovery.rereads,
+                elapsed_ms = u64::try_from(recovery.elapsed.as_millis()).unwrap_or(u64::MAX),
+                "log recovered by a full scan: no usable snapshot"
+            );
+        }
         // Every maintenance job on this thread syncs this log before it
         // publishes: the rows it makes durable name payload blobs in it.
         super::maintenance::install_blob_log(&vlog, shard_id);

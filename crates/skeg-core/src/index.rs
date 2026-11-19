@@ -121,6 +121,12 @@ impl Index {
         self.map.remove(key).is_some()
     }
 
+    /// Keys the table can hold before it grows.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.map.capacity()
+    }
+
     /// Number of live entries.
     #[must_use]
     pub fn len(&self) -> usize {

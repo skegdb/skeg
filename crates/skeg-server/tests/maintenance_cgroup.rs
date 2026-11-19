@@ -1840,6 +1840,7 @@ mod the_measurement {
             cache_hits: 400,
             elapsed: std::time::Duration::from_millis(77),
             full_scan: true,
+            ..skeg_core::vlog::RecoveryCost::default()
         };
         let mut emitted: Vec<String> = Vec::new();
         let outcome = report_and_judge(

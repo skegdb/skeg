@@ -567,6 +567,10 @@ struct RecordMetaCache {
 }
 
 impl RecordMetaCache {
+    fn bytes(&self) -> u64 {
+        (self.slots.capacity() * std::mem::size_of::<(u64, u64, RecordKind)>()) as u64
+    }
+
     /// No record can live here: a position's low 32 bits are an offset into a
     /// segment, and its high bits a segment id.
     const EMPTY: u64 = u64::MAX;
@@ -636,11 +640,33 @@ impl RecordMetaCache {
 struct RecoveryWinners {
     winners: AHashMap<Vec<u8>, IndexEntry>,
     meta: RecordMetaCache,
+    /// The most bytes the table, its keys and the cache may hold, with the
+    /// transient the table's own growth costs: past it a key is not taken
+    /// and `overflowed` says so. `u64::MAX` is no limit.
+    limit: u64,
+    /// Heap bytes of the keys held, as the allocator rounds them.
+    key_bytes: u64,
+    peak: u64,
+    overflow: bool,
     /// What the comparisons cost, for the caller to report: records re-read,
     /// the bytes those reads moved, and the lookups the cache answered instead.
     reads: u64,
     read_bytes: u64,
     hits: u64,
+}
+
+/// Bytes of a hash table of `capacity` usable slots holding
+/// `(Vec<u8>, IndexEntry)`: eight buckets for every seven items it takes, a
+/// control byte beside each.
+fn table_bytes_for(capacity: usize) -> u64 {
+    let buckets = (capacity as u64).saturating_mul(8) / 7 + 1;
+    buckets.saturating_mul((std::mem::size_of::<(Vec<u8>, IndexEntry)>() + 1) as u64)
+}
+
+/// What the allocator hands out for a key of `len` bytes: the length and a
+/// header, to the next sixteen.
+fn key_block_bytes(len: usize) -> u64 {
+    ((len as u64) + 8).next_multiple_of(16)
 }
 
 /// What a recovery cost beyond the state it produced.
@@ -661,6 +687,14 @@ pub struct RecoveryCost {
     pub elapsed: std::time::Duration,
     /// True when the snapshot was abandoned and the whole log was read.
     pub full_scan: bool,
+    /// Times the log was read from its first byte: one unless the table that
+    /// holds the winners would not fit the scan's limit.
+    pub passes: u32,
+    /// The most bytes the scan held at once for its winners, the live entries
+    /// it had already set aside and the index it was about to build.
+    pub peak_bytes: u64,
+    /// Bytes of the log's records read, over all passes.
+    pub scanned_bytes: u64,
 }
 
 impl RecoveryWinners {
@@ -668,10 +702,54 @@ impl RecoveryWinners {
         Self {
             winners: AHashMap::new(),
             meta: RecordMetaCache::with_ceiling(meta_slots),
+            limit: u64::MAX,
+            key_bytes: 0,
+            peak: 0,
+            overflow: false,
             reads: 0,
             read_bytes: 0,
             hits: 0,
         }
+    }
+
+    fn set_limit(&mut self, bytes: u64) {
+        self.limit = bytes;
+    }
+
+    /// Whether a key was refused for want of room: what this table holds is
+    /// then not the winners of its share of the log.
+    fn overflowed(&self) -> bool {
+        self.overflow
+    }
+
+    /// The most bytes this table has held, growth included.
+    fn peak_bytes(&self) -> u64 {
+        self.peak
+    }
+
+    fn len(&self) -> usize {
+        self.winners.len()
+    }
+
+    /// Bytes of the table's slots at its present capacity.
+    fn table_bytes(&self) -> u64 {
+        table_bytes_for(self.winners.capacity())
+    }
+
+    /// What holding one more key of `key_len` bytes asks of the process: the
+    /// table, the key blocks and the cache as they would stand, and, when the
+    /// insert grows the table, the old slots and the new ones at once.
+    fn projected(&self, key_len: usize) -> u64 {
+        let table = self.table_bytes();
+        let transient = if self.winners.len() == self.winners.capacity() {
+            table.saturating_add(table_bytes_for(self.winners.capacity().max(3) * 2 + 1))
+        } else {
+            table
+        };
+        transient
+            .saturating_add(self.key_bytes)
+            .saturating_add(key_block_bytes(key_len))
+            .saturating_add(self.meta.bytes())
     }
 
     /// The timestamp of the record `entry` points at, from the cache or from
@@ -728,6 +806,16 @@ impl RecoveryWinners {
         let marked = Self::carry(entry, ts, kind);
         match self.winners.get(key) {
             None => {
+                if self.overflow {
+                    return Ok(());
+                }
+                let projected = self.projected(key.len());
+                if projected > self.limit {
+                    self.overflow = true;
+                    return Ok(());
+                }
+                self.peak = self.peak.max(projected);
+                self.key_bytes += key_block_bytes(key.len());
                 if ts >= RECOVERY_CARRIED_TS_LIMIT {
                     // A slot per key: what it remembers is each key's winner.
                     self.meta.grow_for(self.winners.len() as u64 + 1);
@@ -790,16 +878,80 @@ impl RecoveryWinners {
     }
 
     /// The index these winners make: tombstones dropped, the borrowed bit
-    /// cleared, the table moved rather than copied.
-    fn finish(mut self) -> Index {
+    /// cleared, the table moved rather than copied. The table is then cut to
+    /// the live entries when the room for the smaller table beside the larger
+    /// one is within `room`: the copy happens after the peak, never in it.
+    fn finish(mut self, room: u64) -> Index {
         self.winners
             .retain(|_, entry| entry._pad & RECOVERY_TOMBSTONE_FLAG == 0);
         for (key, entry) in &mut self.winners {
             entry.fingerprint = fingerprint(key);
             entry._pad = 0;
         }
+        let slack = self.winners.capacity() > self.winners.len() + self.winners.len() / 4;
+        let both = self
+            .table_bytes()
+            .saturating_add(table_bytes_for(self.winners.len()));
+        if slack && both <= room {
+            self.winners.shrink_to_fit();
+        }
         Index::from_map(self.winners)
     }
+
+    /// This table's live entries moved into `out`, the keys with them, and
+    /// their bytes added to `bytes`; the table, with its tombstones, is
+    /// dropped by the caller.
+    fn finish_into(mut self, out: &mut Vec<(Vec<u8>, IndexEntry)>, bytes: &mut u64) {
+        self.winners
+            .retain(|_, entry| entry._pad & RECOVERY_TOMBSTONE_FLAG == 0);
+        out.reserve(self.winners.len());
+        for (key, mut entry) in self.winners.drain() {
+            entry.fingerprint = fingerprint(&key);
+            entry._pad = 0;
+            *bytes += key_block_bytes(key.len())
+                + std::mem::size_of::<(Vec<u8>, IndexEntry)>() as u64;
+            out.push((key, entry));
+        }
+    }
+}
+
+/// A share of the keys by the top bits of their hash: `bits` of them equal to
+/// `prefix`. Every version of a key, tombstones included, hashes the same, so
+/// a share holds a key whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HashSlice {
+    bits: u8,
+    prefix: u64,
+}
+
+impl HashSlice {
+    const WHOLE: Self = Self { bits: 0, prefix: 0 };
+    /// Finer than this and a share is one hash prefix of that many bits: a
+    /// table that does not fit it is a limit nothing can meet.
+    const MAX_BITS: u8 = 32;
+
+    fn holds(self, key: &[u8]) -> bool {
+        self.bits == 0 || xxhash_rust::xxh3::xxh3_64(key) >> (64 - u32::from(self.bits)) == self.prefix
+    }
+
+    fn halves(self) -> Option<(Self, Self)> {
+        (self.bits < Self::MAX_BITS).then(|| {
+            let bits = self.bits + 1;
+            (
+                Self { bits, prefix: self.prefix << 1 },
+                Self { bits, prefix: (self.prefix << 1) | 1 },
+            )
+        })
+    }
+}
+
+/// A recovery that cannot be done within its limits: an `OutOfMemory` I/O
+/// error whose message says which limit and by how much.
+fn scan_refused(msg: String) -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::OutOfMemory,
+        format!("recovery refused: {msg}"),
+    ))
 }
 
 /// Ceiling on the memory one recovery will spend summarising the log after a
@@ -1420,12 +1572,61 @@ pub struct TenantDisk {
     credit: u64,
     /// After the table, so it goes after it.
     hold: Option<TableHold>,
+    /// What one shard's full-scan recovery may hold, and the passes over the
+    /// log it may take to stay under it; the defaults when unset.
+    scan_limit: Option<u64>,
+    scan_max_passes: Option<u32>,
+    /// Where a full scan asks for the bytes it holds, when something else
+    /// shares the process's memory with it.
+    scan_credit: Option<ScanCredit>,
 }
+
+/// Lends a full scan the bytes it asks for, or refuses; what it returns is
+/// held until the scan is over. The shards of a set open at once and the
+/// source is shared by them, so what they hold together is what it lends.
+pub type ScanCredit =
+    Arc<dyn Fn(u64) -> std::io::Result<Box<dyn std::any::Any + Send>> + Send + Sync>;
+
+/// The least a full scan is lent before the open is refused.
+const SCAN_FLOOR: u64 = 1 << 20;
+
+/// What a full-scan recovery may hold for its winners when nobody says.
+pub const DEFAULT_SCAN_LIMIT: u64 = 1 << 30;
+
+/// The most times a full-scan recovery may read the log when nobody says.
+pub const DEFAULT_SCAN_MAX_PASSES: u32 = 1024;
 
 /// What one tenant's entry costs in the table, per slot it has ALLOCATED.
 const TENANT_SLOT_BYTES: usize = std::mem::size_of::<(u128, u64)>() + 1;
 
 impl TenantDisk {
+    /// Bound what each shard's full-scan recovery holds for its winners, its
+    /// live entries and the index it builds, in bytes. The shards of one set
+    /// open together, so the caller divides what the process can spare by
+    /// their number.
+    pub fn set_scan_limit(&mut self, bytes: u64) {
+        self.scan_limit = Some(bytes);
+    }
+
+    /// Bound the passes a full-scan recovery may take over the log: each is a
+    /// read of every segment, and the number grows as the limit shrinks.
+    pub fn set_scan_max_passes(&mut self, passes: u32) {
+        self.scan_max_passes = Some(passes);
+    }
+
+    /// Make full-scan recoveries ask `credit` for what they hold.
+    pub fn set_scan_credit(&mut self, credit: ScanCredit) {
+        self.scan_credit = Some(credit);
+    }
+
+    fn scan_limit(&self) -> u64 {
+        self.scan_limit.unwrap_or(DEFAULT_SCAN_LIMIT)
+    }
+
+    fn scan_max_passes(&self) -> u32 {
+        self.scan_max_passes.unwrap_or(DEFAULT_SCAN_MAX_PASSES)
+    }
+
     /// The entries the table has room for, and the credit held for it.
     #[must_use]
     pub fn table(&self) -> (usize, u64) {
@@ -1667,6 +1868,12 @@ struct ReclaimTally {
     /// Whether a key was ever refused for want of room in that budget.
     ledger_capped: bool,
     stats: ReclaimStats,
+    /// Set for the sweep that ends a reclaim, once every dead value the
+    /// reclaim could see is gone: a tombstone stamped before this clock value,
+    /// for a key still deleted, buries nothing and is dropped rather than
+    /// carried. One stamped after it was written while the reclaim ran, and
+    /// the value it buries may be in a segment the reclaim never read.
+    sweep_before: Option<u64>,
     /// The four `skeg_reclaim_*` counters describe `SKEG.RECLAIM`. The
     /// periodic compactor calls the same code and has its own counters, so it
     /// records into `stats` and ticks nothing.
@@ -1683,6 +1890,7 @@ impl ReclaimTally {
             ledger_key_bytes: 0,
             ledger_capped: false,
             stats: ReclaimStats::default(),
+            sweep_before: None,
             counted: true,
         }
     }
@@ -1731,6 +1939,19 @@ impl ReclaimTally {
                     self.ledger_capped = true;
                 }
             }
+        }
+    }
+
+    /// Does the compaction carry this tombstone to the segment it writes?
+    /// `key_live` says the index holds the key again, which makes any
+    /// tombstone of it dead weight.
+    fn carries_tombstone(&self, key_live: bool, key: &[u8], ts: u64, seg: u16, off: u64) -> bool {
+        if key_live {
+            return false;
+        }
+        match self.sweep_before {
+            Some(before) => ts >= before,
+            None => self.is_kept_tombstone(key, ts, seg, off),
         }
     }
 
@@ -2469,77 +2690,189 @@ impl VLog {
             applied_snapshot = true;
         }
         if !applied_snapshot {
-            // Full scan: keep the highest-timestamp record per key, in the
-            // table the index itself will own.
-            let mut winners = RecoveryWinners::new(RECOVERY_META_SLOTS);
+            // Full scan: keep the highest-timestamp record per key.
+            //
+            // The winners of a share of the keys are held in one table, and
+            // the table keeps every key it meets, deleted ones included, until
+            // the share's whole log has been read. A log full of tombstones
+            // makes that table far larger than the index it produces, so the
+            // keys are taken in shares by the top bits of their hash, each
+            // share read through the whole log and reduced to its live entries
+            // before the next starts. A share whose table would pass the limit
+            // is split in two and read again; every version of a key, its
+            // tombstones and the batches it was written in, is in one share,
+            // so each share decides exactly what a single table would.
+            let (wanted, max_passes, credit) = {
+                let disk = tenant_disk.lock();
+                (disk.scan_limit(), disk.scan_max_passes(), disk.scan_credit.clone())
+            };
+            // Asked for in halves until it is lent, and held to the end of the
+            // scan: what the scan may use is what the process could spare.
+            let (limit, _lent) = match credit {
+                None => (wanted, None),
+                Some(credit) => {
+                    let mut ask = wanted;
+                    loop {
+                        match credit(ask) {
+                            Ok(lent) => break (ask, Some(lent)),
+                            Err(_) if ask / 2 >= SCAN_FLOOR => ask /= 2,
+                            Err(e) => {
+                                return Err(scan_refused(format!(
+                                    "the memory the recovery may use is not there, not even {SCAN_FLOOR} bytes: {e}"
+                                )));
+                            }
+                        }
+                    }
+                }
+            };
+            let mut todo = vec![HashSlice::WHOLE];
+            let mut live: Vec<(Vec<u8>, IndexEntry)> = Vec::new();
+            let mut live_bytes = 0u64;
+            let mut tail_settled = false;
+            let mut winners_index: Option<Index> = None;
             // A scan callback cannot return a failure, so the first one is
             // kept here and returned once the segment is done.
             let mut failure: Option<Error> = None;
-            for seg in &read_segments {
-                let id = seg.id;
-                let mut gate = BatchGate::default();
-                let (last_valid, read_to_end) = scan_file_to_end(&seg.file, 0, |offset, rec| {
-                    if rec.ts > max_ts {
-                        max_ts = rec.ts;
-                    }
-                    // The segment's logical length and its tombstone bytes,
-                    // counted on every path that reads it: a segment whose
-                    // mirror stayed at zero would never be a candidate
-                    // again, and its dead bytes would never come back.
-                    let padded = padded_record_size(rec.key.len(), rec.value.len()) as u64;
-                    seg.used.set(seg.used.get().saturating_add(padded));
-                    if rec.kind == RecordKind::Tombstone {
-                        seg.tombs.set(seg.tombs.get().saturating_add(padded));
-                    }
-                    gate.feed(offset, rec, |off, r| {
-                        if failure.is_some() || !keep.holds(&r.key) {
-                            return;
-                        }
-                        let entry = IndexEntry {
-                            fingerprint: fingerprint(&r.key),
-                            segment_id: id,
-                            _pad: 0,
-                            offset: off as u32,
-                            size: padded_record_size(r.key.len(), r.value.len()) as u32,
-                        };
-                        if let Err(why) = winners.offer(&r.key, entry, r.ts, r.kind, &read_segments)
-                        {
-                            failure = Some(why);
-                        }
-                    });
-                })?;
-                // A comparison that could not read the record it needed ends
-                // the open: recovery does not decide a winner it cannot see.
-                if let Some(why) = failure.take() {
-                    return Err(why);
+            while let Some(slice) = todo.pop() {
+                cost.passes += 1;
+                if cost.passes > max_passes {
+                    return Err(scan_refused(format!(
+                        "the log needed more than {max_passes} passes under a limit of {limit} bytes: \
+                         raise the memory the recovery may use or reduce the log with a reclaim"
+                    )));
                 }
-                // Read from the first byte to its end, so what it holds is
-                // established and a reclaim need not read it again to find
-                // out. A scan that stopped on an unreadable record with data
-                // after it established a prefix; the last segment of a
-                // writable open is cut to what was read just below.
-                seg.verified
-                    .set(read_to_end || (Some(id) == last_id && !read_only));
-                if Some(id) == last_id {
-                    // The end of the last COMPLETE batch, which is where the
-                    // log is safe to resume: truncating to the last valid
-                    // RECORD left an abandoned batch's members in front of the
-                    // next append, and that append then completed the batch.
-                    let safe_end = gate.safe_end(last_valid);
-                    if !read_only {
-                        seg.file.truncate_sync(safe_end)?;
-                        seg.file.preallocate_sync(max_seg_size)?;
-                        skeg_telemetry::tick_counter(skeg_telemetry::Counter::VlogPreallocations);
+                // What the entries already set aside and the index they will
+                // make take, before this share's table asks for anything.
+                let set_aside = live_bytes.saturating_add(table_bytes_for(live.len()));
+                let mut winners = RecoveryWinners::new(RECOVERY_META_SLOTS);
+                winners.set_limit(limit.saturating_sub(set_aside));
+                for seg in &read_segments {
+                    // Counted again by every pass: a pass that stops early
+                    // leaves partial numbers that the pass after it replaces.
+                    seg.used.set(0);
+                    seg.tombs.set(0);
+                }
+                for seg in &read_segments {
+                    let id = seg.id;
+                    let mut gate = BatchGate::default();
+                    let (last_valid, read_to_end) = scan_file_to_end(&seg.file, 0, |offset, rec| {
+                        if rec.ts > max_ts {
+                            max_ts = rec.ts;
+                        }
+                        // The segment's logical length and its tombstone bytes,
+                        // counted on every path that reads it: a segment whose
+                        // mirror stayed at zero would never be a candidate
+                        // again, and its dead bytes would never come back.
+                        let padded = padded_record_size(rec.key.len(), rec.value.len()) as u64;
+                        cost.scanned_bytes = cost.scanned_bytes.saturating_add(padded);
+                        seg.used.set(seg.used.get().saturating_add(padded));
+                        if rec.kind == RecordKind::Tombstone {
+                            seg.tombs.set(seg.tombs.get().saturating_add(padded));
+                        }
+                        gate.feed(offset, rec, |off, r| {
+                            if failure.is_some()
+                                || winners.overflowed()
+                                || !keep.holds(&r.key)
+                                || !slice.holds(&r.key)
+                            {
+                                return;
+                            }
+                            let entry = IndexEntry {
+                                fingerprint: fingerprint(&r.key),
+                                segment_id: id,
+                                _pad: 0,
+                                offset: off as u32,
+                                size: padded_record_size(r.key.len(), r.value.len()) as u32,
+                            };
+                            if let Err(why) =
+                                winners.offer(&r.key, entry, r.ts, r.kind, &read_segments)
+                            {
+                                failure = Some(why);
+                            }
+                        });
+                    })?;
+                    // A comparison that could not read the record it needed
+                    // ends the open: recovery does not decide a winner it
+                    // cannot see.
+                    if let Some(why) = failure.take() {
+                        return Err(why);
                     }
-                    active_used = Some(safe_end);
+                    // Read from the first byte to its end, so what it holds is
+                    // established and a reclaim need not read it again to find
+                    // out. A scan that stopped on an unreadable record with
+                    // data after it established a prefix; the last segment of
+                    // a writable open is cut to what was read just below.
+                    seg.verified
+                        .set(read_to_end || (Some(id) == last_id && !read_only));
+                    if Some(id) == last_id && !tail_settled {
+                        // The end of the last COMPLETE batch, which is where
+                        // the log is safe to resume: truncating to the last
+                        // valid RECORD left an abandoned batch's members in
+                        // front of the next append, and that append then
+                        // completed the batch.
+                        let safe_end = gate.safe_end(last_valid);
+                        if !read_only {
+                            seg.file.truncate_sync(safe_end)?;
+                            seg.file.preallocate_sync(max_seg_size)?;
+                            skeg_telemetry::tick_counter(
+                                skeg_telemetry::Counter::VlogPreallocations,
+                            );
+                        }
+                        active_used = Some(safe_end);
+                        tail_settled = true;
+                    }
+                    if winners.overflowed() {
+                        break;
+                    }
+                }
+                cost.peak_bytes = cost.peak_bytes.max(set_aside.saturating_add(winners.peak_bytes()));
+                cost.rereads += winners.reads;
+                cost.reread_bytes += winners.read_bytes;
+                cost.cache_hits += winners.hits;
+                if winners.overflowed() {
+                    // Not this share's winners: split it and read the halves.
+                    // A table that took no key at all is not a share too big
+                    // but a limit with no room left beside what is held.
+                    if winners.len() == 0 {
+                        return Err(scan_refused(format!(
+                            "the live index alone needs {set_aside} bytes after {} keys, and the limit of {limit} \
+                             leaves {} for the next share: raise the memory the recovery may use",
+                            live.len(),
+                            limit.saturating_sub(set_aside)
+                        )));
+                    }
+                    let Some((low, high)) = slice.halves() else {
+                        return Err(scan_refused(format!(
+                            "{} keys of one hash prefix do not fit a limit of {limit} bytes",
+                            winners.len()
+                        )));
+                    };
+                    todo.push(high);
+                    todo.push(low);
+                    continue;
+                }
+                if slice == HashSlice::WHOLE {
+                    // One pass held everything: the table is the index, moved
+                    // and then given back whatever room the tombstones made.
+                    winners_index = Some(winners.finish(limit.saturating_sub(set_aside)));
+                } else {
+                    winners.finish_into(&mut live, &mut live_bytes);
                 }
             }
-            // The winners ARE the index: no second table, no key copied.
-            cost.rereads = winners.reads;
-            cost.reread_bytes = winners.read_bytes;
-            cost.cache_hits = winners.hits;
             cost.full_scan = true;
-            index = winners.finish();
+            index = match winners_index {
+                Some(index) => index,
+                None => {
+                    // The entries of every share, in a table of exactly their
+                    // number: the vector and the table stand together, and
+                    // that is counted in the limit above.
+                    let mut map = AHashMap::with_capacity(live.len());
+                    for (key, entry) in live.drain(..) {
+                        map.insert(key, entry);
+                    }
+                    Index::from_map(map)
+                }
+            };
         }
 
         // Seed the per-segment live-bytes counters from the final index.
@@ -4080,6 +4413,18 @@ impl VLog {
     /// finished, because they really were, but no caller is handed an `Ok`
     /// describing a reclaim that did not complete.
     pub async fn reclaim_all_dead_stats(&self) -> Result<ReclaimStats> {
+        self.reclaim_all_dead_with(true).await
+    }
+
+    /// The reclaim without its closing sweep: every dead value gone, and
+    /// each deleted key's newest tombstone still carried. What the tests
+    /// of that choice read.
+    #[cfg(test)]
+    async fn reclaim_rewrite_phase_stats(&self) -> Result<ReclaimStats> {
+        self.reclaim_all_dead_with(false).await
+    }
+
+    async fn reclaim_all_dead_with(&self, sweep_tombstones: bool) -> Result<ReclaimStats> {
         self.refuse_if_read_only()?;
         // Seal the active segment so its own dead bytes become compactable
         // (the active segment is never a compaction candidate). A huge
@@ -4087,6 +4432,9 @@ impl VLog {
         // case it holds nothing to reclaim anyway.
         self.maybe_rotate(self.inner.max_seg_size).await?;
 
+        // What a tombstone stamped before this has to bury is on disk now and
+        // in the targets below; what is stamped after it is not this reclaim's.
+        let started_at = self.inner.clock.get();
         // The targets are fixed up front, so segments written by this pass's
         // own relocations are never picked and the loop cannot diverge.
         let targets = self.reclaim_targets();
@@ -4129,6 +4477,22 @@ impl VLog {
             // Each segment records its own work as it goes, so an error here
             // leaves the reads and writes that really happened counted, and
             // returns no receipt for them.
+            self.compact_segment_counted(id, &mut tally).await?;
+        }
+        // Every dead value the targets held is gone, and the removals are
+        // durable: the tombstones left for keys that stay deleted bury
+        // nothing, and each one carried forward is a key recovery has to
+        // hold for as long as the store lives. A failure above never gets
+        // here, so a value still on disk keeps its tombstone.
+        if !sweep_tombstones {
+            return Ok(tally.stats());
+        }
+        self.maybe_rotate(self.inner.max_seg_size).await?;
+        tally.sweep_before = Some(started_at);
+        let mut sweep = self.reclaim_targets();
+        sweep.retain(|&id| self.may_hold_a_tombstone(id));
+        sweep.sort_unstable_by(|a, b| b.cmp(a));
+        for id in sweep {
             self.compact_segment_counted(id, &mut tally).await?;
         }
         Ok(tally.stats())
@@ -4548,8 +4912,13 @@ impl VLog {
                     crate::scanning(|| {
                         crate::segment::for_each_record_in(&window.bytes, offset, |off, rec| {
                             if rec.kind == RecordKind::Tombstone
-                                && !(index.get(rec.key).is_none()
-                                    && tally.is_kept_tombstone(rec.key, rec.ts, seg_id, off))
+                                && !tally.carries_tombstone(
+                                    index.get(rec.key).is_some(),
+                                    rec.key,
+                                    rec.ts,
+                                    seg_id,
+                                    off,
+                                )
                             {
                                 a_tombstone_can_go = true;
                                 return std::ops::ControlFlow::Break(());
@@ -4590,8 +4959,13 @@ impl VLog {
                     crate::segment::for_each_record_in(&window.bytes, offset, |off, rec| {
                         let padded = padded_record_size(rec.key.len(), rec.value.len());
                         let moves = if rec.kind == RecordKind::Tombstone {
-                            index.get(rec.key).is_none()
-                                && tally.is_kept_tombstone(rec.key, rec.ts, seg_id, off)
+                            tally.carries_tombstone(
+                                index.get(rec.key).is_some(),
+                                rec.key,
+                                rec.ts,
+                                seg_id,
+                                off,
+                            )
                         } else {
                             index_points_at(&index, rec.key, seg_id, off)
                         };
@@ -5539,6 +5913,12 @@ mod backup_tests;
 #[cfg(test)]
 #[path = "vlog_counter_tests.rs"]
 mod counter_tests;
+#[cfg(test)]
+#[path = "vlog_bounded_recovery_tests.rs"]
+mod bounded_recovery_tests;
+#[cfg(test)]
+#[path = "vlog_tombstone_sweep_tests.rs"]
+mod tombstone_sweep_tests;
 #[cfg(test)]
 #[path = "vlog_crash_tests.rs"]
 mod crash_tests;
@@ -7440,7 +7820,7 @@ mod tests {
             model_offer(&mut model, &key, ts, dead);
         }
         assert_eq!(winners.reads, 0, "a comparison read the log");
-        let index = winners.finish();
+        let index = winners.finish(0);
         let live = model.values().filter(|(_, dead)| !dead).count();
         assert_eq!(index.len(), live);
         for (key, (_, dead)) in &model {
@@ -7981,7 +8361,7 @@ mod tests {
         }
         let before = crate::counting_allocator::live_bytes();
         crate::counting_allocator::reset_peak();
-        let index = std::hint::black_box(builder).finish();
+        let index = std::hint::black_box(builder).finish(0);
         let peak = crate::counting_allocator::peak_bytes();
         let after = crate::counting_allocator::live_bytes();
         assert_eq!(
@@ -8066,7 +8446,7 @@ mod tests {
                 .unwrap();
             }
             let (reads, hits) = (winners.reads, winners.hits);
-            let index = winners.finish();
+            let index = winners.finish(0);
             let mut keys: Vec<(Vec<u8>, IndexEntry)> = index
                 .iter()
                 .map(|(key, entry)| (key.to_vec(), *entry))
@@ -10035,7 +10415,7 @@ mod tests {
         assert!(v.del(b"subject", Durability::Kernel).await.unwrap());
         v.flush().await.unwrap();
 
-        let stats = v.reclaim_all_dead_stats().await.unwrap();
+        let stats = v.reclaim_rewrite_phase_stats().await.unwrap();
         assert!(stats.reclaimed_bytes > 0, "fixture must reclaim: {stats:?}");
 
         let mut tombstones = 0usize;
@@ -10089,7 +10469,7 @@ mod tests {
             "a relocation preserves the source timestamp"
         );
 
-        v.reclaim_all_dead_stats().await.unwrap();
+        v.reclaim_rewrite_phase_stats().await.unwrap();
         assert_eq!(
             tombstones_for(&v, b"subject").len(),
             1,
@@ -10155,7 +10535,7 @@ mod tests {
         assert_eq!(both.len(), 2, "both tombstones are in it");
         let newest = *both.iter().max().expect("two tombstones");
 
-        v.reclaim_all_dead_stats().await.unwrap();
+        v.reclaim_rewrite_phase_stats().await.unwrap();
         assert_eq!(
             tombstones_for(&v, b"subject"),
             vec![newest],
@@ -10213,7 +10593,7 @@ mod tests {
             "the two tombstones must be in two segments"
         );
 
-        v.reclaim_all_dead_stats().await.unwrap();
+        v.reclaim_rewrite_phase_stats().await.unwrap();
         assert_eq!(
             tombstones_for(&v, b"subject"),
             vec![newest],
@@ -10288,7 +10668,7 @@ mod tests {
             "the separate compactions each carried their local tombstone"
         );
 
-        v.reclaim_all_dead_stats().await.unwrap();
+        v.reclaim_rewrite_phase_stats().await.unwrap();
         assert_eq!(
             tombstones_for(&v, b"subject").len(),
             1,
@@ -10428,8 +10808,8 @@ mod tests {
         v.flush().await.unwrap();
         // Everything reclaimable is given back; what is left is tombstones
         // the index still needs.
-        v.reclaim_all_dead_stats().await.unwrap();
-        let settled = v.reclaim_all_dead_stats().await.unwrap();
+        v.reclaim_rewrite_phase_stats().await.unwrap();
+        let settled = v.reclaim_rewrite_phase_stats().await.unwrap();
         assert_eq!(settled.reclaimed_bytes, 0, "{settled:?}");
         assert_eq!(settled.completed_segments, 0, "{settled:?}");
         assert!(
@@ -10468,7 +10848,7 @@ mod tests {
             !v.reclaim_targets().is_empty(),
             "the segments holding the now-obsolete tombstones are candidates again"
         );
-        let after = v.reclaim_all_dead_stats().await.unwrap();
+        let after = v.reclaim_rewrite_phase_stats().await.unwrap();
         assert!(
             after.reclaimed_bytes > 0,
             "the obsolete tombstones must come back: {after:?}"
@@ -10484,7 +10864,7 @@ mod tests {
             );
         }
         // And once given back, nothing comes back a second time.
-        let settled = v.reclaim_all_dead_stats().await.unwrap();
+        let settled = v.reclaim_rewrite_phase_stats().await.unwrap();
         assert_eq!(settled.reclaimed_bytes, 0, "{settled:?}");
         assert_eq!(settled.completed_segments, 0, "{settled:?}");
         for i in 0..4u32 {
