@@ -222,6 +222,9 @@ impl skeg_core::ScanLoan for GovernorLoan {
     }
 }
 
+#[cfg(test)]
+mod governor_loan_tests;
+
 pub(super) fn run_shard(
     shard_id: usize,
     dir: PathBuf,
