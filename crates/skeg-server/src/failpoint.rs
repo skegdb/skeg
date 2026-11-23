@@ -119,6 +119,11 @@ pub enum WriteFailpoint {
     RouterFileSync,
     RouterRename,
     RouterDirSync,
+    /// The directory sync that makes the engine's WAL replacement durable,
+    /// failing every time until disarmed, in the engine calls a shard worker
+    /// makes for the vindex: a vector commit and a consolidation's finish.
+    /// Keyed by the index.
+    WalRenameDirSync,
     /// A credentials file (`auth.kdb` or its `.quotas`) being replaced: its
     /// temporary written, not yet synced. Keyed by the file's path.
     CredentialWrite,
@@ -176,6 +181,7 @@ impl WriteFailpoint {
             Self::RouterFileSync => 1 << 31,
             Self::RouterRename => 1 << 32,
             Self::RouterDirSync => 1 << 33,
+            Self::WalRenameDirSync => 1 << 34,
         }
     }
 }
@@ -2010,5 +2016,37 @@ mod tests {
         );
         disarm_ingress_at(IngressFailpoint::GrowRefusedMidFrame, key);
         assert!(fired_ingress_at(IngressFailpoint::GrowRefusedMidFrame, key));
+    }
+}
+
+/// Holds the engine's refusal of the WAL-rename directory sync armed on this
+/// thread while it lives, when [`WriteFailpoint::WalRenameDirSync`] is armed
+/// for `key`. The engine's points are per thread, and a shard worker runs on
+/// its own: this carries the keyed arming of a test across to it. Nothing in
+/// a build without the failpoints.
+pub struct EngineWalSync {
+    armed: bool,
+}
+
+impl EngineWalSync {
+    #[must_use]
+    pub fn enter(key: &str) -> Self {
+        #[cfg(any(test, feature = "failpoints"))]
+        if armed_at(WriteFailpoint::WalRenameDirSync, key) {
+            skeg_vector::failpoint::arm(skeg_vector::failpoint::WriteFailpoint::WalReplaceDirSync);
+            return Self { armed: true };
+        }
+        let _ = key;
+        Self { armed: false }
+    }
+}
+
+impl Drop for EngineWalSync {
+    fn drop(&mut self) {
+        #[cfg(any(test, feature = "failpoints"))]
+        if self.armed {
+            skeg_vector::failpoint::disarm(skeg_vector::failpoint::WriteFailpoint::WalReplaceDirSync);
+        }
+        let _ = self.armed;
     }
 }

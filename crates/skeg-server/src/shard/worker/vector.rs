@@ -336,6 +336,7 @@ pub(in crate::shard) async fn on_vset(
             &name,
             Err("failpoint: vector commit refused")
         );
+        let engine_sync = crate::failpoint::EngineWalSync::enter(&name);
         let result = match gate {
             Ok(()) => idx
                 .backend
@@ -348,6 +349,7 @@ pub(in crate::shard) async fn on_vset(
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e.to_owned()),
         };
+        drop(engine_sync);
         match result {
             Ok(()) => {
                 // ── Post-commit ──────────────────────────────

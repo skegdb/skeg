@@ -730,7 +730,13 @@ pub(in crate::shard) async fn on_vindex_consolidate(cx: WorkerCx<'_>, name: Stri
                 true,
                 super::super::VectorBackend::consolidate_begin,
                 move |job| job.build(&vdir),
-                super::super::VectorBackend::consolidate_finish,
+                {
+                    let key = name.clone();
+                    move |b, built| {
+                        let _engine_sync = crate::failpoint::EngineWalSync::enter(&key);
+                        b.consolidate_finish(built)
+                    }
+                },
             )
             .await
             {

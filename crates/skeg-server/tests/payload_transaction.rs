@@ -275,6 +275,59 @@ async fn vset_overwrite_that_fails_keeps_the_previous_payload() {
     );
 }
 
+// ── The WAL replacement whose rename is not yet durable ─────────────────────
+
+/// While the rename of a replaced WAL cannot be certified, a write is not
+/// admitted: the client is told it failed, the row it would have replaced is
+/// still there with its own payload, and the blob it staged is gone. Once the
+/// directory can be synced, the same write goes through and the new pair is
+/// the one that is read.
+#[tokio::test]
+async fn an_overwrite_while_the_wal_rename_is_uncertified_fails_whole_and_then_succeeds() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let shards = open(dir.path());
+    create(&shards, "wr").await;
+    shards
+        .vset("wr", 1, vec_for(1), 0, None, Some(blob("colour=red")))
+        .await
+        .expect("the committed write");
+
+    // The consolidation rewrites the WAL; the sync of the directory after
+    // that rename is refused, and stays refused until it is disarmed.
+    arm_at(WriteFailpoint::WalRenameDirSync, "wr");
+    shards
+        .vindex_consolidate("wr")
+        .await
+        .expect("the consolidation commits; only its cleanup is not certified");
+    let refused = shards
+        .vset("wr", 1, vec_at(1, 1), 0, None, Some(blob("colour=blue")))
+        .await;
+    disarm_at(WriteFailpoint::WalRenameDirSync, "wr");
+    assert!(
+        fired_at(WriteFailpoint::WalRenameDirSync, "wr"),
+        "the failpoint never fired, so this test proved nothing"
+    );
+
+    assert!(refused.is_err(), "a write was admitted on a WAL whose rename is not durable");
+    assert_eq!(
+        vector_of(&shards, "wr", 1).await,
+        Some(vec_for(1)),
+        "the refused write changed the vector"
+    );
+    assert_eq!(
+        payload_of(&shards, "wr", 1).await,
+        Some(blob("colour=red")),
+        "the refused write changed the payload"
+    );
+
+    shards
+        .vset("wr", 1, vec_at(1, 1), 0, None, Some(blob("colour=blue")))
+        .await
+        .expect("the retry after the directory can be synced");
+    assert_eq!(vector_of(&shards, "wr", 1).await, Some(vec_at(1, 1)));
+    assert_eq!(payload_of(&shards, "wr", 1).await, Some(blob("colour=blue")));
+}
+
 // ── The headline: a kill in any window reopens on ONE logical state ──────────
 
 /// Whatever window the process dies in, the store must come back holding a
