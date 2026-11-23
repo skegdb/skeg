@@ -599,13 +599,15 @@ fn opening_the_segment_equals_opening_the_whole_index() {
 
 /// What a background job may leave in its staging, and so in the slot it
 /// publishes: the base and its optional tier cache - no WAL, no run state,
-/// no CURRENT of its own.
-const BASE_ARTIFACTS: [&str; 5] = [
+/// no CURRENT of its own. The slot also holds the fold floor, which the
+/// finish writes into the staging just before the install.
+const BASE_ARTIFACTS: [&str; 6] = [
     "graph.vmn",
     "vectors.bin",
     "versions.bin",
     "base.id",
     "tier.cache.bin",
+    "fold.floor",
 ];
 
 fn only_base_artifacts(dir: &Path, what: &str) {

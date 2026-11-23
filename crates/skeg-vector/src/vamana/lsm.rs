@@ -151,9 +151,19 @@ impl DiskVamanaIndex {
     /// Returns the first error; a failed directory removal after a certified
     /// retirement is reported but leaves nothing pending (an unmarked
     /// directory is not a layer).
-    fn retire_runs(&mut self, runs: Vec<Pending>) -> Option<io::Error> {
+    fn retire_runs(&mut self, mut runs: Vec<Pending>) -> Option<io::Error> {
+        // Oldest first, and none after one whose retirement is not certified:
+        // a run that stays marked is served again by a reopen, above the base,
+        // so every run newer than it must stay marked too. Those that wait
+        // keep their ids, as any pending run does.
+        runs.sort_by_key(|(seq, _)| *seq);
         let mut first = None;
+        let mut blocked = false;
         for (seq, ids) in runs {
+            if blocked {
+                self.retiring.push((seq, ids));
+                continue;
+            }
             match self.retire_run(seq) {
                 Ok(()) => {
                     let d = self.dir.join(format!("run-{seq}"));
@@ -168,6 +178,7 @@ impl DiskVamanaIndex {
                     if first.is_none() {
                         first = Some(e);
                     }
+                    blocked = true;
                     self.retiring.push((seq, ids));
                 }
             }
@@ -190,9 +201,11 @@ impl DiskVamanaIndex {
             self.retiring.extend(new);
             return Some(e);
         }
-        let pending = std::mem::take(&mut self.retiring);
-        let retry_error = self.retire_runs(pending);
-        self.retire_runs(new).or(retry_error)
+        // One batch, so that a pending run which still fails holds back the
+        // newer ones as well.
+        let mut all = std::mem::take(&mut self.retiring);
+        all.extend(new);
+        self.retire_runs(all)
     }
 
     /// Certify a `CURRENT` an install renamed without making durable: a sync
@@ -509,6 +522,10 @@ impl DiskVamanaIndex {
         // THE COMMIT. One atomic CURRENT flip publishes the whole new
         // generation. Everything above may fail freely; from here the new base
         // IS the base, on disk and for any reopen.
+        super::fsx::write(
+            &built.staging.path.join(super::FOLD_FLOOR_FILE),
+            &built.run_seq_high.to_le_bytes(),
+        )?;
         let committed = install_base_generation(&dir, &built.staging.path)?;
         // Committed - certified or not, the new base is the base from here -
         // so the flush this fold covered is revoked: its rows are in the new
@@ -1826,20 +1843,33 @@ impl DiskVamanaIndex {
         self.wal_format = DeltaWalFormat::V3Versioned;
         // The file is a new one: every recorded offset into the old is void.
         self.wal_epoch = self.wal_epoch.wrapping_add(1);
-        // Post-commit: making the rename itself durable. A failure here means
-        // a crash could lose the rename, and the OLD WAL comes back - whose
-        // rows are still covered, by the run marker for a flush and by the
-        // published base for a fold. Durability warning, not a lost write.
-        #[cfg(any(test, feature = "failpoints"))]
-        if crate::failpoint::armed(crate::failpoint::WriteFailpoint::WalReplaceDirSync) {
-            return Ok(FinishOutcome::CommittedCleanupFailed(io::Error::other(
-                "failpoint: directory sync after the WAL replacement refused",
-            )));
-        }
-        Ok(match super::fsx::sync_dir(&self.dir) {
+        // Post-commit: making the rename itself durable. Until it is, the old
+        // WAL is what a power cut brings back: its rows are still covered, by
+        // the run marker for a flush and by the published base for a fold, but
+        // a write appended to the new file is not. So the new file takes no
+        // append and no `sync_wal` succeeds until a sync of the directory has.
+        self.wal_rename_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(match self.certify_wal_rename() {
             Ok(()) => FinishOutcome::Committed,
             Err(e) => FinishOutcome::CommittedCleanupFailed(e),
         })
+    }
+
+    /// Make the rename of the WAL durable if it is not yet. Idempotent: a
+    /// no-op once certified.
+    pub(super) fn certify_wal_rename(&self) -> io::Result<()> {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        if !self.wal_rename_pending.load(Acquire) {
+            return Ok(());
+        }
+        super::sync_dir_behind(
+            crate::failpoint::WriteFailpoint::WalReplaceDirSync,
+            &self.dir,
+            "failpoint: directory sync after the WAL replacement refused",
+        )?;
+        self.wal_rename_pending.store(false, Release);
+        Ok(())
     }
 
     /// Snapshot for a background delete-patch of the base graph (short,
@@ -1929,6 +1959,11 @@ impl DiskVamanaIndex {
         let dir = self.dir.clone();
         // The patched base was already opened off-thread in build; swap it in.
         let new_base = built.base;
+        // A patch folds no run: the floor of the base it replaces stays.
+        super::fsx::write(
+            &built.staging.path.join(super::FOLD_FLOOR_FILE),
+            &super::read_fold_floor(&super::base_dir(&dir)?)?.to_le_bytes(),
+        )?;
         let committed = install_base_generation(&dir, &built.staging.path)?;
         self.base_uncertified = matches!(committed, Installed::Uncertified(_));
         self.adopt_base(new_base);

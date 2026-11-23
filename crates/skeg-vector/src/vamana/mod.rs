@@ -1515,6 +1515,28 @@ fn gone(r: io::Result<()>) -> io::Result<()> {
 /// the run is durable and the run is installed: only marked runs reopen.
 const RUN_OK_FILE: &str = "run.ok";
 
+/// Written into the directory of a base by the fold that built it: the
+/// sequence number below which every run is folded into that base. A run under
+/// it is not a layer, whether or not its marker could be retired, because the
+/// base holds a copy of each of its rows at least as new.
+const FOLD_FLOOR_FILE: &str = "fold.floor";
+
+/// The fold floor of the base in `base_dir`; `0` for a base no fold wrote.
+fn read_fold_floor(base_dir: &Path) -> io::Result<u64> {
+    match std::fs::read(base_dir.join(FOLD_FLOOR_FILE)) {
+        Ok(bytes) => <[u8; 8]>::try_from(bytes.as_slice())
+            .map(u64::from_le_bytes)
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{FOLD_FLOOR_FILE} in {} is not 8 bytes", base_dir.display()),
+                )
+            }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
+    }
+}
+
 /// Open one segment directory (the base, or a `run-N`): parse and validate
 /// `graph.vmn`, open `vectors.bin`, build or reload the quantised tier.
 /// Returns the segment plus the `(dim, l_search)` its header declares.
@@ -1533,10 +1555,13 @@ fn injected<T>(fp: crate::failpoint::WriteFailpoint, r: io::Result<T>) -> io::Re
 
 /// The runs a reopen serves: `run-N` directories with their `run.ok`. One
 /// without the marker predates its `flush_finish`, the WAL still covers its
-/// rows, and a writable open removes it. Every read here that fails fails the
-/// open: a run that cannot be seen is not a run that is absent, and its rows
-/// may already be gone from the WAL.
-fn reopen_runs(dir: &Path, read_only: bool) -> io::Result<Vec<u64>> {
+/// rows, and a writable open removes it. One under `floor` was folded into the
+/// base, whatever its marker says: it is not served, and it is left where it
+/// is. The base that folded it may not be the one a later crash comes back to,
+/// and only a fold that has certified its `CURRENT` retires such a run. Every read here that fails fails the open: a run that cannot be
+/// seen is not a run that is absent, and its rows may already be gone from the
+/// WAL.
+fn reopen_runs(dir: &Path, read_only: bool, floor: u64) -> io::Result<Vec<u64>> {
     use crate::failpoint::WriteFailpoint::{ReopenRunEntry, ReopenRunListing};
     let listing =
         |e: io::Error| io::Error::new(e.kind(), format!("listing runs of {}: {e}", dir.display()));
@@ -1550,6 +1575,9 @@ fn reopen_runs(dir: &Path, read_only: bool) -> io::Result<Vec<u64>> {
         else {
             continue;
         };
+        if seq < floor {
+            continue;
+        }
         let marker = entry.path().join(RUN_OK_FILE);
         let certified = marker
             .try_exists()
@@ -2142,6 +2170,10 @@ mod cache_bench;
 mod query_cache_tests;
 #[cfg(test)]
 mod row_cache_tests;
+#[cfg(test)]
+mod reopen_certification_tests;
+#[cfg(test)]
+mod stale_run_tests;
 
 #[cfg(test)]
 mod phase_audit;
@@ -3239,6 +3271,11 @@ pub struct DiskVamanaIndex {
     /// A failed append left bytes past `wal_len` that the rollback could not
     /// remove. Every later append is refused: it would land after them.
     wal_unrolled: bool,
+    /// The WAL was replaced and the sync of the directory that makes the
+    /// rename durable has not succeeded: the name a recovery would find may
+    /// still be the old file. No append is admitted and no `sync_wal` succeeds
+    /// until it has.
+    wal_rename_pending: std::sync::atomic::AtomicBool,
     /// When this object last changed logically: a value from
     /// [`next_write_stamp`], taken at open and at every insert and delete.
     /// Values never repeat in a process, so two equal readings mean the same
@@ -3749,6 +3786,15 @@ impl DiskVamanaIndex {
         read_only: bool,
     ) -> io::Result<Self> {
         let opened_from_slot = current_slot(dir)?.is_some();
+        // A `CURRENT` renamed by a process that died before certifying it may
+        // still be lost to a power cut, and the base it would bring back needs
+        // the WAL records and the runs this open is about to repair, retire,
+        // compact or outlive. The directory is made durable before any of that;
+        // an open that cannot is refused. A read-only open changes nothing and
+        // certifies nothing.
+        if !read_only {
+            fsx::sync_dir(dir)?;
+        }
         let (base, dim, l_search) = open_segment(dir, tier, mmap_tier, mmap_graph, !read_only)?;
 
         // Reopen the durable runs. A run directory with a `run.ok` marker was
@@ -3760,7 +3806,8 @@ impl DiskVamanaIndex {
         // everything-since-the-last-fold into the delta would cost far more:
         // measured on the demo, a restart puts 218k rows (900 MB) back into
         // RAM as a flat-scanned delta.
-        let mut run_seqs = reopen_runs(dir, read_only)?;
+        let floor = read_fold_floor(&base_dir(dir)?)?;
+        let mut run_seqs = reopen_runs(dir, read_only, floor)?;
         run_seqs.sort_unstable();
         let mut runs: Vec<Segment> = Vec::with_capacity(run_seqs.len());
         for &seq in &run_seqs {
@@ -3779,7 +3826,9 @@ impl DiskVamanaIndex {
             }
             runs.push(seg);
         }
-        let run_seq_next = run_seqs.last().map_or(0, |&s| s + 1);
+        // Never under the floor: a run numbered below it would be taken for
+        // one the fold absorbed.
+        let run_seq_next = run_seqs.last().map_or(0, |&s| s + 1).max(floor);
         // Live ids = the union across base and runs (a run row can shadow a
         // base row; it is still one live id).
         let mut live_ids: AHashSet<u64> = base.id_to_main_row.keys().copied().collect();
@@ -3866,6 +3915,7 @@ impl DiskVamanaIndex {
             wal_records,
             wal_len: wal_end as u64,
             wal_unrolled: false,
+            wal_rename_pending: std::sync::atomic::AtomicBool::new(false),
             write_stamp: next_write_stamp(),
             wal_format,
             opened_from_slot,
@@ -5052,6 +5102,7 @@ impl DiskVamanaIndex {
     /// still bring back. When the cut or its sync fails, this and every
     /// later append is refused until the WAL is reopened or replaced.
     fn append_wal(&mut self, rec: &[u8]) -> io::Result<()> {
+        self.certify_wal_rename()?;
         if self.wal_unrolled {
             return Err(io::Error::other(
                 "delta WAL holds a failed append that was not rolled back; reopen the index",
@@ -5377,10 +5428,12 @@ impl DiskVamanaIndex {
     ///
     /// Returns the filesystem error from `sync_all`.
     pub fn sync_wal(&self) -> io::Result<()> {
+        // The records are durable only under the name a recovery will read.
         crate::fp!(
             crate::failpoint::WriteFailpoint::DeltaWalSync,
             Err(io::Error::other("failpoint: delta WAL sync refused"))
         );
+        self.certify_wal_rename()?;
         self.delta_log.sync_all()?;
         #[cfg(test)]
         WAL_SYNCED_LEN.set(Some(self.delta_log.metadata()?.len()));
