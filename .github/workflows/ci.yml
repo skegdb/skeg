@@ -15,7 +15,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # Build and the whole suite on one runner (release.yml splits the suite).
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: exact ecosystem candidate
@@ -30,7 +31,16 @@ jobs:
       - run: ruby scripts/check-release-graph.rb
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: bash scripts/check-rustdoc.sh
-      - run: cargo test --workspace --release --locked -- --test-threads=1
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: cargo nextest run
+        # One process per test, in parallel (.config/nextest.toml).
+        run: |
+          ulimit -n "$(ulimit -Hn)"
+          cargo nextest run --profile ci --workspace --release --locked
+      - name: doctests
+        run: cargo test --workspace --release --locked --doc
       - name: tenant lifecycle 20 serial and 20 parallel runs
         run: python3 scripts/check-tenant-cli.py --profile release --output evidence/tenant-cli
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5

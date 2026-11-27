@@ -1,0 +1,17 @@
+# Every test runs in a process of its own, so no test sees another's
+# process-wide state: the counting allocator, failpoints, budgets, open
+# descriptors. That is what lets the suite run in parallel.
+
+[profile.default]
+fail-fast = false
+# Named after a minute, killed after fifteen: a hung test fails by name
+# instead of running into the job's timeout.
+slow-timeout = { period = "60s", terminate-after = 15 }
+
+[profile.ci]
+failure-output = "immediate-final"
+status-level = "slow"
+final-status-level = "slow"
+
+[profile.ci.junit]
+path = "junit.xml"

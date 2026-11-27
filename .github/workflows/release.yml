@@ -26,7 +26,7 @@ on:
         type: boolean
         default: false
 
-# Build, then promote. guard -> version-gate -> test -> {build-binaries, docker-build}
+# Build, then promote. guard -> version-gate -> test -> {test-suite, build-binaries, docker-build}
 # (a manual run with `validate_promote` continues through promote-release and
 # docker-promote against throwaway targets that `validate-cleanup` deletes;
 # publish-crates and bump-homebrew never run on a manual run)
@@ -153,11 +153,21 @@ jobs:
         # avx512, metrics-http, tracing-otlp and live-attach code); `--locked`
         # keeps it on the committed lockfile like every other gate here.
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - name: cargo test
-        # `--release --locked` mirrors ci.yml. Serial because the parallel
-        # workspace suite exhausted the file-descriptor budget locally
-        # (EMFILE); lift once the suite owns its FD budget.
-        run: cargo test --workspace --release --locked -- --test-threads=1
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: build the test suite once
+        # `test-suite` runs this archive in partitions, on the binaries built
+        # here.
+        run: cargo nextest archive --workspace --release --locked --archive-file tests.tar.zst
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: test-archive
+          path: tests.tar.zst
+          retention-days: 1
+      - name: doctests
+        # nextest does not run doctests.
+        run: cargo test --workspace --release --locked --doc
       - name: tenant lifecycle repetitions
         run: python3 scripts/check-tenant-cli.py --profile release --output evidence/tenant-cli
       - name: maintenance memory gate (real cgroups, 256/512 MiB)
@@ -167,6 +177,38 @@ jobs:
         with:
           name: evidence-release-gates
           path: evidence
+
+  test-suite:
+    # The workspace suite under nextest, one process per test, split over
+    # three runners.
+    needs: [guard, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: '1.100.0'
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: test-archive
+      - name: cargo nextest run
+        run: |
+          ulimit -n "$(ulimit -Hn)"
+          cargo nextest run --profile ci --archive-file tests.tar.zst \
+            --workspace-remap . --partition hash:${{ matrix.partition }}/3
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        if: always()
+        with:
+          name: junit-${{ matrix.partition }}
+          path: target/nextest/ci/junit.xml
 
   publish-crates:
     if: github.event_name == 'push'
@@ -357,7 +399,7 @@ jobs:
     # (drafts are invisible to everyone but maintainers) that
     # `validate-cleanup` deletes together with the tag.
     if: github.event_name == 'push' || inputs.validate_promote == true
-    needs: [guard, test, build-binaries, artifact-smoke, docker-build]
+    needs: [guard, test, test-suite, build-binaries, artifact-smoke, docker-build]
     permissions:
       contents: write
     runs-on: ubuntu-latest
