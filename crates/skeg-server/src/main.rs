@@ -1055,17 +1055,6 @@ fn parse_env<T: std::str::FromStr>(name: &str, v: String) -> Result<Option<T>, S
         .map_err(|_| format!("{name}={v}: not a valid value"))
 }
 
-/// A parsed environment variable: absent is `None`; present must parse.
-fn env_parsed<T: std::str::FromStr>(name: &str) -> Result<Option<T>, String> {
-    match env_str(name)? {
-        None => Ok(None),
-        Some(v) => v
-            .parse()
-            .map(Some)
-            .map_err(|_| format!("{name}={v}: not a valid value")),
-    }
-}
-
 /// The wire on the listen port.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Protocol {

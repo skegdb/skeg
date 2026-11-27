@@ -1198,6 +1198,8 @@ pub(crate) mod hold {
         }
     }
 
+    // `try_update`, which replaces `fetch_update`, is newer than the MSRV.
+    #[allow(deprecated)]
     pub(crate) async fn wait(name: &str) {
         if let Some(h) = get(name) {
             if h.passed

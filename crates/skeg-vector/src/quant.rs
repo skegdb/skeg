@@ -179,7 +179,7 @@ impl QuantKind {
                 let Some(codes_per_byte) = self.required_dim_multiple() else {
                     return Err(format!("TurboQuant supports 1, 2 or 4 bits, not {bits}"));
                 };
-                if dim % codes_per_byte.get() != 0 {
+                if dim % codes_per_byte != 0 {
                     return Err(format!(
                         "tq{bits} requires a dimension divisible by {codes_per_byte} (got {dim})"
                     ));

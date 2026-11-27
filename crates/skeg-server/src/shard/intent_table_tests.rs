@@ -1,5 +1,6 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
+#![allow(clippy::needless_range_loop)]
 
 //! An unfinished catalogue operation is judged twice: by the preflight, which
 //! skips the files of a name it expects the open to remove, and by the

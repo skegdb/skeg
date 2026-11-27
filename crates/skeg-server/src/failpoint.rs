@@ -1816,6 +1816,7 @@ pub fn removal_waits(backend: usize) -> u64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::{WriteFailpoint, arm, armed, disarm, disarm_all};
 
