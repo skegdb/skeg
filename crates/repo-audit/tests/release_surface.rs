@@ -50,14 +50,21 @@ fn the_workspace_ships_one_server_executable() {
         ),
         (".github/workflows/release.yml", "the release build"),
     ] {
-        let text = std::fs::read_to_string(root.join(file)).expect("read");
+        // Only the build commands, joined across `\` continuations: the
+        // release workflow also packages skeg-server-tenant, which builds no
+        // binary.
+        let text = std::fs::read_to_string(root.join(file))
+            .expect("read")
+            .replace("\\\n", " ");
+        let builds: Vec<&str> = text.lines().filter(|l| l.contains("cargo build")).collect();
+        assert!(!builds.is_empty(), "{what} has no cargo build: {file}");
         for second in [
             "--bin skeg-resp3",
             "--bin skeg-server",
             "-p skeg-server-tenant",
         ] {
             assert!(
-                !text.contains(second),
+                !builds.iter().any(|l| l.contains(second)),
                 "{what} builds a second server binary ({second}): {file}"
             );
         }
