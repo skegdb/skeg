@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A `CURRENT` that a process renamed and died before certifying may or may
 //! not be durable. What an open of that store may do depends on it: the old
 //! base is what a power cut can bring back, and it needs the WAL records and

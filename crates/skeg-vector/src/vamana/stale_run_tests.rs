@@ -1,3 +1,6 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
 //! A fold whose retirement of the older run fails leaves that run on disk: a
 //! reopen must not serve it above the base that holds the newer copy of its
 //! rows. The vector a read returns and the version the index reports for the
