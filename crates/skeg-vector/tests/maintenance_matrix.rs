@@ -1153,7 +1153,9 @@ fn an_uncertified_retirement_keeps_protecting_until_a_retry_syncs_it() {
 }
 
 /// Merge of three runs; the middle one's marker cannot be unlinked. The
-/// other two retire, the middle one stays pending and keeps protecting.
+/// older run retires; the middle one stays pending and keeps protecting, and
+/// the newer one waits behind it, since a run left marked would be served
+/// above a newer one that was retired.
 #[test]
 fn a_partial_retirement_keeps_the_pending_run_protecting() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1173,12 +1175,16 @@ fn a_partial_retirement_keeps_the_pending_run_protecting() {
     let out = idx.merge_runs_finish(built).unwrap();
     assert!(out.cleanup_error().is_some());
     assert!(
-        !dir.join("run-0").exists() && !dir.join("run-2").exists(),
-        "the retirable runs were not retired"
+        !dir.join("run-0").exists(),
+        "the run older than the pinned one was not retired"
     );
     assert!(
         dir.join("run-1").is_dir(),
         "the pinned run's directory went while its marker stayed"
+    );
+    assert!(
+        dir.join("run-2").join("run.ok").is_file(),
+        "a run newer than the pinned one was retired before it"
     );
     prune_compact(&mut idx, &mut want, &dir);
     drop(idx);
