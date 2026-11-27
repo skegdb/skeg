@@ -203,87 +203,96 @@ async fn warm_reads_keep_their_budget_while_a_reclaim_runs() {
 /// Verified misses: keys never read, and the receipt says they reached disk.
 #[tokio::test]
 async fn cold_reads_and_durable_writes_report_what_they_cost() {
-    let dir = TempDir::new().unwrap();
-    // Built, then reopened: the cache is write-through, so every value this
-    // fixture wrote is in it. `get_uncached` only declines to POPULATE the
-    // cache - it still answers from one - so a cold read has to be made cold,
-    // and a reopen is what makes it so.
-    // Four times the fixture of the warm case: the reclaim has to last long
-    // enough for a stream of durable writes - a few a second, not thousands -
-    // to put enough requests inside its window to read a tail from.
-    drop(store_with_dead_bytes_sized(dir.path(), KEYS * 4).await);
-    let v = VLog::open_with_max_segment(dir.path(), 1 << 20)
-        .await
-        .unwrap();
-    let reads_before = v.disk_reads();
+    // Four times the fixture of the warm case, then eight and sixteen: the
+    // reclaim has to last long enough for a stream of durable writes - a few
+    // a second, not thousands - to put enough requests inside its window to
+    // read a tail from, and how long it lasts is the device's. A larger
+    // fixture is tried only when the smaller gave no evidence; none at the
+    // largest still fails.
+    for keys in [KEYS * 4, KEYS * 8, KEYS * 16] {
+        let dir = TempDir::new().unwrap();
+        // Built, then reopened: the cache is write-through, so every value this
+        // fixture wrote is in it. `get_uncached` only declines to POPULATE the
+        // cache - it still answers from one - so a cold read has to be made cold,
+        // and a reopen is what makes it so.
+        drop(store_with_dead_bytes_sized(dir.path(), keys).await);
+        let v = VLog::open_with_max_segment(dir.path(), 1 << 20)
+            .await
+            .unwrap();
+        let reads_before = v.disk_reads();
 
-    let began = Instant::now();
-    let maintenance = async {
-        let start = began.elapsed();
-        let stats = v.reclaim_all_dead_stats().await.unwrap();
-        (start, began.elapsed(), stats)
-    };
-    // A durable write waits for the device - around fifteen milliseconds each
-    // here - so with four in flight the store answers roughly 260 a second.
-    // A hundred a second leaves room, and puts enough requests inside the
-    // reclaim's window to read a tail from.
-    let requests = drive(began, 600, 100.0, 4, |i| {
-        let v = &v;
-        async move {
-            // Even ids are still the original value and have never been read.
-            let key = format!("k{:06}", (i as u32 * 2) % (KEYS * 4));
-            let read = matches!(v.get_uncached(key.as_bytes()).await, Ok(Some(_)));
-            let written = v
-                .set(format!("w{i:06}").as_bytes(), VALUE, Durability::Kernel)
-                .await
-                .is_ok();
-            read && written
-        }
-    });
-    let ((start, end, stats), samples) = tokio::join!(maintenance, requests);
+        let began = Instant::now();
+        let maintenance = async {
+            let start = began.elapsed();
+            let stats = v.reclaim_all_dead_stats().await.unwrap();
+            (start, began.elapsed(), stats)
+        };
+        // A durable write waits for the device - around fifteen milliseconds each
+        // here - so with four in flight the store answers roughly 260 a second.
+        // A hundred a second leaves room, and puts enough requests inside the
+        // reclaim's window to read a tail from.
+        let requests = drive(began, 600, 100.0, 4, |i| {
+            let v = &v;
+            async move {
+                // Even ids are still the original value and have never been read.
+                let key = format!("k{:06}", (i as u32 * 2) % keys);
+                let read = matches!(v.get_uncached(key.as_bytes()).await, Ok(Some(_)));
+                let written = v
+                    .set(format!("w{i:06}").as_bytes(), VALUE, Durability::Kernel)
+                    .await
+                    .is_ok();
+                read && written
+            }
+        });
+        let ((start, end, stats), samples) = tokio::join!(maintenance, requests);
 
-    let misses = v.disk_reads() - reads_before;
-    assert!(
-        misses > 0,
-        "get_uncached still answers from the cache when the key is there: \
+        let misses = v.disk_reads() - reads_before;
+        assert!(
+            misses > 0,
+            "get_uncached still answers from the cache when the key is there: \
          this case has to reach the disk to be about cold reads"
-    );
-    let window = Some((start, end));
-    let during = read_phase(
-        &samples,
-        window,
-        Phase::During,
-        20,
-        stats.completed_segments > 0,
-    );
-    let after = read_phase(
-        &samples,
-        window,
-        Phase::After,
-        20,
-        stats.completed_segments > 0,
-    );
-    println!(
-        "cold read + durable write during: {during:?}\n  {}\n  after: {after:?}\n  \
+        );
+        let window = Some((start, end));
+        let during = read_phase(
+            &samples,
+            window,
+            Phase::During,
+            20,
+            stats.completed_segments > 0,
+        );
+        let after = read_phase(
+            &samples,
+            window,
+            Phase::After,
+            20,
+            stats.completed_segments > 0,
+        );
+        println!(
+            "cold read + durable write during: {during:?}\n  {}\n  after: {after:?}\n  \
          misses={misses} reclaim={stats:?}",
-        split(&samples, window, Phase::During)
-    );
-    let Verdict::Measured { p99_ms, .. } = during else {
-        panic!("not enough requests landed in the reclaim's window: {during:?}");
-    };
-    // A durable write waits for the device; the budget says how long a caller
-    // may be asked to wait for one while the store is also tidying itself.
-    assert!(
-        p99_ms < 100.0,
-        "a cold read plus a durable write during a reclaim reached {p99_ms} ms at p99"
-    );
-    assert!(
-        stats.reclaimed_bytes > 0,
-        "the reclaim has to have advanced"
-    );
-    assert!(
-        end - start < Duration::from_secs(30),
-        "the reclaim took {:?}, which is starvation and not politeness",
-        end - start
-    );
+            split(&samples, window, Phase::During)
+        );
+        let Verdict::Measured { p99_ms, .. } = during else {
+            if keys < KEYS * 16 {
+                continue;
+            }
+            panic!("not enough requests landed in the reclaim's window: {during:?}");
+        };
+        // A durable write waits for the device; the budget says how long a caller
+        // may be asked to wait for one while the store is also tidying itself.
+        assert!(
+            p99_ms < 100.0,
+            "a cold read plus a durable write during a reclaim reached {p99_ms} ms at p99"
+        );
+        assert!(
+            stats.reclaimed_bytes > 0,
+            "the reclaim has to have advanced"
+        );
+        assert!(
+            end - start < Duration::from_secs(30),
+            "the reclaim took {:?}, which is starvation and not politeness",
+            end - start
+        );
+        return;
+    }
 }
