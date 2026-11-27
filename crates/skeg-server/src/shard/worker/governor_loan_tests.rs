@@ -50,7 +50,11 @@ fn a_larger_ask_grows_the_one_reservation() {
     let mut l = loan(&g);
     l.resize(300).unwrap();
     l.resize(500).unwrap();
-    assert_eq!(g.reserved_bytes(), 500, "a second reservation was taken beside the first");
+    assert_eq!(
+        g.reserved_bytes(),
+        500,
+        "a second reservation was taken beside the first"
+    );
 }
 
 #[test]
@@ -79,16 +83,27 @@ fn an_ask_past_the_budget_is_refused_and_the_grant_stays() {
     l.resize(300).unwrap();
     let refused = l.resize(BUDGET + 1).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::OutOfMemory);
-    assert_eq!(g.reserved_bytes(), 300, "a refused ask changed what the loan holds");
+    assert_eq!(
+        g.reserved_bytes(),
+        300,
+        "a refused ask changed what the loan holds"
+    );
     l.resize(400).unwrap();
-    assert_eq!(g.reserved_bytes(), 400, "the loan is unusable after a refusal");
+    assert_eq!(
+        g.reserved_bytes(),
+        400,
+        "the loan is unusable after a refusal"
+    );
 }
 
 #[test]
 fn a_first_ask_past_the_budget_holds_nothing() {
     let g = governor();
     let mut l = loan(&g);
-    assert_eq!(l.resize(BUDGET + 1).unwrap_err().kind(), ErrorKind::OutOfMemory);
+    assert_eq!(
+        l.resize(BUDGET + 1).unwrap_err().kind(),
+        ErrorKind::OutOfMemory
+    );
     assert_eq!(g.reserved_bytes(), 0);
 }
 
@@ -110,7 +125,10 @@ fn two_loans_share_the_budget() {
     let mut a = loan(&g);
     let mut b = loan(&g);
     a.resize(600).unwrap();
-    assert!(b.resize(400).is_err(), "together the loans passed the budget");
+    assert!(
+        b.resize(400).is_err(),
+        "together the loans passed the budget"
+    );
     b.resize(300).unwrap();
     assert_eq!(g.reserved_bytes(), 900);
 }
@@ -176,10 +194,13 @@ async fn an_open_that_needs_more_than_the_governor_can_lend_is_refused() {
 async fn an_open_inside_the_budget_gives_the_loan_back() {
     let dir = tempfile::TempDir::new().unwrap();
     store_without_snapshots(dir.path()).await;
-    let roomy = Arc::new(
-        MemoryGovernor::new(Arc::new(Unreadable), Some(1 << 30), Some(1 << 20)).unwrap(),
-    );
+    let roomy =
+        Arc::new(MemoryGovernor::new(Arc::new(Unreadable), Some(1 << 30), Some(1 << 20)).unwrap());
     let shards = open_with(dir.path(), roomy.clone()).expect("the budget covers this scan");
-    assert_eq!(roomy.reserved_bytes(), 0, "the scan's loan outlived the scan");
+    assert_eq!(
+        roomy.reserved_bytes(),
+        0,
+        "the scan's loan outlived the scan"
+    );
     assert!(shards.get(b"key-0007").await.unwrap().is_some());
 }

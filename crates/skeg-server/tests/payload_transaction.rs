@@ -308,7 +308,10 @@ async fn an_overwrite_while_the_wal_rename_is_uncertified_fails_whole_and_then_s
         "the failpoint never fired, so this test proved nothing"
     );
 
-    assert!(refused.is_err(), "a write was admitted on a WAL whose rename is not durable");
+    assert!(
+        refused.is_err(),
+        "a write was admitted on a WAL whose rename is not durable"
+    );
     assert_eq!(
         vector_of(&shards, "wr", 1).await,
         Some(vec_for(1)),
@@ -325,7 +328,10 @@ async fn an_overwrite_while_the_wal_rename_is_uncertified_fails_whole_and_then_s
         .await
         .expect("the retry after the directory can be synced");
     assert_eq!(vector_of(&shards, "wr", 1).await, Some(vec_at(1, 1)));
-    assert_eq!(payload_of(&shards, "wr", 1).await, Some(blob("colour=blue")));
+    assert_eq!(
+        payload_of(&shards, "wr", 1).await,
+        Some(blob("colour=blue"))
+    );
 }
 
 // ── The headline: a kill in any window reopens on ONE logical state ──────────

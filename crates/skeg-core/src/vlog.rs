@@ -923,8 +923,8 @@ impl<'a> RecoveryWinners<'a> {
         for (key, mut entry) in self.winners.drain() {
             entry.fingerprint = fingerprint(&key);
             entry._pad = 0;
-            *bytes += key_block_bytes(key.len())
-                + std::mem::size_of::<(Vec<u8>, IndexEntry)>() as u64;
+            *bytes +=
+                key_block_bytes(key.len()) + std::mem::size_of::<(Vec<u8>, IndexEntry)>() as u64;
             out.push((key, entry));
         }
     }
@@ -946,15 +946,22 @@ impl HashSlice {
     const MAX_BITS: u8 = 32;
 
     fn holds(self, key: &[u8]) -> bool {
-        self.bits == 0 || xxhash_rust::xxh3::xxh3_64(key) >> (64 - u32::from(self.bits)) == self.prefix
+        self.bits == 0
+            || xxhash_rust::xxh3::xxh3_64(key) >> (64 - u32::from(self.bits)) == self.prefix
     }
 
     fn halves(self) -> Option<(Self, Self)> {
         (self.bits < Self::MAX_BITS).then(|| {
             let bits = self.bits + 1;
             (
-                Self { bits, prefix: self.prefix << 1 },
-                Self { bits, prefix: (self.prefix << 1) | 1 },
+                Self {
+                    bits,
+                    prefix: self.prefix << 1,
+                },
+                Self {
+                    bits,
+                    prefix: (self.prefix << 1) | 1,
+                },
             )
         })
     }
@@ -2729,7 +2736,11 @@ impl VLog {
             // so each share decides exactly what a single table would.
             let (wanted, max_passes, credit) = {
                 let disk = tenant_disk.lock();
-                (disk.scan_limit(), disk.scan_max_passes(), disk.scan_credit.clone())
+                (
+                    disk.scan_limit(),
+                    disk.scan_max_passes(),
+                    disk.scan_credit.clone(),
+                )
             };
             // The loan grows with what the scan holds, never to its ceiling:
             // `wanted` is the most it may be lent, not what is asked for, and
@@ -2776,7 +2787,9 @@ impl VLog {
                             }
                             // The room to grow by when it is lent, what the
                             // table needs when only that is.
-                            let got = [ask, total].into_iter().find(|&bytes| loan.resize(bytes).is_ok())?;
+                            let got = [ask, total]
+                                .into_iter()
+                                .find(|&bytes| loan.resize(bytes).is_ok())?;
                             granted.set(got);
                             Some(got - set_aside)
                         });
@@ -2791,42 +2804,43 @@ impl VLog {
                 for seg in &read_segments {
                     let id = seg.id;
                     let mut gate = BatchGate::default();
-                    let (last_valid, read_to_end) = scan_file_to_end(&seg.file, 0, |offset, rec| {
-                        if rec.ts > max_ts {
-                            max_ts = rec.ts;
-                        }
-                        // The segment's logical length and its tombstone bytes,
-                        // counted on every path that reads it: a segment whose
-                        // mirror stayed at zero would never be a candidate
-                        // again, and its dead bytes would never come back.
-                        let padded = padded_record_size(rec.key.len(), rec.value.len()) as u64;
-                        cost.scanned_bytes = cost.scanned_bytes.saturating_add(padded);
-                        seg.used.set(seg.used.get().saturating_add(padded));
-                        if rec.kind == RecordKind::Tombstone {
-                            seg.tombs.set(seg.tombs.get().saturating_add(padded));
-                        }
-                        gate.feed(offset, rec, |off, r| {
-                            if failure.is_some()
-                                || winners.overflowed()
-                                || !keep.holds(&r.key)
-                                || !slice.holds(&r.key)
-                            {
-                                return;
+                    let (last_valid, read_to_end) =
+                        scan_file_to_end(&seg.file, 0, |offset, rec| {
+                            if rec.ts > max_ts {
+                                max_ts = rec.ts;
                             }
-                            let entry = IndexEntry {
-                                fingerprint: fingerprint(&r.key),
-                                segment_id: id,
-                                _pad: 0,
-                                offset: off as u32,
-                                size: padded_record_size(r.key.len(), r.value.len()) as u32,
-                            };
-                            if let Err(why) =
-                                winners.offer(&r.key, entry, r.ts, r.kind, &read_segments)
-                            {
-                                failure = Some(why);
+                            // The segment's logical length and its tombstone bytes,
+                            // counted on every path that reads it: a segment whose
+                            // mirror stayed at zero would never be a candidate
+                            // again, and its dead bytes would never come back.
+                            let padded = padded_record_size(rec.key.len(), rec.value.len()) as u64;
+                            cost.scanned_bytes = cost.scanned_bytes.saturating_add(padded);
+                            seg.used.set(seg.used.get().saturating_add(padded));
+                            if rec.kind == RecordKind::Tombstone {
+                                seg.tombs.set(seg.tombs.get().saturating_add(padded));
                             }
-                        });
-                    })?;
+                            gate.feed(offset, rec, |off, r| {
+                                if failure.is_some()
+                                    || winners.overflowed()
+                                    || !keep.holds(&r.key)
+                                    || !slice.holds(&r.key)
+                                {
+                                    return;
+                                }
+                                let entry = IndexEntry {
+                                    fingerprint: fingerprint(&r.key),
+                                    segment_id: id,
+                                    _pad: 0,
+                                    offset: off as u32,
+                                    size: padded_record_size(r.key.len(), r.value.len()) as u32,
+                                };
+                                if let Err(why) =
+                                    winners.offer(&r.key, entry, r.ts, r.kind, &read_segments)
+                                {
+                                    failure = Some(why);
+                                }
+                            });
+                        })?;
                     // A comparison that could not read the record it needed
                     // ends the open: recovery does not decide a winner it
                     // cannot see.
@@ -2861,7 +2875,9 @@ impl VLog {
                         break;
                     }
                 }
-                cost.peak_bytes = cost.peak_bytes.max(set_aside.saturating_add(winners.peak_bytes()));
+                cost.peak_bytes = cost
+                    .peak_bytes
+                    .max(set_aside.saturating_add(winners.peak_bytes()));
                 cost.rereads += winners.reads;
                 cost.reread_bytes += winners.read_bytes;
                 cost.cache_hits += winners.hits;
@@ -5980,14 +5996,11 @@ mod partition_tests;
 #[path = "vlog_backup_tests.rs"]
 mod backup_tests;
 #[cfg(test)]
-#[path = "vlog_counter_tests.rs"]
-mod counter_tests;
-#[cfg(test)]
 #[path = "vlog_bounded_recovery_tests.rs"]
 mod bounded_recovery_tests;
 #[cfg(test)]
-#[path = "vlog_tombstone_sweep_tests.rs"]
-mod tombstone_sweep_tests;
+#[path = "vlog_counter_tests.rs"]
+mod counter_tests;
 #[cfg(test)]
 #[path = "vlog_crash_tests.rs"]
 mod crash_tests;
@@ -6003,6 +6016,9 @@ mod reclaim_damage_tests;
 #[cfg(test)]
 #[path = "vlog_restore_cases.rs"]
 mod restore_cases;
+#[cfg(test)]
+#[path = "vlog_tombstone_sweep_tests.rs"]
+mod tombstone_sweep_tests;
 
 #[cfg(test)]
 mod tests {
@@ -7100,12 +7116,9 @@ mod tests {
         v.write_snapshot_if_changed().await.unwrap();
         assert!(v.snapshot_is_current(), "settled before the compaction");
         assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_millis(50),
-                v.segment_retired()
-            )
-            .await
-            .is_err(),
+            tokio::time::timeout(std::time::Duration::from_millis(50), v.segment_retired())
+                .await
+                .is_err(),
             "nothing was retired yet, so nothing is announced"
         );
 
@@ -7845,7 +7858,12 @@ mod tests {
 
     /// Which record wins, as a model: the higher timestamp, and the one
     /// already held on a tie.
-    fn model_offer(model: &mut std::collections::HashMap<Vec<u8>, (u64, bool)>, k: &[u8], ts: u64, dead: bool) {
+    fn model_offer(
+        model: &mut std::collections::HashMap<Vec<u8>, (u64, bool)>,
+        k: &[u8],
+        ts: u64,
+        dead: bool,
+    ) {
         match model.get(k) {
             Some(&(held, _)) if ts <= held => {}
             _ => {
@@ -7877,7 +7895,11 @@ mod tests {
                 _ => next() % 40,
             };
             let dead = next() % 5 == 0;
-            let kind = if dead { RecordKind::Tombstone } else { RecordKind::Scalar };
+            let kind = if dead {
+                RecordKind::Tombstone
+            } else {
+                RecordKind::Scalar
+            };
             let entry = IndexEntry {
                 fingerprint: 0,
                 segment_id: 0,
@@ -7896,7 +7918,11 @@ mod tests {
             match index.get(key) {
                 Some(e) => {
                     assert!(!dead, "a deleted key survived");
-                    assert_eq!(e.fingerprint, fingerprint(key), "the fingerprint is the key's");
+                    assert_eq!(
+                        e.fingerprint,
+                        fingerprint(key),
+                        "the fingerprint is the key's"
+                    );
                     assert_eq!(e._pad, 0);
                 }
                 None => assert!(dead, "a live key was lost"),
@@ -7929,7 +7955,10 @@ mod tests {
             cost.rereads + cost.cache_hits > 0,
             "this timestamp is compared through the record, read or remembered"
         );
-        assert_eq!(v.get(b"a").await.unwrap().as_deref(), Some(&4u64.to_le_bytes()[..]));
+        assert_eq!(
+            v.get(b"a").await.unwrap().as_deref(),
+            Some(&4u64.to_le_bytes()[..])
+        );
         assert_eq!(v.get(b"b").await.unwrap(), None);
     }
 
@@ -7944,9 +7973,13 @@ mod tests {
             v.write_snapshot().await.unwrap();
             for round in 0..rounds {
                 for i in 0..20u32 {
-                    v.set(format!("k{i}").as_bytes(), &round.to_le_bytes(), Durability::Relaxed)
-                        .await
-                        .unwrap();
+                    v.set(
+                        format!("k{i}").as_bytes(),
+                        &round.to_le_bytes(),
+                        Durability::Relaxed,
+                    )
+                    .await
+                    .unwrap();
                 }
             }
             make_the_tail_untrackable(v).await;
@@ -8579,8 +8612,7 @@ mod tests {
         winners_missing
             .offer(b"k", elsewhere, beyond + 10, RecordKind::Scalar, segments)
             .unwrap();
-        let outcome =
-            winners_missing.offer(b"k", entry, beyond + 11, RecordKind::Scalar, segments);
+        let outcome = winners_missing.offer(b"k", entry, beyond + 11, RecordKind::Scalar, segments);
         assert!(
             matches!(outcome, Err(Error::InvalidRecord { .. })),
             "a missing segment must be an error, not an absent record: {outcome:?}"
@@ -12263,7 +12295,11 @@ mod tests {
                 .unwrap();
         }
         for i in (0u64..30).step_by(5) {
-            assert!(v.del(format!("k{i}").as_bytes(), Durability::Kernel).await.unwrap());
+            assert!(
+                v.del(format!("k{i}").as_bytes(), Durability::Kernel)
+                    .await
+                    .unwrap()
+            );
         }
         v.flush().await.unwrap();
         v.compact_segment(0).await.unwrap();
@@ -12279,8 +12315,13 @@ mod tests {
                 std::fs::copy(entry.path(), killed.path().join(entry.file_name())).unwrap();
             }
         }
-        let reopened = VLog::open_with_max_segment(killed.path(), 1024).await.unwrap();
-        assert!(reopened.recovery_cost().full_scan, "no snapshot, so a full scan");
+        let reopened = VLog::open_with_max_segment(killed.path(), 1024)
+            .await
+            .unwrap();
+        assert!(
+            reopened.recovery_cost().full_scan,
+            "no snapshot, so a full scan"
+        );
         assert_eq!(reopened.len(), v.len());
         for i in 0u64..30 {
             let key = format!("k{i}");
@@ -12291,7 +12332,10 @@ mod tests {
             );
         }
         for i in (0u64..30).step_by(5) {
-            assert_eq!(reopened.get(format!("k{i}").as_bytes()).await.unwrap(), None);
+            assert_eq!(
+                reopened.get(format!("k{i}").as_bytes()).await.unwrap(),
+                None
+            );
         }
     }
 

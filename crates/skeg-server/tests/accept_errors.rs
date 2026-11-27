@@ -115,13 +115,16 @@ impl Running {
                 .map(|e| e.path())
                 .collect();
             !shards.is_empty()
-                && shards
-                    .iter()
-                    .all(|s| s.join("index.snapshot").is_file() && !s.join("index.snapshot.tmp").exists())
+                && shards.iter().all(|s| {
+                    s.join("index.snapshot").is_file() && !s.join("index.snapshot.tmp").exists()
+                })
         };
         let deadline = Instant::now() + Duration::from_secs(20);
         while !settled() {
-            assert!(Instant::now() < deadline, "the shards did not finish their startup snapshots");
+            assert!(
+                Instant::now() < deadline,
+                "the shards did not finish their startup snapshots"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }

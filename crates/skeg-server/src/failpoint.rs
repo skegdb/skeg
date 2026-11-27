@@ -2045,7 +2045,9 @@ impl Drop for EngineWalSync {
     fn drop(&mut self) {
         #[cfg(any(test, feature = "failpoints"))]
         if self.armed {
-            skeg_vector::failpoint::disarm(skeg_vector::failpoint::WriteFailpoint::WalReplaceDirSync);
+            skeg_vector::failpoint::disarm(
+                skeg_vector::failpoint::WriteFailpoint::WalReplaceDirSync,
+            );
         }
         let _ = self.armed;
     }

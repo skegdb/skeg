@@ -541,8 +541,16 @@ async fn a_retired_segment_is_followed_by_a_snapshot_without_the_periodic_pass()
     let (attempts, _) = tokio::join!(
         async {
             vlog.segment_retired().await;
-            snapshot_after_retirement(&vlog, &indexes, dir.path(), 0, &mut written, SOON, &mut stop)
-                .await
+            snapshot_after_retirement(
+                &vlog,
+                &indexes,
+                dir.path(),
+                0,
+                &mut written,
+                SOON,
+                &mut stop,
+            )
+            .await
         },
         async {
             vlog.compact_segment(target).await.unwrap();
@@ -593,7 +601,10 @@ async fn a_failed_snapshot_after_a_retirement_is_retried_a_bounded_number_of_tim
     assert_eq!(attempts, RETIRED_SNAPSHOT_ATTEMPTS);
     assert!(!vlog.snapshot_is_current());
     vlog.write_snapshot_if_changed().await.unwrap();
-    assert!(vlog.snapshot_is_current(), "the periodic pass still mends it");
+    assert!(
+        vlog.snapshot_is_current(),
+        "the periodic pass still mends it"
+    );
 }
 
 /// The running shard writes the snapshot again soon after a reclaim retired a
@@ -691,8 +702,16 @@ async fn a_write_during_the_pass_after_a_retirement_is_not_taken_for_saved() {
     let (attempts, ()) = tokio::join!(
         async {
             vlog.segment_retired().await;
-            snapshot_after_retirement(&vlog, &indexes, dir.path(), 0, &mut written, DELAY, &mut stop)
-                .await
+            snapshot_after_retirement(
+                &vlog,
+                &indexes,
+                dir.path(),
+                0,
+                &mut written,
+                DELAY,
+                &mut stop,
+            )
+            .await
         },
         async {
             vlog.compact_segment(target).await.unwrap();

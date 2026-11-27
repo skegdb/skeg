@@ -66,11 +66,20 @@ fn store_with_an_uncertified_delete(dir: &Path) -> (String, String) {
     failpoint::arm(WriteFailpoint::BaseCurrentDirSync);
     let out = idx.consolidate().unwrap();
     failpoint::disarm_all();
-    assert!(failpoint::fired(WriteFailpoint::BaseCurrentDirSync), "window never entered");
-    assert!(out.cleanup_error().is_some(), "setup: the fold is not certified");
+    assert!(
+        failpoint::fired(WriteFailpoint::BaseCurrentDirSync),
+        "window never entered"
+    );
+    assert!(
+        out.cleanup_error().is_some(),
+        "setup: the fold is not certified"
+    );
     let new = slot_named_by_current(dir);
     assert_ne!(old, new, "setup: CURRENT names the new base");
-    assert!(dir.join(format!("g{old}")).is_dir(), "setup: the old base is still there");
+    assert!(
+        dir.join(format!("g{old}")).is_dir(),
+        "setup: the old base is still there"
+    );
     drop(idx);
     (old, new)
 }
@@ -90,7 +99,10 @@ fn compact_with_the_rename_not_certified(idx: &mut DiskVamanaIndex) {
 
 fn the_row_stays_deleted(dir: &Path, what: &str) {
     let re = DiskVamanaIndex::open_with_tier(dir, tier()).unwrap();
-    assert!(re.get(ID).unwrap().is_none(), "{what}: the deleted row came back");
+    assert!(
+        re.get(ID).unwrap().is_none(),
+        "{what}: the deleted row came back"
+    );
 }
 
 #[test]
@@ -132,9 +144,16 @@ fn a_reopen_that_cannot_certify_current_changes_nothing() {
 
     fail_next(Fault::DirSync);
     let refused = DiskVamanaIndex::open_with_tier(dir.path(), tier());
-    assert!(refused.is_err(), "a writable open that cannot certify must fail");
+    assert!(
+        refused.is_err(),
+        "a writable open that cannot certify must fail"
+    );
     drop(refused);
-    assert_eq!(snapshot(dir.path()), before, "the refused open altered the store");
+    assert_eq!(
+        snapshot(dir.path()),
+        before,
+        "the refused open altered the store"
+    );
 
     // The refusal is not remembered: the next open certifies and serves.
     the_row_stays_deleted(dir.path(), "the open after a refused one");
@@ -147,7 +166,8 @@ fn a_read_only_open_does_not_certify_or_touch_the_disk() {
     let before = snapshot(dir.path());
 
     let recording = record(dir.path());
-    let ro = DiskVamanaIndex::open_with_tier_full_read_only(dir.path(), tier(), false, false).unwrap();
+    let ro =
+        DiskVamanaIndex::open_with_tier_full_read_only(dir.path(), tier(), false, false).unwrap();
     let trace = recording.finish();
     drop(ro);
     let changes: Vec<&Event> = trace
@@ -155,7 +175,10 @@ fn a_read_only_open_does_not_certify_or_touch_the_disk() {
         .iter()
         .filter(|e| !matches!(e, Event::Failed { .. }))
         .collect();
-    assert!(changes.is_empty(), "a read-only open did something: {changes:?}");
+    assert!(
+        changes.is_empty(),
+        "a read-only open did something: {changes:?}"
+    );
     assert_eq!(snapshot(dir.path()), before);
 }
 
@@ -175,7 +198,10 @@ fn index_with_an_uncertified_wal_rename(dir: &Path) -> (DiskVamanaIndex, Vec<u8>
     failpoint::arm(WriteFailpoint::WalReplaceDirSync);
     let out = idx.compact_wal_when_idle().expect("idle").unwrap();
     failpoint::disarm_all();
-    assert!(out.cleanup_error().is_some(), "setup: the rename is not certified");
+    assert!(
+        out.cleanup_error().is_some(),
+        "setup: the rename is not certified"
+    );
     assert_ne!(
         std::fs::read(dir.join(DELTA_LOG_FILE)).unwrap(),
         old_wal,
@@ -207,7 +233,10 @@ fn a_sync_wal_cannot_succeed_while_the_wal_rename_is_uncertified() {
     std::fs::write(dir.path().join(DELTA_LOG_FILE), &old_wal).unwrap();
     let re = DiskVamanaIndex::open_with_tier(dir.path(), tier()).unwrap();
     for id in 0..20u64 {
-        assert!(re.get(id).unwrap().is_none(), "row {id}, deleted before the last sync, came back");
+        assert!(
+            re.get(id).unwrap().is_none(),
+            "row {id}, deleted before the last sync, came back"
+        );
     }
 }
 
@@ -222,7 +251,10 @@ fn a_write_after_a_certified_wal_rename_is_recovered_from_the_new_wal() {
     idx.sync_wal().unwrap();
     drop(idx);
     let re = DiskVamanaIndex::open_with_tier(dir.path(), tier()).unwrap();
-    assert!(re.get(id).unwrap().is_some(), "a covered write was not recovered");
+    assert!(
+        re.get(id).unwrap().is_some(),
+        "a covered write was not recovered"
+    );
 }
 
 /// An append is refused, not admitted, while the rename cannot be certified,
@@ -236,14 +268,24 @@ fn appends_wait_for_the_wal_rename_to_be_certified() {
     failpoint::arm(WriteFailpoint::WalReplaceDirSync);
     assert!(idx.insert_versioned(id, &v, VectorVersion::new(1)).is_err());
     failpoint::disarm_all();
-    assert!(idx.get(id).unwrap().is_none(), "a refused append reached the delta");
-    assert_eq!((idx.len(), idx.delta_len()), (len, delta), "a refused append changed the index");
+    assert!(
+        idx.get(id).unwrap().is_none(),
+        "a refused append reached the delta"
+    );
+    assert_eq!(
+        (idx.len(), idx.delta_len()),
+        (len, delta),
+        "a refused append changed the index"
+    );
     // The retry certifies the rename, then appends.
     idx.insert_versioned(id, &v, VectorVersion::new(1)).unwrap();
     idx.sync_wal().unwrap();
     drop(idx);
     let re = DiskVamanaIndex::open_with_tier(dir.path(), tier()).unwrap();
-    assert!(re.get(id).unwrap().is_some(), "the retried write was not recovered");
+    assert!(
+        re.get(id).unwrap().is_some(),
+        "the retried write was not recovered"
+    );
 }
 
 /// `sync_wal` covers a pending rename on its own, before any append.
@@ -252,7 +294,10 @@ fn a_sync_wal_certifies_the_wal_rename_itself_or_fails() {
     let dir = tempfile::TempDir::new().unwrap();
     let (idx, _) = index_with_an_uncertified_wal_rename(dir.path());
     failpoint::arm(WriteFailpoint::WalReplaceDirSync);
-    assert!(idx.sync_wal().is_err(), "sync_wal succeeded with the rename uncertified");
+    assert!(
+        idx.sync_wal().is_err(),
+        "sync_wal succeeded with the rename uncertified"
+    );
     failpoint::disarm_all();
     idx.sync_wal().unwrap();
 }
@@ -265,7 +310,8 @@ fn a_certified_wal_rename_is_not_certified_again() {
     let recording = record(dir.path());
     let (id, v) = new_row();
     idx.insert_versioned(id, &v, VectorVersion::new(1)).unwrap();
-    idx.insert_versioned(id + 1, &v, VectorVersion::new(1)).unwrap();
+    idx.insert_versioned(id + 1, &v, VectorVersion::new(1))
+        .unwrap();
     idx.sync_wal().unwrap();
     let trace = recording.finish();
     let syncs = trace
@@ -273,5 +319,9 @@ fn a_certified_wal_rename_is_not_certified_again() {
         .iter()
         .filter(|e| matches!(e, Event::Did(Op::SyncDir { .. })))
         .count();
-    assert_eq!(syncs, 1, "the rename was certified more than once: {:?}", trace.events);
+    assert_eq!(
+        syncs, 1,
+        "the rename was certified more than once: {:?}",
+        trace.events
+    );
 }

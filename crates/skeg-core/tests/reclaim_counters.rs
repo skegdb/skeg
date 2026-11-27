@@ -144,7 +144,10 @@ async fn the_counters_follow_the_work_and_only_the_work() {
     let before_sweep = counters();
     let swept = tombs.reclaim_all_dead_stats().await.unwrap();
     let scanned = counters().1 - before_sweep.1;
-    assert!(swept.reclaimed_bytes > 0, "the reclaim gives the value back");
+    assert!(
+        swept.reclaimed_bytes > 0,
+        "the reclaim gives the value back"
+    );
     assert!(swept.scanned_bytes > 0);
     assert_eq!(
         scanned, swept.scanned_bytes,

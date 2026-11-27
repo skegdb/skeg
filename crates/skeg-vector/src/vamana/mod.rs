@@ -2169,9 +2169,9 @@ mod cache_bench;
 #[cfg(test)]
 mod query_cache_tests;
 #[cfg(test)]
-mod row_cache_tests;
-#[cfg(test)]
 mod reopen_certification_tests;
+#[cfg(test)]
+mod row_cache_tests;
 #[cfg(test)]
 mod stale_run_tests;
 

@@ -45,7 +45,11 @@ fn fold_that_cannot_retire_the_older_run(dir: &Path) -> (Vec<f32>, Vec<f32>, Fin
         .unwrap();
     flush(&mut idx, dir);
     assert_eq!(idx.run_count(), 2, "setup: the two copies are in two runs");
-    assert_eq!(idx.delta_len(), 0, "setup: nothing is left for the WAL to replay");
+    assert_eq!(
+        idx.delta_len(),
+        0,
+        "setup: nothing is left for the WAL to replay"
+    );
 
     let older = dir.join(format!("run-{}", idx.run_dirs[0]));
     std::fs::set_permissions(&older, std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -56,7 +60,11 @@ fn fold_that_cannot_retire_the_older_run(dir: &Path) -> (Vec<f32>, Vec<f32>, Fin
         older.join("run.ok").exists(),
         "setup: the older run kept its marker"
     );
-    assert_eq!(idx.run_count(), 0, "setup: the fold took the runs out of the served set");
+    assert_eq!(
+        idx.run_count(),
+        0,
+        "setup: the fold took the runs out of the served set"
+    );
     (old, new, outcome)
 }
 
@@ -86,7 +94,12 @@ fn a_failed_retirement_does_not_let_a_newer_run_go_before_an_older_one() {
     let dir = tempfile::TempDir::new().unwrap();
     let (_, _, outcome) = fold_that_cannot_retire_the_older_run(dir.path());
     assert!(outcome.cleanup_error().is_some());
-    let marked = |seq: u64| dir.path().join(format!("run-{seq}")).join("run.ok").exists();
+    let marked = |seq: u64| {
+        dir.path()
+            .join(format!("run-{seq}"))
+            .join("run.ok")
+            .exists()
+    };
     assert!(
         !marked(0) || marked(1),
         "the older run is still marked while the newer one is retired: a reopen serves it above the base"
@@ -125,13 +138,25 @@ fn fold_that_cannot_retire_the_only_run_and_loses_the_wal_tail(
         for id in 100..150 {
             idx.delete_versioned(id, VectorVersion::new(5)).unwrap();
         }
-        let job = idx.delete_patch_begin().unwrap().expect("dead base rows to patch out");
+        let job = idx
+            .delete_patch_begin()
+            .unwrap()
+            .expect("dead base rows to patch out");
         let patched = idx.delete_patch_finish(job.build(dir).unwrap()).unwrap();
-        assert!(patched.cleanup_error().is_some(), "setup: the run is still pending");
+        assert!(
+            patched.cleanup_error().is_some(),
+            "setup: the run is still pending"
+        );
     }
     std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(outcome.unwrap().cleanup_error().is_some(), "setup: the retirement failed");
-    assert!(run.join("run.ok").exists(), "setup: the run kept its marker");
+    assert!(
+        outcome.unwrap().cleanup_error().is_some(),
+        "setup: the retirement failed"
+    );
+    assert!(
+        run.join("run.ok").exists(),
+        "setup: the run kept its marker"
+    );
     drop(idx);
     let log = std::fs::OpenOptions::new()
         .write(true)
@@ -171,7 +196,10 @@ fn a_run_flushed_after_a_reopen_outranks_the_floor_the_fold_left() {
 
     let re = DiskVamanaIndex::open_with_tier(dir.path(), tier()).unwrap();
     let got = re.get(ID).unwrap().expect("row present");
-    assert!(cosine_f32(&got, &newest) > 0.999, "the flushed run was dropped as folded");
+    assert!(
+        cosine_f32(&got, &newest) > 0.999,
+        "the flushed run was dropped as folded"
+    );
     assert!(cosine_f32(&got, &new) < 0.999);
 }
 

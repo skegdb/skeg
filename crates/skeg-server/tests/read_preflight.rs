@@ -917,7 +917,10 @@ async fn wait_held(what: &str, ingress: &IngressBudget, ok: impl Fn(u64) -> bool
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    panic!("timed out waiting for {what}: held {}", ingress.held_bytes());
+    panic!(
+        "timed out waiting for {what}: held {}",
+        ingress.held_bytes()
+    );
 }
 
 /// One KV read whose listener ends while the shard holds the read: `native`
@@ -983,7 +986,10 @@ async fn a_cancelled_read_keeps_its_credit(
     wait_held("the seeder's credit to go", &ingress, |held| held == 0).await;
     let gate = Gate(at, String::from_utf8(names[0].clone()).unwrap());
     let mut s = TcpStream::connect(addr).await.expect("connect");
-    wait_held("the new connection to hold its credit", &ingress, |held| held > 0).await;
+    wait_held("the new connection to hold its credit", &ingress, |held| {
+        held > 0
+    })
+    .await;
     let idle = ingress.held_bytes();
 
     arm_search_gate_at(at, &gate.1);

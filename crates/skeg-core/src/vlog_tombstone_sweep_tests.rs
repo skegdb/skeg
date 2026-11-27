@@ -27,9 +27,13 @@ fn kept(i: u64) -> bool {
 async fn deleted_thrice_in_four(dir: &Path) -> VLog {
     let v = VLog::open_with_max_segment(dir, SEGMENT).await.unwrap();
     for i in 0..KEYS {
-        v.set(&key(i), format!("value-{i:05}").as_bytes(), Durability::Relaxed)
-            .await
-            .unwrap();
+        v.set(
+            &key(i),
+            format!("value-{i:05}").as_bytes(),
+            Durability::Relaxed,
+        )
+        .await
+        .unwrap();
     }
     for i in (0..KEYS).filter(|i| !kept(*i)) {
         assert!(v.del(&key(i), Durability::Relaxed).await.unwrap());
@@ -40,14 +44,22 @@ async fn deleted_thrice_in_four(dir: &Path) -> VLog {
 }
 
 fn tombstone_bytes(v: &VLog) -> u64 {
-    v.inner.read_segments.borrow().iter().map(|s| s.tombs.get()).sum()
+    v.inner
+        .read_segments
+        .borrow()
+        .iter()
+        .map(|s| s.tombs.get())
+        .sum()
 }
 
 /// What a recovery from the log alone makes of the store as it is on disk.
 async fn recovered_from_the_log(dir: &Path) -> BTreeSet<Vec<u8>> {
     let _ = std::fs::remove_file(dir.join("index.snapshot"));
     let v = VLog::open_with_max_segment(dir, SEGMENT).await.unwrap();
-    assert!(v.recovery_cost().full_scan, "the fixture needs a scan of the log");
+    assert!(
+        v.recovery_cost().full_scan,
+        "the fixture needs a scan of the log"
+    );
     let mut live = BTreeSet::new();
     for i in 0..KEYS {
         if v.get(&key(i)).await.unwrap().is_some() {
@@ -130,7 +142,13 @@ async fn a_reclaim_that_failed_while_dropping_tombstones_leaves_the_keys_deleted
     // A first reclaim removes every dead value and, with it, every tombstone
     // it can: what is armed afterwards fails the removal of whichever
     // segment the tombstones are still in.
-    let sealed: Vec<u16> = v.inner.read_segments.borrow().iter().map(|s| s.id).collect();
+    let sealed: Vec<u16> = v
+        .inner
+        .read_segments
+        .borrow()
+        .iter()
+        .map(|s| s.id)
+        .collect();
     let keys: Vec<_> = {
         let segs = v.inner.read_segments.borrow();
         sealed

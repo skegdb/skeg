@@ -21,9 +21,12 @@ async fn mostly_deleted(dir: &TempDir) -> VLog {
         .unwrap();
     }
     for i in (0..KEYS).filter(|i| i % 4 != 0) {
-        vlog.del(format!("k{i:05}").as_bytes(), skeg_core::Durability::Relaxed)
-            .await
-            .unwrap();
+        vlog.del(
+            format!("k{i:05}").as_bytes(),
+            skeg_core::Durability::Relaxed,
+        )
+        .await
+        .unwrap();
     }
     vlog.flush().await.unwrap();
     vlog
