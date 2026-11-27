@@ -208,6 +208,9 @@ mod tests {
     /// one its allocation implies, and its count covers the heap.
     #[test]
     fn a_growing_table_is_counted_at_its_buckets() {
+        // The hasher's seeds are allocated once per process, by its first
+        // table: made here, they are not charged to the table measured.
+        drop(SizedTable::<u64, [u64; 3]>::new());
         let before = live_bytes();
         let mut sized: SizedTable<u64, [u64; 3]> = SizedTable::new();
         for i in 0..50_000u64 {
