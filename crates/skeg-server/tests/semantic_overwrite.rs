@@ -114,12 +114,7 @@ async fn a_failed_overwrite_must_not_destroy_the_committed_version() {
     // window has to hold against ANY failure of the write, not one of them.
     shards.control_handle().evict(0, "ow").await.unwrap();
     let blocked = dir.path().join(format!("shard-{target}")).join("vindex-ow");
-    let saved = std::fs::metadata(&blocked).unwrap().permissions();
-    std::fs::set_permissions(
-        &blocked,
-        std::os::unix::fs::PermissionsExt::from_mode(0o000),
-    )
-    .unwrap();
+    let saved = block(&blocked);
 
     let err = shards
         .vset("ow", victim, other_cluster(victim), 0, None, None)
@@ -128,7 +123,7 @@ async fn a_failed_overwrite_must_not_destroy_the_committed_version() {
 
     // THE ASSERTION. The write failed, so the committed value must still be
     // readable. Anything else means a refused operation destroyed data.
-    std::fs::set_permissions(&blocked, saved).unwrap();
+    saved.unblock();
     let after =
         shards.vget("ow", victim).await.unwrap().unwrap_or_else(|| {
             panic!("a REFUSED overwrite destroyed the committed version ({err})")
@@ -232,18 +227,13 @@ async fn search_returns_the_committed_copy_not_the_best_scoring_stale_one() {
         .path()
         .join(format!("shard-{old_owner}"))
         .join("vindex-dup");
-    let saved = std::fs::metadata(&blocked).unwrap().permissions();
-    std::fs::set_permissions(
-        &blocked,
-        std::os::unix::fs::PermissionsExt::from_mode(0o000),
-    )
-    .unwrap();
+    let saved = block(&blocked);
     let new_vector = other_cluster(victim);
     shards
         .vset("dup", victim, new_vector.clone(), 0, None, None)
         .await
         .expect("the write to the NEW owner must still succeed");
-    std::fs::set_permissions(&blocked, saved).unwrap();
+    saved.unblock();
 
     // Both copies are now live on disk. VGET must see the new one...
     assert_eq!(
@@ -302,10 +292,30 @@ fn vindex_dir(dir: &std::path::Path, shard: usize, name: &str) -> std::path::Pat
         .join(format!("vindex-{name}"))
 }
 
-fn block(path: &std::path::Path) -> std::fs::Permissions {
-    let saved = std::fs::metadata(path).unwrap().permissions();
-    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
-    saved
+/// A vindex directory moved out of the store, a regular file in its place:
+/// the index cannot be reopened, for every user, root included.
+struct Blocked {
+    path: std::path::PathBuf,
+    aside: tempfile::TempDir,
+}
+
+impl Blocked {
+    /// The directory back where it was.
+    fn unblock(self) {
+        std::fs::remove_file(&self.path).unwrap();
+        std::fs::rename(self.aside.path().join("v"), &self.path).unwrap();
+    }
+}
+
+fn block(path: &std::path::Path) -> Blocked {
+    // Beside the store, on its filesystem, so the move is a rename.
+    let aside = tempfile::TempDir::new_in(path.ancestors().nth(3).unwrap()).unwrap();
+    std::fs::rename(path, aside.path().join("v")).unwrap();
+    std::fs::write(path, b"").unwrap();
+    Blocked {
+        path: path.to_path_buf(),
+        aside,
+    }
 }
 
 /// Interleaving A. `reshard` collects a batch of rows, then moves them one at
@@ -448,7 +458,7 @@ async fn a_committed_move_with_a_surviving_old_copy(
         .vset(name, victim, committed.clone(), 0, None, None)
         .await
         .expect("the write to the new owner must succeed");
-    std::fs::set_permissions(&blocked, saved).unwrap();
+    saved.unblock();
     let owner = shards.owners_of(name, &[victim]).await.unwrap()[0].0;
     assert_eq!(owner, 1, "the overwrite must have moved the row up a shard");
     (victim, owner, committed)
@@ -903,7 +913,7 @@ async fn a_shard_that_cannot_open_its_index_fails_the_owner_map_rebuild() {
         .expect_err("and so is a read that routes through the same map");
 
     // Restored, it serves again - the refusal is about the state, not a latch.
-    std::fs::set_permissions(&blocked, saved).unwrap();
+    saved.unblock();
     let want = other_cluster(victim);
     shards
         .vset("un", victim, want.clone(), 0, None, None)

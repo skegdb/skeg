@@ -648,18 +648,23 @@ async fn a_registered_index_without_its_directory_is_refused_before_any_write() 
 
 #[tokio::test]
 async fn an_index_whose_files_cannot_be_read_is_refused_before_any_write() {
-    use std::os::unix::fs::PermissionsExt;
     let d = TempDir::new().unwrap();
     made(d.path(), SHARDS, "docs").await;
-    let vdir = d.path().join("shard-0").join("vindex-docs");
+    // Its WAL swapped for a directory: it opens and cannot be read, for
+    // every user.
+    let wal = d
+        .path()
+        .join("shard-0")
+        .join("vindex-docs")
+        .join("delta.log");
+    std::fs::remove_file(&wal).unwrap();
+    std::fs::create_dir(&wal).unwrap();
     let untouched = every_file(d.path());
-    std::fs::set_permissions(&vdir, std::fs::Permissions::from_mode(0o000)).unwrap();
     let opened = ShardSet::open(d.path(), SHARDS);
-    std::fs::set_permissions(&vdir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let Err(e) = opened else {
         panic!("an index whose files cannot be read opened");
     };
-    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+    assert_eq!(e.kind(), std::io::ErrorKind::IsADirectory, "{e}");
     let changed = differences(&untouched, &every_file(d.path()));
     assert!(changed.is_empty(), "a refused open changed {changed:?}");
 }

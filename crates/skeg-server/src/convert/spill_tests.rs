@@ -231,12 +231,10 @@ fn its_scratch_is_gone_once_it_is_and_a_failed_cleanup_is_said() {
         own.is_dir(),
         "the sorter's scratch is not its own directory"
     );
-    let mut perms = std::fs::metadata(&own).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o500);
-    std::fs::set_permissions(&own, perms.clone()).unwrap();
+    // An entry the sorter did not make: its directory cannot be removed, for
+    // any user.
+    std::fs::write(own.join("foreign"), b"").unwrap();
     let closed = m.close();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
-    std::fs::set_permissions(&own, perms).unwrap();
     assert!(
         closed.is_err(),
         "a cleanup that removed nothing reported success"
@@ -432,10 +430,11 @@ fn a_compaction_that_cannot_open_its_runs_leaves_them_to_the_cleanup() {
             let (k, v) = input.next().unwrap();
             s.push(&k, &v).unwrap();
         }
+        // A link to nothing in the run's place: it cannot be opened, for any
+        // user, and the cleanup still removes it.
         let victim = s.scratch.path(s.scratch.runs[spoiled]);
-        let mut perms = std::fs::metadata(&victim).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o000);
-        std::fs::set_permissions(&victim, perms).unwrap();
+        std::fs::remove_file(&victim).unwrap();
+        std::os::unix::fs::symlink("missing", &victim).unwrap();
         let failed = loop {
             let (k, v) = input.next().expect("the compaction never came");
             if let Err(e) = s.push(&k, &v) {

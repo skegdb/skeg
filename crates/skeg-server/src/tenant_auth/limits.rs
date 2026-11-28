@@ -171,13 +171,11 @@ mod tests {
     /// read is not "no quotas": that would lift every limit without a word.
     #[test]
     fn an_unreadable_quota_file_is_an_error_not_an_empty_store() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new().unwrap();
         let p = dir.path().join("auth.kdb.quotas");
-        std::fs::write(&p, "1 10 *\n").unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A directory in its place exists and fails the read, for every user.
+        std::fs::create_dir(&p).unwrap();
         let opened = LimitsStore::open_identified(&p);
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(
             opened.is_err(),
             "an unreadable quota file opened as an empty store"
@@ -243,16 +241,18 @@ mod tests {
     /// stay the ones on disk, which a restart would load anyway.
     #[test]
     fn a_change_that_cannot_be_saved_is_not_applied() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new().unwrap();
         let p = dir.path().join("auth.kdb.quotas");
         let t = 7u128.to_le_bytes();
         let mut store = LimitsStore::open_identified(&p).unwrap().0;
         store.set(t, (Some(10), Some(100))).unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        // A directory where the save's temporary file goes: no save gets
+        // through, for any user.
+        let tmp = dir.path().join("auth.kdb.quotas.tmp");
+        std::fs::create_dir(&tmp).unwrap();
         let set = store.set(t, (None, None));
         let removed = store.remove(t);
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir(&tmp).unwrap();
         assert!(set.is_err() && removed.is_err(), "fixture: the saves fail");
         assert_eq!(
             store.get(t),

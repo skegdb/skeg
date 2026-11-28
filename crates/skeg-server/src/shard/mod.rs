@@ -11514,7 +11514,6 @@ mod tests {
     /// data"; this is that rebuild.
     #[tokio::test]
     async fn test_quota_orphan_drop_leaves_the_count_high_until_the_next_open() {
-        use std::os::unix::fs::PermissionsExt;
         const T: u128 = 41;
         let dir = TempDir::new().unwrap();
         let keep = scope_key(T, "keep");
@@ -11555,12 +11554,12 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let saved: Vec<_> = blocked
-                .iter()
-                .map(|p| std::fs::metadata(p).unwrap().permissions())
-                .collect();
-            for p in &blocked {
-                std::fs::set_permissions(p, PermissionsExt::from_mode(0o000)).unwrap();
+            // Each directory moved out of the store, a file in its place: no
+            // user can reopen it.
+            let aside = TempDir::new_in(dir.path().parent().unwrap()).unwrap();
+            for (i, p) in blocked.iter().enumerate() {
+                std::fs::rename(p, aside.path().join(i.to_string())).unwrap();
+                std::fs::write(p, b"").unwrap();
             }
             shards.vindex_drop(&gone, T).await.unwrap();
             assert_eq!(
@@ -11568,8 +11567,9 @@ mod tests {
                 10,
                 "an orphan drop cannot credit what it never opened"
             );
-            for (p, s) in blocked.iter().zip(saved) {
-                std::fs::set_permissions(p, s).unwrap();
+            for (i, p) in blocked.iter().enumerate() {
+                std::fs::remove_file(p).unwrap();
+                std::fs::rename(aside.path().join(i.to_string()), p).unwrap();
             }
         }
 
@@ -11850,15 +11850,20 @@ mod tests {
         );
     }
 
-    /// Set `shard-N` read-only so any operation that must write there fails,
-    /// while the other shards succeed. That is the fan-out partial failure.
+    /// Make the registry of `shard-N` unwritable, so any operation that must
+    /// commit there fails while the other shards succeed. That is the fan-out
+    /// partial failure. A directory where the registry's temporary file goes
+    /// fails its creation for every user, root included.
     #[cfg(test)]
     pub(super) fn set_shard_writable(base: &std::path::Path, shard: usize, writable: bool) {
-        use std::os::unix::fs::PermissionsExt;
-        let d = base.join(format!("shard-{shard}"));
-        let mut perm = std::fs::metadata(&d).unwrap().permissions();
-        perm.set_mode(if writable { 0o755 } else { 0o555 });
-        std::fs::set_permissions(&d, perm).unwrap();
+        let tmp = base
+            .join(format!("shard-{shard}"))
+            .join(format!("{VINDEX_REGISTRY}.tmp"));
+        if writable {
+            std::fs::remove_dir(&tmp).unwrap();
+        } else {
+            std::fs::create_dir(&tmp).unwrap();
+        }
     }
 
     #[cfg(test)]
@@ -13756,12 +13761,11 @@ mod tests {
         /// caller would run the abort callback, and the ladder would count a
         /// failure: all of it over a merge that is already serving queries.
         ///
-        /// The failpoint is targeted at the post-commit step alone: an old run
-        /// directory with no write permission cannot have its contents unlinked,
-        /// while everything before the commit touches other paths entirely.
+        /// The fault is targeted at the post-commit step alone: an old run's
+        /// marker that is a directory cannot be unlinked, while everything
+        /// before the commit touches other paths entirely.
         #[tokio::test]
         async fn a_merge_that_cannot_unlink_its_old_runs_still_counts_as_done() {
-            use std::os::unix::fs::PermissionsExt;
             let dir = TempDir::new().unwrap();
             let vdir = dir.path().join("vindex-m");
             let mut idx = DiskVamanaIndex::create_empty_with_tier(
@@ -13797,8 +13801,12 @@ mod tests {
                 old_run.exists(),
                 "the fixture must have an old run to unlink"
             );
-            let saved = std::fs::metadata(&old_run).unwrap().permissions();
-            std::fs::set_permissions(&old_run, PermissionsExt::from_mode(0o555)).unwrap();
+            // Its marker swapped for a directory: the unlink fails for every
+            // user, root included.
+            let marker = old_run.join("run.ok");
+            let saved = std::fs::read(&marker).unwrap();
+            std::fs::remove_file(&marker).unwrap();
+            std::fs::create_dir(&marker).unwrap();
 
             let build_dir = vdir.clone();
             let outcome = off_thread_maintenance(
@@ -13810,7 +13818,8 @@ mod tests {
                 super::super::VectorBackend::merge_runs_finish,
             )
             .await;
-            std::fs::set_permissions(&old_run, saved).unwrap();
+            std::fs::remove_dir(&marker).unwrap();
+            std::fs::write(&marker, saved).unwrap();
 
             assert_eq!(
                 outcome,
@@ -13834,7 +13843,6 @@ mod tests {
         /// listed in memory beside a base that had just folded them in.
         #[tokio::test]
         async fn a_fold_that_cannot_unlink_its_runs_still_counts_as_done() {
-            use std::os::unix::fs::PermissionsExt;
             let dir = TempDir::new().unwrap();
             let vdir = dir.path().join("vindex-c");
             let mut idx = DiskVamanaIndex::create_empty_with_tier(
@@ -13858,9 +13866,10 @@ mod tests {
                 Vindex::new(VectorBackend::Disk(Box::new(idx)), 4),
             ));
 
-            let run = vdir.join("run-0");
-            let saved = std::fs::metadata(&run).unwrap().permissions();
-            std::fs::set_permissions(&run, PermissionsExt::from_mode(0o555)).unwrap();
+            let marker = vdir.join("run-0").join("run.ok");
+            let saved = std::fs::read(&marker).unwrap();
+            std::fs::remove_file(&marker).unwrap();
+            std::fs::create_dir(&marker).unwrap();
 
             let build_dir = vdir.clone();
             let outcome = off_thread_maintenance(
@@ -13872,7 +13881,8 @@ mod tests {
                 super::super::VectorBackend::consolidate_finish,
             )
             .await;
-            std::fs::set_permissions(&run, saved).unwrap();
+            std::fs::remove_dir(&marker).unwrap();
+            std::fs::write(&marker, saved).unwrap();
 
             assert_eq!(
                 outcome,

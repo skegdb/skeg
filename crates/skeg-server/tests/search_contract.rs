@@ -17,7 +17,6 @@
 
 use skeg_server::shard::ShardSet;
 use skeg_vector::QuantKind;
-use std::os::unix::fs::PermissionsExt;
 
 const TIER: QuantKind = QuantKind::TurboQuant { bits: 2 };
 const DIM: usize = 8;
@@ -50,12 +49,16 @@ async fn a_search_fails_when_any_shard_fails_even_if_others_returned_hits() {
     // Take one shard out: evict everywhere, then make shard 2 unable to
     // reopen the index. The other three still hold rows and will answer.
     shards.control_handle().evict(0, "s").await.unwrap();
+    // Its directory moved out of the store and a file in its place: it
+    // cannot reopen, for any user.
     let blocked = dir.path().join("shard-2").join("vindex-s");
-    let saved = std::fs::metadata(&blocked).unwrap().permissions();
-    std::fs::set_permissions(&blocked, PermissionsExt::from_mode(0o000)).unwrap();
+    let aside = tempfile::TempDir::new_in(dir.path().parent().unwrap()).unwrap();
+    std::fs::rename(&blocked, aside.path().join("v")).unwrap();
+    std::fs::write(&blocked, b"").unwrap();
 
     let result = shards.vsearch("s", vec_for(1), 20, 0, 0, false, None).await;
-    std::fs::set_permissions(&blocked, saved).unwrap();
+    std::fs::remove_file(&blocked).unwrap();
+    std::fs::rename(aside.path().join("v"), &blocked).unwrap();
 
     let err = result.expect_err(
         "a search missing a shard must FAIL: a shorter top-k is indistinguishable \

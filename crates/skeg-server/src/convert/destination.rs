@@ -86,6 +86,19 @@ fn at(dst: &Path, stage: Stage) -> io::Result<()> {
     probe.map_or(Ok(()), |p| p())
 }
 
+/// Keep the hidden directories under `parent` from being removed, for every
+/// user, root included: each gets an entry the cleanup does not know of.
+#[cfg(test)]
+pub(crate) fn pin_hidden(parent: &Path) -> io::Result<()> {
+    for e in std::fs::read_dir(parent)? {
+        let e = e?;
+        if e.file_name().to_string_lossy().starts_with('.') {
+            std::fs::write(e.path().join("pin"), b"")?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn event(dst: &Path, e: DestEvent) {
     EVENTS.lock().push((dst.to_path_buf(), e));

@@ -311,7 +311,6 @@ fn every_sync_is_made_and_its_failure_counts() {
 /// the error, with its path - never left behind in silence.
 #[test]
 fn a_hidden_directory_left_behind_is_reported() {
-    use std::os::unix::fs::PermissionsExt;
     let (src, out) = (
         tempfile::TempDir::new().unwrap(),
         tempfile::TempDir::new().unwrap(),
@@ -321,12 +320,11 @@ fn a_hidden_directory_left_behind_is_reported() {
     let dst = out.path().join("converted");
     let parent = out.path().to_path_buf();
     probe(&dst, Stage::MarkerWritten, move || {
-        // The parent can no longer lose an entry: the hidden directory stays.
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555))?;
+        // The hidden directory cannot be emptied: it stays.
+        pin_hidden(&parent)?;
         Err(io::Error::other("stopped here"))
     });
     let e = create_destination(&locks, &dst).unwrap_err();
-    std::fs::set_permissions(out.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(e.to_string().contains("was left behind"), "{e}");
     let hidden: Vec<_> = names(out.path())
         .into_iter()
@@ -349,7 +347,6 @@ fn a_hidden_directory_left_behind_is_reported() {
 /// protected.
 #[test]
 fn a_residue_that_cannot_be_marked_again_says_so() {
-    use std::os::unix::fs::PermissionsExt;
     let (src, out) = (
         tempfile::TempDir::new().unwrap(),
         tempfile::TempDir::new().unwrap(),
@@ -359,12 +356,11 @@ fn a_residue_that_cannot_be_marked_again_says_so() {
     let dst = out.path().join("converted");
     let parent = out.path().to_path_buf();
     probe(&dst, Stage::MarkerWritten, move || {
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555))?;
+        pin_hidden(&parent)?;
         Err(io::Error::other("stopped here"))
     });
     probe(&dst, Stage::Remark, || Err(io::Error::other("cannot mark")));
     let e = create_destination(&locks, &dst).unwrap_err();
-    std::fs::set_permissions(out.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(
         matches!(e.reached, Reached::HiddenLeft { marked: false, .. }),
         "{e:?}"

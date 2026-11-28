@@ -436,16 +436,24 @@ fn a_failed_phase_stops_the_ones_that_depend_on_it() {
     assert!(!dst.exists(), "a destination without the locks");
     drop(held);
 
-    // Digest: a file of the source that cannot be read.
+    // Digest: a file of the source that cannot be read. Listed as a file,
+    // it is a directory by the time it is opened: unreadable for every user,
+    // root included.
     {
-        use std::os::unix::fs::PermissionsExt;
         let d = small_source();
         let src = d.path().to_path_buf();
         let f = src.join("shard-1/vindexes.registry");
-        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let armed = crate::convert::digest::arm_between_stat_and_open(
+            &src,
+            std::path::Path::new("shard-1/vindexes.registry"),
+            move || {
+                std::fs::remove_file(&f).unwrap();
+                std::fs::create_dir(&f).unwrap();
+            },
+        );
         let dst = out.path().join("after-digest");
         let r = run(&src, &dst);
-        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!armed.is_armed(), "the walk never opened the file");
         assert_eq!(r.stopped.0, Phase::Digest, "{r:?}");
         assert_eq!(r.source, SourceCheck::NotTaken);
         assert!(
@@ -619,7 +627,6 @@ fn a_failed_destination_is_reported_as_far_as_it_got() {
 
     // A hidden directory that could not be removed.
     {
-        use std::os::unix::fs::PermissionsExt;
         let d = small_source();
         let sub = out.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
@@ -629,12 +636,11 @@ fn a_failed_destination_is_reported_as_far_as_it_got() {
             dst.clone(),
             Stage::MarkerWritten,
             Box::new(move || {
-                std::fs::set_permissions(&lock_parent, std::fs::Permissions::from_mode(0o555))?;
+                crate::convert::destination::pin_hidden(&lock_parent)?;
                 Err(std::io::Error::other("stopped here"))
             }),
         ));
         let r = run(d.path(), &dst);
-        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let DestinationState::HiddenLeft {
             path: left,
             marked: true,
