@@ -33,7 +33,7 @@ jobs:
       - name: exact ecosystem candidate
         if: steps.scope.outputs.docs != 'true'
         run: bash scripts/checkout-ecosystem.sh
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable 2026-11-15
         if: steps.scope.outputs.docs != 'true'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.scope.outputs.docs != 'true'
