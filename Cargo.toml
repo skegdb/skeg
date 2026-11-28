@@ -120,6 +120,15 @@ panic = "abort"
 inherits = "release"
 debug = true
 
+# The pull-request suite: release's optimisation, so the tests run at the
+# speed they were sized for, without its whole-program LTO, which each of
+# the several hundred test binaries would otherwise go through.
+[profile.ci]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = false
+
 # A conversion's digest hashes every byte of its source - gigabytes, for a
 # store's preallocated segments. Unoptimized, SHA-256 makes one test of it
 # take minutes; this optimizes that one crate in development and test builds.

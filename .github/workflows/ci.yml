@@ -56,6 +56,6 @@ jobs:
       - name: cargo nextest run
         run: |
           ulimit -n "$(ulimit -Hn)"
-          cargo nextest run --profile ci --workspace --release --locked
+          cargo nextest run --profile ci --cargo-profile ci --workspace --locked
       - name: doctests
-        run: cargo test --workspace --release --locked --doc
+        run: cargo test --workspace --profile ci --locked --doc
