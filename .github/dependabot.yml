@@ -1,0 +1,11 @@
+# Keeps the pinned actions current: a weekly pull request moves each pin
+# to the action's latest release, the SHA and its version comment together.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
