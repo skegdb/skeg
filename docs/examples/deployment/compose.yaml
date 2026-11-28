@@ -1,0 +1,16 @@
+services:
+  skeg:
+    image: "ghcr.io/skegdb/skeg:${SKEG_VERSION:?Set SKEG_VERSION to a tested image tag}"
+    environment:
+      SKEG_ADDR: "0.0.0.0:6379"
+      SKEG_DATA_DIR: /var/lib/skeg
+      SKEG_TENANT_AUTH: /auth/auth.kdb
+      SKEG_TENANT_STRICT: "1"
+      SKEG_ADMIN_TENANT: ops
+    volumes:
+      - skeg-data:/var/lib/skeg
+      - ./auth:/auth
+    stop_grace_period: 2m
+
+volumes:
+  skeg-data:

@@ -824,13 +824,3 @@ cargo build --release -p skeg-server --no-default-features
 
 The `--metrics-port` flag stays parseable but logs a warning instead of
 binding. No tiny_http link, no thread spawn.
-
-## Performance notes
-
-- Hot path: every counter increment is a single relaxed atomic add. Per
-  op overhead measured around 3-5 ns on M1 Pro.
-- Scrape cost: serialising the full metric set into Prometheus text takes
-  ~150 us for the default schema (about 1 KB of output). Safe to scrape
-  at 1 Hz; the cost is in the scrape handler, not the hot path.
-- Memory: counters are static globals; total footprint stays under
-  64 KB regardless of traffic volume.
