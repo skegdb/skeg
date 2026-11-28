@@ -101,7 +101,7 @@ jobs:
           # workflow: the binaries are built by the toolchain they were tested and
           # soaked with. The multi-package `cargo package` and `cargo publish`
           # below need at least 1.96 (1.88 refuses them).
-          toolchain: '1.100.0'
+          toolchain: '1.100.1'
       - name: changed crates carry unpublished versions; the tag names the product version
         # On a tag push the tag must be exactly v<skeg-server version>: every
         # other artefact (image tag, GitHub Release, Homebrew formula) is
@@ -139,7 +139,7 @@ jobs:
         run: bash scripts/checkout-ecosystem.sh
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
-          toolchain: '1.100.0'
+          toolchain: '1.100.1'
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       - name: cargo fmt
@@ -192,7 +192,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
-          toolchain: '1.100.0'
+          toolchain: '1.100.1'
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-nextest@0.9.152
@@ -229,7 +229,7 @@ jobs:
           # workflow: the binaries are built by the toolchain they were tested and
           # soaked with. The multi-package `cargo package` and `cargo publish`
           # below need at least 1.96 (1.88 refuses them).
-          toolchain: '1.100.0'
+          toolchain: '1.100.1'
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       - name: publish changed crates on the committed lockfile
         # One `cargo publish --locked` over every crate to ship: cargo orders
@@ -311,7 +311,7 @@ jobs:
         run: bash scripts/checkout-ecosystem.sh
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
-          toolchain: '1.100.0'
+          toolchain: '1.100.1'
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       - name: build
