@@ -163,11 +163,11 @@ jobs:
       - name: build the test suite once
         # `test-suite` runs this archive in partitions, on the binaries built
         # here.
-        run: cargo nextest archive --workspace --release --locked --archive-file tests.tar.zst
+        run: cargo nextest archive --workspace --release --locked --archive-file target/tests.tar.zst
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: test-archive
-          path: tests.tar.zst
+          path: target/tests.tar.zst
           retention-days: 1
       - name: doctests
         # nextest does not run doctests.
