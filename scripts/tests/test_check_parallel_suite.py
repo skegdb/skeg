@@ -104,7 +104,7 @@ class ForeignBinaryTests(unittest.TestCase):
         self.assertIsNone(runner.baked_foreign_path(data, self.ROOT))
 
     def test_a_binary_built_in_another_checkout_is_named(self):
-        # The real case: a review worktree under /private/tmp sharing the
+        # The real case: a worktree under /private/tmp sharing the
         # target directory, gone by the time the suite runs.
         data = b"\x00/private/tmp/skeg-a254-verify.AHw9jd/tree/crates/skeg-multi-tenant\x00"
         self.assertEqual(runner.baked_foreign_path(data, self.ROOT),

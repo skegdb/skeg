@@ -21,8 +21,8 @@ impl Fixture {
         let vlog = VLog::open(dir.path()).await.unwrap();
         let mut indexes = HashMap::new();
         for name in names {
-            // Flat is the cheapest backend to build, but what these audits
-            // are about is the PERSISTED payload index - the file, its
+            // Flat is the cheapest backend to build, but this test is about
+            // the PERSISTED payload index - the file, its
             // stamp, the memo and the retry - so the fixture says durable
             // rather than inheriting the ephemeral default flat implies and
             // writing to a scratch root nothing here is asking about.

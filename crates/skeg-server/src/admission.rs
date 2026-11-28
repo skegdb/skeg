@@ -636,8 +636,8 @@ pub fn debug_assert_not_a_smuggled_refusal(text: &str) {
             "a refusal reached the wire as prose: {text:?}. A condition the \
              server decides belongs in ShardResp::Refused with an \
              AdmissionError, not in ShardResp::Err with its code word typed \
-             into the string - that is how the RESP3 and native wires came to \
-             disagree in the first place."
+             into the string, which makes the RESP3 and native wires \
+             disagree."
         );
     }
 }

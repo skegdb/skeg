@@ -17,8 +17,8 @@
 //! skeg-server. The default naming is `tenant_<32-char-hex>` so two
 //! tenants on the same server cannot collide. Override with
 //! [`LiveAttachRoot::with_index_name`] when a single shared index
-//! is the intended layout (the legacy "hansa"-index convention used
-//! by hansa peers).
+//! is the intended layout (the legacy "hansa" index name, kept for
+//! existing peers).
 //!
 //! ## Connection pooling
 //!
@@ -98,8 +98,8 @@ impl LiveAttachRoot {
 
     /// Use one fixed index name across every tenant opened from
     /// this root. Default: per-tenant `tenant_<hex>` derivation.
-    /// Pass `"hansa"` to match the legacy convention used by hansa
-    /// peers connecting to a shared skeg-server.
+    /// Pass `"hansa"` to match the legacy index name that existing
+    /// peers use on a shared skeg-server.
     pub fn with_index_name(mut self, name: impl Into<String>) -> Self {
         self.fixed_index = Some(name.into());
         self

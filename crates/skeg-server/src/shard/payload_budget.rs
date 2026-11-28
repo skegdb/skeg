@@ -225,7 +225,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "E05 design control: existing bounded-read API, run with audit probes"]
+    #[ignore = "design control: existing bounded-read API, run with its probes"]
     async fn audit_existing_size_guard_rejects_a_value_that_grew() {
         use crate::shard::{BlobScope, IndexGeneration};
         use skeg_core::{BoundedGet, Durability, VLog};
@@ -234,7 +234,7 @@ mod tests {
         let scope = BlobScope {
             tenant: 0,
             generation: IndexGeneration::LEGACY,
-            name: "audit-size",
+            name: "probe-size",
         };
         let key = scope.key(910074, 1);
         let store = vlog.tenant(0);
@@ -267,7 +267,7 @@ mod tests {
     /// With every slot taken elsewhere, an overlapped attach with nothing in
     /// flight returns Pending: it does not spin on an admission it cannot get.
     #[test]
-    #[ignore = "external watchdog and process-wide slots; run E05 audit in isolation"]
+    #[ignore = "external watchdog and process-wide slots; run it in isolation"]
     fn audit_empty_pipeline_returns_pending_instead_of_spinning() {
         use std::sync::mpsc;
         use std::time::Duration;
@@ -285,7 +285,7 @@ mod tests {
                 let scope = BlobScope {
                     tenant: 0,
                     generation: IndexGeneration::LEGACY,
-                    name: "audit-empty",
+                    name: "probe-empty",
                 };
                 {
                     let vlog = skeg_core::vlog::VLog::open(dir.path()).await.unwrap();
@@ -339,7 +339,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "E05 contract: the reorder window, run in isolation"]
+    #[ignore = "the reorder window contract, run in isolation"]
     async fn audit_missing_payloads_can_fill_reorder_state_beyond_read_slots() {
         use crate::failpoint::{
             SearchFailpoint, arm_search_gate_at, fired_search_gate_at, release_search_gate_at,
@@ -350,7 +350,7 @@ mod tests {
         let scope = BlobScope {
             tenant: 0,
             generation: IndexGeneration::LEGACY,
-            name: "audit-lookahead",
+            name: "probe-lookahead",
         };
         let vlog = skeg_core::VLog::open(dir.path()).await.unwrap();
         let hits: Vec<_> = (930000..930064).map(|id| (id, 1.0, 1)).collect();
@@ -433,7 +433,7 @@ mod tests {
             let scope = BlobScope {
                 tenant: 0,
                 generation: IndexGeneration::LEGACY,
-                name: "audit-cancel",
+                name: "probe-cancel",
             };
             {
                 let vlog = skeg_core::VLog::open(dir.path()).await.unwrap();

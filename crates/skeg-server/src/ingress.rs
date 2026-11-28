@@ -165,8 +165,7 @@ impl IngressRejected {
     /// before it runs, and the whole point of
     /// [`crate::admission::AdmissionError`] is that they are classified in
     /// ONE place: a second opinion living next to the ingress budget is how
-    /// the RESP3 wire and the native wire came to disagree in the first
-    /// place.
+    /// the RESP3 wire and the native wire drift apart.
     #[must_use]
     pub fn retryability(self) -> crate::admission::Retryability {
         crate::admission::AdmissionError::from(self).retryability()
@@ -906,9 +905,9 @@ mod tests {
         );
     }
 
-    /// A charge on the class share parked before the governor is asked,
+    /// A charge on the class share taken before the governor is asked,
     /// a peer charging and growing meanwhile, then the governor refusing the
-    /// parked one: its rollback takes back its own share and nothing of the
+    /// pending one: its rollback takes back its own share and nothing of the
     /// peer's, which then grows, shrinks and drops back to nothing, and the
     /// refused one is admitted on retry once there is room.
     #[test]
@@ -952,17 +951,17 @@ mod tests {
         assert_eq!(
             class.held_bytes(),
             2 * FLOOR_BYTES,
-            "the parked charge holds its class share"
+            "the pending charge holds its class share"
         );
         let grown = charge_for(CHUNK_BYTES as usize);
         peer.grow_to(CHUNK_BYTES as usize)
             .expect("the peer grows meanwhile");
-        // No room left for the parked charge's governor reservation.
+        // No room left for the pending charge's governor reservation.
         room.0.store(gov.reserved_bytes(), Ordering::SeqCst);
         release_gate_at(IngressClassCharged, &key);
         assert!(
             matches!(parked.join().unwrap(), Err(IngressRejected::Governor(_))),
-            "the governor refuses the parked charge"
+            "the governor refuses the pending charge"
         );
         assert_eq!(
             class.held_bytes(),

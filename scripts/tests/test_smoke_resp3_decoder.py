@@ -5,7 +5,7 @@
 server really sends: since the capabilities map rides in HELLO, the reply
 carries booleans (`auth.supported`, `auth.required`) and nested maps and
 arrays, and the smoke stopped at its very first HELLO with `unsupported
-RESP type b'#'` (found by review on 2e0cac1)."""
+RESP type b'#'`."""
 import importlib.util
 import io
 from pathlib import Path

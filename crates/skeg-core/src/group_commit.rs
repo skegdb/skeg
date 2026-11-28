@@ -897,7 +897,7 @@ mod tests {
     /// accepted barrier over a failed sync - it just takes a `Relaxed` writer
     /// to reach it.
     ///
-    /// SD-1: `Relaxed` is a client-reachable path, not a compaction-only one
+    /// `Relaxed` is a client-reachable path, not a compaction-only one
     /// (`PAYLOAD_DURABILITY`, `shard.rs:1471`, is the durability of every VSET
     /// payload blob and of four tombstone sweeps). A flush that answers `Ok`
     /// having issued no sync at all confirms a barrier that did not happen.
@@ -984,7 +984,7 @@ mod tests {
 
     /// A write that never reached the disk must not come back as a barrier.
     ///
-    /// SD-1: an acknowledged `flush()` means every record submitted before it
+    /// An acknowledged `flush()` means every record submitted before it
     /// is on stable storage. A failing disk must not be able to produce an
     /// `Ok(())` here.
     #[tokio::test]
@@ -1034,7 +1034,7 @@ mod tests {
     /// The bytes are on the disk; the proof that they survive is not. That is
     /// still a failed barrier, and the offset must not move.
     ///
-    /// SD-1 again, for the half an environmental fault cannot express: the
+    /// This covers the half an environmental fault cannot express: the
     /// write succeeds and the sync does not.
     #[tokio::test]
     async fn a_flush_over_a_batch_whose_sync_failed_reports_the_failure() {

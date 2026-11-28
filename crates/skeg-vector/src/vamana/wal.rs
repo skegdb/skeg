@@ -1004,7 +1004,7 @@ mod tests {
         assert!(idx.get(4).unwrap().is_none());
     }
 
-    /// Bridge from the lab's crash model (`scripts/wal_crash_model.py`):
+    /// Bridge from an external crash model:
     /// every file state it lets a crash leave, opened by the engine.
     ///
     /// Each state must decode as the model's mirror of the decoder says:
@@ -1020,7 +1020,7 @@ mod tests {
     /// `# wal-crash-states 2 <count>`, then `<hex|-> err` or
     /// `<hex|-> ok <n>` and n records `<ins|del>:<id>:<version>:<vector hex|->:<u|c|b<seq>|->`.
     #[test]
-    #[ignore = "needs SKEG_WAL_CRASH_STATES from the lab's crash model"]
+    #[ignore = "needs SKEG_WAL_CRASH_STATES from an external crash model"]
     fn crash_states_open_as_the_model_decodes() {
         type Row = (Vec<f32>, VectorVersion, PayloadRef);
         let path = std::env::var("SKEG_WAL_CRASH_STATES").expect("SKEG_WAL_CRASH_STATES");

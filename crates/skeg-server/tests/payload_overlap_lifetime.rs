@@ -23,7 +23,7 @@ const UNCACHED: usize = 40 << 20;
 
 fn uncached_payload() -> Bytes {
     let mut blob = vec![0u8; UNCACHED];
-    blob[..13].copy_from_slice(b"audit-payload");
+    blob[..13].copy_from_slice(b"probe-payload");
     Bytes::from(blob)
 }
 
@@ -122,20 +122,20 @@ async fn late_payload_read(stop: Stop, name: &'static str, id: u64) -> bool {
         assert_eq!(result.len(), 1);
         let blob = result[0].2.as_ref().expect("the payload came back");
         assert_eq!(blob.len(), UNCACHED);
-        assert_eq!(&blob[..8], b"audit-pa");
+        assert_eq!(&blob[..8], b"probe-pa");
     }
     reached && fired
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn control_a_live_search_reaches_the_payload_read() {
-    assert!(late_payload_read(Stop::None, "audit-e05-control", 920071).await);
+    assert!(late_payload_read(Stop::None, "late-read-control", 920071).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_search_starts_no_new_payload_read() {
     assert!(
-        !late_payload_read(Stop::Deadline, "audit-e05-deadline", 920072).await,
+        !late_payload_read(Stop::Deadline, "late-read-deadline", 920072).await,
         "the worker started a payload read after the coordinator deadline returned"
     );
 }
@@ -143,7 +143,7 @@ async fn expired_search_starts_no_new_payload_read() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_search_starts_no_new_payload_read() {
     assert!(
-        !late_payload_read(Stop::Cancel, "audit-e05-cancel", 920073).await,
+        !late_payload_read(Stop::Cancel, "late-read-cancel", 920073).await,
         "the worker started a payload read after the caller was cancelled"
     );
 }

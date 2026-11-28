@@ -2176,7 +2176,7 @@ mod row_cache_tests;
 mod stale_run_tests;
 
 #[cfg(test)]
-mod phase_audit;
+mod phase_cost;
 
 #[cfg(test)]
 mod crash_model;
@@ -6157,7 +6157,7 @@ mod tests {
 
     /// The kept set is decided by score and, on a tie, by the lower key -
     /// never by the order the candidates arrive in. A replay of the cut
-    /// (the phase audit) must reach the same set as production from rows
+    /// must reach the same set as production from rows
     /// gathered in a different order.
     #[test]
     fn keep_best_ignores_arrival_order_on_ties() {

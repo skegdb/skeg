@@ -251,8 +251,8 @@ fn sanitise_cgroup_path(path: &str) -> Option<String> {
         // here sent it down the no-membership fallback, which reads the limit
         // but never computes headroom, so `available` came back `Unknown` -
         // and under a fail-closed governor that means refusing every write in
-        // the most common deployment there is. Found by the first execution
-        // inside a real cgroup; the unit test asserted only the limit.
+        // the most common deployment there is. A test
+        // inside a real cgroup exercises the write path; a unit test of the limit alone would not.
         return Some(String::new());
     }
     if p.split('/').any(|c| c.is_empty() || c == "." || c == "..") {

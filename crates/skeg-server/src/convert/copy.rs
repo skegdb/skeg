@@ -2692,12 +2692,12 @@ mod verify_source_tests;
 mod link_bridge_tests;
 
 #[cfg(test)]
-#[path = "cc2_bridge_tests.rs"]
-mod cc2_bridge_tests;
+#[path = "copy_bridge_tests.rs"]
+mod copy_bridge_tests;
 
 #[cfg(test)]
-#[path = "cc2_routed_bridge_tests.rs"]
-mod cc2_routed_bridge_tests;
+#[path = "routed_bridge_tests.rs"]
+mod routed_bridge_tests;
 
 #[cfg(test)]
 #[path = "verifier_bridge_tests.rs"]

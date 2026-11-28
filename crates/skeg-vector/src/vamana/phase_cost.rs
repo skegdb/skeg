@@ -28,8 +28,8 @@
 //!
 //! ```sh
 //! SKEG_CORPUS=/path/corpus.npy SKEG_QUERIES=/path/queries.npy \
-//! SKEG_AUDIT_QUERIES=1000 \
-//!   cargo test -p skeg-vector --release --lib vamana::phase_audit::phase_audit_of_the_filtered_path -- --ignored --exact --nocapture
+//! SKEG_PHASE_QUERIES=1000 \
+//!   cargo test -p skeg-vector --release --lib vamana::phase_cost::phase_cost_of_the_filtered_path -- --ignored --exact --nocapture
 //! ```
 
 use std::path::Path;
@@ -41,7 +41,7 @@ use crate::QuantKind;
 use super::{DiskVamanaIndex, SearchPlan, VamanaConfig, VamanaIndex};
 
 const K: usize = 10;
-/// The re-rank budget the audit passes to the production path.
+/// The re-rank budget the measurement passes to the production path.
 const RERANK: usize = 80;
 
 pub(super) fn load_npy(path: &Path) -> (Vec<f32>, usize, usize) {
@@ -260,7 +260,7 @@ fn filters(corpus: &[f32], n: usize, dim: usize) -> Vec<Filter> {
 }
 
 /// The corpus, the held-out queries and a folded tq2 index over the corpus
-/// with its IVF router. With `SKEG_AUDIT_INDEX` the index lives in that
+/// with its IVF router. With `SKEG_PHASE_INDEX` the index lives in that
 /// directory, built on first use and reopened after, so separate processes
 /// measure one index and one router; otherwise `_tmp` owns it.
 struct Fixture {
@@ -274,7 +274,7 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    fixture_with("SKEG_AUDIT_INDEX", QuantKind::TurboQuant { bits: 2 })
+    fixture_with("SKEG_PHASE_INDEX", QuantKind::TurboQuant { bits: 2 })
 }
 
 /// A second handle on the same graph and router under another tier: the
@@ -290,7 +290,7 @@ fn fixture_with(dir_env: &str, tier: QuantKind) -> Fixture {
     let (corpus, n, dim) = load_npy(Path::new(&corpus_path));
     let (queries, nq, qdim) = load_npy(Path::new(&queries_path));
     assert_eq!(dim, qdim, "corpus and queries must come from one model");
-    let q_used: usize = std::env::var("SKEG_AUDIT_QUERIES")
+    let q_used: usize = std::env::var("SKEG_PHASE_QUERIES")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(200)
@@ -360,7 +360,7 @@ fn fixture_with(dir_env: &str, tier: QuantKind) -> Fixture {
 /// the inputs), so the inputs and the index come from one corpus.
 fn index_only(expected_digest: &str) -> (Vec<f32>, usize, usize, DiskVamanaIndex) {
     let dir =
-        std::path::PathBuf::from(std::env::var("SKEG_AUDIT_INDEX").expect("SKEG_AUDIT_INDEX"));
+        std::path::PathBuf::from(std::env::var("SKEG_PHASE_INDEX").expect("SKEG_PHASE_INDEX"));
     let stored = std::fs::read_to_string(dir.join("corpus.fnv64")).expect("index digest");
     assert_eq!(
         stored.trim(),
@@ -378,7 +378,7 @@ fn index_only(expected_digest: &str) -> (Vec<f32>, usize, usize, DiskVamanaIndex
 
 #[test]
 #[ignore = "needs SKEG_CORPUS/SKEG_QUERIES with a real corpus"]
-fn phase_audit_of_the_filtered_path() {
+fn phase_cost_of_the_filtered_path() {
     let Fixture {
         corpus,
         n,
@@ -581,16 +581,16 @@ fn phase_audit_of_the_filtered_path() {
 /// Latency of the PRODUCTION filtered search at the shortlist budget in
 /// force, and nothing else: match sets are resolved before the clock starts,
 /// and no ground truth or replay runs in this process. Recall comes from
-/// `phase_audit_of_the_filtered_path`, on the same index and queries.
+/// `phase_cost_of_the_filtered_path`, on the same index and queries.
 ///
 /// `shortlist()` is read once per process, so each budget is its own
 /// process; the driver interleaves them across repetitions:
 ///
 /// ```sh
 /// for rep in 0 1 2; do for B in $(rotate $rep 4096 8192 12288); do
-///   SKEG_HYBRID_SHORTLIST=$B SKEG_AUDIT_INDEX=.. SKEG_CORPUS=.. SKEG_QUERIES=.. \
-///   SKEG_AUDIT_QUERIES=1000 SKEG_BENCH_PASSES=5 SKEG_BENCH_THREADS=1 \
-///     cargo test -p skeg-vector --release --lib vamana::phase_audit::production_latency -- --ignored --exact --nocapture
+///   SKEG_HYBRID_SHORTLIST=$B SKEG_PHASE_INDEX=.. SKEG_CORPUS=.. SKEG_QUERIES=.. \
+///   SKEG_PHASE_QUERIES=1000 SKEG_BENCH_PASSES=5 SKEG_BENCH_THREADS=1 \
+///     cargo test -p skeg-vector --release --lib vamana::phase_cost::production_latency -- --ignored --exact --nocapture
 /// done; done
 /// ```
 ///
@@ -970,7 +970,7 @@ fn parse_arms(s: &str) -> Vec<Arm> {
         .map(|t| {
             let num = |x: &str| {
                 x.parse::<usize>()
-                    .unwrap_or_else(|_| panic!("SKEG_AUDIT_ARMS: bad number in {t:?}"))
+                    .unwrap_or_else(|_| panic!("SKEG_PHASE_ARMS: bad number in {t:?}"))
             };
             match t.split_once(':') {
                 None if t == "ivf" => Arm::Ivf,
@@ -979,7 +979,7 @@ fn parse_arms(s: &str) -> Vec<Arm> {
                 Some((kind @ ("seeded" | "gseeded"), r)) => {
                     let (s, l) = r
                         .split_once('/')
-                        .unwrap_or_else(|| panic!("SKEG_AUDIT_ARMS: {t:?} wants seeds/l"));
+                        .unwrap_or_else(|| panic!("SKEG_PHASE_ARMS: {t:?} wants seeds/l"));
                     let (seeds, l) = (num(s), num(l));
                     if kind == "seeded" {
                         Arm::Seeded { seeds, l }
@@ -987,7 +987,7 @@ fn parse_arms(s: &str) -> Vec<Arm> {
                         Arm::GatedSeeded { seeds, l }
                     }
                 }
-                _ => panic!("SKEG_AUDIT_ARMS: unknown arm {t:?}"),
+                _ => panic!("SKEG_PHASE_ARMS: unknown arm {t:?}"),
             }
         })
         .collect()
@@ -1037,10 +1037,10 @@ fn arms_parse_and_print_round_trip() {
 /// into the next query's seeds, across arms.
 ///
 /// ```sh
-/// SKEG_ENTRY_CACHE=0 SKEG_HYBRID_SHORTLIST=4096 SKEG_AUDIT_INDEX=.. \
-/// SKEG_CORPUS=.. SKEG_QUERIES=.. SKEG_AUDIT_QUERIES=1000 \
-/// SKEG_AUDIT_ARMS=ivf,walk:100,seeded:256/100 \
-///   cargo test -p skeg-vector --release --lib vamana::phase_audit::strategy_comparison -- --ignored --exact --nocapture
+/// SKEG_ENTRY_CACHE=0 SKEG_HYBRID_SHORTLIST=4096 SKEG_PHASE_INDEX=.. \
+/// SKEG_CORPUS=.. SKEG_QUERIES=.. SKEG_PHASE_QUERIES=1000 \
+/// SKEG_PHASE_ARMS=ivf,walk:100,seeded:256/100 \
+///   cargo test -p skeg-vector --release --lib vamana::phase_cost::strategy_comparison -- --ignored --exact --nocapture
 /// ```
 #[test]
 #[ignore = "needs SKEG_CORPUS/SKEG_QUERIES with a real corpus"]
@@ -1062,7 +1062,7 @@ fn strategy_comparison() {
         "set SKEG_ENTRY_CACHE=0: the entry cache seeds one query from another"
     );
     let arms = parse_arms(
-        &std::env::var("SKEG_AUDIT_ARMS").unwrap_or_else(|_| {
+        &std::env::var("SKEG_PHASE_ARMS").unwrap_or_else(|_| {
             "ivf,gseeded:1024/100,gseeded:2048/100,gseeded:4096/100,gseeded:1024/200,gseeded:2048/200,gseeded:256/400,gseeded:1024/400".into()
         }),
     );
@@ -1420,8 +1420,8 @@ fn tail(v: &mut [f64]) -> String {
 /// its proxy pairs (16 bytes a row), the memory the cut decides.
 ///
 /// ```sh
-/// SKEG_AUDIT_INDEX=.. SKEG_CORPUS=.. SKEG_QUERIES=.. SKEG_AUDIT_QUERIES=1000 \
-///   cargo test -p skeg-vector --release --lib vamana::phase_audit::probe_ceiling_before_and_after -- --ignored --exact --nocapture
+/// SKEG_PHASE_INDEX=.. SKEG_CORPUS=.. SKEG_QUERIES=.. SKEG_PHASE_QUERIES=1000 \
+///   cargo test -p skeg-vector --release --lib vamana::phase_cost::probe_ceiling_before_and_after -- --ignored --exact --nocapture
 /// ```
 #[test]
 #[ignore = "needs SKEG_CORPUS/SKEG_QUERIES with a real corpus"]
@@ -1532,8 +1532,8 @@ fn probe_ceiling_before_and_after() {
 /// historical claim (wiki-100K recall@10 0,9965 at L=300) on this corpus.
 ///
 /// ```sh
-/// SKEG_ENTRY_CACHE=0 SKEG_AUDIT_INDEX=.. SKEG_AUDIT_INDEX_PQ=.. SKEG_CORPUS=.. SKEG_QUERIES=.. \
-/// SKEG_AUDIT_QUERIES=1000 cargo test -p skeg-vector --release --lib vamana::phase_audit::pq128_against_tq2 -- --ignored --exact --nocapture
+/// SKEG_ENTRY_CACHE=0 SKEG_PHASE_INDEX=.. SKEG_PHASE_INDEX_PQ=.. SKEG_CORPUS=.. SKEG_QUERIES=.. \
+/// SKEG_PHASE_QUERIES=1000 cargo test -p skeg-vector --release --lib vamana::phase_cost::pq128_against_tq2 -- --ignored --exact --nocapture
 /// ```
 #[test]
 #[ignore = "needs SKEG_CORPUS/SKEG_QUERIES with a real corpus"]
@@ -1549,7 +1549,7 @@ fn pq128_against_tq2() {
         disk,
         _tmp,
     } = fixture();
-    let pq = fixture_with("SKEG_AUDIT_INDEX_PQ", QuantKind::Pq { m: 128, k: 256 });
+    let pq = fixture_with("SKEG_PHASE_INDEX_PQ", QuantKind::Pq { m: 128, k: 256 });
     assert!(
         disk.entry_cache.is_none() && pq.disk.entry_cache.is_none(),
         "set SKEG_ENTRY_CACHE=0"
@@ -1719,7 +1719,7 @@ fn pq128_against_tq2() {
 }
 
 // ------------------------------------------------------------------ SOAR
-// Second cell membership (plan 2026-09-22-soar-second-assignment-experiment).
+// Second cell membership.
 // Everything below lives in the bench: the router's centroids and primary
 // assignment are read, never changed.
 
@@ -1753,8 +1753,8 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     skeg_simd::dot_f32(a, b)
 }
 
-/// The second cell of unit row `x` whose primary cell is `primary` (plan
-/// §1, cosine adaptation): candidates are the `t` nearest valid cells by
+/// The second cell of unit row `x` whose primary cell is `primary`
+/// (cosine adaptation): candidates are the `t` nearest valid cells by
 /// cosine other than the primary's ID; the pick minimises
 /// `‖x − ĉ‖² + λ((x − ĉ)·r̂_p)²` with `r_p = x − ĉ_p`, ties by cell id.
 /// `λ = 0` is the second nearest by cosine. A vanishing primary residual
@@ -1881,7 +1881,7 @@ struct Probed {
     closed: Option<Closed>,
 }
 
-/// The multi-membership probe (plan §3): cells in `order`; every posting
+/// The multi-membership probe: cells in `order`; every posting
 /// read counts toward `p_max`, every first occurrence toward `u_max`. A
 /// posting refused by `p_max` closes the query even with room for uniques;
 /// `u_max` uniques close it; cells running out close it.
@@ -2064,14 +2064,14 @@ fn p90(v: &mut [f64]) -> f64 {
     v[(v.len() - 1) * 9 / 10]
 }
 
-/// The SOAR experiment (plan 2026-09-22): three arms on one router, one
+/// The SOAR experiment: three arms on one router, one
 /// graph, one scorer and the production plan choice per query.
 ///
 /// ```sh
-/// SKEG_ENTRY_CACHE=0 SKEG_AUDIT_INDEX=.. SKEG_CORPUS=.. SKEG_QUERIES=<tuning|eval> \
-/// SKEG_AUDIT_QUERIES=1000 SKEG_SOAR_LAMBDA=1 SKEG_SOAR_T=64 SKEG_SOAR_PMAX=1.25 \
-/// SKEG_AUDIT_BUDGETS=4096,8192,12288 SKEG_SOAR_ARMS=single,double,soar \
-///   cargo test -p skeg-vector --release --lib vamana::phase_audit::soar_second_assignment -- --ignored --exact --nocapture
+/// SKEG_ENTRY_CACHE=0 SKEG_PHASE_INDEX=.. SKEG_CORPUS=.. SKEG_QUERIES=<tuning|eval> \
+/// SKEG_PHASE_QUERIES=1000 SKEG_SOAR_LAMBDA=1 SKEG_SOAR_T=64 SKEG_SOAR_PMAX=1.25 \
+/// SKEG_PHASE_BUDGETS=4096,8192,12288 SKEG_SOAR_ARMS=single,double,soar \
+///   cargo test -p skeg-vector --release --lib vamana::phase_cost::soar_second_assignment -- --ignored --exact --nocapture
 /// ```
 ///
 /// `SKEG_SOAR_PMAX` is the posting ceiling as a multiple of the unique
@@ -2094,10 +2094,10 @@ fn soar_second_assignment() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(64);
     let pmax_factor = envf("SKEG_SOAR_PMAX", 1.25);
-    let budgets: Vec<usize> = std::env::var("SKEG_AUDIT_BUDGETS")
+    let budgets: Vec<usize> = std::env::var("SKEG_PHASE_BUDGETS")
         .unwrap_or_else(|_| "4096,8192,12288".into())
         .split(',')
-        .map(|s| s.trim().parse().expect("SKEG_AUDIT_BUDGETS"))
+        .map(|s| s.trim().parse().expect("SKEG_PHASE_BUDGETS"))
         .collect();
     let arms: Vec<String> = std::env::var("SKEG_SOAR_ARMS")
         .unwrap_or_else(|_| "single,double,soar".into())
@@ -2401,7 +2401,7 @@ fn soar_second_assignment() {
     }
 }
 
-/// Latency for gate B of the SOAR plan: the production routed path at the
+/// Latency of the production routed path at the
 /// process's shortlist budget (`prod`), the same path replayed at an
 /// explicit budget (`single@B`, checked equal to `prod` at the same budget
 /// during warm-up), and the equal-work SOAR path in full (`soar@B`: map,
@@ -2415,7 +2415,7 @@ fn soar_second_assignment() {
 /// ```sh
 /// SKEG_ENTRY_CACHE=0 SKEG_HYBRID_SHORTLIST=4096 SKEG_SOAR_LAMBDA=1.5 SKEG_SOAR_T=64 \
 /// SKEG_SOAR_B=4096 SKEG_SOAR_B1=6144 SKEG_BENCH_PASSES=5 ... \
-///   cargo test -p skeg-vector --release --lib vamana::phase_audit::soar_latency -- --ignored --exact --nocapture
+///   cargo test -p skeg-vector --release --lib vamana::phase_cost::soar_latency -- --ignored --exact --nocapture
 /// ```
 #[test]
 #[ignore = "needs SKEG_CORPUS/SKEG_QUERIES with a real corpus"]
@@ -2624,7 +2624,7 @@ fn soar_latency() {
 }
 
 // ------------------------------------------------- per-cell match access (A)
-// Plan 2026-09-22-per-cell-match-access-review, alternative A. Bench only.
+// Alternative A of per-cell match access. Bench only.
 
 /// Rows of every cell, contiguous, each cell's rows in ascending EXTERNAL
 /// id: the order today's probe hands a cell's matches in. Built from the
@@ -2758,7 +2758,7 @@ fn merge_cell(
 /// scored with the production function and tie-break, and the matches of
 /// each cell in turn merged out of S until the budget. Same sequence as
 /// `IvfRouter::probe` on the same inputs, by construction; asserted by the
-/// identity audit.
+/// identity check.
 #[allow(clippy::too_many_arguments)]
 fn probe_a(
     s: &[u64],
@@ -3150,14 +3150,14 @@ fn gallop_finds_the_first_key_at_or_past_the_target() {
     );
 }
 
-/// Identity audit: probe A against `IvfRouter::probe` on the
+/// Identity check: probe A against `IvfRouter::probe` on the
 /// real index, every query, every budget, as a sequence of rows; and the
 /// final results as an ordered sequence of (id, score). Also reports the
 /// work counters and what the production path allocates per query.
 ///
 /// ```sh
-/// SKEG_ENTRY_CACHE=0 SKEG_AUDIT_INDEX=.. SKEG_CORPUS=.. SKEG_QUERIES=.. SKEG_AUDIT_QUERIES=1000 \
-///   cargo test -p skeg-vector --release --lib vamana::phase_audit::cell_access_identity -- --ignored --exact --nocapture
+/// SKEG_ENTRY_CACHE=0 SKEG_PHASE_INDEX=.. SKEG_CORPUS=.. SKEG_QUERIES=.. SKEG_PHASE_QUERIES=1000 \
+///   cargo test -p skeg-vector --release --lib vamana::phase_cost::cell_access_identity -- --ignored --exact --nocapture
 /// ```
 #[test]
 #[ignore = "needs SKEG_CORPUS/SKEG_QUERIES with a real corpus"]
@@ -3188,13 +3188,13 @@ fn cell_access_identity() {
         members.resident_bytes() as f64 / n as f64,
         t0.elapsed().as_secs_f64() * 1e3
     );
-    // `SKEG_AUDIT_BUDGETS` so a new budget can be licensed without a code
+    // `SKEG_PHASE_BUDGETS` so a new budget can be licensed without a code
     // change: B's recall at a budget IS production's, but only where the
     // identity has been checked at that budget.
-    let budgets: Vec<usize> = std::env::var("SKEG_AUDIT_BUDGETS")
+    let budgets: Vec<usize> = std::env::var("SKEG_PHASE_BUDGETS")
         .unwrap_or_else(|_| "4096,8192,12288".into())
         .split(',')
-        .map(|s| s.trim().parse().expect("SKEG_AUDIT_BUDGETS"))
+        .map(|s| s.trim().parse().expect("SKEG_PHASE_BUDGETS"))
         .collect();
     for filter in filters(&corpus, n, dim) {
         for &budget in &budgets {
@@ -3306,7 +3306,7 @@ fn cell_access_identity() {
     }
 }
 
-/// Cost audit of steps 2-3, one variant per process (`SKEG_CELL_VARIANT=prod|a|b`):
+/// Cost measurement of steps 2-3, one variant per process (`SKEG_CELL_VARIANT=prod|a|b`):
 /// steps 2-3 (production: id -> row map, bucket, rank, probe; A/B:
 /// membership, rank, per-cell merge or bit walk) and the full routed query
 /// (steps 2-3, sort, tq2 scoring, re-rank), on the routed queries of every
@@ -3473,10 +3473,10 @@ fn cell_access_latency() {
     }
 }
 
-/// `k` for the campaign benches (`SKEG_AUDIT_K`, default 10) and the server's
+/// `k` for the benches (`SKEG_PHASE_K`, default 10) and the server's
 /// re-rank rule for it (`max(8k, 64)`).
 fn campaign_k() -> (usize, usize) {
-    let k: usize = std::env::var("SKEG_AUDIT_K")
+    let k: usize = std::env::var("SKEG_PHASE_K")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(K);
@@ -3486,7 +3486,7 @@ fn campaign_k() -> (usize, usize) {
 /// Export for the memory bench: every filter's match set and, for every
 /// query, the set it uses and whether production routes it, so the
 /// measured process never holds the f32 corpus. Files in
-/// `SKEG_AUDIT_EXPORT`: `sets.bin` (u64 count; per set u64 len + ids),
+/// `SKEG_PHASE_EXPORT`: `sets.bin` (u64 count; per set u64 len + ids),
 /// `items.bin` (u64 count; per item u64 set, u64 query, u64 routed),
 /// `manifest.txt` (index digest, counts). The driver hashes them.
 #[test]
@@ -3505,7 +3505,7 @@ fn cell_access_export() {
         _tmp,
     } = fixture();
     let out =
-        std::path::PathBuf::from(std::env::var("SKEG_AUDIT_EXPORT").expect("SKEG_AUDIT_EXPORT"));
+        std::path::PathBuf::from(std::env::var("SKEG_PHASE_EXPORT").expect("SKEG_PHASE_EXPORT"));
     std::fs::create_dir_all(&out).unwrap();
     let mut sets: Vec<Vec<u64>> = Vec::new();
     let mut items: Vec<(u64, u64, u64)> = Vec::new();
@@ -3543,7 +3543,7 @@ fn cell_access_export() {
     }
     f.flush().unwrap();
     let digest = std::fs::read_to_string(
-        std::path::PathBuf::from(std::env::var("SKEG_AUDIT_INDEX").unwrap()).join("corpus.fnv64"),
+        std::path::PathBuf::from(std::env::var("SKEG_PHASE_INDEX").unwrap()).join("corpus.fnv64"),
     )
     .unwrap();
     std::fs::write(
@@ -3574,7 +3574,7 @@ fn read_u64s(path: &Path) -> Vec<u64> {
         .collect()
 }
 
-/// Threaded cost audit, one variant per process (`SKEG_CELL_VARIANT=prod|b`,
+/// Threaded cost measurement, one variant per process (`SKEG_CELL_VARIANT=prod|b`,
 /// `SKEG_BENCH_THREADS`), inputs from `cell_access_export`, no corpus in
 /// memory. Both variants: same warm-up (one pass by every thread, monitor
 /// off), same baseline point (after the inputs are loaded and before any
@@ -3586,7 +3586,7 @@ fn read_u64s(path: &Path) -> Vec<u64> {
 /// steps with the production functions (map, `ranked_cells`, `probe`,
 /// scorer) so its temporary bytes can be counted.
 #[test]
-#[ignore = "needs SKEG_AUDIT_EXPORT"]
+#[ignore = "needs SKEG_PHASE_EXPORT"]
 #[allow(clippy::too_many_lines)]
 fn cell_access_concurrency() {
     let (k, rerank) = campaign_k();
@@ -3604,7 +3604,7 @@ fn cell_access_concurrency() {
     let passes = envu("SKEG_BENCH_PASSES", 3);
     let budget = super::search::shortlist();
     let export =
-        std::path::PathBuf::from(std::env::var("SKEG_AUDIT_EXPORT").expect("SKEG_AUDIT_EXPORT"));
+        std::path::PathBuf::from(std::env::var("SKEG_PHASE_EXPORT").expect("SKEG_PHASE_EXPORT"));
     let manifest = std::fs::read_to_string(export.join("manifest.txt")).unwrap();
     let digest = manifest
         .lines()
@@ -3821,7 +3821,7 @@ fn cell_access_concurrency() {
 /// acquisitions, wait and hold time, hits, misses, evictions. Its latency
 /// numbers carry the probe's cost and are NOT qualification numbers.
 #[test]
-#[ignore = "needs SKEG_AUDIT_EXPORT"]
+#[ignore = "needs SKEG_PHASE_EXPORT"]
 #[allow(clippy::too_many_lines)]
 fn cell_access_cache_probe() {
     let (k, rerank) = campaign_k();
@@ -3841,7 +3841,7 @@ fn cell_access_cache_probe() {
     let passes = envu("SKEG_BENCH_PASSES", 3);
     let budget = super::search::shortlist();
     let export =
-        std::path::PathBuf::from(std::env::var("SKEG_AUDIT_EXPORT").expect("SKEG_AUDIT_EXPORT"));
+        std::path::PathBuf::from(std::env::var("SKEG_PHASE_EXPORT").expect("SKEG_PHASE_EXPORT"));
     let manifest = std::fs::read_to_string(export.join("manifest.txt")).unwrap();
     let digest = manifest
         .lines()
@@ -4323,8 +4323,8 @@ fn g1_range_search_shares_the_member_list_only_when_orders_coincide() {
     }
 }
 
-/// Campaign recall: the production engine against exact f32 truth, at the
-/// campaign's `k` (`SKEG_AUDIT_K`), filtered per family (routed path, the
+/// Recall: the production engine against exact f32 truth, at the
+/// `k` (`SKEG_PHASE_K`), filtered per family (routed path, the
 /// same candidates B produces by identity) and unfiltered (the walk at the
 /// index's L). Mean recall@k, queries under 0,9, p10, worst.
 #[test]
@@ -4432,12 +4432,12 @@ fn row_cache_state(disk: &DiskVamanaIndex) -> (usize, usize, usize) {
 /// quiet, and after the index (cache included) is dropped.
 ///
 /// ```sh
-/// SKEG_ENTRY_CACHE=0 SKEG_AUDIT_INDEX=.. SKEG_QUERIES=.. SKEG_AUDIT_EXPORT=.. \
+/// SKEG_ENTRY_CACHE=0 SKEG_PHASE_INDEX=.. SKEG_QUERIES=.. SKEG_PHASE_EXPORT=.. \
 /// SKEG_CELL_VARIANT=b SKEG_BENCH_THREADS=24 SKEG_RERANK_CACHE_MB=8 \
-///   cargo test -p skeg-vector --release --lib vamana::phase_audit::row_cache_rss -- --ignored --exact --nocapture
+///   cargo test -p skeg-vector --release --lib vamana::phase_cost::row_cache_rss -- --ignored --exact --nocapture
 /// ```
 #[test]
-#[ignore = "needs SKEG_AUDIT_EXPORT"]
+#[ignore = "needs SKEG_PHASE_EXPORT"]
 #[allow(clippy::too_many_lines)]
 fn row_cache_rss() {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -4455,7 +4455,7 @@ fn row_cache_rss() {
     let budget = super::search::shortlist();
     let cache_mb = std::env::var("SKEG_RERANK_CACHE_MB").unwrap_or_else(|_| "8".into());
     let export =
-        std::path::PathBuf::from(std::env::var("SKEG_AUDIT_EXPORT").expect("SKEG_AUDIT_EXPORT"));
+        std::path::PathBuf::from(std::env::var("SKEG_PHASE_EXPORT").expect("SKEG_PHASE_EXPORT"));
     let manifest = std::fs::read_to_string(export.join("manifest.txt")).unwrap();
     let digest = manifest
         .lines()
@@ -4594,8 +4594,8 @@ fn row_cache_rss() {
     );
 }
 
-// ------------------------------------------------- arrival-rate bench (§10)
-// Plan 2026-09-23-arrival-rate-bench-design. Bench only.
+// ------------------------------------------------- arrival-rate bench
+// Bench only.
 
 /// Absolute instants for `n` Poisson arrivals at `rate` per second from
 /// `t0`, seeded so two runs of the same (rate, repetition) get the same
@@ -4626,7 +4626,7 @@ fn schedule(t0: std::time::Instant, n: usize, rate: f64, seed: u64) -> Vec<std::
     out
 }
 
-/// Burst arrivals (plan §5c): `k` requests released together every `k/rate`
+/// Burst arrivals: `k` requests released together every `k/rate`
 /// seconds, so the mean rate is `rate` and the irregularity is declared
 /// instead of suffered. `k = 1` is the single-arrival case. The generator
 /// only has to hit a burst start, which is milliseconds apart, not the
@@ -4952,7 +4952,7 @@ fn run_cell(
 
     let t0 = Instant::now() + Duration::from_millis(200);
     // `burst == 1` is the Poisson stream of the exploratory runs; a larger
-    // burst is the declared-irregularity model (plan §5c): the generator
+    // burst is the declared-irregularity model: the generator
     // only has to hit a burst start, milliseconds apart.
     let bursts: Vec<(Instant, usize)> = if burst <= 1 {
         schedule(
@@ -5286,23 +5286,23 @@ fn expired_tickets_are_counted_and_never_served() {
     );
 }
 
-/// Open-loop bench (plan 2026-09-23): one variant, one process, the rates
+/// Open-loop bench: one variant, one process, the rates
 /// inside. The generator follows a precomputed schedule and never waits for
 /// a completion; `W` workers drain a bounded queue; latency is measured
 /// from the DUE instant.
 ///
 /// ```sh
-/// SKEG_ENTRY_CACHE=0 SKEG_AUDIT_INDEX=.. SKEG_QUERIES=.. SKEG_AUDIT_EXPORT=.. \
+/// SKEG_ENTRY_CACHE=0 SKEG_PHASE_INDEX=.. SKEG_QUERIES=.. SKEG_PHASE_EXPORT=.. \
 /// SKEG_CELL_VARIANT=b SKEG_ARRIVAL_RATES=800,1600,2300,2700,3200 SKEG_ARRIVAL_REP=0 \
 /// SKEG_BENCH_WORKERS=8 SKEG_RERANK_CACHE_MB=8 \
 ///   cargo test -p skeg-vector --release --lib --features bench-jemalloc \
-///     vamana::phase_audit::arrival_rate -- --ignored --exact --nocapture
+///     vamana::phase_cost::arrival_rate -- --ignored --exact --nocapture
 /// ```
 ///
 /// `SKEG_ARRIVAL_PILOT=1` runs the pilot instead: the rate is doubled until
 /// completed throughput stops following the offered one, then bisected.
 #[test]
-#[ignore = "needs SKEG_AUDIT_EXPORT"]
+#[ignore = "needs SKEG_PHASE_EXPORT"]
 #[allow(clippy::too_many_lines)]
 fn arrival_rate() {
     use std::time::Duration;
@@ -5320,12 +5320,12 @@ fn arrival_rate() {
     let window = Duration::from_secs(envu("SKEG_ARRIVAL_WINDOW_S", 30) as u64);
     let max_age = Duration::from_millis(envu("SKEG_ARRIVAL_DEADLINE_MS", 1000) as u64);
     let cap = workers * envu("SKEG_ARRIVAL_QUEUE_MULT", 4);
-    // Requests released together per burst (plan §5c); 1 = the Poisson stream.
+    // Requests released together per burst; 1 = the Poisson stream.
     let burst = envu("SKEG_ARRIVAL_BURST", 1).max(1);
     let pilot = std::env::var("SKEG_ARRIVAL_PILOT").is_ok_and(|v| v == "1");
     let budget = super::search::shortlist();
     let export =
-        std::path::PathBuf::from(std::env::var("SKEG_AUDIT_EXPORT").expect("SKEG_AUDIT_EXPORT"));
+        std::path::PathBuf::from(std::env::var("SKEG_PHASE_EXPORT").expect("SKEG_PHASE_EXPORT"));
     let manifest = std::fs::read_to_string(export.join("manifest.txt")).unwrap();
     let digest = manifest
         .lines()
@@ -5533,7 +5533,7 @@ fn cover_rows_stops_at_the_last_truth_cell() {
     assert_eq!(cover_rows(&[3, 9, 7], &by_cell, &truth(&[3])), 2);
 }
 
-/// The frozen validity rule (§7, as §5c rewrote it): the generator must hit
+/// The validity rule: the generator must hit
 /// the burst START, so the p99 of its lag is measured against 5 % of the
 /// inter-burst gap (`burst / rate`), not of the inter-arrival. With bursts
 /// of one it reduces to the original rule.
@@ -5699,7 +5699,7 @@ fn the_slowest_percent_is_chosen_by_wall_and_rest_never_goes_negative() {
 /// Inputs come from `cell_access_export`, so no corpus sits in the process
 /// and the RSS numbers are the index, the inputs and the router.
 #[test]
-#[ignore = "needs SKEG_AUDIT_EXPORT"]
+#[ignore = "needs SKEG_PHASE_EXPORT"]
 #[allow(clippy::too_many_lines)]
 fn integrated_final() {
     let (k, rerank) = campaign_k();
@@ -5719,7 +5719,7 @@ fn integrated_final() {
     let decompose = std::env::var("SKEG_DECOMPOSE").is_ok_and(|v| v == "1");
     let passes = envu("SKEG_BENCH_PASSES", 3);
     let export =
-        std::path::PathBuf::from(std::env::var("SKEG_AUDIT_EXPORT").expect("SKEG_AUDIT_EXPORT"));
+        std::path::PathBuf::from(std::env::var("SKEG_PHASE_EXPORT").expect("SKEG_PHASE_EXPORT"));
     let manifest = std::fs::read_to_string(export.join("manifest.txt")).unwrap();
     let digest = manifest
         .lines()
@@ -5910,12 +5910,12 @@ fn integrated_final() {
 /// differs. Latency is from the due instant.
 ///
 /// ```sh
-/// SKEG_ENTRY_CACHE=0 SKEG_AUDIT_INDEX=.. SKEG_QUERIES=.. SKEG_AUDIT_EXPORT=.. SKEG_HYBRID_SHORTLIST=4096 \
+/// SKEG_ENTRY_CACHE=0 SKEG_PHASE_INDEX=.. SKEG_QUERIES=.. SKEG_PHASE_EXPORT=.. SKEG_HYBRID_SHORTLIST=4096 \
 /// SKEG_CELL_VARIANT=b SKEG_BENCH_WORKERS=24 SKEG_ARRIVAL_RATES=3000 SKEG_ARRIVAL_REP=0 \
-///   <test binary> --ignored --exact --nocapture vamana::phase_audit::integrated_arrival
+///   <test binary> --ignored --exact --nocapture vamana::phase_cost::integrated_arrival
 /// ```
 #[test]
-#[ignore = "needs SKEG_AUDIT_EXPORT"]
+#[ignore = "needs SKEG_PHASE_EXPORT"]
 fn integrated_arrival() {
     use std::time::Duration;
 
@@ -5938,7 +5938,7 @@ fn integrated_arrival() {
     let max_age = Duration::from_millis(envu("SKEG_ARRIVAL_DEADLINE_MS", 1000) as u64);
     let cap = workers * envu("SKEG_ARRIVAL_QUEUE_MULT", 4);
     let export =
-        std::path::PathBuf::from(std::env::var("SKEG_AUDIT_EXPORT").expect("SKEG_AUDIT_EXPORT"));
+        std::path::PathBuf::from(std::env::var("SKEG_PHASE_EXPORT").expect("SKEG_PHASE_EXPORT"));
     let manifest = std::fs::read_to_string(export.join("manifest.txt")).unwrap();
     let digest = manifest
         .lines()
@@ -6041,11 +6041,11 @@ fn integrated_arrival() {
 /// a number measured once at startup and a number paid on every query are
 /// not the same kind of cost.
 #[test]
-#[ignore = "needs SKEG_AUDIT_INDEX"]
+#[ignore = "needs SKEG_PHASE_INDEX"]
 fn integrated_install() {
     use std::time::Instant;
     let dir =
-        std::path::PathBuf::from(std::env::var("SKEG_AUDIT_INDEX").expect("SKEG_AUDIT_INDEX"));
+        std::path::PathBuf::from(std::env::var("SKEG_PHASE_INDEX").expect("SKEG_PHASE_INDEX"));
 
     // A cold open: reading the sidecar and preparing the members is part of
     // it, and the process has just started.

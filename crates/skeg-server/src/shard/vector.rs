@@ -686,7 +686,7 @@ impl ShardSet {
     /// of 0,955 and 0,98; adding 24% overlap gave 0,927/0,972 and probe 3 gave
     /// 0,9445/0,981. The analytical model's 0,9965 figure is a CEILING, which
     /// assumes perfect local recall and holds only with two-way overlap - not a
-    /// measurement of this path. This path is parked, not finished, and
+    /// measurement of this path. This path is on hold, not finished, and
     /// reopening it needs the original corpus, queries and ground truth, not a
     /// fresh number from whatever data is at hand.
     #[allow(clippy::too_many_arguments)] // vsearch's params plus the probe
@@ -909,7 +909,7 @@ impl ShardSet {
         // requests and its worker admits MAX_INFLIGHT_PER_SHARD, and when
         // both are full `send().await` parks the caller until the worker
         // drains. A worker that never drains therefore holds the search here,
-        // before any reply is awaited - measured: with the worker parked and
+        // before any reply is awaited - measured: with the worker waiting and
         // the mailbox saturated, hundreds of searches sat inside send long
         // after a reply-only deadline had passed. The pool permit above is
         // RAII, so every early return in this function gives it back.
@@ -4365,7 +4365,7 @@ pub(in crate::shard) mod tests {
     }
 
     /// One shard with a search pool, so a walk runs on the pool thread and
-    /// can be parked with the index's write lock held.
+    /// can wait with the index's write lock held.
     fn one_pooled_shard(dir: &std::path::Path) -> Arc<ShardSet> {
         Arc::new(
             ShardSet::open_mode_with_workers(
@@ -4383,7 +4383,7 @@ pub(in crate::shard) mod tests {
     /// them, with the row's busy flag.
     async fn resident_of(shards: &ShardSet, name: &str) -> (usize, bool) {
         // Bounded: a regression that made the stats take the index's lock
-        // would otherwise hang the test behind a parked walk instead of
+        // would otherwise hang the test behind a waiting walk instead of
         // failing it.
         let stats = tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -4399,7 +4399,7 @@ pub(in crate::shard) mod tests {
         (row.resident_bytes, row.busy)
     }
 
-    /// A search parked on the pool thread; awaited after its gate is released.
+    /// A search waiting on the pool thread; awaited after its gate is released.
     type ParkedWalk = tokio::task::JoinHandle<Result<crate::shard::PayloadAnswer, ShardError>>;
 
     /// Park a search of `name` on the pool thread with the index's write
@@ -4425,7 +4425,7 @@ pub(in crate::shard) mod tests {
         // eviction must answer Busy and touch nothing, because "evicted"
         // means the RAM is free and the RAM of a copy a search holds is
         // not; and the shard must go on answering everything else. No
-        // stats are read before the walk is parked, so the FIRST row this
+        // stats are read before the walk is waiting, so the FIRST row this
         // test ever reads is the busy one: it must equal what a free read
         // gives once the walk is released, which a mirror stuck at the
         // index's creation would not.
@@ -4490,7 +4490,7 @@ pub(in crate::shard) mod tests {
         let hits = searching
             .await
             .unwrap()
-            .expect("the parked search completes");
+            .expect("the waiting search completes");
         assert_eq!(hits.len(), 5);
         let (free_bytes, busy) = resident_of(&shards, "lk").await;
         assert!(!busy);
@@ -4539,7 +4539,7 @@ pub(in crate::shard) mod tests {
         // A mutation that is not an insert, with no stats read between the
         // two readings: deletes on a disk index add tombstones to the
         // delta, and the engine counts them. The mirror follows, and a
-        // walk parked after them reports the new value, busy.
+        // walk waiting after them reports the new value, busy.
         use crate::failpoint::{SearchFailpoint, release_search_gate_at, wait_search_reached};
         let dir = tempfile::tempdir().unwrap();
         let shards = one_pooled_shard(dir.path());
@@ -4577,7 +4577,7 @@ pub(in crate::shard) mod tests {
         // Maintenance changes the resident RAM under a write guard of its
         // own (the swap at the end of the build): a consolidate folds the
         // delta into the graph. The reading after it differs from the
-        // reading before, and a walk parked after it reports the new value.
+        // reading before, and a walk waiting after it reports the new value.
         use crate::failpoint::{SearchFailpoint, release_search_gate_at, wait_search_reached};
         let dir = tempfile::tempdir().unwrap();
         let shards = one_pooled_shard(dir.path());

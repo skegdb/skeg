@@ -735,7 +735,7 @@ async fn native_accept_is_bounded_by_the_connection_semaphore() {
         "a third connection was served past a limit of two"
     );
 
-    // Free a permit; the parked connection is served.
+    // Free a permit; the waiting connection is served.
     held.pop();
     assert!(
         answered(&mut third, Duration::from_secs(10)).await,
@@ -1058,7 +1058,7 @@ async fn concurrent_max_vmset_replies_under_a_barrier_never_overshoot_the_budget
     // connection's request buffer, with generous headroom - the point of
     // this test is concurrent admission succeeding cleanly, not admission
     // refusing under a class too small to hold them (that is the test
-    // above). "Small" per the audit's own framing is relative to what N
+    // above). "Small" is relative to what N
     // legitimate worst-case replies cost, not to an arbitrary constant. The
     // margin is wide (32x a single reply's chunk-rounded charge per
     // connection) because this workspace's test suite runs several worktrees
@@ -1080,7 +1080,7 @@ async fn concurrent_max_vmset_replies_under_a_barrier_never_overshoot_the_budget
         workers.push(tokio::spawn(async move {
             let mut s = TcpStream::connect(addr).await.expect("connect");
             // Every connection sends its max-size VMSET in the same instant,
-            // which is the scenario the audit named: concurrent connections
+            // which is the scenario to guard against: concurrent connections
             // each triggering a max VMSET error reply at once.
             barrier.wait().await;
             s.write_all(&request).await.expect("vmset");
@@ -1788,7 +1788,7 @@ async fn pipelined_vgraph_count_2048_reads_are_reserved_not_left_uncharged() {
 
 /// Refused connections are answered on the listener's own tasks: one per
 /// connection slot at most, each holding its slot until its answer is done,
-/// and none outliving the server - stopped with its answers still parked,
+/// and none outliving the server - stopped with its answers still pending,
 /// they are drained or aborted with the connections. On both wires; the
 /// clients never read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1824,7 +1824,7 @@ async fn refusal_answers_are_bounded_by_the_connection_limit_and_end_with_the_se
             "native={native}: answers alive past the limit"
         );
         fx.stop().await;
-        // Stopped with its answer parked: no task of the server's is left,
+        // Stopped with its answer pending: no task of the server's is left,
         // and no client's socket is held open by one.
         let alive = skeg_server::failpoint::refusal_answers_alive(&key);
         let mut held = 0;

@@ -1,7 +1,7 @@
 # Copyright 2026 skeg contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Process-level precedence probes. Set SKEG_AUDIT_BIN to the candidate binary."""
+"""Process-level precedence probes. Set SKEG_PROBE_BIN to the candidate binary."""
 import os
 from pathlib import Path
 import re
@@ -21,7 +21,7 @@ class EnvironmentPrecedenceTests(unittest.TestCase):
         if bad_variable:
             env[bad_variable.encode()] = b"invalid\xff"
         with tempfile.TemporaryDirectory() as tmp:
-            argv = [os.environ["SKEG_AUDIT_BIN"], "--data-dir", str(Path(tmp) / "store")]
+            argv = [os.environ["SKEG_PROBE_BIN"], "--data-dir", str(Path(tmp) / "store")]
             if address_from_env:
                 env[b"SKEG_ADDR"] = b"127.0.0.1:0"
             else:

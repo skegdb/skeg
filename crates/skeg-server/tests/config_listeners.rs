@@ -190,7 +190,7 @@ fn sources(shown: &serde_json::Value, key: &str) -> Vec<String> {
         .collect()
 }
 
-// R-T1-10: the address grammar, on every layer that can be the value.
+// The address grammar, on every layer that can be the value.
 
 #[test]
 fn check_refuses_an_address_that_is_not_a_socket_address() {
@@ -305,7 +305,7 @@ fn check_applies_the_servers_exposure_policy_without_binding() {
     assert_eq!(code, 0, "{err}");
 }
 
-// R-T1-11: every chain ends at the build's default; absence is the default's value.
+// Every chain ends at the build's default; absence is the default's value.
 
 #[test]
 fn show_carries_every_chain_down_to_the_builds_default() {

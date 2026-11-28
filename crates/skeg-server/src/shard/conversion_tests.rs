@@ -1449,7 +1449,7 @@ async fn a_held_request_that_waited_for_a_place_finds_the_ended_tasks_reaped() {
             .await
         })
     };
-    // Every place among the shard's tasks taken, each task parked as it starts.
+    // Every place among the shard's tasks taken, each task waiting as it starts.
     arm_gate_at(ConvertedWriteHeld, NAME);
     let waited = WAITED_FOR_A_PLACE.load(Acquire);
     let running: Vec<_> = (0..super::MAX_INFLIGHT_PER_SHARD as u64)
@@ -1783,7 +1783,7 @@ async fn flushed(s: &ShardSet) {
 /// - rows written on the converter's per-row credit and flushed, at a scale
 ///   inside the index's first reservation step and one past it: the deficit
 ///   is what no held credit covers;
-/// - writes parked after their credit is released and before they answer
+/// - writes waiting after their credit is released and before they answer
 ///   on two shards: what that window holds past the credit;
 /// - one authority for both shards: a write held on one leaves the other's
 ///   credit refused, given once the first has drained.
@@ -1885,7 +1885,7 @@ fn the_credit_a_destination_holds_against_its_heap() {
             );
         }
     }
-    // Writes parked between their credit's release and their answer.
+    // Writes waiting between their credit's release and their answer.
     {
         const PARKED: u64 = 96;
         let budget = Budget::new(1 << 34).unwrap();

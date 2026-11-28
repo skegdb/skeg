@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #![allow(clippy::cast_precision_loss)]
-// Workload helpers are compiled for review, but only the special build runs them.
+// Workload helpers are compiled, but only the special build runs them.
 #![cfg_attr(not(skeg_rerank_bench), allow(dead_code))]
 //! What the re-rank row cache buys, and where it buys nothing.
 //!

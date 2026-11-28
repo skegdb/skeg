@@ -8,8 +8,8 @@
 //! seals, checks the binding, publishes a head and opens the copy with the
 //! native recovery.
 //!
-//! Run by the lab, not by the suite: `SKEG_RESTORE_CASES` names the fixture,
-//! `SKEG_RESTORE_OBSERVED` where the observed cases go. The lab's wrapper
+//! Run outside the suite: `SKEG_RESTORE_CASES` names the fixture,
+//! `SKEG_RESTORE_OBSERVED` where the observed cases go. An external wrapper
 //! adds the source state and hands the result to the judge.
 //!
 //! `sync_class` is the class the lease's context names, the one its
@@ -418,9 +418,9 @@ async fn run_case(case: &Value) -> Value {
     row
 }
 
-/// The lab's entry point: every case of the fixture, once, in order.
+/// Entry point: every case of the fixture, once, in order.
 #[tokio::test]
-#[ignore = "run by the lab's restore-case wrapper"]
+#[ignore = "run by the external restore-case wrapper"]
 async fn the_restore_cases() {
     let fixture =
         std::fs::read(std::env::var_os(FIXTURE).expect("SKEG_RESTORE_CASES names the fixture"))

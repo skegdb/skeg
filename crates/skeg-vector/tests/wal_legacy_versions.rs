@@ -21,7 +21,7 @@ fn vec_of(id: u64, version: u64) -> Vec<f32> {
 }
 
 #[test]
-#[ignore = "known defect: versions are lost in a V1/V2 WAL until its first rewrite (upgrade path, N-A3)"]
+#[ignore = "known defect: versions are lost in a V1/V2 WAL until its first rewrite (upgrade path)"]
 fn an_overwrite_on_a_pre_v3_wal_survives_a_fold_begun_before_it() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("v");

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A maintenance profile for an embedded index of 10^6 rows at dimension 384
-//! (Knot's first measured profile), driven as Knot drives its own: `create_empty`, L 64, the
+//! (the first measured consumer profile), driven as the consumer drives its own: `create_empty`, L 64, the
 //! caller flushing at 4096 delta rows and running the bounded runs merge
 //! itself, one job at a time. The profile's limits come from structures and
 //! the budget; the run measures them.
@@ -11,10 +11,10 @@
 //! - the index's resident 1 GiB: the conservative count of [`resident_bound`],
 //!   checked against this process's heap (the counting allocator, every
 //!   thread) and the engine's `resident_bytes`;
-//! - the process's 3 GiB, less Knot's measured reserve: the heap peak of the
+//! - the process's 3 GiB, less the consumer's measured reserve: the heap peak of the
 //!   index's work, the jobs' peaks included, from the counting allocator;
-//! - Knot's whole-process peak RSS (`ru_maxrss`), reported, not bounded here:
-//!   it holds Knot's own memory too.
+//! - The consumer's whole-process peak RSS (`ru_maxrss`), reported, not bounded here:
+//!   it holds the consumer's own memory too.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -27,8 +27,7 @@ use crate::counting_allocator::{process_live_bytes, process_peak_bytes, process_
 const DIM: usize = 384;
 /// Delta rows one flush takes.
 const F: usize = 4096;
-/// Knot's process budget and the reserve it measured for itself in that profile
-/// without the index (`knot-index-targets-on-c1-2026-11-09`).
+/// The consumer's process budget and the reserve it measured for itself without the index.
 const KNOT_PROCESS: u64 = 3 << 30;
 const KNOT_RESERVE: u64 = 1_911_260_447;
 /// The index's resident budget.
@@ -404,7 +403,7 @@ impl Driver<'_> {
         self.sample();
     }
 
-    /// A write as Knot makes one: admitted, applied, flushed at `F`, then one
+    /// A write as the consumer makes one: admitted, applied, flushed at `F`, then one
     /// bounded job without pressure.
     fn write(&mut self, id: u64, seed: u64) {
         if !self.admit(false) {
@@ -504,8 +503,8 @@ impl Driver<'_> {
 /// drained again. Every job and flush measured against its bound; the heap
 /// against the conservative count; the run count against K.
 #[test]
-#[ignore = "a measure, in release, alone: cargo test --release -p skeg-server --lib -- shard::q1_profile_tests::q1_profile --exact --include-ignored --nocapture"]
-fn q1_profile() {
+#[ignore = "a measure, in release, alone: cargo test --release -p skeg-server --lib -- shard::filtered_profile_tests::filtered_profile --exact --include-ignored --nocapture"]
+fn filtered_profile() {
     // A smaller run (the smoke) sets the rows, the churn, a smaller R and
     // P_max or T_max to reach a pressure, and a job whose cleanup fails once.
     let rows = env("SKEG_Q1_ROWS").unwrap_or(LIVE);
@@ -649,14 +648,14 @@ fn q1_profile() {
     );
 }
 
-/// The heap a run holds beside its rows, fresh and after a reopen (Knot
+/// The heap a run holds beside its rows, fresh and after a reopen (the consumer
 /// measures an index it reopened): the same 65 536 rows in sixteen runs,
-/// then in one, with 576 delta rows on top as Knot's profile had, the row caches set
+/// then in one, with 576 delta rows on top as the consumer's profile had, the row caches set
 /// apart (they come out of the query-cache budget). Equal id-map buckets
 /// either way: 16 tables of 8192 buckets, or one of 131 072. One line per
 /// state with the engine's breakdown, and the per-run differences.
 #[test]
-#[ignore = "a measure, in release, alone: cargo test --release -p skeg-server --lib -- shard::q1_profile_tests::per_run_heap --exact --include-ignored --nocapture"]
+#[ignore = "a measure, in release, alone: cargo test --release -p skeg-server --lib -- shard::filtered_profile_tests::per_run_heap --exact --include-ignored --nocapture"]
 fn per_run_heap() {
     let dir = tempfile::TempDir::new().unwrap();
     let base = process_live_bytes();

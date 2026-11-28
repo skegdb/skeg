@@ -308,8 +308,8 @@ async fn the_first_bad_entry_in_the_file_is_the_one_said() {
     for (late, early) in [(9usize, 2usize), (2, 9)] {
         let d = tempfile::TempDir::new().unwrap();
         store(d.path(), true, false).await;
-        // One entry off its record (found by the join), one of an unknown
-        // segment (found streaming): whichever comes first.
+        // One entry off its record (detected by the join), one of an unknown
+        // segment (detected while streaming): whichever comes first.
         rewrite_snapshot(d.path(), |s| {
             s.entries[late].1.offset += 128;
             s.entries[early].1.segment_id = 9;

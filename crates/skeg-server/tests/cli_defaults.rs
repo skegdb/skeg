@@ -483,8 +483,8 @@ fn any_tenant_flag_on_the_native_wire_is_a_configuration_error() {
 #[cfg(feature = "metrics-http")]
 #[test]
 fn metrics_are_exported_under_resp3() {
-    // Before the merge the RESP3 binary had no exporter at all, and it was
-    // the one the deployment contract named for production.
+    // The RESP3 binary is the one the deployment contract names for production,
+    // so it must export metrics too.
     let (_guard, port) = start_with_metrics("resp3");
     let body = get_metrics(port);
     assert!(

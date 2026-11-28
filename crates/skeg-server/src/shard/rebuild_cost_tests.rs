@@ -3,8 +3,8 @@
 
 //! What the payload index's rebuild costs in accounting work, through the
 //! real `ensure_payload_loaded`: from the log alone, and from a cached
-//! `payload.idx` plus the rows written after its stamp. The measurement is
-//! run by the lab one size per process; the two checks bound the work.
+//! `payload.idx` plus the rows written after its stamp. The measurement runs
+//! one size per process; the two checks bound the work.
 use super::*;
 
 const ROWS: &str = "SKEG_REBUILD_COST_ROWS";
@@ -60,7 +60,7 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 #[test]
-#[ignore = "measurement: the lab runs it with SKEG_REBUILD_COST_ROWS set"]
+#[ignore = "measurement: run with SKEG_REBUILD_COST_ROWS set"]
 fn the_rebuild_s_work_at_n_rows() {
     let n: u64 = std::env::var(ROWS).expect(ROWS).parse().unwrap();
     runtime().block_on(async {

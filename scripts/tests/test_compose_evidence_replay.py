@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location(
-    "compose_round2", Path(__file__).resolve().parents[1] / "check-compose-healthcheck.py")
+    "compose_replay", Path(__file__).resolve().parents[1] / "check-compose-healthcheck.py")
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 

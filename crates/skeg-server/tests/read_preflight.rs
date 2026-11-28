@@ -873,7 +873,7 @@ async fn a_wide_mget_of_absent_keys_is_charged_for_its_own_preflight() {
 /// The same request at the shard's door: its preflight is refused before the
 /// keys are scoped and measured, so the shard never holds a list it was not
 /// granted. The gate parks the first measurement of the first key, which only
-/// that order leaves unreached: a shard parked there fails the test by name, and
+/// that order leaves unreached: a shard waiting there fails the test by name, and
 /// `Gate` lets it go.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wide_mget_is_refused_before_the_shard_measures_it() {

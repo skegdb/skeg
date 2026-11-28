@@ -20,7 +20,7 @@ use crate::convert::diagnostics::Undecided;
 use crate::convert::source072::plan::replay_bridge_tests::{NAME, write_case};
 use crate::convert::test_store;
 
-const CASES: &str = "SKEG_CC2_BRIDGE_CASES";
+const CASES: &str = "SKEG_COPY_BRIDGE_CASES";
 const ID: u64 = 1;
 const VERSION: u64 = 2;
 
@@ -157,7 +157,7 @@ fn verdict_of(
     seen
 }
 
-fn cc2_case(rt: &tokio::runtime::Runtime, case: &Value) -> Value {
+fn copy_case(rt: &tokio::runtime::Runtime, case: &Value) -> Value {
     let d = tempfile::TempDir::new().unwrap();
     let root = d.path().join("data");
     rt.block_on(write_store(&root, case));
@@ -174,12 +174,12 @@ fn cc2_case(rt: &tokio::runtime::Runtime, case: &Value) -> Value {
     json!({ "name": case["name"], "outcome": outcome, "kinds": kinds, "error": error, "credit_after": budget.reserved(), "verdict": verdict })
 }
 
-/// Every case of the file `SKEG_CC2_BRIDGE_CASES` names, read in order, one
-/// `CC2-BRIDGE` line each, then `CC2-BRIDGE-END` and the count.
+/// Every case of the file `SKEG_COPY_BRIDGE_CASES` names, read in order, one
+/// `COPY-BRIDGE` line each, then `COPY-BRIDGE-END` and the count.
 #[test]
-#[ignore = "the CC2 bridge's entry: SKEG_CC2_BRIDGE_CASES=<cases.json> cargo test -p skeg-server --lib convert::copy::cc2_bridge_tests::cc2_bridge_cases -- --exact --include-ignored --nocapture --test-threads=1"]
-fn cc2_bridge_cases() {
-    let path = std::env::var_os(CASES).expect("SKEG_CC2_BRIDGE_CASES names the cases");
+#[ignore = "the copy bridge's entry: SKEG_COPY_BRIDGE_CASES=<cases.json> cargo test -p skeg-server --lib convert::copy::copy_bridge_tests::copy_bridge_cases -- --exact --include-ignored --nocapture --test-threads=1"]
+fn copy_bridge_cases() {
+    let path = std::env::var_os(CASES).expect("SKEG_COPY_BRIDGE_CASES names the cases");
     let cases: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let cases = cases["cases"].as_array().expect("a list of cases");
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -187,7 +187,7 @@ fn cc2_bridge_cases() {
         .build()
         .unwrap();
     for case in cases {
-        println!("CC2-BRIDGE {}", cc2_case(&rt, case));
+        println!("COPY-BRIDGE {}", copy_case(&rt, case));
     }
-    println!("CC2-BRIDGE-END {}", cases.len());
+    println!("COPY-BRIDGE-END {}", cases.len());
 }

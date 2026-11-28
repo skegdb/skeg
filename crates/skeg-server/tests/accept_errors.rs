@@ -63,7 +63,7 @@ fn budget() -> Arc<IngressBudget> {
 /// A RESP3 server with one connection slot; `stop` ends it and returns what `run` returned.
 ///
 /// `faults` are queued between bind and run: the loop's first accepts take
-/// them. Queued later they would wait behind an accept already parked on
+/// them. Queued later they would wait behind an accept already waiting on
 /// the socket.
 struct Running {
     addr: std::net::SocketAddr,

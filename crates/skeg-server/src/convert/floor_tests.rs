@@ -1286,7 +1286,7 @@ const FLOOR_ENDINGS: [&str; 3] = ["converted", "failed", "cancelled"];
 /// The floor against the destination's key index it covers, through a whole
 /// run whose keys make that index far larger than any other charge: the run
 /// converted and verified, failed on one record's write, or dropped with its
-/// records parked at their shard's answer. However it ends, every thread is
+/// records still waiting for their shard's answer. However it ends, every thread is
 /// watched to the release of the floor's last byte: given back while the
 /// destination's set, and with it the index, still lived, the watch would
 /// see the index past the run's credit.
@@ -1407,7 +1407,7 @@ fn the_floor_outlives_the_key_index_it_covers_however_the_run_ends() {
                 let outcome = if ending == "cancelled" {
                     let parked = crate::failpoint::wait_entries_at(ACKED, "", RECORDS as u64);
                     tokio::select! {
-                        r = run => panic!("the run ended with every record parked: {:?}", r.err()),
+                        r = run => panic!("the run ended with every record waiting: {:?}", r.err()),
                         () = parked => {}
                     }
                     crate::failpoint::release_gate_at(ACKED, "");

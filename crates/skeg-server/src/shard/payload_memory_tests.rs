@@ -306,7 +306,7 @@ fn payload_heap_estimate_covers_owned_long_field_names() {
 #[tokio::test]
 async fn refused_cache_load_does_not_allocate_the_directory_first() {
     let dir = tempfile::TempDir::new().unwrap();
-    let vdir = dir.path().join("vindex-cache-admission-audit");
+    let vdir = dir.path().join("vindex-cache-admission-check");
     let vlog = VLog::open(dir.path()).await.unwrap();
     vlog.set(b"seed", b"value", Durability::Relaxed)
         .await
@@ -338,7 +338,7 @@ async fn refused_cache_load_does_not_allocate_the_directory_first() {
     let memory = governor(100);
     let mut index = flat(&memory);
     index.payload_loaded = false;
-    let entry = Arc::new(index_lock::IndexLock::new("cache-admission-audit", index));
+    let entry = Arc::new(index_lock::IndexLock::new("cache-admission-check", index));
     let before = crate::counting_allocator::live_bytes();
     crate::counting_allocator::reset_peak();
     let result = ensure_payload_loaded(
@@ -346,7 +346,7 @@ async fn refused_cache_load_does_not_allocate_the_directory_first() {
         &vdir,
         &entry,
         0,
-        "cache-admission-audit",
+        "cache-admission-check",
         true,
         &memory,
     )
@@ -379,7 +379,7 @@ async fn vdel_of_folded_row_does_not_publish_unadmitted_shadow_heap() {
         }
     }
     let value = Value::Keyword("shared".into());
-    let vdir = dir.path().join("vindex-delete-admission-audit");
+    let vdir = dir.path().join("vindex-delete-admission-check");
     crate::payload_disk::write(
         &vdir,
         (1, 0),
@@ -404,9 +404,9 @@ async fn vdel_of_folded_row_does_not_publish_unadmitted_shadow_heap() {
     assert!(victim < 20_000);
     let heap_before = index.payload.payload_heap_bytes();
     index.reserve_payload_memory(&memory, heap_before).unwrap();
-    let entry = Arc::new(index_lock::IndexLock::new("delete-admission-audit", index));
+    let entry = Arc::new(index_lock::IndexLock::new("delete-admission-check", index));
     let indexes = RwLock::new(HashMap::from([(
-        "delete-admission-audit".into(),
+        "delete-admission-check".into(),
         entry.clone(),
     )]));
     let catalogue = RwLock::new(IdentityCatalogue::default());
@@ -427,7 +427,7 @@ async fn vdel_of_folded_row_does_not_publish_unadmitted_shadow_heap() {
             mmap_graph: false,
             read_only: false,
         },
-        "delete-admission-audit".into(),
+        "delete-admission-check".into(),
         victim,
         0,
         crate::quota::QuotaEffect::Delete,
@@ -456,7 +456,7 @@ async fn vdel_of_folded_row_does_not_publish_unadmitted_shadow_heap() {
 #[tokio::test]
 async fn refused_fold_does_not_allocate_the_candidate_directory_first() {
     let dir = tempfile::TempDir::new().unwrap();
-    let vdir = dir.path().join("vindex-fold-admission-audit");
+    let vdir = dir.path().join("vindex-fold-admission-check");
     let memory = governor(100);
     let index = flat(&memory);
     let generation = index.generation.get();

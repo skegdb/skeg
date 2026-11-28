@@ -170,6 +170,8 @@ pub(crate) mod create_crash_tests;
 #[cfg(all(test, feature = "diag-timing"))]
 mod diag_job_tests;
 #[cfg(test)]
+mod filtered_profile_tests;
+#[cfg(test)]
 mod inspect;
 #[cfg(test)]
 mod inspect_kernels;
@@ -179,8 +181,6 @@ mod intent_table_tests;
 mod legacy_store_tests;
 #[cfg(test)]
 mod payload_cache_tests;
-#[cfg(test)]
-mod q1_profile_tests;
 mod recovery;
 #[cfg(test)]
 mod settle_tests;
@@ -9132,7 +9132,7 @@ mod tests {
     /// what a bare `tokio::join!` on two calls this cheap actually gives:
     /// nothing here suspends unless the shared gate makes it). The first is
     /// driven to the point where its private index is built and its own
-    /// credit is already reserved, then parked at the publish site; the
+    /// credit is already reserved, then waiting at the publish site; the
     /// second is started only once that is confirmed, and the gate's entry
     /// counter proves BOTH have reached the same site before either is
     /// released. No conclusion is inferred from elapsed time.
@@ -9174,7 +9174,7 @@ mod tests {
         let vector = arc.with_read(vector_share).await;
         assert!(
             governor.reserved_bytes() > vector,
-            "the first rebuild must hold its own credit while parked"
+            "the first rebuild must hold its own credit while waiting"
         );
 
         let second = ensure_payload_loaded(
@@ -9280,7 +9280,7 @@ mod tests {
             let vector = arc.with_read(vector_share).await;
             assert!(
                 governor.reserved_bytes() > vector,
-                "the rebuild must hold its own credit while parked"
+                "the rebuild must hold its own credit while waiting"
             );
 
             // The drop that races it: the map still lists the entry (the
@@ -9403,7 +9403,7 @@ mod tests {
                 )
                 .await
                 .unwrap(),
-                "DROP must remove the old map entry while its rebuild is parked"
+                "DROP must remove the old map entry while its rebuild is waiting"
             );
 
             let new = Arc::new(index_lock::IndexLock::new(
@@ -9579,7 +9579,7 @@ mod tests {
         let fields = vec![("tag".into(), Value::Keyword("new".into()))];
         arc.with_write(|g| {
             // The write path's payload half: reserve before applying the
-            // mutation, then commit it while the rebuild is parked.
+            // mutation, then commit it while the rebuild is waiting.
             let want = g
                 .payload
                 .memory_bytes()
@@ -10076,7 +10076,7 @@ mod tests {
 
     /// A planned runs merge holds, at its peak, no more heap than its plan
     /// says to reserve: the whole process, every thread, from the begin's
-    /// snapshot to the finish, at dimension 384 as Knot's index.
+    /// snapshot to the finish, at dimension 384, the dimension of the consumer's index.
     #[test]
     fn a_planned_runs_merge_stays_within_its_plan() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -10235,7 +10235,7 @@ mod tests {
 
     /// The answer follows the hits, not the reads.
     ///
-    /// One read is parked while the rest finish, which is the only way the
+    /// One read is waiting while the rest finish, which is the only way the
     /// overlapped path ever assembles its answer out of order. The hits'
     /// order is the shard's contract here; what a search finally shows is
     /// sorted by score afterwards, so a merge would hide the difference and
@@ -13372,7 +13372,7 @@ mod tests {
         /// consolidate broadcasts to every shard, and eight capped folds still
         /// took 947% of a 10-core machine. With the budget exhausted a
         /// consolidate must park; a flush must not, because gating the ingest
-        /// path behind a parked fold would stall writes.
+        /// path behind a waiting fold would stall writes.
         #[tokio::test]
         async fn fold_budget_parks_heavy_builds_and_exempts_the_flush() {
             assert!(is_budgeted("consolidate"));
@@ -13450,7 +13450,7 @@ mod tests {
             assert_eq!(
                 ran,
                 MaintenanceOutcome::Ran,
-                "the parked consolidate must complete once a permit frees"
+                "the waiting consolidate must complete once a permit frees"
             );
         }
 
@@ -15495,7 +15495,7 @@ mod tests {
         // An eviction succeeds only when no clone of the entry is held, so
         // a sweep holding every entry for its whole duration - a
         // consolidate on one index is minutes - would make every index on
-        // the shard unevictable meanwhile. Parked on index "a", the sweep
+        // the shard unevictable meanwhile. Waiting on index "a", the sweep
         // holds a clone of "a" and of nothing else.
         use crate::failpoint::{
             SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached,
@@ -15664,7 +15664,7 @@ mod tests {
         // The mirror's cells are reused. A reader that took one field of a
         // cell, was suspended, and came back after that cell had been
         // filled again would return the bytes of one release with the rows
-        // of another - a pair that never existed. The reader is parked
+        // of another - a pair that never existed. The reader is waiting
         // here between its two fields while the ring turns all the way
         // round, refilling the very cell it chose.
         use crate::failpoint::{SearchFailpoint, arm_search_gate_at, release_search_gate_at};
@@ -15741,7 +15741,7 @@ mod tests {
             })
         };
         // Everything below runs on one shard-like runtime: the read of the
-        // mirror while the publish is parked, then a task standing in for a
+        // mirror while the publish is waiting, then a task standing in for a
         // KV request. Both must complete.
         let reading = ShardLikeJob::run({
             let arc = Arc::clone(&arc);
@@ -15755,7 +15755,7 @@ mod tests {
         let (snapshot, kv) = reading.finish();
         assert_eq!(
             kv, 7,
-            "the runtime went on serving while the publish was parked"
+            "the runtime went on serving while the publish was waiting"
         );
         assert_eq!(
             snapshot.vectors, 8,

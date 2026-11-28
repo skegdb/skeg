@@ -1,7 +1,7 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! A VMSET dropped while one of its items is parked: its other items may be
+//! A VMSET dropped while one of its items is waiting: its other items may be
 //! done or not (VMSET is not atomic across items), but every item, after
 //! the drain and again after a reopen, answers one version across `vget`,
 //! a vector search and a filtered search, its vector and its payload
@@ -157,11 +157,11 @@ async fn reads(shards: &ShardSet, name: &str, id: u64, want: &[f32], what: &str)
     .unwrap_or_else(|_| panic!("{what}"));
 }
 
-/// `write`, parked at `fp` for `parked` once the rows `done` answer their
+/// `write`, waiting at `fp` for `parked` once the rows `done` answer their
 /// new vectors, and dropped there. Routed, the admitted write keeps its
 /// row's stripe while the gate holds it; released, it completes - `vget`
 /// answers `new` - and the stripe comes free. Returns the tenant's disk
-/// charge while the write was parked.
+/// charge while the write was waiting.
 #[allow(clippy::too_many_arguments)]
 async fn dropped_at<F: std::future::Future>(
     shards: &ShardSet,
@@ -181,7 +181,7 @@ async fn dropped_at<F: std::future::Future>(
         () = async {
             tokio::time::timeout(WAIT, wait_reached(fp, &key)).await.expect("fixture: the gate was not reached");
             for (id, v) in done {
-                reads(shards, name, *id, v, "fixture: an item beside the parked one did not finish").await;
+                reads(shards, name, *id, v, "fixture: an item beside the waiting one did not finish").await;
             }
         } => {}
     }
@@ -391,7 +391,7 @@ async fn a_routed_vset_dropped_after_done_completes_its_write() {
     settled(dir.path(), shards, NAME, &moved, false).await;
 }
 
-/// A shutdown started while a routed write is parked returns only after the
+/// A shutdown started while a routed write is waiting returns only after the
 /// write completed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shutdown_waits_for_a_routed_write_to_complete() {
@@ -428,7 +428,7 @@ async fn a_shutdown_waits_for_a_routed_write_to_complete() {
         "a routed write lost its credit when the shutdown started: {credit_before} -> {parked}"
     );
     drop(gate);
-    wrote.await.unwrap().expect("the parked write");
+    wrote.await.unwrap().expect("the waiting write");
     stopped.await.unwrap().expect("the shutdown");
     drop(shards);
     let shards = open(dir.path());
@@ -448,7 +448,7 @@ fn admission_bytes(shards: &ShardSet, name: &str) -> u64 {
     routed_write_bytes(shards.n_shards(), name) as u64
 }
 
-/// The guard: an unrouted index, the item parked in its shard worker before
+/// The guard: an unrouted index, the item waiting in its shard worker before
 /// it writes. The worker finishes the request the caller dropped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unrouted_vmset_dropped_in_its_worker_answers_one_version_per_item() {
@@ -726,7 +726,7 @@ fn a_left_copy_takes_no_slot_of_a_known_winner() {
     );
 }
 
-/// While a routed write of `id` is parked before its publication, its new
+/// While a routed write of `id` is waiting before its publication, its new
 /// copy answers no search: not for its vector, not by its payload. `vget`
 /// answers `old` (`None` for a new row).
 async fn unpublished(
@@ -765,8 +765,8 @@ async fn unpublished(
     );
 }
 
-/// `vset` of `id` parked after its new owner wrote it, `check` run while
-/// parked, then released and awaited.
+/// `vset` of `id` waiting after its new owner wrote it, `check` run while
+/// waiting, then released and awaited.
 async fn parked<C: std::future::Future<Output = ()>>(
     shards: &ShardSet,
     name: &'static str,
@@ -788,10 +788,10 @@ async fn parked<C: std::future::Future<Output = ()>>(
         .expect("fixture: the gate was not reached");
     check.await;
     drop(gate);
-    wrote.await.unwrap().expect("the parked write");
+    wrote.await.unwrap().expect("the waiting write");
 }
 
-/// A routed overwrite parked before its publication: the new copy, at a
+/// A routed overwrite waiting before its publication: the new copy, at a
 /// version above the map's, answers no search while the map names the old.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_copy_parked_before_its_publication_answers_no_search() {
@@ -810,14 +810,14 @@ async fn a_copy_parked_before_its_publication_answers_no_search() {
             VICTIM,
             Some(&old),
             &moved,
-            "parked overwrite",
+            "waiting overwrite",
         ),
     )
     .await;
     reads(&shards, NAME, VICTIM, &moved, "the released write").await;
 }
 
-/// A routed insert parked before its publication: a row the map does not
+/// A routed insert waiting before its publication: a row the map does not
 /// name answers no search.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_row_parked_before_its_publication_answers_no_search() {
@@ -825,7 +825,7 @@ async fn a_row_parked_before_its_publication_answers_no_search() {
     let dir = tempfile::TempDir::new().unwrap();
     let (shards, _) = routed_victim(dir.path(), NAME).await;
     // An id `vget` hashes away from the shard its vector routes to, so the
-    // point read of the unmapped row cannot land on the parked copy.
+    // point read of the unmapped row cannot land on the waiting copy.
     let router = shards.router(NAME).unwrap();
     let new = (600..700)
         .find(|&id| shard_for(&u64::to_le_bytes(id), 2) != router.assign(&cluster_vec(id, 0)))
@@ -836,7 +836,7 @@ async fn a_row_parked_before_its_publication_answers_no_search() {
         NAME,
         new,
         v.clone(),
-        unpublished(&shards, NAME, new, None, &v, "parked insert"),
+        unpublished(&shards, NAME, new, None, &v, "waiting insert"),
     )
     .await;
     reads(&shards, NAME, new, &v, "the released insert").await;
@@ -1060,7 +1060,7 @@ fn the_merge_keeps_only_copies_the_map_names_when_it_reads_it() {
     );
 }
 
-/// A search parked after its walk, an overwrite of the row it scored landing
+/// A search waiting after its walk, an overwrite of the row it scored landing
 /// meanwhile: the hit answers the version it was scored at, or not at all;
 /// never the old score under the new version's payload.
 async fn scored_then_overwritten(workers: usize, name: &'static str, route: &str) {
@@ -1109,7 +1109,7 @@ async fn scored_then_overwritten(workers: usize, name: &'static str, route: &str
     )
     .await
     .unwrap_or_else(|_| {
-        panic!("{route}: the overwrite did not complete while the search was parked")
+        panic!("{route}: the overwrite did not complete while the search was waiting")
     })
     .unwrap();
     drop(gate);
@@ -1442,7 +1442,7 @@ fn a_routed_write_whose_scopes_runtime_ended_before_its_pool_is_refused_uncharge
     );
 }
 
-/// Guard: a routed write parked when its scope's owner runtime ends gets an
+/// Guard: a routed write waiting when its scope's owner runtime ends gets an
 /// outcome within the wait, whatever it is.
 #[test]
 fn a_parked_routed_write_gets_an_outcome_when_its_scopes_runtime_ends() {
@@ -1481,7 +1481,7 @@ fn a_parked_routed_write_gets_an_outcome_when_its_scopes_runtime_ends() {
         drop(gate);
         let out = tokio::time::timeout(WAIT, wrote)
             .await
-            .expect("a parked routed write got no outcome when its scope's runtime ended");
+            .expect("a waiting routed write got no outcome when its scope's runtime ended");
         let _ = out.unwrap();
         shards.shutdown().await.expect("the shutdown");
     });

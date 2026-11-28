@@ -20,7 +20,7 @@ use super::*;
 use crate::convert::diagnostics::Undecided;
 use crate::convert::test_store::{self, Index};
 
-const CASES: &str = "SKEG_CC2_ROUTED_BRIDGE_CASES";
+const CASES: &str = "SKEG_ROUTED_BRIDGE_CASES";
 const SHARDS: usize = 3;
 const ID: u64 = 1;
 
@@ -155,12 +155,12 @@ fn routed_case(rt: &tokio::runtime::Runtime, case: &Value) -> Value {
     json!({ "name": case["name"], "verdict": verdict, "writer": writer, "decided": decided })
 }
 
-/// Every case of the file `SKEG_CC2_ROUTED_BRIDGE_CASES` names, in order,
-/// one `CC2-ROUTED` line each, then `CC2-ROUTED-END` and the count.
+/// Every case of the file `SKEG_ROUTED_BRIDGE_CASES` names, in order,
+/// one `ROUTED-BRIDGE` line each, then `ROUTED-BRIDGE-END` and the count.
 #[test]
-#[ignore = "the routed CC2 bridge's entry: SKEG_CC2_ROUTED_BRIDGE_CASES=<cases.json> cargo test -p skeg-server --lib convert::copy::cc2_routed_bridge_tests::cc2_routed_bridge_cases -- --exact --include-ignored --nocapture --test-threads=1"]
-fn cc2_routed_bridge_cases() {
-    let path = std::env::var_os(CASES).expect("SKEG_CC2_ROUTED_BRIDGE_CASES names the cases");
+#[ignore = "the routed bridge's entry: SKEG_ROUTED_BRIDGE_CASES=<cases.json> cargo test -p skeg-server --lib convert::copy::routed_bridge_tests::routed_bridge_cases -- --exact --include-ignored --nocapture --test-threads=1"]
+fn routed_bridge_cases() {
+    let path = std::env::var_os(CASES).expect("SKEG_ROUTED_BRIDGE_CASES names the cases");
     let cases: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let cases = cases["cases"].as_array().expect("a list of cases");
     // The routed writer waits in place: a runtime of more than one thread.
@@ -170,7 +170,7 @@ fn cc2_routed_bridge_cases() {
         .build()
         .unwrap();
     for case in cases {
-        println!("CC2-ROUTED {}", routed_case(&rt, case));
+        println!("ROUTED-BRIDGE {}", routed_case(&rt, case));
     }
-    println!("CC2-ROUTED-END {}", cases.len());
+    println!("ROUTED-BRIDGE-END {}", cases.len());
 }

@@ -1,7 +1,7 @@
 # Copyright 2026 skeg contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unix process probe. Set SKEG_AUDIT_BIN to the candidate release executable."""
+"""Unix process probe. Set SKEG_PROBE_BIN to the candidate release executable."""
 import os
 from pathlib import Path
 import subprocess
@@ -12,7 +12,7 @@ import unittest
 @unittest.skipUnless(os.name == "posix", "Unix permits non-Unicode environment values")
 class InvalidEnvironmentTests(unittest.TestCase):
     def rejected(self, variable, value):
-        binary = os.environ["SKEG_AUDIT_BIN"]
+        binary = os.environ["SKEG_PROBE_BIN"]
         env = {k: v for k, v in os.environb.items() if not k.startswith(b"SKEG_")}
         env[variable.encode()] = value
         env[b"SKEG_SHARDS"] = b"1"

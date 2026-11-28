@@ -10,7 +10,7 @@ name: Verify (Linux)
 #
 # macOS cannot answer this question. `scripts/check-maintenance-cgroup.py`
 # refuses a non-Linux host by design, and Docker Desktop is development
-# evidence only: the audit trail requires a real cgroup on a Linux kernel.
+# evidence only: the check needs a real cgroup on a Linux kernel.
 on:
   workflow_dispatch:
     inputs:

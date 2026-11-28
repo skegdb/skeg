@@ -868,7 +868,7 @@ async fn a_failed_preparation_leaves_the_list_s_growth_paid() {
     );
 }
 
-/// A write abandoned while its rotation's preparation is parked leaves the
+/// A write abandoned while its rotation's preparation is waiting leaves the
 /// preparation its credit: held while the preparation runs, given back once
 /// it is done.
 #[tokio::test]
@@ -897,7 +897,7 @@ async fn an_abandoned_preparation_keeps_its_credit_while_it_runs() {
             }
         }
     }
-    // The write is gone; its preparation is parked at the gate.
+    // The write is gone; its preparation is waiting at the gate.
     let parked = credits.by_store();
     drop(gate);
     assert!(

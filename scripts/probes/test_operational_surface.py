@@ -1,7 +1,7 @@
 # Copyright 2026 skeg contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Process probes: SKEG_AUDIT_BIN=/absolute/path/to/skeg python3 this_file.py.
+"""Process probes: SKEG_PROBE_BIN=/absolute/path/to/skeg python3 this_file.py.
 
 Uses only temporary stores and bounded local sockets. No Docker daemon needed:
 the exact Dockerfile TCP probe is run against the actual IPv6 server socket.
@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class StartupTests(unittest.TestCase):
     def start(self, address):
-        binary = os.environ["SKEG_AUDIT_BIN"]
+        binary = os.environ["SKEG_PROBE_BIN"]
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         env = {k: v for k, v in os.environ.items()

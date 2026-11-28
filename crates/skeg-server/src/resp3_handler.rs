@@ -1408,8 +1408,8 @@ fn reply_upper_bound(cmd: &Command) -> Option<usize> {
         // computable from the request alone is the wire's own ceiling on a
         // stored value (`MAX_BULK_LEN`, 64 MiB) - which, multiplied by even
         // a handful of `MGET` keys, refuses ordinary requests under any
-        // realistically sized class (confirmed: it broke RESP3 conformance's
-        // own `kv.mget.order.with.hole`, a four-key MGET, needing >512 MiB
+        // realistically sized class (the RESP3 conformance case
+        // `kv.mget.order.with.hole`, a four-key MGET, needs >512 MiB
         // against a ~270 MiB connection allowance). A bound this far from
         // the common case is not a safety margin, it is a different feature.
         // `frame_upper_bound` already reserves their real, fetched size

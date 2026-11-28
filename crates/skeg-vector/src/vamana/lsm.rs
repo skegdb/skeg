@@ -2641,8 +2641,8 @@ mod tests {
         );
     }
 
-    /// What an index of dimension 384, made as Knot makes its own
-    /// (`create_empty`, L 64, a run per 4096 rows), holds: resident bytes and
+    /// What an index of dimension 384, made with
+    /// `create_empty`, L 64, a run per 4096 rows, holds: resident bytes and
     /// the engine's breakdown at two volumes in runs, then per delta row and
     /// per tombstone. One JSON line each, `MAINTENANCE-MEASURE`.
     #[test]

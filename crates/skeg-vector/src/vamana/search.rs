@@ -1504,8 +1504,7 @@ mod tests {
         );
     }
 
-    /// The recall the carried entry cache buys right after a base swap (MS80's
-    /// churn: three swaps): `GloVe` 100k from `SKEG_B7_DATA`, two thirds built,
+    /// The recall the carried entry cache buys right after a base swap (churn: three swaps): `GloVe` 100k from `SKEG_B7_DATA`, two thirds built,
     /// the 200 queries run once to fill the cache, then per cycle a ninth more
     /// rows and a fold; right after each, recall@10 at L 100 with the cache
     /// carried and with it emptied, against the exact truth of the rows then

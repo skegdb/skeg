@@ -283,12 +283,12 @@ async fn table(intent: Option<Op>, listed: [bool; 2]) {
         if let Some((in_flight, _)) = &decided {
             if pf_removed.as_ref() != Some(in_flight) {
                 fail(format!(
-                    "P1: preflight decided {pf_removed:?}, the open {in_flight:?}"
+                    "preflight decided {pf_removed:?}, the open {in_flight:?}"
                 ));
             }
             if *in_flight != names(removed) {
                 fail(format!(
-                    "P1: the open decided {in_flight:?}, the reference removed={removed}"
+                    "the open decided {in_flight:?}, the reference removed={removed}"
                 ));
             }
         }
@@ -301,21 +301,21 @@ async fn table(intent: Option<Op>, listed: [bool; 2]) {
                         && lists(&b, id);
                     if removed && (listed || dir.exists()) {
                         fail(format!(
-                            "P2: shard {id} keeps the removed name (listed {listed})"
+                            "shard {id} keeps the removed name (listed {listed})"
                         ));
                     }
                     if !removed && r.listed[id] && !listed {
-                        fail(format!("P2: shard {id} lost the kept name"));
+                        fail(format!("shard {id} lost the kept name"));
                     }
                 }
                 if !catalog_intent::pending(&b).unwrap().is_empty() {
-                    fail("P2: an intent is left after the open".into());
+                    fail("an intent is left after the open".into());
                 }
                 "opened"
             }
             (Err(_), None) => {
                 if state(&b) != before {
-                    fail("P3: refused before deciding, the persistent state changed".into());
+                    fail("refused before deciding, the persistent state changed".into());
                 }
                 if pf.is_ok() {
                     "refused-after-preflight"
@@ -327,7 +327,7 @@ async fn table(intent: Option<Op>, listed: [bool; 2]) {
         };
         if !r.extra && !refuses && opened.is_err() {
             fail(format!(
-                "P2: the reference admits it, the open failed: {}",
+                "the reference admits it, the open failed: {}",
                 opened.as_ref().err().unwrap()
             ));
         }
@@ -346,17 +346,17 @@ async fn table(intent: Option<Op>, listed: [bool; 2]) {
             Err(e) => e.to_string().contains("unfinished catalogue operations"),
         };
         if blocked && ro.is_ok() {
-            fail("P4: a read-only open served a name not settled".into());
+            fail("a read-only open served a name not settled".into());
         }
         if over_intents != (blocked && ro_decided.is_some()) {
             fail(format!(
-                "P4: refused over intents {over_intents}, the reference blocks {blocked}"
+                "refused over intents {over_intents}, the reference blocks {blocked}"
             ));
         }
         if let Some((_, b)) = &ro_decided
             && *b != names(blocked)
         {
-            fail(format!("P4: blocked {b:?}, the reference {blocked}"));
+            fail(format!("blocked {b:?}, the reference {blocked}"));
         }
         if unlisted_intent && ro_decided.is_some() {
             if let Err(e) = &ro {
@@ -369,7 +369,7 @@ async fn table(intent: Option<Op>, listed: [bool; 2]) {
             }
         }
         if state(&c) != before {
-            fail("P3: a read-only open changed the persistent state".into());
+            fail("a read-only open changed the persistent state".into());
         }
         seen.push(format!(
             "{r:?} -> preflight {} removed {pf_removed:?}; writable {phase} {decided:?}; read-only {}",

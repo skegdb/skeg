@@ -9018,7 +9018,7 @@ mod tests {
         assert_eq!(v.tenant_disk_bytes(T), 0);
 
         // Room for 1.5 units: at most one of the N concurrent writers can
-        // land, ever - matching the audit's reproduction shape.
+        // land, ever.
         let limit = unit + unit / 2;
 
         let futs: Vec<_> = (0..N)

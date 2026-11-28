@@ -48,12 +48,12 @@ async fn a_shard_that_never_answers_does_not_hold_the_search_forever() {
     .await;
     let elapsed = started.elapsed();
 
-    // Release before any assertion can panic: a parked worker outlives the
+    // Release before any assertion can panic: a waiting worker outlives the
     // test otherwise, and the store's Drop joins it.
     release_search_gate_at(SearchFailpoint::ShardHoldsTheReply, "idx");
     assert!(
         fired_search_gate_at(SearchFailpoint::ShardHoldsTheReply, "idx"),
-        "the gate never parked a worker, so this test proved nothing"
+        "the gate never held a worker, so this test proved nothing"
     );
 
     let outcome = outcome.expect(
@@ -145,9 +145,9 @@ async fn the_permit_comes_back_when_the_deadline_fires() {
 /// The deadline has to cover the SEND, not only the reply. A shard's mailbox
 /// holds 4,096 requests and its worker admits 1,024 in flight; once both are
 /// full, `send().await` parks the caller until the worker drains. With the
-/// worker parked, a reply-only deadline never fires for those callers,
+/// worker waiting, a reply-only deadline never fires for those callers,
 /// because they never reach the reply. Measured with a reply-only deadline:
-/// 5,600 searches against a parked worker with a 100 ms deadline left 479
+/// 5,600 searches against a waiting worker with a 100 ms deadline left 479
 /// of them inside `send` 600 ms later.
 ///
 /// No pool here on purpose (`workers = 0`): a pool caps concurrency at its
@@ -190,7 +190,7 @@ async fn a_saturated_mailbox_does_not_hold_searches_past_the_deadline() {
     release_search_gate_at(SearchFailpoint::ShardHoldsTheReply, "sat");
     assert!(
         fired_search_gate_at(SearchFailpoint::ShardHoldsTheReply, "sat"),
-        "the gate never parked the worker, so this test proved nothing"
+        "the gate never held the worker, so this test proved nothing"
     );
 
     let all = all.unwrap_or_else(|_| {
@@ -243,7 +243,7 @@ async fn explain_changes_nothing_about_the_deadline() {
     release_search_gate_at(SearchFailpoint::ShardHoldsTheReply, "explained");
     assert!(
         fired_search_gate_at(SearchFailpoint::ShardHoldsTheReply, "explained"),
-        "the gate never parked a worker, so this test proved nothing"
+        "the gate never held a worker, so this test proved nothing"
     );
     let outcome = outcome.expect("the explained search did not return within the test bound");
     match outcome {

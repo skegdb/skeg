@@ -1004,7 +1004,7 @@ mod tests {
     /// A barrier on a device-global committer answers for every shard on the
     /// device, so it has to cover every file that has bytes nothing synced.
     ///
-    /// SD-1, the shared committer's form: a batch of `Relaxed` entries writes
+    /// In the shared committer, a batch of `Relaxed` entries writes
     /// and does not sync, so without this an explicit flush confirms a barrier
     /// over two files' worth of page cache.
     #[tokio::test]
@@ -1109,7 +1109,7 @@ mod tests {
     /// committed are owed their offsets; the flusher is owed the truth about
     /// the one that did not.
     ///
-    /// SD-3: a shared flush answers for EVERY file in the batch, not for
+    /// A shared flush answers for EVERY file in the batch, not for
     /// whichever one happened to be written first. Per-file aggregation is
     /// the whole difference between this committer and the per-file one.
     #[tokio::test]

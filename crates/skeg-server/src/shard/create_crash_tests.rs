@@ -14,7 +14,7 @@
 //! temporary beside the old registry, an intent temporary. A composite state
 //! is one coordinator stage and one stage per shard, admitted when it agrees
 //! with the observed order between the coordinator and each shard; the
-//! observed order is also checked against the required one (P0).
+//! observed order is also checked against the required one.
 //!
 //! Per state: a writable open, a second writable open on its result, then a
 //! CREATE of the name from a third; a read-only open on its own copy. Trees
@@ -281,7 +281,7 @@ struct Observed {
     fixture: PathBuf,
     images: BTreeMap<(Thread, &'static str), PathBuf>,
     times: Option<Times>,
-    /// P0 failures and missing probes, kept apart.
+    /// Order failures and missing probes, kept apart.
     order: Vec<String>,
     missing: Vec<String>,
     keep_rows: Vec<Option<Vec<f32>>>,
@@ -347,7 +347,7 @@ async fn capture(n: usize) -> Observed {
     for (t, thread, event, image) in events {
         sequence.entry(thread).or_default().push(event);
         if at.insert((thread, event), t).is_some() {
-            order.push(format!("P0: {event} on {thread:?} more than once"));
+            order.push(format!("order: {event} on {thread:?} more than once"));
         }
         images.entry((thread, event)).or_insert(image);
     }
@@ -363,7 +363,7 @@ async fn capture(n: usize) -> Observed {
         let mut sorted = seen.clone();
         sorted.sort_by_key(|e| events.iter().position(|x| x == e));
         if seen != sorted {
-            order.push(format!("P0: {thread:?} ran {seen:?}"));
+            order.push(format!("order: {thread:?} ran {seen:?}"));
         }
     }
     let times = missing.is_empty().then(|| Times {
@@ -379,12 +379,12 @@ async fn capture(n: usize) -> Observed {
         for (i, s) in t.shards.iter().enumerate() {
             if s[0] < t.coordinator[0] {
                 order.push(format!(
-                    "P0: shard {i} entered the create before the intent was recorded"
+                    "order: shard {i} entered the create before the intent was recorded"
                 ));
             }
             if t.coordinator[1] < s[3] {
                 order.push(format!(
-                    "P0: the intent was cleared before shard {i} published its registry"
+                    "order: the intent was cleared before shard {i} published its registry"
                 ));
             }
         }
@@ -572,7 +572,7 @@ async fn check(obs: &Observed, n: usize, c: Coord, ss: &[St], work: &Path) -> Ve
         out.push("P5: a read-only open changed the persistent state".into());
     }
 
-    // W1.
+    // Writable open of the copy.
     let w = copy("writable");
     let opened = ShardSet::open(&w, n);
     drain(&w);
@@ -612,7 +612,7 @@ async fn check(obs: &Observed, n: usize, c: Coord, ss: &[St], work: &Path) -> Ve
     }
     s.shutdown().await.unwrap();
 
-    // W2, before any CREATE.
+    // Second writable open, before any CREATE.
     let after_w1 = catalogue_state(&w);
     let opened = ShardSet::open(&w, n);
     let decided = decision(&w);
@@ -737,7 +737,7 @@ fn the_baseline_has_62_states() {
     assert_eq!((one, two), (10, 52));
 }
 
-/// O1, the oracle: a persisted commit with shard-1's registry never
+/// The oracle: a persisted commit with shard-1's registry never
 /// published is reported by P3.
 #[tokio::test]
 async fn the_oracle_sees_a_lost_commit() {
@@ -756,7 +756,7 @@ async fn the_oracle_sees_a_lost_commit() {
     );
 }
 
-/// O2, the oracle: absence needs `NotFound` for the name; another error, or
+/// The oracle: absence needs `NotFound` for the name; another error, or
 /// `NotFound` for another name, is neither present nor absent.
 #[test]
 fn the_oracle_refuses_an_error_as_absence() {

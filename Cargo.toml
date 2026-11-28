@@ -33,7 +33,7 @@ authors = ["skeg contributors"]
 
 [workspace.lints.rust]
 # Private cache benchmark: do not instrument allocations while timing.
-# `loom`: the lab builds extracted kernels against loom's primitives.
+# `loom`: extracted kernels are built against loom's primitives.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(skeg_rerank_bench)', 'cfg(loom)', 'cfg(kani)'] }
 # Allow muting lints that exist in newer rustc but not in MSRV
 # stable. Without this, CI rustc (older than the dev toolchain) errors
@@ -52,11 +52,9 @@ chunks_exact_to_as_chunks = "allow" # 1.98 style-only churn; both forms have ide
 
 # A parking_lot guard held across an `.await` is a hang, not a warning: the
 # shard runs on a current_thread runtime, so the task that owns the guard is
-# also the task that must make progress to release it. Introduced exactly
-# this way once - `match vindexes.write().remove(name) { ... }` keeps the
-# scrutinee guard alive for the whole match, and the miss arm awaited inside
-# it. Ten minutes at 0.0% CPU. The compiler can hold this rule; a reviewer
-# reliably cannot.
+# also the task that must make progress to release it. A guard taken in a
+# `match` scrutinee, as in `match vindexes.write().remove(name) { ... }`,
+# lives for the whole match, so an arm that awaits holds it.
 await_holding_lock = "deny"
 
 [workspace.dependencies]

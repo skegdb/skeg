@@ -412,7 +412,7 @@ def main():
     tmpdir = tempfile.mkdtemp(prefix="skeg-suite-")
     # A target directory of its own. Test binaries bake env!("CARGO_MANIFEST_DIR")
     # and env!("CARGO") in at compile time; a target shared with another
-    # checkout - a review worktree pointing CARGO_TARGET_DIR here - hands this
+    # checkout - a worktree pointing CARGO_TARGET_DIR here - hands this
     # run binaries whose paths belong to a tree that may no longer exist.
     # Measured: three NotFound failures in tests that read the repo or spawn
     # cargo, from four binaries compiled under /private/tmp/skeg-*-verify.

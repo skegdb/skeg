@@ -120,7 +120,7 @@ impl MultiTenantRoot {
         self.open(verified.tenant, embedding_dim)
     }
 
-    /// Open a tenant in read-only mode for hansa-style peer queries.
+    /// Open a tenant in read-only mode for peer queries.
     pub fn open_readonly(&self, tenant: SkegTenantId) -> Result<Box<dyn ReadOnlyView>, OpenError> {
         let dir = self.tenant_dir(tenant);
         if !dir.exists() {

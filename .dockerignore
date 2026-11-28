@@ -18,7 +18,6 @@ fuzz/
 .vscode/
 .idea/
 .DS_Store
-.claude/
 .cursor/
 
 # logs and local data

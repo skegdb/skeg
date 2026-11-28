@@ -108,7 +108,7 @@ async fn a_batch_larger_than_the_window_still_answers_in_request_order() {
 /// Resident cost of the fan-out: K connections, one maximum batch each.
 ///
 /// A number, not a gate. The server runs in this process, so `rss_bytes` is
-/// the server's own, and the figure the audit measured (+284.9 MiB at K=24)
+/// the server's own, and the figure measured for it (+284.9 MiB at K=24)
 /// is what this reproduces.
 #[test]
 #[ignore = "measurement probe: run with --ignored --nocapture"]

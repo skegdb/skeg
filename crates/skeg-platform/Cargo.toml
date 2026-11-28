@@ -41,7 +41,7 @@ harness = false
 # `reset_durability_model_cache_for_tests` helpers in release builds.
 # Used by `skeg-core`'s committer tests; not needed by end users.
 testing = []
-# Linux io_uring batch-read backend (P4 Slice D). Off by default: probes
+# Linux io_uring batch-read backend. Off by default: probes
 # the required opcodes at runtime and falls back silently to the
 # spawn_blocking backend when unsupported, but the code itself has never
 # executed on real hardware - see `uring.rs`'s module docs.

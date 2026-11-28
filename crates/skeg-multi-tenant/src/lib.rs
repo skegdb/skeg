@@ -26,8 +26,8 @@
 //!
 //! [`TenantHandle`] implements [`skeg_rigging::TenantQuota`],
 //! [`skeg_rigging::TenantStats`] (via the wrapped adapter), and the
-//! rest of the rigging trait set. The intent is that hansa (or any
-//! other rigging consumer) can take a `TenantHandle` and pass it
+//! rest of the rigging trait set. The intent is that any
+//! rigging consumer can take a `TenantHandle` and pass it
 //! anywhere a rigging tenant is expected. The mapping between
 //! `skeg-tenant`'s atomic quota counters and rigging's
 //! [`skeg_rigging::Quota`] / [`skeg_rigging::Usage`] types lives in
@@ -41,7 +41,7 @@
 //! - Quota enforcement via `skeg_tenant::quota::QuotaTracker`.
 //! - Lifecycle (snapshot, destroy) inherited from the wrapped adapter.
 //!
-//! Out of scope: cross-machine federation (lives in hansa), event
+//! Out of scope: cross-machine federation, event
 //! multiplexing.
 //!
 //! Opt-in: live attach to an authenticated `skeg` server is available behind the

@@ -23,10 +23,10 @@ use serde_json::{Value, json};
 use super::*;
 use crate::convert::{create_destination, lock_reopened, test_store};
 
-const CASES: &str = "SKEG_F5_BRIDGE_CASES";
-const OUT: &str = "SKEG_F5_BRIDGE_OUT";
+const CASES: &str = "SKEG_VERIFIER_BRIDGE_CASES";
+const OUT: &str = "SKEG_VERIFIER_BRIDGE_OUT";
 /// Records per window of the destination's enumeration, when set.
-const WINDOW: &str = "SKEG_F5_BRIDGE_WINDOW";
+const WINDOW: &str = "SKEG_VERIFIER_BRIDGE_WINDOW";
 const N: usize = 3;
 
 fn unhex(h: &str) -> Vec<u8> {
@@ -406,7 +406,7 @@ async fn run_case(
     let to = out.path().join("converted");
     let locks = lock_reopened(src.path()).unwrap();
     let dest = create_destination(&locks, &to).unwrap();
-    // The expected side's placement, from the lab's routing, is the engine's.
+    // The expected side's placement, from the reference routing, is the engine's.
     for r in of(&expected, "row") {
         assert_eq!(
             shard_of(r),
@@ -483,7 +483,7 @@ async fn run_case(
 }
 
 #[test]
-#[ignore = "the F5 verifier bridge's entry: SKEG_F5_BRIDGE_CASES=<cases.json> SKEG_F5_BRIDGE_OUT=<out.json> [SKEG_F5_BRIDGE_WINDOW=<records>] cargo test -p skeg-server --features failpoints --lib convert::copy::verifier_bridge_tests::verifier_bridge_cases -- --exact --include-ignored --nocapture --test-threads=1"]
+#[ignore = "the verifier bridge's entry: SKEG_VERIFIER_BRIDGE_CASES=<cases.json> SKEG_VERIFIER_BRIDGE_OUT=<out.json> [SKEG_VERIFIER_BRIDGE_WINDOW=<records>] cargo test -p skeg-server --features failpoints --lib convert::copy::verifier_bridge_tests::verifier_bridge_cases -- --exact --include-ignored --nocapture --test-threads=1"]
 fn verifier_bridge_cases() {
     let manifest: Value =
         serde_json::from_slice(&std::fs::read(std::env::var(CASES).expect(CASES)).unwrap())

@@ -22,7 +22,7 @@ name = "distances"
 harness = false
 
 [features]
-# AVX-512 kernels (P4 Slice F): off by default. Runtime detection is
+# AVX-512 kernels: off by default. Runtime detection is
 # mandatory regardless of this feature - it only controls whether the
 # AVX-512 code exists in the binary at all. Validated on Zen 4 and Zen 5:
 # see the coverage test for which kernels are dispatched and why.
