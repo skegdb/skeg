@@ -34,14 +34,19 @@ jobs:
       - name: AVX-512 instruction-selection guard
         run: |
           cargo rustc -p skeg-simd --release --features avx512 --lib -- --emit=asm
-          grep -q 'vpdpbusd' target/release/deps/*.s          # VNNI int8 dot
-          grep -q 'vpopcntq' target/release/deps/*.s          # VPOPCNTDQ hamming
-          grep -qE 'vpermd|vpermps' target/release/deps/*.s   # register-resident ADC LUT
-          grep -q 'vpmovdb' target/release/deps/*.s           # bucketize byte store
+          # Cargo writes the listing under target/release/deps before 1.100
+          # and under target/release/build/<crate>/<hash>/out from 1.100 on;
+          # the newest one is this build's.
+          asm=$(find target/release -name 'skeg_simd-*.s' -print0 | xargs -0 ls -t | head -n1)
+          test -n "$asm"
+          grep -q 'vpdpbusd' "$asm"          # VNNI int8 dot
+          grep -q 'vpopcntq' "$asm"          # VPOPCNTDQ hamming
+          grep -qE 'vpermd|vpermps' "$asm"   # register-resident ADC LUT
+          grep -q 'vpmovdb' "$asm"           # bucketize byte store
           # Regression guard: the ADC kernels used to gather their centroids
           # from memory, which measured 7x slower than permuting a table held
           # in a register. A zmm gather here means that came back.
-          ! grep -qE 'vgatherdps.*%zmm' target/release/deps/*.s
+          ! grep -qE 'vgatherdps.*%zmm' "$asm"
       - name: vector tier tests
         run: cargo test -p skeg-vector tq4
       # io_uring: the hosted runner may or may not permit it, so the gate is
