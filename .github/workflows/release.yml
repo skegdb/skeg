@@ -56,9 +56,10 @@ permissions:
 
 jobs:
   guard:
-    # Reject tags that do not point at a commit reachable from `release`.
-    # Convention: only the `release` branch is rolled forward to a
-    # publishable state; tags created elsewhere are mistakes.
+    # Reject tags that do not point at a commit reachable from `main` or a
+    # `release/*` branch: a release is tagged on main, and a patch to an
+    # older line on a `release/X.Y` branch made from its tag. A tag made
+    # anywhere else is a mistake.
     # A manual run publishes nothing, so this is a no-op there and the
     # downstream `needs: guard` still resolves to "ok".
     runs-on: ubuntu-latest
@@ -68,16 +69,19 @@ jobs:
         if: github.event_name == 'push'
         with:
           fetch-depth: 0
-      - name: tag must be reachable from origin/release
+      - name: ref must be reachable from main or a release/* branch
         if: github.event_name == 'push'
         run: |
           set -e
-          git fetch origin release:refs/remotes/origin/release
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/release; then
-            echo "::error::${{ github.ref_name }} (commit $GITHUB_SHA) is not reachable from origin/release"
-            exit 1
-          fi
-          echo "ok: ref reachable from release"
+          git fetch origin '+refs/heads/main:refs/remotes/origin/main' '+refs/heads/release/*:refs/remotes/origin/release/*'
+          for b in $(git for-each-ref --format='%(refname:short)' refs/remotes/origin/main 'refs/remotes/origin/release/*'); do
+            if git merge-base --is-ancestor "$GITHUB_SHA" "$b"; then
+              echo "ok: ref reachable from $b"
+              exit 0
+            fi
+          done
+          echo "::error::${{ github.ref_name }} (commit $GITHUB_SHA) is not reachable from main or a release/* branch"
+          exit 1
 
   version-gate:
     # Every crate whose source changed since the previous tag must carry a

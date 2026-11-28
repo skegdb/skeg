@@ -2,8 +2,8 @@ name: Docker publish
 
 # Publishes a container image to ghcr.io on every release-track event.
 #
-# - push to `release` → nothing. Moving the branch has no public effect; an
-#   edge image is a manual dispatch with `tag: release-edge`.
+# - push to a branch  → nothing; an edge image is a manual dispatch with
+#   `tag: release-edge`.
 # - tag `v*`          → publishes the version tag (e.g. `:0.3.3`) plus
 #   `:latest`. Not a trigger of its own: release.yml calls this workflow
 #   (`workflow_call`) twice - `stage: build` alongside the binary builds,
@@ -73,7 +73,7 @@ jobs:
   # Duplicated from release.yml's `guard` job: workflows cannot depend on
   # jobs in another workflow, so the ancestry check has to be repeated here
   # too. Without it, a tag rejected by release.yml (not reachable from
-  # `release`) could still reach this workflow via its own `tags: ['v*']`
+  # main or a `release/*` branch) could still reach this workflow via its own `tags: ['v*']`
   # trigger and publish `:<version>` / `:latest` to ghcr.io.
   # Every manual dispatch publishes something (a custom tag and `sha-*` at
   # least), so its ref gets the same check. On dry runs this job is a no-op
@@ -88,16 +88,19 @@ jobs:
         if: env.CHECK == 'true'
         with:
           fetch-depth: 0
-      - name: ref must be reachable from origin/release
+      - name: ref must be reachable from main or a release/* branch
         if: env.CHECK == 'true'
         run: |
           set -e
-          git fetch origin release:refs/remotes/origin/release
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/release; then
-            echo "::error::${{ github.ref_name }} (commit $GITHUB_SHA) is not reachable from origin/release"
-            exit 1
-          fi
-          echo "ok: ref reachable from release"
+          git fetch origin '+refs/heads/main:refs/remotes/origin/main' '+refs/heads/release/*:refs/remotes/origin/release/*'
+          for b in $(git for-each-ref --format='%(refname:short)' refs/remotes/origin/main 'refs/remotes/origin/release/*'); do
+            if git merge-base --is-ancestor "$GITHUB_SHA" "$b"; then
+              echo "ok: ref reachable from $b"
+              exit 0
+            fi
+          done
+          echo "::error::${{ github.ref_name }} (commit $GITHUB_SHA) is not reachable from main or a release/* branch"
+          exit 1
 
   # Same gate as release.yml's `test` job (duplicated for the same reason as
   # `guard`): an image is a shipped artefact like a crate, so nothing is
