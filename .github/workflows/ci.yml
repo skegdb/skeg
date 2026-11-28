@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       # A change that touches only documentation builds nothing: the job
@@ -40,12 +40,12 @@ jobs:
       - name: exact ecosystem candidate
         if: steps.scope.outputs.docs != 'true'
         run: bash scripts/checkout-ecosystem.sh
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
         if: steps.scope.outputs.docs != 'true'
         with:
           toolchain: '1.88'
           components: clippy,rustfmt
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.scope.outputs.docs != 'true'
       - run: cargo fmt --all -- --check
         if: steps.scope.outputs.docs != 'true'
@@ -54,6 +54,8 @@ jobs:
       - run: ruby scripts/check-release-graph.rb
         if: steps.scope.outputs.docs != 'true'
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        if: steps.scope.outputs.docs != 'true'
+      - run: bash scripts/check-docker-lock.sh
         if: steps.scope.outputs.docs != 'true'
       - run: bash scripts/check-rustdoc.sh
         if: steps.scope.outputs.docs != 'true'
@@ -67,7 +69,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       # A change that touches only documentation builds nothing: the job
@@ -86,13 +88,13 @@ jobs:
       - name: exact ecosystem candidate
         if: steps.scope.outputs.docs != 'true'
         run: bash scripts/checkout-ecosystem.sh
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
         if: steps.scope.outputs.docs != 'true'
         with:
           toolchain: '1.88'
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.scope.outputs.docs != 'true'
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         if: steps.scope.outputs.docs != 'true'
         with:
           tool: cargo-nextest@0.9.152
