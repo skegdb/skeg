@@ -1119,7 +1119,7 @@ async fn a_row_too_many_against_one_missing_elsewhere_is_named_on_its_shard() {
     let mut gone = None;
     for at in (0..N).filter(|at| *at != extra) {
         if let Some(crate::shard::Record::Row { id, .. }) =
-            listed(&s, at).await.into_iter().find(|r| docs(r))
+            listed(&s, at).await.into_iter().find(&docs)
         {
             gone = Some((id, at));
             break;

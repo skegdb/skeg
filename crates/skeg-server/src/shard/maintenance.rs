@@ -969,14 +969,12 @@ where
             let p = fold_budget.acquire().await;
             skeg_telemetry::decr_gauge(skeg_telemetry::Gauge::FoldsWaiting);
             Some(p.expect("fold budget semaphore is never closed"))
+        } else if let Ok(p) = fold_budget.try_acquire() {
+            Some(p)
         } else {
-            if let Ok(p) = fold_budget.try_acquire() {
-                Some(p)
-            } else {
-                skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
-                trace.end("refused: fold budget");
-                return Ok(MaintenanceOutcome::BudgetBusy);
-            }
+            skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
+            trace.end("refused: fold budget");
+            return Ok(MaintenanceOutcome::BudgetBusy);
         }
     } else {
         None

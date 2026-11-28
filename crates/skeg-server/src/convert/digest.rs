@@ -160,6 +160,8 @@ impl SourceLocks {
         })
     }
 
+    // Outside tests `self` is passed down only: the probes read it.
+    #[allow(clippy::only_used_in_recursion)]
     fn walk(
         &self,
         dir: &Dir,

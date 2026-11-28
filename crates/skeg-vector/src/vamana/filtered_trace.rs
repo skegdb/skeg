@@ -103,11 +103,14 @@ pub(crate) struct Collecting(std::marker::PhantomData<*const ()>);
 
 // Compiles only while `Collecting` is neither `Send` nor `Sync`: were it
 // either, the item below would resolve two ways and the build would fail.
+// Rust 1.88 does not count the uses inside the `const _` as uses.
+#[allow(dead_code)]
 trait AmbiguousIfSend<A> {
     fn check() {}
 }
 impl<T: ?Sized> AmbiguousIfSend<()> for T {}
 impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+#[allow(dead_code)]
 trait AmbiguousIfSync<A> {
     fn check() {}
 }
