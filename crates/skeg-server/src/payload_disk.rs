@@ -578,7 +578,7 @@ impl DiskPostings {
     }
 
     /// A conservative estimate of what the parsed directory costs on the
-    /// heap: the field and keyword text, plus [`node_floored`]'s
+    /// heap: the field and keyword text, plus `node_floored`'s
     /// per-collection correction for the two nested `BTreeMap`s - a node
     /// this sparse costs a whole node's allocation regardless of how few
     /// entries fill it, which a plain per-entry share undercounts by close

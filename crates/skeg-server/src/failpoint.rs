@@ -1803,7 +1803,7 @@ pub(crate) fn note_removal_waiting(backend: usize) {
         .or_default() += 1;
 }
 
-/// The count [`note_removal_waiting`] keeps for `backend`.
+/// The count `note_removal_waiting` keeps for `backend`.
 #[cfg(any(test, feature = "failpoints"))]
 #[must_use]
 pub fn removal_waits(backend: usize) -> u64 {

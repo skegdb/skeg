@@ -90,7 +90,7 @@ pub fn encode(
 /// have to be the file.
 pub(crate) const STREAM_BUFFER: usize = 256 << 10;
 
-/// Write the snapshot to `out`, holding [`STREAM_BUFFER`] bytes at a time.
+/// Write the snapshot to `out`, holding `STREAM_BUFFER` bytes at a time.
 ///
 /// The bytes are exactly [`encode`]'s - it is this function - and the CRC is
 /// carried forward over them as they go, rather than computed over a copy of

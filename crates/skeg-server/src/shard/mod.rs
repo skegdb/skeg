@@ -41,7 +41,7 @@
 //! itself is reachable only through accessors that take the guard as an
 //! argument, so reading it without the authority does not compile - except
 //! for a search, which reads it without the authority by design: each shard
-//! through an [`Authority`] while it scores, the coordinator once at the
+//! through an `Authority` while it scores, the coordinator once at the
 //! merge (`authorise_merged`).
 //!
 //! # Where things live
@@ -6083,7 +6083,7 @@ pub(crate) struct Credited<T> {
 }
 
 /// A search's answer. Each payload in `hits` carries its own credit (see
-/// [`charged`]); `overhead` is the credit of the answer's containers, apart
+/// `charged`); `overhead` is the credit of the answer's containers, apart
 /// from any payload's.
 ///
 /// It reads as its hits (`Deref` to them, compared with a vector of them),
@@ -6906,7 +6906,7 @@ impl ShardSet {
     ///
     /// # Errors
     ///
-    /// As [`ShardSet::open_full_with_memory`].
+    /// As `ShardSet::open_full_with_memory`.
     #[allow(clippy::too_many_arguments)]
     pub fn open_mode_full_governed(
         base_dir: &Path,

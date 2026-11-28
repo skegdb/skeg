@@ -24,7 +24,7 @@
 //!   snapshot that contradicts what the scan read.
 //!
 //! **Completeness**, only against a boundary declared from outside
-//! ([`StoreReport::covers`]), and only up to it. Nothing on disk bounds the
+//! (`StoreReport::covers`), and only up to it. Nothing on disk bounds the
 //! log: records lost at its END read as preallocation, and a snapshot that
 //! agrees with the records it names says nothing of writes after it.
 
@@ -41,7 +41,7 @@ use crate::vlog::BatchGate;
 /// What the bytes on disk show about the store's structure. `Intact` says
 /// every segment reads to a determinate end and nothing contradicts the
 /// snapshot; it does not say no confirmed record was lost: only a boundary
-/// declared from outside can, see [`StoreReport::covers`].
+/// declared from outside can, see `StoreReport::covers`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Structure {
     Intact,

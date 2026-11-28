@@ -31,7 +31,7 @@ const SCAN_CHUNK: usize = 1 << 20;
 /// The most a scan's window holds for records no larger than its chunk: the
 /// chunk, allocated at its exact size. A record larger than the chunk takes
 /// a window of its own size instead, asked of the caller before it is
-/// allocated ([`for_each_record_within`]).
+/// allocated (`for_each_record_within`).
 pub const SCAN_WINDOW: usize = SCAN_CHUNK;
 
 /// The buffer a scan reads a segment's tail into to tell preallocation from

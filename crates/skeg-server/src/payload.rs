@@ -306,7 +306,7 @@ impl PayloadIndex {
     ///
     /// The mutable side is a conservative estimate, documented rather than
     /// exact, built from each collection's own text/id count plus
-    /// [`node_floored`]'s structural correction: `shadowed`'s hash table;
+    /// `node_floored`'s structural correction: `shadowed`'s hash table;
     /// `by_field`'s outer map (amortized over its distinct fields), each
     /// field's own key text (a `String` that map owns, independent of how
     /// many values share it), each field's inner map (amortized over its
