@@ -2,13 +2,14 @@
 # process-wide state: the counting allocator, failpoints, budgets, open
 # descriptors. That is what lets the suite run in parallel.
 #
-# Three profiles over one split. `ci` runs on every pull request and leaves
-# out the heavy tests: whatever counts the process's allocations or its
-# time, which a shared runner disturbs, and the exhaustive crash-state
-# enumerations. A pull request checks behaviour only. `heavy` runs only those, in the weekly qualification. `full` runs everything, for the release
-# workflows. The heavy list is written twice, in `ci` and in `heavy`: nextest
-# has no shared filter, and a test added to one and not the other runs in
-# neither or in both.
+# Three profiles over one split. `ci` runs on every pull request and in the
+# release workflows, and leaves out the heavy tests: whatever counts the
+# process's allocations or its time, which a shared runner disturbs, and the
+# exhaustive crash-state enumerations. `ci` checks behaviour only. `heavy`
+# runs only those, in the qualification. `full` runs everything, by hand.
+# The heavy list is written twice, in `ci` and in `heavy`: nextest has no
+# shared filter, and a test added to one and not the other runs in neither
+# or in both.
 
 [profile.default]
 fail-fast = false
@@ -97,9 +98,18 @@ final-status-level = "slow"
 [profile.full.junit]
 path = "junit.xml"
 
-# The two heaviest tests take up to fifteen minutes alone and more under a
+# The three heaviest tests take up to fifteen minutes alone and more under a
 # loaded runner: they get forty.
 [[profile.default.overrides]]
-filter = 'package(skeg-server) & (test(=convert::copy::routed_tests::the_routed_write_holds_no_copy_whatever_the_rows) | test(=convert::spill::tests::a_run_cut_at_any_byte_is_never_a_complete_merge))'
+filter = 'package(skeg-server) & (test(=convert::copy::routed_tests::the_routed_write_holds_no_copy_whatever_the_rows) | test(=convert::spill::tests::a_run_cut_at_any_byte_is_never_a_complete_merge) | test(=shard::conversion_tests::each_part_of_the_key_index_term_is_seen_or_not_on_the_write_path))'
 slow-timeout = { period = "60s", terminate-after = 40 }
+
+# The crash-state enumerations copy a store per state: run side by side they
+# fill a hosted runner's disk, so they run one at a time.
+[test-groups]
+store-copies = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'package(skeg-server) & (test(/^shard::create_crash_tests::/) | test(/^shard::intent_table_tests::.*_listed_/))'
+test-group = 'store-copies'
 
