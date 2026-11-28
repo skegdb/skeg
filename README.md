@@ -1,8 +1,8 @@
 <!-- markdownlint-disable MD033 MD041 -->
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/skegdb/skeg/v0.8.0/assets/skeg-logo-color.svg">
-    <img src="https://raw.githubusercontent.com/skegdb/skeg/v0.8.0/assets/skeg-logo-black.svg" alt="Skeg" width="320">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/skeg-logo-color.svg">
+    <img src="assets/skeg-logo-black.svg" alt="Skeg" width="320">
   </picture>
 </p>
 
@@ -13,7 +13,7 @@
   <a href="https://github.com/skegdb/skeg/releases"><img src="https://img.shields.io/github/v/release/skegdb/skeg.svg" alt="Latest release"></a>
   <a href="https://github.com/skegdb/skeg/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/skegdb/skeg/ci.yml?branch=main" alt="CI on main"></a>
   <img src="https://img.shields.io/badge/MSRV-1.88-orange.svg" alt="Minimum Rust version 1.88">
-  <a href="https://github.com/skegdb/skeg/blob/v0.8.0/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0"></a>
 </p>
 <!-- markdownlint-enable MD033 MD041 -->
 
@@ -28,7 +28,7 @@ compact vector codes to find candidates, then reads their original vectors
 from disk to rerank them. The graph search is approximate.
 
 Use a Redis client for the supported key-value commands and the `SKEG.*`
-vector commands. See [Redis compatibility](https://github.com/skegdb/skeg/blob/v0.8.0/docs/reference.md#redis-compatibility)
+vector commands. See [Redis compatibility](docs/reference.md#redis-compatibility)
 for the supported command subset.
 
 ## Install
@@ -103,19 +103,19 @@ print(nearest_id.decode("ascii"))
 The expected result is `1`. To remove the example index, run
 `redis-cli -3 SKEG.VINDEX.DROP readme-demo`.
 
-Follow the [full quickstart](https://github.com/skegdb/skeg/blob/v0.8.0/docs/quickstart.md)
+Follow the [full quickstart](docs/quickstart.md)
 to add a login, filter by metadata and verify the data after a restart.
 
 ## Documentation
 
-- [Configuration](https://github.com/skegdb/skeg/blob/v0.8.0/docs/configuration.md) for YAML and TOML examples.
-- [Command reference](https://github.com/skegdb/skeg/blob/v0.8.0/docs/reference.md) for syntax and replies.
-- [Multi-tenancy](https://github.com/skegdb/skeg/blob/v0.8.0/docs/multi-tenancy.md) for authentication and tenant isolation.
-- [Operations](https://github.com/skegdb/skeg/blob/v0.8.0/docs/operations.md) for running Skeg and converting a 0.7 store.
+- [Configuration](docs/configuration.md) for YAML and TOML examples.
+- [Command reference](docs/reference.md) for syntax and replies.
+- [Multi-tenancy](docs/multi-tenancy.md) for authentication and tenant isolation.
+- [Operations](docs/operations.md) for running Skeg and converting a 0.7 store.
 
 If you are upgrading from 0.7, follow the
-[upgrade guide](https://github.com/skegdb/skeg/blob/v0.8.0/docs/upgrading.md)
-and read the [Medb release notes](https://github.com/skegdb/skeg/blob/v0.8.0/releases/0.8.0.md).
+[upgrade guide](docs/upgrading.md)
+and read the [Medb release notes](releases/0.8.0.md).
 
 > [!NOTE]
 > **Release names.** All Skeg `0.x.x` releases share the name Medb, after the
@@ -127,15 +127,15 @@ and read the [Medb release notes](https://github.com/skegdb/skeg/blob/v0.8.0/rel
 For network deployments, use RESP with strict tenant authentication
 (`--tenant-auth` and `--tenant-strict`). Terminate TLS at a proxy and keep
 the plaintext Skeg listener private. See the
-[deployment guide](https://github.com/skegdb/skeg/blob/v0.8.0/docs/deployment.md#tenant-exposure-and-resource-limits)
+[deployment guide](docs/deployment.md#tenant-exposure-and-resource-limits)
 for setup and a TLS proxy example.
 
 [Report vulnerabilities privately on GitHub](https://github.com/skegdb/skeg/security/advisories/new).
-See the [security policy](https://github.com/skegdb/skeg/blob/v0.8.0/SECURITY.md)
+See the [security policy](SECURITY.md)
 for what to include.
 
 ## Project
 
-[Contributing](https://github.com/skegdb/skeg/blob/v0.8.0/CONTRIBUTING.md) ·
+[Contributing](CONTRIBUTING.md) ·
 [Report a general issue](https://github.com/skegdb/skeg/issues) ·
-[Apache-2.0 license](https://github.com/skegdb/skeg/blob/v0.8.0/LICENSE)
+[Apache-2.0 license](LICENSE)
