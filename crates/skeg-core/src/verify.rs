@@ -1515,14 +1515,15 @@ mod tests {
                 got.map(|r| r.snapshot)
             );
         }
-        // And a real one: a snapshot that cannot be opened is not an absent one.
-        use std::os::unix::fs::PermissionsExt;
+        // And a real one: a snapshot that cannot be read is not an absent
+        // one. A directory in its place exists and fails the read, for every
+        // user.
         let d = TempDir::new().unwrap();
         store_with_snapshot(d.path());
         let p = crate::snapshot::snapshot_path(d.path());
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        std::fs::create_dir(&p).unwrap();
         let got = verify_store(d.path());
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(got.is_err(), "{:?}", got.map(|r| r.snapshot));
     }
 
@@ -1538,17 +1539,20 @@ mod tests {
 
     #[test]
     fn a_read_error_fails_the_whole_verification_and_changes_nothing() {
-        use std::os::unix::fs::PermissionsExt;
         let d = TempDir::new().unwrap();
         segment(d.path(), 0, &four(1), Some(4096));
         segment(d.path(), 1, &four(10), Some(4096));
-        let p = segment_path(d.path(), 1);
-        let before = std::fs::read(&p).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (p0, p) = (segment_path(d.path(), 0), segment_path(d.path(), 1));
+        let (before0, before) = (std::fs::read(&p0).unwrap(), std::fs::read(&p).unwrap());
+        // Segment 1 swapped for a directory: listed, and its read fails for
+        // every user.
+        std::fs::remove_file(&p).unwrap();
+        std::fs::create_dir(&p).unwrap();
         let err = verify_store(d.path());
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir(&p).unwrap();
+        std::fs::write(&p, &before).unwrap();
         assert!(err.is_err(), "no partial success: {err:?}");
-        assert_eq!(std::fs::read(&p).unwrap(), before);
+        assert_eq!(std::fs::read(&p0).unwrap(), before0);
         assert_eq!(listing(d.path()).len(), 2);
     }
 }
