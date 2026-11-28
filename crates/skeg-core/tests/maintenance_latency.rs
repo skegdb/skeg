@@ -46,10 +46,6 @@ fn split(samples: &[Sample], window: Option<(Duration, Duration)>, phase: Phase)
     )
 }
 
-async fn store_with_dead_bytes(dir: &std::path::Path) -> VLog {
-    store_with_dead_bytes_sized(dir, KEYS).await
-}
-
 async fn store_with_dead_bytes_sized(dir: &std::path::Path, keys: u32) -> VLog {
     let v = VLog::open_with_max_segment(dir, 1 << 20).await.unwrap();
     for i in 0..keys {
@@ -98,7 +94,10 @@ async fn a_rotation_costs_this_much_on_the_calling_thread() {
 #[tokio::test]
 async fn warm_reads_keep_their_budget_while_a_reclaim_runs() {
     let dir = TempDir::new().unwrap();
-    let v = store_with_dead_bytes(dir.path()).await;
+    // Four times the usual dead bytes: the reclaim's window has to hold the
+    // twenty requests a tail is read from, and a fast machine reclaims the
+    // usual store in about twenty milliseconds, twelve arrivals at this rate.
+    let v = store_with_dead_bytes_sized(dir.path(), 4 * KEYS).await;
     // Warm the keys this measurement reads, so a miss cannot be mistaken for
     // contention.
     for i in 0..200u32 {
