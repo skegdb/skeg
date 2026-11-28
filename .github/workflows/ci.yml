@@ -22,18 +22,41 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      # A change that touches only documentation builds nothing: the job
+      # reports success so the required checks pass in seconds.
+      - name: documentation only
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          files=$(git diff --name-only "$BASE" HEAD 2>/dev/null) || files=
+          if [ -n "$files" ] && ! printf '%s\n' "$files" | grep -qvE '^(docs/|assets/|releases/|README\.md$|CHANGELOG\.md$|SECURITY\.md$|CONTRIBUTING\.md$)'; then
+            echo "docs=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "docs=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: exact ecosystem candidate
+        if: steps.scope.outputs.docs != 'true'
         run: bash scripts/checkout-ecosystem.sh
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        if: steps.scope.outputs.docs != 'true'
         with:
           toolchain: '1.88'
           components: clippy,rustfmt
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: steps.scope.outputs.docs != 'true'
       - run: cargo fmt --all -- --check
+        if: steps.scope.outputs.docs != 'true'
       - run: python3 -m unittest discover -s scripts/tests
+        if: steps.scope.outputs.docs != 'true'
       - run: ruby scripts/check-release-graph.rb
+        if: steps.scope.outputs.docs != 'true'
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        if: steps.scope.outputs.docs != 'true'
       - run: bash scripts/check-rustdoc.sh
+        if: steps.scope.outputs.docs != 'true'
 
   # Pull requests run the suite on Linux only; a push to main adds macOS.
   test:
@@ -45,18 +68,39 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      # A change that touches only documentation builds nothing: the job
+      # reports success so the required checks pass in seconds.
+      - name: documentation only
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          files=$(git diff --name-only "$BASE" HEAD 2>/dev/null) || files=
+          if [ -n "$files" ] && ! printf '%s\n' "$files" | grep -qvE '^(docs/|assets/|releases/|README\.md$|CHANGELOG\.md$|SECURITY\.md$|CONTRIBUTING\.md$)'; then
+            echo "docs=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "docs=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: exact ecosystem candidate
+        if: steps.scope.outputs.docs != 'true'
         run: bash scripts/checkout-ecosystem.sh
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        if: steps.scope.outputs.docs != 'true'
         with:
           toolchain: '1.88'
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: steps.scope.outputs.docs != 'true'
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        if: steps.scope.outputs.docs != 'true'
         with:
           tool: cargo-nextest@0.9.152
       - name: cargo nextest run
+        if: steps.scope.outputs.docs != 'true'
         run: |
           ulimit -n "$(ulimit -Hn)"
           cargo nextest run --profile ci --cargo-profile ci --workspace --locked
       - name: doctests
+        if: steps.scope.outputs.docs != 'true'
         run: cargo test --workspace --profile ci --locked --doc
