@@ -258,13 +258,14 @@ jobs:
       - name: smoke exact candidate image
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-          IMAGE_ID: ${{ steps.build.outputs.imageid }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           clean=()
           if [ "$DRY_RUN" = true ]; then
-            docker load --input /tmp/skeg-candidate.tar
-            image="$IMAGE_ID"
+            # The image as `docker load` reports it: the builder's `imageid`
+            # output is not always the ID the loaded image gets.
+            image=$(docker load --input /tmp/skeg-candidate.tar | sed -n -e 's/^Loaded image ID: //p' -e 's/^Loaded image: //p' | head -n1)
+            test -n "$image"
           else
             image="ghcr.io/skegdb/skeg@$DIGEST"
             docker pull "$image"
