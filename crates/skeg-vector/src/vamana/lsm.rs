@@ -1999,7 +1999,9 @@ mod tests {
     use rand::rngs::StdRng;
 
     use crate::QuantKind;
-    use crate::vamana::tests::{fill_past_flush, folded_fixture, random_vectors, row};
+    use crate::vamana::tests::{
+        fill_past_flush, folded_fixture, random_vectors, row, stick_marker, unstick_marker,
+    };
     use crate::vamana::wal::{DELTA_WAL_V3_MAGIC, PayloadRef};
     use crate::vamana::{VamanaConfig, VamanaIndex, cosine_f32, dist};
 
@@ -3487,7 +3489,6 @@ mod tests {
     /// write as older than it.
     #[test]
     fn a_row_written_again_after_a_fold_that_kept_the_wal_survives_a_reopen() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::TempDir::new().unwrap();
         let tier = QuantKind::TurboQuant { bits: 2 };
         let (mut idx, _doomed, _live) = folded_fixture(tmp.path(), tier);
@@ -3499,10 +3500,9 @@ mod tests {
         assert_eq!(idx.version_of(900).get(), 2, "the delete's version");
 
         let run = tmp.path().join("run-0");
-        let saved = std::fs::metadata(&run).unwrap().permissions();
-        std::fs::set_permissions(&run, PermissionsExt::from_mode(0o555)).unwrap();
+        let marker = stick_marker(&run);
         let outcome = idx.consolidate().unwrap();
-        std::fs::set_permissions(&run, saved).unwrap();
+        unstick_marker(&run, &marker);
         assert!(
             outcome.cleanup_error().is_some(),
             "the fixture must actually leave a retirement pending"
@@ -3615,16 +3615,14 @@ mod tests {
     /// until a restart.
     #[test]
     fn the_inline_fold_realigns_memory_even_when_cleanup_fails() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::TempDir::new().unwrap();
         let tier = QuantKind::TurboQuant { bits: 2 };
         let (mut idx, doomed, live) = folded_fixture(tmp.path(), tier);
 
         let run = tmp.path().join("run-0");
-        let saved = std::fs::metadata(&run).unwrap().permissions();
-        std::fs::set_permissions(&run, PermissionsExt::from_mode(0o555)).unwrap();
+        let marker = stick_marker(&run);
         let outcome = idx.consolidate().unwrap();
-        std::fs::set_permissions(&run, saved).unwrap();
+        unstick_marker(&run, &marker);
         assert!(
             outcome.cleanup_error().is_some(),
             "the fixture must actually fail the cleanup"
@@ -3720,15 +3718,13 @@ mod tests {
     /// reappearing never is.
     #[test]
     fn a_fold_that_cannot_retire_a_run_keeps_the_wal_that_masks_it() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::TempDir::new().unwrap();
         let tier = QuantKind::TurboQuant { bits: 2 };
         let (mut idx, doomed, live) = folded_fixture(tmp.path(), tier);
 
-        // No write permission on `run-0` itself: the marker cannot be unlinked.
+        // The marker cannot be unlinked.
         let run = tmp.path().join("run-0");
-        let saved = std::fs::metadata(&run).unwrap().permissions();
-        std::fs::set_permissions(&run, PermissionsExt::from_mode(0o555)).unwrap();
+        let marker = stick_marker(&run);
 
         let job = idx.consolidate_begin().unwrap().unwrap();
         let b = job.build(tmp.path()).unwrap();
@@ -3737,7 +3733,7 @@ mod tests {
             outcome.cleanup_error().is_some(),
             "the fixture must actually fail the retire"
         );
-        std::fs::set_permissions(&run, saved).unwrap();
+        unstick_marker(&run, &marker);
         drop(idx);
 
         // THE ASSERTION THAT MATTERS. The run may well come back - what must

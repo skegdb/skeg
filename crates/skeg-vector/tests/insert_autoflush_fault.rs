@@ -6,14 +6,12 @@
 //! holds the flush's error, and the inline flush stays suspended until an
 //! explicit flush completes cleanly or the index is reopened.
 //!
-//! The flush is made to fail by a read-only index directory: creating the
-//! flush's staging directory is refused, while the WAL handle, already open,
-//! still appends.
+//! The flush is made to fail at the write of its run's version column, a
+//! failpoint on the inserting thread, while the WAL still appends.
 #![cfg(unix)]
 
 use std::io;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use skeg_vector::failpoint::{WriteFailpoint, arm, disarm_all, fired};
 use skeg_vector::{DiskVamanaIndex, FinishOutcome, PayloadRef, VectorVersion};
@@ -51,10 +49,6 @@ fn wal_len(dir: &Path) -> u64 {
     std::fs::metadata(dir.join("delta.log")).unwrap().len()
 }
 
-fn set_mode(dir: &Path, mode: u32) {
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
-}
-
 fn staging_left(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir)
         .unwrap()
@@ -62,16 +56,6 @@ fn staging_left(dir: &Path) -> Vec<String> {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.starts_with("flushing-"))
         .collect()
-}
-
-/// Gives the index directory its permissions back, so the temporary
-/// directory can be removed whatever the test did.
-struct Writable(PathBuf);
-
-impl Drop for Writable {
-    fn drop(&mut self) {
-        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
-    }
 }
 
 /// An index with rows `0..FLUSH - 2`, no run yet.
@@ -86,39 +70,43 @@ fn below_threshold(dir: &Path) -> DiskVamanaIndex {
     idx
 }
 
-/// The control row and the threshold row written with the directory
-/// read-only; permissions given back. Returns the threshold insert's result
-/// and the WAL growth of the control and of the threshold insert.
-fn cross_read_only(idx: &mut DiskVamanaIndex, dir: &Path) -> (io::Result<()>, u64, u64) {
-    set_mode(dir, 0o555);
+/// The control row and the threshold row written while a flush cannot
+/// complete. Returns the threshold insert's result and the WAL growth of the
+/// control and of the threshold insert.
+fn cross_failing(idx: &mut DiskVamanaIndex, dir: &Path) -> (io::Result<()>, u64, u64) {
+    arm(WriteFailpoint::VersionsSidecarWrite);
     let w0 = wal_len(dir);
-    put(idx, FLUSH - 2).expect("an insert below the threshold, read-only directory");
+    put(idx, FLUSH - 2).expect("an insert below the threshold, flush failing");
     let w1 = wal_len(dir);
     let got = put(idx, FLUSH - 1);
     let w2 = wal_len(dir);
-    set_mode(dir, 0o755);
+    disarm_all();
+    assert!(
+        fired(WriteFailpoint::VersionsSidecarWrite),
+        "the inline flush never reached its version column"
+    );
     (got, w1 - w0, w2 - w1)
 }
 
-/// An index whose inline flush failed on the threshold row, permissions
-/// given back.
+/// An index whose inline flush failed on the threshold row.
 fn suspended(dir: &Path) -> DiskVamanaIndex {
     let mut idx = below_threshold(dir);
-    let _ = cross_read_only(&mut idx, dir);
+    let _ = cross_failing(&mut idx, dir);
     idx
 }
 
-fn fault_kind(idx: &DiskVamanaIndex) -> Option<io::ErrorKind> {
-    idx.auto_flush_fault().map(io::Error::kind)
+/// The index holds the injected flush failure as its fault.
+fn holds_injected(idx: &DiskVamanaIndex) -> bool {
+    idx.auto_flush_fault()
+        .is_some_and(|e| e.to_string().contains("versions.bin write refused"))
 }
 
 #[test]
 fn a_failed_inline_flush_leaves_the_insert_committed() {
     let tmp = tempfile::TempDir::new().unwrap();
     let dir = tmp.path().join("index");
-    let _w = Writable(dir.clone());
     let mut idx = below_threshold(&dir);
-    let (got, control, crossing) = cross_read_only(&mut idx, &dir);
+    let (got, control, crossing) = cross_failing(&mut idx, &dir);
     if let Err(e) = &got {
         panic!("the insert crossing the threshold failed after its commit: {e}");
     }
@@ -135,9 +123,8 @@ fn a_failed_inline_flush_leaves_the_insert_committed() {
         "staging left: {:?}",
         staging_left(&dir)
     );
-    assert_eq!(
-        fault_kind(&idx),
-        Some(io::ErrorKind::PermissionDenied),
+    assert!(
+        holds_injected(&idx),
         "no retained fault after the failed inline flush"
     );
 
@@ -159,7 +146,6 @@ fn a_failed_inline_flush_leaves_the_insert_committed() {
 fn no_inline_flush_while_suspended() {
     let tmp = tempfile::TempDir::new().unwrap();
     let dir = tmp.path().join("index");
-    let _w = Writable(dir.clone());
     let mut idx = suspended(&dir);
     for id in FLUSH..FLUSH + 20 {
         put(&mut idx, id).unwrap();
@@ -174,16 +160,8 @@ fn no_inline_flush_while_suspended() {
         FLUSH + 20,
         "the delta grows while suspended"
     );
-    assert_eq!(
-        fault_kind(&idx),
-        Some(io::ErrorKind::PermissionDenied),
-        "no retained fault while suspended"
-    );
-    assert_eq!(
-        fault_kind(&idx),
-        Some(io::ErrorKind::PermissionDenied),
-        "reading the fault consumed it"
-    );
+    assert!(holds_injected(&idx), "no retained fault while suspended");
+    assert!(holds_injected(&idx), "reading the fault consumed it");
 
     idx.set_auto_flush(false);
     idx.set_auto_flush(true);
@@ -203,7 +181,6 @@ fn no_inline_flush_while_suspended() {
 fn only_a_clean_explicit_flush_resumes() {
     let tmp = tempfile::TempDir::new().unwrap();
     let dir = tmp.path().join("index");
-    let _w = Writable(dir.clone());
     let mut idx = suspended(&dir);
     assert!(
         idx.auto_flush_fault().is_some(),
@@ -225,12 +202,17 @@ fn only_a_clean_explicit_flush_resumes() {
         .expect("a delta to flush")
         .build(&dir)
         .unwrap();
-    set_mode(&dir, 0o555);
+    // The index's directory moved aside and an empty one in its place: the
+    // path no longer holds this index, for every user.
+    let aside = tmp.path().join("aside");
+    std::fs::rename(&dir, &aside).unwrap();
+    std::fs::create_dir(&dir).unwrap();
     let finish = idx.flush_finish(built);
-    set_mode(&dir, 0o755);
+    std::fs::remove_dir(&dir).unwrap();
+    std::fs::rename(&aside, &dir).unwrap();
     assert!(
         finish.is_err(),
-        "the finish into a read-only directory failed: {finish:?}"
+        "the finish into a directory that is not the index's failed: {finish:?}"
     );
     assert!(
         idx.auto_flush_fault().is_some(),
@@ -378,7 +360,6 @@ fn a_wal_error_still_fails_the_insert() {
 fn a_synchronous_fold_keeps_the_fault() {
     let tmp = tempfile::TempDir::new().unwrap();
     let dir = tmp.path().join("index");
-    let _w = Writable(dir.clone());
     let mut idx = suspended(&dir);
     assert!(
         idx.auto_flush_fault().is_some(),
@@ -386,26 +367,19 @@ fn a_synchronous_fold_keeps_the_fault() {
     );
 
     // A fold that fails before its commit.
-    set_mode(&dir, 0o555);
+    arm(WriteFailpoint::VersionsSidecarWrite);
     let fold = idx.consolidate();
-    set_mode(&dir, 0o755);
+    disarm_all();
     assert!(
-        fold.is_err(),
-        "the fold into a read-only directory failed: {fold:?}"
+        fired(WriteFailpoint::VersionsSidecarWrite),
+        "the fold never reached its version column"
     );
-    assert_eq!(
-        fault_kind(&idx),
-        Some(io::ErrorKind::PermissionDenied),
-        "a failed fold cleared the fault"
-    );
+    assert!(fold.is_err(), "the failing fold succeeded: {fold:?}");
+    assert!(holds_injected(&idx), "a failed fold cleared the fault");
 
     // A fold that commits: the index is rebuilt from the published base.
     idx.consolidate().unwrap().expect_clean();
-    assert_eq!(
-        fault_kind(&idx),
-        Some(io::ErrorKind::PermissionDenied),
-        "a synchronous fold cleared the fault"
-    );
+    assert!(holds_injected(&idx), "a synchronous fold cleared the fault");
     assert_eq!(idx.delta_len(), 0, "the fold took the delta");
     for id in [0, FLUSH - 1] {
         assert_eq!(

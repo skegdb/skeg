@@ -6,10 +6,9 @@
 //! rows. The vector a read returns and the version the index reports for the
 //! row belong to the same write.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use super::tests::random_vectors;
+use super::tests::{random_vectors, stick_marker, unstick_marker};
 use super::*;
 use crate::QuantKind;
 
@@ -27,9 +26,9 @@ fn flush(idx: &mut DiskVamanaIndex, dir: &Path) {
 }
 
 /// Row `ID` written at version 1 and flushed, written at version 2 and
-/// flushed: two runs, an empty WAL. The older run's directory refuses the
-/// unlink of its marker while the fold retires its runs, and is writable
-/// again before the index is closed.
+/// flushed: two runs, an empty WAL. The older run's marker cannot be
+/// unlinked while the fold retires its runs, and can again before the index
+/// is closed.
 ///
 /// Returns the vectors of the two writes and the outcome of the fold.
 fn fold_that_cannot_retire_the_older_run(dir: &Path) -> (Vec<f32>, Vec<f32>, FinishOutcome) {
@@ -55,9 +54,9 @@ fn fold_that_cannot_retire_the_older_run(dir: &Path) -> (Vec<f32>, Vec<f32>, Fin
     );
 
     let older = dir.join(format!("run-{}", idx.run_dirs[0]));
-    std::fs::set_permissions(&older, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let marker = stick_marker(&older);
     let outcome = idx.consolidate();
-    std::fs::set_permissions(&older, std::fs::Permissions::from_mode(0o755)).unwrap();
+    unstick_marker(&older, &marker);
     let outcome = outcome.unwrap();
     assert!(
         older.join("run.ok").exists(),
@@ -135,7 +134,7 @@ fn fold_that_cannot_retire_the_only_run_and_loses_the_wal_tail(
         .unwrap();
 
     let run = dir.join(format!("run-{}", idx.run_dirs[0]));
-    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let marker = stick_marker(&run);
     let outcome = idx.consolidate();
     if patch {
         for id in 100..150 {
@@ -151,7 +150,7 @@ fn fold_that_cannot_retire_the_only_run_and_loses_the_wal_tail(
             "setup: the run is still pending"
         );
     }
-    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+    unstick_marker(&run, &marker);
     assert!(
         outcome.unwrap().cleanup_error().is_some(),
         "setup: the retirement failed"

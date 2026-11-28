@@ -72,16 +72,19 @@ fn chmod(p: &Path, mode: u32) -> Restore {
 }
 
 #[test]
-fn a_wal_that_cannot_be_read_refuses_the_open_even_when_it_can_be_appended_to() {
+fn a_wal_that_cannot_be_read_refuses_the_open() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("v");
     index_with_run_and_wal(&dir);
-    // Write-only: the read fails, the append open that follows it succeeds.
-    let _r = chmod(&dir.join("delta.log"), 0o200);
+    // A directory in its place: the WAL exists and cannot be opened, for
+    // every user.
+    let wal = dir.join("delta.log");
+    std::fs::remove_file(&wal).unwrap();
+    std::fs::create_dir(&wal).unwrap();
     let err = DiskVamanaIndex::open(&dir)
         .err()
         .expect("an open that forgot the WAL's rows");
-    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+    assert_ne!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
 }
 
 #[test]
@@ -135,15 +138,22 @@ fn a_run_marker_that_cannot_be_checked_refuses_the_open_and_keeps_the_run() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("v");
     let run = index_with_run_and_wal(&dir);
-    let err = {
-        // Not searchable: whether `run.ok` exists cannot be known.
-        let _r = chmod(&run, 0o000);
-        DiskVamanaIndex::open(&dir)
-            .err()
-            .expect("an open that took an unknown marker for an absent one")
-    };
+    // A link to itself: whether `run.ok` exists cannot be known, for every
+    // user.
+    let marker = run.join("run.ok");
+    let saved = std::fs::read(&marker).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    std::os::unix::fs::symlink("run.ok", &marker).unwrap();
+    let err = DiskVamanaIndex::open(&dir)
+        .err()
+        .expect("an open that took an unknown marker for an absent one");
     assert!(err.to_string().contains("run.ok"), "{err}");
-    assert!(run.join("run.ok").exists(), "the run was removed");
+    assert!(
+        marker.symlink_metadata().is_ok() && run.exists(),
+        "the run was removed"
+    );
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::write(&marker, saved).unwrap();
     assert_eq!(
         DiskVamanaIndex::open(&dir).unwrap().len(),
         44,

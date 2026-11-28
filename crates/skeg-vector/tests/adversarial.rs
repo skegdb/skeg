@@ -402,7 +402,6 @@ fn an_unmarked_run_is_discarded_and_its_rows_replayed() {
 /// currently make fail.
 #[test]
 fn a_merge_that_cannot_unlink_does_not_leave_the_old_runs_as_layers() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::TempDir::new().unwrap();
     let mut i = idx(tmp.path());
 
@@ -421,13 +420,17 @@ fn a_merge_that_cannot_unlink_does_not_leave_the_old_runs_as_layers() {
     }
     let live = i.len();
 
-    let old = tmp.path().join("run-0");
-    let saved = std::fs::metadata(&old).unwrap().permissions();
-    std::fs::set_permissions(&old, PermissionsExt::from_mode(0o555)).unwrap();
+    // The older run's marker swapped for a directory: its unlink fails for
+    // every user, root included.
+    let marker = tmp.path().join("run-0").join("run.ok");
+    let saved = std::fs::read(&marker).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::create_dir(&marker).unwrap();
     let job = i.merge_runs_begin().unwrap().expect("two runs to merge");
     let b = job.build(tmp.path()).unwrap();
     let outcome = i.merge_runs_finish(b).unwrap();
-    std::fs::set_permissions(&old, saved).unwrap();
+    std::fs::remove_dir(&marker).unwrap();
+    std::fs::write(&marker, saved).unwrap();
     assert!(
         outcome.cleanup_error().is_some(),
         "the fixture must actually fail the cleanup"

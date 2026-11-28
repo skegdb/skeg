@@ -6562,6 +6562,25 @@ mod tests {
         (idx, doomed, live)
     }
 
+    /// The marker of the run at `run` swapped for an empty directory of its
+    /// name: unlinking it fails for every user, root included, which a run
+    /// directory without write permission does not. Returns the marker's
+    /// bytes, for [`unstick_marker`].
+    pub(super) fn stick_marker(run: &Path) -> Vec<u8> {
+        let marker = run.join(RUN_OK_FILE);
+        let bytes = std::fs::read(&marker).unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        bytes
+    }
+
+    /// The marker [`stick_marker`] took, back in place.
+    pub(super) fn unstick_marker(run: &Path, bytes: &[u8]) {
+        let marker = run.join(RUN_OK_FILE);
+        std::fs::remove_dir(&marker).unwrap();
+        std::fs::write(&marker, bytes).unwrap();
+    }
+
     /// A WAL rewrite that fails must leave the previous WAL whole, and the
     /// index still writable.
     ///
