@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 description = "SIMD-accelerated distance kernels (NEON, scalar fallback) for skeg"
 readme = "../../README.md"

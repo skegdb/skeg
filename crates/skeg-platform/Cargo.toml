@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 description = "Platform abstractions (mmap, fsync, F_NOCACHE, F_FULLFSYNC) for skeg"
 readme = "../../README.md"

@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 description = "Multi-tenant primitives for skeg (auth, tenant id, scoped keys, quota)"
 readme = "../../README.md"
@@ -27,7 +26,6 @@ subtle = "2.5"
 rand = { workspace = true }
 
 # Persistence + IO
-bytes = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 parking_lot = { workspace = true }

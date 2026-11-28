@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 description = "TCP server for skeg: thread-per-core, binary protocol + RESP3"
 readme = "../../README.md"

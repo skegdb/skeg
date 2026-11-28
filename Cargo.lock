@@ -1778,7 +1778,6 @@ version = "0.1.4"
 dependencies = [
  "ahash",
  "argon2",
- "bytes",
  "crc32c",
  "hmac",
  "parking_lot",

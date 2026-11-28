@@ -25,11 +25,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/skegdb/skeg"
-homepage = "https://github.com/skegdb/skeg"
 authors = ["skeg contributors"]
-description = "RAM-frugal KV + vector store for Personal AI inference machines"
-keywords = ["vector-database", "kv-store", "personal-ai", "vamana", "ann"]
-categories = ["database", "data-structures"]
 
 [workspace.lints.rust]
 unknown_lints = "allow"

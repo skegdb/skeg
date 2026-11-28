@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 description = "Compatibility shim: the multi-tenant profile now lives in skeg-server behind its tenant-auth feature"
 readme = "../../README.md"

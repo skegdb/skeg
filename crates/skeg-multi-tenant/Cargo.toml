@@ -10,7 +10,6 @@ rust-version = "1.88"
 license = "Apache-2.0"
 authors = ["skeg contributors"]
 repository = "https://github.com/skegdb/skeg"
-homepage = "https://github.com/skegdb/skeg"
 description = "Multi-tenant orchestration layer on top of skeg-tenant: on-disk root, per-tenant handles, token-based open, quota enforcement."
 readme = "README.md"
 keywords = ["multi-tenant", "skeg"]
