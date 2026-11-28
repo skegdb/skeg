@@ -33,7 +33,7 @@ class EvidenceTests(unittest.TestCase):
             "aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu")]
         self.names += ["image-0.json", "image-1.json"]
         self.proof = dict(status="passed", source_sha=self.source, source_dirty=False,
-                          executable_sha256="b" * 64, native_executable_sha256="c" * 64,
+                          executable_sha256="b" * 64,
                           tarball_sha256="d" * 64, oci_digests=["repo@sha256:" + "e" * 64],
                           inventory={"data/file": "f" * 64})
         for name in self.names:

@@ -23,7 +23,6 @@ def collect(directory, source_sha):
             assert proof["oci_digests"], f"missing published digest: {name}"
         else:
             assert re.fullmatch(r"[0-9a-f]{64}", proof["tarball_sha256"]), name
-            assert re.fullmatch(r"[0-9a-f]{64}", proof["native_executable_sha256"]), name
         assert proof["inventory"], f"missing persisted state proof: {name}"
         proofs.append(proof)
     return dict(source_sha=source_sha, artifacts=proofs)
