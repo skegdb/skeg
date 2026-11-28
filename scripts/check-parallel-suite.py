@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qualify the workspace suite at a declared fixture budget.
 
-The pre-push hook runs the suite serially because parallel fixture setup hit
+A serial run of the suite was the workaround once parallel fixture setup hit
 the macOS 256-FD soft limit: every failure was a shard, VLog or tokio runtime
 failing to open, never the logic under test. Raising the limit blindly would
 hide the budget instead of stating it, so this gate does the opposite - it
@@ -362,7 +362,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--threads", type=int, default=0,
                         help="test threads; default: the most the FD limit allows, capped at CPUs")
-    parser.add_argument("--serial", action="store_true", help="one test thread (the pre-push shape)")
+    parser.add_argument("--serial", action="store_true", help="one test thread")
     parser.add_argument("--output", default="evidence/parallel-suite",
                         help="where the evidence goes; must be under evidence/")
     parser.add_argument("--profile", default="release", choices=("debug", "release"))

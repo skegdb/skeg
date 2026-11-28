@@ -1,5 +1,5 @@
 # Dev-only crate: repository hygiene checks that run under `cargo test`
-# (and therefore the pre-push gate and CI). Not published.
+# (and therefore in CI). Not published.
 [package]
 name = "repo-audit"
 version = "0.0.0"
