@@ -35,7 +35,7 @@ default-filter = """not (
     test(=convert::spill::tests::a_run_cut_at_any_byte_is_never_a_complete_merge) |
     test(=convert::writer::tests::every_qualified_store_streamed_is_verified_and_carries_what_the_whole_read_does) |
     test(/^shard::create_crash_tests::/) |
-    test(/^shard::intent_table_tests::create_listed_/) |
+    test(/^shard::intent_table_tests::.*_listed_/) |
     test(=shard::conversion_tests::each_part_of_the_key_index_term_is_seen_or_not_on_the_write_path) |
     test(/^shard::payload_cache_tests::deleted_rows_/) |
     test(/^shard::payload_heap_tests::(a_refused_rebuild|the_load_from_the_file|the_rebuild_s_row_list)/)
@@ -64,7 +64,7 @@ default-filter = """
     test(=convert::spill::tests::a_run_cut_at_any_byte_is_never_a_complete_merge) |
     test(=convert::writer::tests::every_qualified_store_streamed_is_verified_and_carries_what_the_whole_read_does) |
     test(/^shard::create_crash_tests::/) |
-    test(/^shard::intent_table_tests::create_listed_/) |
+    test(/^shard::intent_table_tests::.*_listed_/) |
     test(=shard::conversion_tests::each_part_of_the_key_index_term_is_seen_or_not_on_the_write_path) |
     test(/^shard::payload_cache_tests::deleted_rows_/) |
     test(/^shard::payload_heap_tests::(a_refused_rebuild|the_load_from_the_file|the_rebuild_s_row_list)/)
