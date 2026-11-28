@@ -15,12 +15,16 @@ use super::*;
 /// Poll `f` once; it must be waiting - on the read or the commit - for the
 /// interleaving the test describes to be the one it runs.
 async fn park<F: Future>(f: Pin<&mut F>) {
-    let mut f = f;
-    let first = std::future::poll_fn(|cx| Poll::Ready(f.as_mut().poll(cx).is_pending())).await;
     assert!(
-        first,
+        parked(f).await,
         "fixture: the request did not wait, so nothing overlapped it"
     );
+}
+
+/// Poll `f` once: whether it is waiting.
+async fn parked<F: Future>(f: Pin<&mut F>) -> bool {
+    let mut f = f;
+    std::future::poll_fn(|cx| Poll::Ready(f.as_mut().poll(cx).is_pending())).await
 }
 
 /// A store holding `k = A` on disk and nothing of it in the cache.
@@ -61,24 +65,42 @@ enum Then {
 /// A read that found `A` and waits on its read while the key is overwritten
 /// or deleted must not leave `A` in the cache: a read begun after the write
 /// completed would be answered with it.
+///
+/// The read waits on a blocking-pool task, which can finish before the first
+/// poll when the file is in the page cache. Such an attempt overlaps nothing,
+/// so the store is made cold again and the read retried, up to `ATTEMPTS`.
 async fn a_read_overtaken_by_a_write(bounded: bool, then: Then) {
-    let dir = tempfile::TempDir::new().unwrap();
-    let v = cold(dir.path()).await;
-    {
-        let mut get = std::pin::pin!(async {
-            if bounded {
-                let _ = v.get_bounded(b"k", 1 << 20).await.unwrap();
-            } else {
-                let _ = v.get(b"k").await.unwrap();
+    const ATTEMPTS: usize = 20;
+    let mut overlapped = None;
+    for _ in 0..ATTEMPTS {
+        let dir = tempfile::TempDir::new().unwrap();
+        let v = cold(dir.path()).await;
+        let waited = {
+            let mut get = std::pin::pin!(async {
+                if bounded {
+                    let _ = v.get_bounded(b"k", 1 << 20).await.unwrap();
+                } else {
+                    let _ = v.get(b"k").await.unwrap();
+                }
+            });
+            let waited = parked(get.as_mut()).await;
+            if waited {
+                match then {
+                    Then::Overwrite => v.set(b"k", b"B", Durability::Kernel).await.unwrap(),
+                    Then::Delete => assert!(v.del(b"k", Durability::Kernel).await.unwrap()),
+                }
             }
-        });
-        park(get.as_mut()).await;
-        match then {
-            Then::Overwrite => v.set(b"k", b"B", Durability::Kernel).await.unwrap(),
-            Then::Delete => assert!(v.del(b"k", Durability::Kernel).await.unwrap()),
+            get.await;
+            waited
+        };
+        if waited {
+            overlapped = Some((dir, v));
+            break;
         }
-        get.await;
     }
+    let Some((_dir, v)) = overlapped else {
+        panic!("fixture: the read never waited in {ATTEMPTS} attempts, so nothing overlapped it");
+    };
     let expected = match then {
         Then::Overwrite => Some(Bytes::from_static(b"B")),
         Then::Delete => None,
