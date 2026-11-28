@@ -229,7 +229,8 @@ const NEON_POPCOUNT_FLUSH: usize = 4095 * 64;
 
 /// Hamming distance, NEON. 64 bytes per iteration: `vcntq_u8` per-byte
 /// popcount, widening-accumulated into u16 lanes; each accumulator is widened
-/// on its own into the u32 sum every [`NEON_POPCOUNT_FLUSH`] bytes.
+/// on its own into the u32 sum every 4,095 iterations, before a u16 lane
+/// can overflow.
 ///
 /// # Panics
 ///
