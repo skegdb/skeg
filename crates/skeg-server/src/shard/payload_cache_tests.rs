@@ -270,6 +270,11 @@ async fn a_cache_from_an_older_stamp_is_refused_not_trusted() {
 /// delete-patch (base >= 4096, dead >= 1/16, dead <= 1/4), its deletes
 /// tombstones, and its index opened as recovery opens it.
 async fn ready_for_a_patch(dir: &Path) -> (super::VectorEntry, std::path::PathBuf) {
+    // Idle maintenance would reclaim the tombstones this fixture leaves when
+    // building it takes longer than the default interval, as on a slow
+    // runner. Once per process: in a process whose shards already started,
+    // the interval stays as installed.
+    let _ = super::install_idle_maint_interval(std::time::Duration::from_secs(3600));
     let s = ShardSet::open(dir, 1).unwrap();
     s.vindex_create("idx", DIM, 1, 1).await.unwrap();
     for id in 0..6_000u64 {
