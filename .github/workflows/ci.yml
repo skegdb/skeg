@@ -1,4 +1,7 @@
 name: CI
+# Every pull request and every push to main: the checks first, alone and
+# fast, then the suite without the heavy tests (.config/nextest.toml). The
+# heavy tests run in qualify.yml.
 on:
   push:
     branches: [main]
@@ -8,15 +11,15 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels its older run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  ci:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    # Build and the whole suite on one runner (release.yml splits the suite).
-    timeout-minutes: 90
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: exact ecosystem candidate
@@ -31,20 +34,28 @@ jobs:
       - run: ruby scripts/check-release-graph.rb
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: bash scripts/check-rustdoc.sh
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: exact ecosystem candidate
+        run: bash scripts/checkout-ecosystem.sh
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: '1.88'
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-nextest@0.9.152
       - name: cargo nextest run
-        # One process per test, in parallel (.config/nextest.toml).
         run: |
           ulimit -n "$(ulimit -Hn)"
           cargo nextest run --profile ci --workspace --release --locked
       - name: doctests
         run: cargo test --workspace --release --locked --doc
-      - name: tenant lifecycle 20 serial and 20 parallel runs
-        run: python3 scripts/check-tenant-cli.py --profile release --output evidence/tenant-cli
-      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
-        if: always()
-        with:
-          name: tenant-cli-${{ matrix.os }}
-          path: evidence/tenant-cli

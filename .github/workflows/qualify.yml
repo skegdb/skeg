@@ -1,0 +1,65 @@
+name: Qualify
+# The heavy tests (.config/nextest.toml) and the tenant lifecycle
+# repetitions, which pull requests leave out. Friday night, so a failure has
+# the weekend; by hand at any time. A commit already qualified is not run
+# again: the first step looks for a successful run of this workflow on the
+# same commit.
+on:
+  schedule:
+    - cron: '0 22 * * 5'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: qualify-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    steps:
+      - name: already qualified
+        id: done
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          n=$(gh api "repos/${{ github.repository }}/actions/workflows/qualify.yml/runs?head_sha=${{ github.sha }}&status=success" --jq '.total_count')
+          echo "skip=$([ "$n" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        if: steps.done.outputs.skip != 'true'
+      - name: exact ecosystem candidate
+        if: steps.done.outputs.skip != 'true'
+        run: bash scripts/checkout-ecosystem.sh
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        if: steps.done.outputs.skip != 'true'
+        with:
+          toolchain: '1.88'
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: steps.done.outputs.skip != 'true'
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        if: steps.done.outputs.skip != 'true'
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: heavy tests
+        if: steps.done.outputs.skip != 'true'
+        run: |
+          ulimit -n "$(ulimit -Hn)"
+          cargo nextest run --profile heavy --workspace --release --locked
+      - name: tenant lifecycle 20 serial and 20 parallel runs
+        if: steps.done.outputs.skip != 'true'
+        run: python3 scripts/check-tenant-cli.py --profile release --output evidence/tenant-cli
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        if: always() && steps.done.outputs.skip != 'true'
+        with:
+          name: qualify-${{ matrix.os }}
+          path: |
+            evidence/tenant-cli
+            target/nextest/heavy/junit.xml

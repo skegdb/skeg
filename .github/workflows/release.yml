@@ -183,7 +183,7 @@ jobs:
     # three runners.
     needs: [guard, test]
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -202,13 +202,13 @@ jobs:
       - name: cargo nextest run
         run: |
           ulimit -n "$(ulimit -Hn)"
-          cargo nextest run --profile ci --archive-file tests.tar.zst \
+          cargo nextest run --profile full --archive-file tests.tar.zst \
             --workspace-remap . --partition hash:${{ matrix.partition }}/3
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         if: always()
         with:
           name: junit-${{ matrix.partition }}
-          path: target/nextest/ci/junit.xml
+          path: target/nextest/full/junit.xml
 
   publish-crates:
     if: github.event_name == 'push'
