@@ -206,13 +206,13 @@ jobs:
       - name: cargo nextest run
         run: |
           ulimit -n "$(ulimit -Hn)"
-          cargo nextest run --profile full --archive-file tests.tar.zst \
+          cargo nextest run --profile ci --archive-file tests.tar.zst \
             --workspace-remap . --partition hash:${{ matrix.partition }}/3
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: junit-${{ matrix.partition }}
-          path: target/nextest/full/junit.xml
+          path: target/nextest/ci/junit.xml
 
   publish-crates:
     if: github.event_name == 'push'
