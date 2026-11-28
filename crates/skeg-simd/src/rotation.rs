@@ -238,7 +238,7 @@ pub fn fwht_f32_neon(x: &mut [f32]) {
 
 /// In-place Walsh-Hadamard transform, unnormalised. Dispatches to AVX2 on
 /// `x86_64` when available (see the module docs for its scope), to the
-/// hand-written NEON kernel on aarch64 (see [`fwht_f32_neon`]; LLVM does not
+/// hand-written NEON kernel on aarch64 (`fwht_f32_neon`; LLVM does not
 /// auto-vectorise the scalar loop there, it emits scalar `s0`/`s1`/`s2`
 /// registers, so the hand-written kernel is measured faster: 1.39 us against
 /// 1.94 us at dim 1536 on an M1 Pro), the plain scalar loop elsewhere.
