@@ -1,8 +1,7 @@
 name: Build artifacts
 
-# On-demand build of release binaries for the 4 target platforms.
-# Triggered manually from the GitHub UI (workflow_dispatch) or on every
-# push to `main` (nightly-style). Artefacts uploaded to the workflow
+# On-demand build of release binaries for the 4 target platforms,
+# triggered manually from the GitHub UI (workflow_dispatch). Artefacts uploaded to the workflow
 # run page; not attached to any GitHub Release and not tagged on
 # crates.io. Use this to smoke-test the build pipeline before tagging
 # a real release.
@@ -17,8 +16,6 @@ on:
         description: "Suffix appended to the version label (e.g. nightly, rc1)"
         required: false
         default: "dev"
-  push:
-    branches: [main]
 
 jobs:
   build:
