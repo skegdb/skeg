@@ -1,0 +1,8 @@
+version = 1
+
+[server]
+addr = "127.0.0.1:6380"
+data_dir = "./data"
+
+[server.shards]
+count = 1
