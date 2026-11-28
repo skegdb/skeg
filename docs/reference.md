@@ -4,9 +4,8 @@ This page is for people who write a skeg client or call the server directly.
 It covers errors, retries, authentication, timeouts, limits, filters and
 persistence: what the server answers, and what a client may rely on.
 
-It is not a command reference. Command syntax lives in
-[getting started](getting-started.md#command-reference),
-[filtered search](filtered-search.md) and [multi-tenancy](multi-tenancy.md).
+See [index commands](#index-commands), [filtered search](filtered-search.md)
+and [multi-tenancy](multi-tenancy.md) for command syntax.
 The wire contract itself is the case files in
 [`conformance/`](../conformance/README.md).
 
@@ -35,23 +34,30 @@ pub/sub and RediSearch `FT.*` are not supported.
 
 ## Discovering the server
 
-Ask the server what it can do instead of keeping a table per version.
-`SKEG.CAPABILITIES` answers a map. `HELLO 3` carries the same map under the
-key `skeg`; `HELLO 2` carries nothing extra.
-
-Keys never disappear or change type, and the server only adds. Ignore keys
-you do not know. The meaning of each key is in
-[getting started](getting-started.md#what-this-server-can-do).
-
-Values a client usually needs:
+`SKEG.CAPABILITIES` returns a map on RESP3 and a flat array of alternating
+keys and values on RESP2. `HELLO 3` includes the same map under `skeg`.
+`HELLO 2` omits it.
 
 | key | value |
 |---|---|
-| `server`, `wire` | `skeg`, `resp` |
-| `create_default_kind` | `tq2`: the kind a create uses when it names none |
-| `access_mode` | `read-write`, or `read-only` for a serve process |
-| `auth` | `supported` and `required`, two booleans |
-| `limits` | see [Limits](#limits) |
+| `server`, `version` | `skeg` and the server's version |
+| `wire`, `resp_versions` | `resp` and `[2, 3]`: what the server speaks (the connection's own protocol is `proto` in `HELLO`) |
+| `kinds` | the tiers `SKEG.VINDEX.CREATE` accepts, in wire order: `f32 int8 binary tq1 tq2 tq4` |
+| `kind_constraints` | per kind, the rule a dimension must satisfy: `dim_multiple` (8 for `tq1`, 4 for `tq2`, 2 for `tq4`, 1 otherwise), the same rule `SKEG.VINDEX.CREATE` enforces |
+| `create_default_kind` | the kind `SKEG.VINDEX.CREATE` uses when the request names none (`tq2`; `--tier` does not change it) |
+| `backends` | `flat` and `disk`: the search structure |
+| `persistence` | `ephemeral` and `durable`: whether the index survives a restart. Advertised separately from `backends` because the create takes them separately; not every pairing is accepted, and the create's own refusals name which |
+| `features` | names a client checks before using them, the build's surface: `vindex.info`, `vindex.create.keywords`, `vindex.create.persistence`, `vindex.create.l`, `vindex.create.ifnotexists`, `vsearch.withpayload`, `vsearch.filter`, `vsearch.explain`, `vget.withpayload` |
+| `limits` | `max_dim` (a wider dense vector is refused), `max_k` (a larger `k` is clamped by `SKEG.VSEARCH`) and `max_l` (`SKEG.VINDEX.CREATE L` past it is refused, `SKEG.VSEARCH l_search` past it is clamped) |
+| `access_mode` | `read-write`, or `read-only` for a serve process, which parses every command and refuses every mutation |
+| `auth` | `supported` (a tenant backend is configured) and `required` (it is strict: nothing but a `HELLO` carrying `AUTH` runs before a verified login) |
+| `memory_profile`, `graph_placement`, `codes_placement` | the memory profile in force and the placement it and `--graph-mmap` / `--tier-mmap` ask of disk indexes (`heap` or `pageable`): a target, not any index's backing, which `SKEG.VINDEX.INFO` reports |
+
+During 0.8.x, existing keys keep their types and meanings. New keys, features
+and limit names may be added. Existing capability names stay supported during
+that release series. Clients should tolerate unknown entries. Numeric limit
+values may change. The command follows normal authentication and admission
+rules and requires no shard lookup.
 
 The native wire has its own handshake: a native hello needs frame version 2,
 has an empty payload, and answers the protocol version and a mask of the
@@ -373,9 +379,9 @@ how values are typed (integer or keyword) are in
 
 ### Reading a row
 
-`SKEG.VGET <name> <id>` answers the vector alone, or null. `SKEG.VGET <name>
-<id> WITHPAYLOAD` (the word in any case; RESP3 only) answers the row whole,
-always an array of four:
+`SKEG.VGET <name> <id>` returns the vector or null. On RESP2 and RESP3,
+`SKEG.VGET <name> <id> WITHPAYLOAD` returns the same four-element array.
+The modifier is case-insensitive.
 
 | # | field | live row | no live row |
 |---|---|---|---|
@@ -400,6 +406,24 @@ A vector written before a checkpoint whose payload did not survive a power
 loss reads back with a null payload, as if none had been stored.
 
 ## Persistence
+
+### Index commands
+
+Use the keyword form to set the storage tier, backend and persistence.
+
+```text
+SKEG.VINDEX.CREATE <name> <dim> [KIND <kind>] BACKEND flat|disk
+                   [PERSISTENCE ephemeral|durable] [L <n>] [IFNOTEXISTS]
+```
+
+The positional form `SKEG.VINDEX.CREATE <name> <dim> [<kind>] <backend>`
+creates a durable disk index. The default kind is `tq2`. See
+[architecture](architecture.md) for the available tiers. `L` applies to disk
+indexes. It sets the search list length used when `SKEG.VSEARCH` passes
+`0` for `l_search`. The default is 100 and the maximum is 8192.
+
+`SKEG.VINDEX.INFO <name>` describes an index. For vector write and search
+syntax, see [filtered search](filtered-search.md).
 
 ### Backend and persistence
 
@@ -445,8 +469,12 @@ no rows from the dropped one.
 
 ### Restart
 
-- An ephemeral index is gone after the next writable restart, with its rows
-  and payloads ([getting started](getting-started.md#run)).
+- An ephemeral index disappears on restart. A writable open removes its
+  payload snapshots from each shard's `scratch/` directory. If removal fails,
+  the remaining files stay on disk and cannot be adopted by an index with
+  a new incarnation. Check `skeg_scratch_not_removed_at_open_total` to detect
+  cleanup failures. Persistent failures can also prevent payload snapshot
+  writes and keep their data in memory. A read-only open leaves the files alone.
 - A durable index and its `incarnation` survive a restart.
 - What an acknowledged write promises across a crash or a power loss is in
   [deployment](deployment.md#durability-and-recovery).

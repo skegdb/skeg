@@ -90,3 +90,6 @@ evidence/
 # directory, not this repository's content.
 .seatrial/
 skeg.toml
+
+# Local archive
+/sonde/

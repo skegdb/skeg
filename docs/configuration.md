@@ -8,25 +8,19 @@ would use.
 
 ## A minimal file
 
-YAML (`.yaml` or `.yml`):
+Copy the YAML example or download [skeg.yaml](examples/configuration/skeg.yaml).
 
 ```yaml
 version: 1
 server:
   addr: "127.0.0.1:6380"
   data_dir: "./data"
-  workers: 2
-memory:
-  profile: balanced
-search:
-  deadline_ms: 10000
-maintenance:
-  idle_interval_ms: 5000
-observability:
-  metrics_port: 9190
+  shards:
+    count: 1
 ```
 
-The same in TOML (`.toml`):
+For TOML, copy the equivalent example or download
+[skeg.toml](examples/configuration/skeg.toml).
 
 ```toml
 version = 1
@@ -34,19 +28,9 @@ version = 1
 [server]
 addr = "127.0.0.1:6380"
 data_dir = "./data"
-workers = 2
 
-[memory]
-profile = "balanced"
-
-[search]
-deadline_ms = 10000
-
-[maintenance]
-idle_interval_ms = 5000
-
-[observability]
-metrics_port = 9190
+[server.shards]
+count = 1
 ```
 
 `version: 1` is required. Keys are nested tables: a literal dotted key such

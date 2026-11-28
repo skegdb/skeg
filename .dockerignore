@@ -18,7 +18,6 @@ fuzz/
 .vscode/
 .idea/
 .DS_Store
-.cursor/
 
 # logs and local data
 *.log
@@ -30,3 +29,6 @@ data/
 *.md
 !README.md
 !LICENSE
+
+# Local archive
+sonde/

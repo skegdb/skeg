@@ -267,59 +267,12 @@ order.
 
 ## A store written by an older skeg
 
-A vector index registered before index generations (stores created by 0.7), or whose
-delta log does not record row versions, takes no writes: `VSET`, `VMSET`, `VDEL` and
-maintenance are refused with `ERR [NEEDS_CONVERSION]` before anything is written, and
-a search of an index whose copies cannot be certified as one is refused with
-`INDEX_FAULT`. Point reads still answer. The store itself is not changed.
-
-`skeg convert` copies such a store into a new one this build writes when
-every such index is in the layout 0.7 wrote: no generation, a flat base and a
-delta log before V3. An index a 0.8 build wrote into before this release (a
-generation slot or a V3 log without a generation), or one with a generation
-and a delta log missing or before V3, is reported and not converted: load its
-rows from their source into a new store. The refusal's line says which
-([observability](observability.md)). The command:
-
-```
-skeg convert --from <old store> --to <new directory> [--memory-budget <bytes>] \
-             [--declare-prefixed-keys tenant|anonymous]
-skeg convert --declare-auth <none|FILE> --declare-quotas <none|FILE> --to <new store>
-```
-
-- **Offline.** Stop every server on the old store first: the conversion locks each of
-  its shards before reading any file, and refuses if it cannot. It never writes the
-  old store; it reads it twice and reports whether it changed in between.
-- **A new destination.** It writes under a `CONVERTING` marker, verifies every row
-  (id, vector, version, payload) and every KV record against the source, and only then
-  publishes `CONVERTED`. A store with `CONVERTING`, or without a declaration for both
-  authentication and quotas, is refused by every open. Declare both with the second
-  form, then point the server at the new directory. Swapping directories is the
-  operator's step.
-- **The outcome is the exit code.** `0` `VERIFIED`: published, with what was carried
-  (indexes, rows, payloads, KV records). `3` `INCOMPLETE`: the source is damaged or
-  ambiguous, and the first cases are listed. `4` `RESOURCES`: the memory budget could
-  not hold the conversion; the refusal names what did not fit. `1` `FAILED`: another
-  error, and the phase it stopped at. `2`: not a valid command line.
-- **What changes.** An index that was routed by a placement router is placed by hash
-  in the new store, with identical copies collapsed: recall and cost of its queries may
-  differ, and the report says so. Keys whose owner the old store cannot tell need
-  `--declare-prefixed-keys`; the report counts them.
-
-**Memory.** `--memory-budget` (default 1 GiB) bounds what the conversion holds, sorts,
-caches and the destination's indexes included. A source shard larger than what is free
-is read one key partition at a time; each partition reads its shard's log again, so a
-tight budget trades memory for repeated reads of the source (about a hundred times the
-source in the tightest case measured). A source shard whose single partition does not
-fit is refused by name: give a larger budget, or convert on a larger machine.
-
-**Data:** the old store is the way back, and stays untouched. Keep it until the new one
-has served.
+When Skeg reports `NEEDS_CONVERSION`, follow the remedy in the error.
+[Upgrade from Skeg 0.7 to 0.8](upgrading.md) explains how to select a compatible
+source, convert into a new directory and check it before switching traffic.
 
 ## Backup boundary
 
-Stopping the process successfully gives a quiescent, durable directory that
-can be copied as a unit. A live filesystem copy is not a snapshot protocol:
-use a storage-level atomic snapshot or stop the process first. Restore into an
-empty directory and validate it with the same binary version before exposing
-the listener.
+Use the [stopped-store backup and restore procedure](backup-and-restore.md)
+to preserve the full data directory, auth store and quotas and verify a
+restored copy. Use a verified consistency mechanism for online snapshots.
