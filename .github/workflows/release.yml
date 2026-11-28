@@ -99,7 +99,7 @@ jobs:
           fetch-depth: 0
       - name: exact ecosystem candidate
         run: bash scripts/checkout-ecosystem.sh
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable 2026-11-15
         with:
           # Fixed, not the moving `stable`, and the same in every job of this
           # workflow: the binaries are built by the toolchain they were tested and
@@ -141,7 +141,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: exact ecosystem candidate
         run: bash scripts/checkout-ecosystem.sh
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable 2026-11-15
         with:
           toolchain: '1.100.1'
           components: rustfmt, clippy
@@ -194,7 +194,7 @@ jobs:
         partition: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable 2026-11-15
         with:
           toolchain: '1.100.1'
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
@@ -227,7 +227,7 @@ jobs:
           fetch-depth: 0
       - name: exact ecosystem candidate
         run: bash scripts/checkout-ecosystem.sh
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable 2026-11-15
         with:
           # Fixed, not the moving `stable`, and the same in every job of this
           # workflow: the binaries are built by the toolchain they were tested and
@@ -313,7 +313,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: exact ecosystem candidate
         run: bash scripts/checkout-ecosystem.sh
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable 2026-11-15
         with:
           toolchain: '1.100.1'
           targets: ${{ matrix.target }}
