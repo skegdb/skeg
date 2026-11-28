@@ -9,12 +9,11 @@
 /// start another one.
 ///
 /// A second binary is not a documentation problem - it is a deployment whose
-/// authentication depends on which of two commands someone typed. Measured
-/// on 2026-09-09 before the merge: the RESP3 binary could authenticate but
-/// had no metrics exporter, the native one had metrics and no
-/// authentication, and the two disagreed on the default tier. This test
-/// reads the manifests, the Dockerfile and the release workflows, so adding
-/// one back fails here rather than in production.
+/// authentication depends on which of two commands someone typed. The RESP3
+/// binary could authenticate but had no metrics exporter, the native one had
+/// metrics and no authentication, and the two disagreed on the default tier.
+/// This test reads the manifests, the Dockerfile and the release workflows, so
+/// adding one back fails here rather than in production.
 #[test]
 fn the_workspace_ships_one_server_executable() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -80,9 +79,8 @@ fn the_workspace_ships_one_server_executable() {
 /// The compose example is the deployment an operator copies. Each skeg
 /// service must publish the port of the wire it actually speaks: 7379 with
 /// `--protocol native`, 6379 with the RESP3 default and no such flag.
-/// Measured: the demo service published 7379 with no protocol
-/// flag, so it served RESP3 on the native port, and the commented
-/// alternative said native and published 6379. Two services must also not
+/// A service with no protocol flag serves RESP3, so it publishes 6379; the
+/// commented native alternative publishes 7379. Two services must also not
 /// share one writable volume: one store has one writer.
 #[test]
 fn the_compose_example_matches_each_port_to_its_wire() {
