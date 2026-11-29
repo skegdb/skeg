@@ -31,6 +31,8 @@ default-filter = """not (
     test(/^(resp3_payload_credit_tests|process_watch_tests)::/)
 )) |
 (package(skeg-core) & test(/^(vlog_open_bound_tests|snapshot_format_tests)::|^vlog::(open_bound|snapshot)/)) |
+(package(skeg-vector) & test(/^vamana::phase_cost::/)) |
+(package(skeg-server) & binary(accept_errors) & test(=repeated_accept_errors_back_off_and_a_shutdown_ends_the_wait)) |
 (package(skeg-core) & (
     (binary(maintenance_latency) & not test(/^load_meter::/)) |
     test(=shared_committer::tests::test_crash_recovery_100_iter_random_seed) |
@@ -66,6 +68,8 @@ default-filter = """
     test(/^(resp3_payload_credit_tests|process_watch_tests)::/)
 )) |
 (package(skeg-core) & test(/^(vlog_open_bound_tests|snapshot_format_tests)::|^vlog::(open_bound|snapshot)/)) |
+(package(skeg-vector) & test(/^vamana::phase_cost::/)) |
+(package(skeg-server) & binary(accept_errors) & test(=repeated_accept_errors_back_off_and_a_shutdown_ends_the_wait)) |
 (package(skeg-core) & (
     (binary(maintenance_latency) & not test(/^load_meter::/)) |
     test(=shared_committer::tests::test_crash_recovery_100_iter_random_seed) |
