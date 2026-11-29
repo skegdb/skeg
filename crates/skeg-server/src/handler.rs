@@ -1245,28 +1245,39 @@ mod tests {
             err_message(&created)
         );
         let query = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let mut search = std::pin::pin!(native_roundtrip(
-            &shards,
-            skeg_proto::encode_vsearch(8, "eph", 1, &query)
-        ));
-        let first = search
-            .as_mut()
-            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        // The shard can answer before the first poll returns; such a search
+        // never waited, so it says nothing, and another one is sent.
+        const ATTEMPTS: usize = 20;
+        let mut waited = false;
+        for _ in 0..ATTEMPTS {
+            let mut search = std::pin::pin!(native_roundtrip(
+                &shards,
+                skeg_proto::encode_vsearch(8, "eph", 1, &query)
+            ));
+            let first = search
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+            if first.is_ready() {
+                continue;
+            }
+            let current = tracing::Span::current().metadata().map(|m| m.name());
+            assert_ne!(
+                current,
+                Some("vsearch"),
+                "the vsearch span stays entered while its future waits"
+            );
+            let frame = search.await;
+            assert_eq!(
+                frame.header.op,
+                skeg_proto::Op::Ok,
+                "the search answers once polled again"
+            );
+            waited = true;
+            break;
+        }
         assert!(
-            first.is_pending(),
-            "the search must wait on its shard for this test to say anything"
-        );
-        let current = tracing::Span::current().metadata().map(|m| m.name());
-        assert_ne!(
-            current,
-            Some("vsearch"),
-            "the vsearch span stays entered while its future waits"
-        );
-        let frame = search.await;
-        assert_eq!(
-            frame.header.op,
-            skeg_proto::Op::Ok,
-            "the search answers once polled again"
+            waited,
+            "the search never waited on its shard in {ATTEMPTS} attempts"
         );
         shards.shutdown().await.unwrap();
     }
