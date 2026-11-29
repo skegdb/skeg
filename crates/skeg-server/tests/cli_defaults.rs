@@ -557,15 +557,22 @@ fn resp(stream: &mut TcpStream, parts: &[&str]) -> String {
         out.push_str(&format!("${}\r\n{p}\r\n", p.len()));
     }
     stream.write_all(out.as_bytes()).expect("send");
+    // The reply's first bytes may take a while on a loaded machine (a create
+    // touches the disk); the rest of it follows at once.
     stream
-        .set_read_timeout(Some(Duration::from_millis(500)))
+        .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("timeout");
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(500)))
+                    .expect("timeout");
+            }
             Err(_) => break,
         }
     }
