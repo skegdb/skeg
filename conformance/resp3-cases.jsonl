@@ -147,7 +147,7 @@
 {"id": "vget.withpayload.no_payload_is_null", "cmd": ["SKEG.VGET", "cfidxf32", "21", "WITHPAYLOAD"], "want": {"array_len": 4, "items": [{"bulk": "f32:[0,0,0,0,0,1,0,0]"}, {"null": true}, {"any": true}, {"any": true}]}, "wire_only": "the SDKs have no whole-row read yet"}
 {"id": "vget.withpayload.empty_payload_is_empty", "cmd": ["SKEG.VGET", "cfidxf32", "22", "withpayload"], "want": {"array_len": 4, "items": [{"bulk": "f32:[0,0,0,0,0,1,0,0]"}, {"bulk": ""}, {"any": true}, {"any": true}]}, "wire_only": "the SDKs have no whole-row read yet"}
 {"id": "vget.withpayload.absent", "cmd": ["SKEG.VGET", "cfidxf32", "999", "WITHPAYLOAD"], "want": {"array_len": 4, "items": [{"null": true}, {"null": true}, {"null": true}, {"any": true}]}, "wire_only": "the SDKs have no whole-row read yet"}
-{"id": "vget.withpayload.plain_form_unchanged", "cmd": ["SKEG.VGET", "cfidxf32", "20"], "want": {"bulk": "f32:[0,0,0,0,0,1,0,0]"}}
+{"id": "vget.withpayload.plain_form_unchanged", "cmd": ["SKEG.VGET", "cfidxf32", "20"], "want": {"bulk": "f32:[0,0,0,0,0,1,0,0]"}, "wire_only": "reads the row a wire-only setup case writes"}
 {"id": "vget.withpayload.other_word", "cmd": ["SKEG.VGET", "cfidxf32", "20", "PAYLOAD"], "want": {"error_word": "ERR", "error_code_tag": "SYNTAX", "error_contains": "want name id [WITHPAYLOAD]"}, "wire_only": "the SDKs have no whole-row read yet"}
 {"id": "vmset.arity", "cmd": ["SKEG.VMSET", "cfidxf32", "10", "f32:[1,0,0,0,0,0,0,0]"], "want": {"error_contains": "want name (id vector payload)+"}, "wire_only": "a typed SDK signature cannot express this; validate.py covers it"}
 {"id": "vset.payload.at.the.limit", "cmd": ["SKEG.VSET", "cfidxf32", "900", "f32:[1,0,0,0,0,0,0,0]", "PAYLOAD", "rep:1048576:p"], "want": {"simple": "OK"}}
