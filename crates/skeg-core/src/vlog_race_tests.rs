@@ -83,14 +83,16 @@ async fn a_read_overtaken_by_a_write(bounded: bool, then: Then) {
                     let _ = v.get(b"k").await.unwrap();
                 }
             });
+            // A read that finished on its first poll is complete: it is not
+            // polled again.
             let waited = parked(get.as_mut()).await;
             if waited {
                 match then {
                     Then::Overwrite => v.set(b"k", b"B", Durability::Kernel).await.unwrap(),
                     Then::Delete => assert!(v.del(b"k", Durability::Kernel).await.unwrap()),
                 }
+                get.await;
             }
-            get.await;
             waited
         };
         if waited {
