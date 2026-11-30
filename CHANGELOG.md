@@ -9,6 +9,10 @@ repository.
 
 ## [Unreleased]
 
+### Fixed
+
+- macOS: a new log segment no longer reserves its full size on disk, so conversion and verification no longer read hundreds of megabytes of unused space per segment. A full disk now surfaces at the write that needs the space, as `StorageFull`; stores stay compatible both ways with 0.8.0.
+
 ## [0.8.0] - Medb
 
 ### Upgrade notes
