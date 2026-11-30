@@ -25,11 +25,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           files=$(git diff --name-only "$BASE" HEAD 2>/dev/null) || files=
-          if [ -n "$files" ] && ! printf '%s\n' "$files" | grep -qvE '^(docs/|assets/|releases/|README\.md$|CHANGELOG\.md$|SECURITY\.md$|CONTRIBUTING\.md$)'; then
-            echo "docs=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "docs=false" >> "$GITHUB_OUTPUT"
-          fi
+          echo "docs=$(printf '%s\n' "$files" | python3 scripts/docs-only.py)" >> "$GITHUB_OUTPUT"
       - name: exact ecosystem candidate
         if: steps.scope.outputs.docs != 'true'
         run: bash scripts/checkout-ecosystem.sh
