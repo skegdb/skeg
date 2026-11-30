@@ -339,5 +339,10 @@ mod allocator_identity_tests {
             ALLOCATOR == "jemalloc" && !cfg!(target_os = "macos"),
             "{line}"
         );
+        assert_eq!(
+            line.contains("dirty_decay_ms:1000"),
+            ALLOCATOR == "jemalloc",
+            "{line}"
+        );
     }
 }
