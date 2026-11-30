@@ -35,6 +35,8 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// piling up in RSS; `muzzy_decay_ms:0` purges the intermediate state at once.
 /// jemalloc supports `background_thread` only with pthreads, so macOS leaves
 /// it out: there it would do nothing but print a warning at every start.
+/// Known limitation: without it, macOS purges only when the allocator runs,
+/// so an idle server keeps its decayed pages until the next allocation.
 ///
 /// jemalloc reads `malloc_conf` as a C `const char *`, so the exported symbol
 /// must be a thin pointer to a NUL-terminated string (`Option<&c_char>` has
