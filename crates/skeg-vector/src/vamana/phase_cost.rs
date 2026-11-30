@@ -5167,13 +5167,17 @@ fn the_cell_rejects_without_throttling_the_generator() {
         "a queue of 2 against a slow consumer must reject: {:?}",
         c.out
     );
-    // Gross blocking only: a generator that waited on the full queue would
-    // lag by hundreds of ms (240 requests x 5 ms of service). A few ms of
-    // sleep granularity on a busy machine is not what this test is about -
-    // the per-cell validity rule in the bench uses 5 % of the inter-arrival.
+    // Gross blocking only: a generator that waited on the full queue falls
+    // further behind with every arrival, so its median lag is tens to
+    // hundreds of ms (240 requests x 5 ms of service). The median, not a
+    // tail: one preemption of the generator thread on a loaded machine moves
+    // the p99 past 50 ms and leaves the median under 2 ms. The per-cell
+    // validity rule in the bench still judges the p99, against 5 % of the
+    // inter-arrival.
     assert!(
-        pct_ms(&c.lag, 0.99) < 50.0,
-        "generator lag {:.2} ms",
+        pct_ms(&c.lag, 0.5) < 50.0,
+        "generator median lag {:.2} ms (p99 {:.2} ms)",
+        pct_ms(&c.lag, 0.5),
         pct_ms(&c.lag, 0.99)
     );
     assert!(
