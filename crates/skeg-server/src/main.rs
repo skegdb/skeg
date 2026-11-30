@@ -33,6 +33,8 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// `dirty_decay_ms:1000` returns dirty pages to the OS ~1 s after they fall
 /// idle (default is 10 s), keeping streaming-insert consolidation churn from
 /// piling up in RSS; `muzzy_decay_ms:0` purges the intermediate state at once.
+/// jemalloc supports `background_thread` only with pthreads, so macOS leaves
+/// it out: there it would do nothing but print a warning at every start.
 ///
 /// jemalloc reads `malloc_conf` as a C `const char *`, so the exported symbol
 /// must be a thin pointer to a NUL-terminated string (`Option<&c_char>` has
@@ -45,7 +47,14 @@ pub static malloc_conf: Option<&'static core::ffi::c_char> = Some(
     // SAFETY: the C string literal is NUL-terminated, so jemalloc reads a
     // valid C string; dereferencing its pointer yields the `&c_char` that
     // jemalloc's `const char *` ABI expects.
-    unsafe { &*c"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0".as_ptr() },
+    unsafe {
+        &*if cfg!(target_os = "macos") {
+            c"dirty_decay_ms:1000,muzzy_decay_ms:0"
+        } else {
+            c"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0"
+        }
+        .as_ptr()
+    },
 );
 
 const HELP: &str = concat!(

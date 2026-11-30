@@ -39,8 +39,14 @@ pub(crate) const ALLOCATOR: &str = "jemalloc";
 #[cfg(all(test, feature = "bench-jemalloc"))]
 #[allow(non_upper_case_globals, unsafe_code)]
 #[unsafe(export_name = "_rjem_malloc_conf")]
-pub static malloc_conf: Option<&'static core::ffi::c_char> =
-    Some(unsafe { &*c"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0".as_ptr() });
+pub static malloc_conf: Option<&'static core::ffi::c_char> = Some(unsafe {
+    &*if cfg!(target_os = "macos") {
+        c"dirty_decay_ms:1000,muzzy_decay_ms:0"
+    } else {
+        c"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0"
+    }
+    .as_ptr()
+});
 
 mod balance;
 pub mod failpoint;
@@ -330,7 +336,7 @@ mod allocator_identity_tests {
         assert_eq!(counted, ALLOCATOR == "system/counting", "{line}");
         assert_eq!(
             line.contains("malloc_conf=background_thread:true"),
-            ALLOCATOR == "jemalloc",
+            ALLOCATOR == "jemalloc" && !cfg!(target_os = "macos"),
             "{line}"
         );
     }
