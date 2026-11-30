@@ -6004,6 +6004,9 @@ mod counter_tests;
 #[cfg(test)]
 #[path = "vlog_crash_tests.rs"]
 mod crash_tests;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "vlog_full_disk_tests.rs"]
+mod full_disk_tests;
 #[cfg(test)]
 #[path = "vlog_lock_handoff_tests.rs"]
 mod lock_handoff_tests;

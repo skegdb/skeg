@@ -384,10 +384,8 @@ impl PlatformFile {
     ///
     /// Linux: `fallocate` (mode 0), which reserves the blocks *and* extends
     /// the reported length to `len` immediately (unlike `FALLOC_FL_KEEP_SIZE`).
-    /// macOS: `F_PREALLOCATE` (contiguous, falling back to any extent) reserves
-    /// the blocks; `set_len` then bumps the reported length, since
-    /// `F_PREALLOCATE` alone does not move EOF. Other platforms: `set_len`
-    /// alone (a sparse file, no block reservation).
+    /// Other platforms, macOS included: `set_len` alone (a sparse file, no
+    /// block reservation).
     ///
     /// After this call succeeds, [`sync_durable`](Self::sync_durable) uses
     /// `fdatasync` instead of `fsync` on Linux. The caller must never write
@@ -1153,33 +1151,13 @@ fn preallocate_file(file: &File, len: u64) -> io::Result<()> {
         }
         Ok(())
     }
-    #[cfg(target_os = "macos")]
-    {
-        #[allow(clippy::cast_possible_wrap)]
-        let mut fstore = libc::fstore_t {
-            fst_flags: libc::F_ALLOCATECONTIG,
-            fst_posmode: libc::F_PEOFPOSMODE,
-            fst_offset: 0,
-            fst_length: len as i64,
-            fst_bytesalloc: 0,
-        };
-        // SAFETY: `file` owns a valid fd; `fstore` is a fully-initialised,
-        // stack-local value read by the kernel only for the call's duration.
-        let mut ret = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &fstore) };
-        if ret < 0 {
-            // Contiguous allocation can fail on a fragmented volume; retry
-            // allowing any extents before giving up.
-            fstore.fst_flags = libc::F_ALLOCATEALL;
-            // SAFETY: same envelope as above.
-            ret = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &fstore) };
-        }
-        if ret < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // F_PREALLOCATE reserves blocks but does not move EOF.
-        file.set_len(len)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    // Elsewhere, macOS included, a sparse file: `F_PREALLOCATE` would buy
+    // macOS no cheaper sync (every durable sync is `F_FULLFSYNC` there), and
+    // on volumes where it materialises the blocks, every open's check that a
+    // segment's tail holds only zeros reads the whole cap instead of
+    // skipping a hole. A full disk then surfaces at the write that needs
+    // the space, as `StorageFull`.
+    #[cfg(not(target_os = "linux"))]
     {
         file.set_len(len)
     }
@@ -1460,6 +1438,28 @@ mod tests {
         assert_eq!(file.size().unwrap(), 4096);
         file.preallocate(8192).await.unwrap(); // grow further
         assert_eq!(file.size().unwrap(), 8192);
+    }
+
+    /// The unwritten tail of a preallocated file is a hole: an open's check
+    /// that the tail holds only zeros skips it unread, whatever the length.
+    #[test]
+    fn a_preallocated_tail_is_a_hole() {
+        const MB: u64 = 1 << 20;
+        let dir = TempDir::new().unwrap();
+        let file = PlatformFile::create(&dir.path().join("tail.bin")).unwrap();
+        file.preallocate_sync(64 * MB).unwrap();
+        file.write_at_sync(0, &[0xa5; 4096]).unwrap();
+        let mut data = 0;
+        let mut at = 4096;
+        while let Some((start, end)) = file.next_data(at).unwrap() {
+            let end = end.min(64 * MB);
+            data += end - start;
+            if end >= 64 * MB {
+                break;
+            }
+            at = end;
+        }
+        assert!(data <= 8 * MB, "{} MB of the tail read as data", data / MB);
     }
 
     #[tokio::test]
