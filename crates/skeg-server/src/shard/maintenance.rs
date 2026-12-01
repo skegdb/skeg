@@ -383,22 +383,19 @@ async fn maintenance_tick_admitted(
                 return (outcome == MaintenanceOutcome::Ran).then_some(Rung::DeletePatch);
             }
             Rung::Consolidate => {
-                // The pace depends on WHY we are folding, and the engine knows
-                // which. Triggered by quiet there is no traffic to protect and
-                // finishing sooner is better; triggered by churn there are live
-                // queries and every core taken is one they do not get.
-                let pace = if idle {
-                    skeg_vector::ConsolidatePace::Idle
-                } else {
-                    skeg_vector::ConsolidatePace::Serving
-                };
+                // The threads follow the load the fold competes with when its
+                // build starts (`fold_pace`): writes not quiet keep it to the
+                // serving cap, searches to what they leave.
                 let ran = off_thread_maintenance_admitted(
                     arc,
                     "consolidate",
                     shard_id,
                     wait,
                     super::VectorBackend::consolidate_begin,
-                    move |job| job.build_with_threads(&d, pace),
+                    move |job| {
+                        let cap = super::fold_pace::fold_threads(&d, idle);
+                        job.build_with_thread_cap(&d, cap)
+                    },
                     super::VectorBackend::consolidate_finish,
                 )
                 .await;

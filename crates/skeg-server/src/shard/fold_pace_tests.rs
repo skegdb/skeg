@@ -105,3 +105,58 @@ async fn a_search_walk_counts_its_cpu() {
     assert!(super::fold_pace::search_cpu_spent() > before);
     s.shutdown().await.unwrap();
 }
+
+/// The threads of the graph build of one maintenance fold, with a core of
+/// search CPU in the window and the writes `idle` says.
+async fn maintenance_fold_on(idle: bool) -> Vec<usize> {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vdir = dir.path().join("vindex-m");
+    let mut idx = skeg_vector::DiskVamanaIndex::create_empty_with_tier(
+        &vdir,
+        64,
+        64,
+        QuantKind::TurboQuant { bits: 2 },
+    )
+    .unwrap();
+    idx.set_auto_flush(false);
+    for id in 0..(FLUSH_ROWS as u64 + 100) {
+        let x = id as f32;
+        let v: Vec<f32> = (0..64).map(|d| (x * 0.37 + d as f32).sin()).collect();
+        idx.insert(id, &v).unwrap();
+    }
+    let arc: VectorEntry = Arc::new(index_lock::IndexLock::new(
+        "m",
+        Vindex::new(VectorBackend::Disk(Box::new(idx)), 4),
+    ));
+    let waiting = super::maintenance::maintenance_tick_waiting;
+    assert_eq!(
+        waiting(&arc, &vdir, 0, idle, FLUSH_ROWS).await,
+        Some(Rung::Flush)
+    );
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hook = {
+        let seen = Arc::clone(&seen);
+        stages::on(&vdir, move |stage, _| {
+            if stage == BuildStage::GraphBuilding {
+                seen.lock().unwrap().push(rayon::current_num_threads());
+            }
+        })
+    };
+    let held = held::hold(&vdir, load(SEC));
+    assert_eq!(
+        waiting(&arc, &vdir, 0, idle, FLUSH_ROWS).await,
+        Some(Rung::Consolidate)
+    );
+    drop((hook, held));
+    seen.lock().unwrap().clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_maintenance_fold_takes_its_writes_into_its_load() {
+    assert_eq!(maintenance_fold_on(true).await, vec![expected(SEC, true)]);
+    assert_eq!(
+        maintenance_fold_on(false).await,
+        vec![expected(SEC, false)],
+        "writes not quiet keep the fold to the serving cap"
+    );
+}
