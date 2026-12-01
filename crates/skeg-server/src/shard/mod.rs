@@ -4891,6 +4891,7 @@ fn search_vindex(
     filter: &Option<Filter>,
     authority: Option<&Authority>,
 ) -> Result<Walked, String> {
+    let _cpu = fold_pace::SearchCpu::start();
     if idx.backend.dim() != query.len() {
         return Err(ShardError::DimMismatch {
             index: name.to_owned(),
@@ -8413,6 +8414,11 @@ mod payload_memory_tests;
 
 #[cfg(test)]
 mod fold_refusal_tests;
+
+#[cfg(test)]
+mod fold_pace_tests;
+
+pub(crate) mod fold_pace;
 
 #[cfg(test)]
 mod rebuild_cost_tests;
