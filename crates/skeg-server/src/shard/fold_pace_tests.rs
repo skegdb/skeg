@@ -1,8 +1,94 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! A search walk adds the CPU it spent to the window folds are sized by.
+//! A fold builds its graph on the threads the searches and writes leave it
+//! (`fold_pace`): the whole pool with no search, what searches leave split
+//! between the folds that may run at once, never under the serving cap,
+//! which is all a fold gets while writes are not quiet. The machine and its search CPU are held for the
+//! test's store, so the sizes are the same on any machine; the writes are
+//! the caller's own.
+use super::fold_pace::held;
 use super::*;
+use skeg_vector::failpoint::{BuildStage, stages};
+use skeg_vector::fold_load::threads;
+
+const SEC: u64 = 1_000_000_000;
+
+/// The machine every case runs on: more cores than a CI runner has, so a
+/// pool the rule sizes is never one rayon's global pool already is.
+const CORES: usize = 16;
+const SERVING: Option<usize> = Some(4);
+const FOLDS: usize = 2;
+
+fn load(peak_nanos: u64) -> held::Load {
+    held::Load {
+        cores: CORES,
+        serving: SERVING,
+        folds: FOLDS,
+        peak_nanos,
+    }
+}
+
+/// The threads each shard's graph build ran on, one consolidate of a
+/// two-shard store whose window's busiest second held `peak` of search CPU.
+async fn built_on(peak: u64) -> Vec<usize> {
+    let dir = tempfile::TempDir::new().unwrap();
+    let s = ShardSet::open(dir.path(), 2).unwrap();
+    s.vindex_create("bulk", 4, 1, 1).await.unwrap();
+    for id in 0..400u64 {
+        let x = id as f32;
+        s.vset(
+            "bulk",
+            id,
+            vec![1.0, x * 1e-3, (x * 7.0).sin(), (x * 3.0).cos()],
+            0,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hook = {
+        let seen = Arc::clone(&seen);
+        stages::on(dir.path(), move |stage, _| {
+            if stage == BuildStage::GraphBuilding {
+                seen.lock().unwrap().push(rayon::current_num_threads());
+            }
+        })
+    };
+    let held = held::hold(dir.path(), load(peak));
+    s.vindex_consolidate("bulk").await.unwrap();
+    drop((hook, held));
+    s.shutdown().await.unwrap();
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "one graph build per shard: {seen:?}");
+    seen
+}
+
+/// The pool the table gives a fold on the held machine; no cap is rayon's
+/// global pool.
+fn expected(peak: u64, writes_quiet: bool) -> usize {
+    threads(CORES, peak, writes_quiet, SERVING, FOLDS).unwrap_or_else(rayon::current_num_threads)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_explicit_consolidate_takes_what_the_searches_leave() {
+    let loads = [SEC, 5 * SEC, u64::MAX];
+    let sizes: Vec<usize> = loads.iter().map(|&p| expected(p, true)).collect();
+    assert!(
+        sizes.windows(2).all(|w| w[0] > w[1]),
+        "the loads give one size each, falling: {sizes:?}"
+    );
+    for (&peak, &want) in loads.iter().zip(&sizes) {
+        assert_eq!(built_on(peak).await, vec![want; 2], "peak {peak}");
+    }
+    assert_eq!(
+        built_on(0).await,
+        vec![rayon::current_num_threads(); 2],
+        "no search: no cap, the global pool"
+    );
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_search_walk_counts_its_cpu() {

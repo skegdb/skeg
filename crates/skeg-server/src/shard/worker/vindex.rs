@@ -722,14 +722,20 @@ pub(in crate::shard) async fn on_vindex_consolidate(cx: WorkerCx<'_>, name: Stri
             // that vindex would queue behind it. Measured on 4,000
             // vectors, a read waited 3.81s on a 3.81s consolidate. So the
             // explicit command takes the same off-thread path automatic
-            // maintenance does.
+            // maintenance does, still under the process's fold budget. Its
+            // threads follow the searches it would compete with
+            // (`fold_pace`); its writes count as quiet: an operator asked
+            // for this fold, usually right after the load it folds.
             let vdir = dir.join(format!("vindex-{name}"));
             match try_off_thread_maintenance(
                 &arc,
                 "consolidate",
                 true,
                 super::super::VectorBackend::consolidate_begin,
-                move |job| job.build(&vdir),
+                move |job| {
+                    let cap = crate::shard::fold_pace::fold_threads(&vdir, true);
+                    job.build_with_thread_cap(&vdir, cap)
+                },
                 {
                     let key = name.clone();
                     move |b, built| {
