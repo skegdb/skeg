@@ -1,8 +1,28 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The CPU searches spent over the last [`WINDOW_SECS`] seconds, and the
-//! cores the busiest of those seconds took.
+//! How many threads a fold's graph build takes, from the searches and writes
+//! it competes with when it starts.
+//!
+//! The build runs on a rayon pool fixed for its whole duration. Its size is
+//! what the searches leave:
+//!
+//! | at the fold's start                   | threads                                         |
+//! |---------------------------------------|-------------------------------------------------|
+//! | writes not quiet                      | the serving cap                                 |
+//! | no search CPU in the window           | every core                                      |
+//! | searches took `c` cores at their peak | the other cores over the folds that may run at once, never fewer than the serving cap |
+//!
+//! The searches are their CPU time, counted per second over the last
+//! [`WINDOW_SECS`] seconds; the load is the busiest of those seconds, so it
+//! rises with the first busy second and falls only once that second has left
+//! the window: folds that start close together see the same load. The caller
+//! counts the CPU and says whether its writes are quiet.
+//!
+//! Under searches the folds that may run at once
+//! (`maintenance.fold_concurrency`) take together no more than the cores the
+//! searches leave. With no search each takes every core: there is nothing
+//! for them to crowd.
 
 /// Seconds of search CPU a load is judged on.
 pub const WINDOW_SECS: u64 = 10;
@@ -13,6 +33,30 @@ const NANOS_PER_SEC: u64 = 1_000_000_000;
 pub fn search_cores(peak_nanos: u64) -> usize {
     let cores = peak_nanos / NANOS_PER_SEC + u64::from(peak_nanos % NANOS_PER_SEC != 0);
     usize::try_from(cores).unwrap_or(usize::MAX)
+}
+
+/// The thread cap of a fold on `avail` cores whose window's busiest second
+/// held `peak_nanos` of search CPU, `serving` being the cap a serving fold
+/// takes and `folds` how many may run at once; `None` is every core. A cap
+/// is at least one thread and fewer than the cores: rayon reads a pool of
+/// zero as every core.
+pub fn threads(
+    avail: usize,
+    peak_nanos: u64,
+    writes_quiet: bool,
+    serving: Option<usize>,
+    folds: usize,
+) -> Option<usize> {
+    // What a busy fold takes; no serving cap is every core.
+    let busy = serving.unwrap_or(avail).max(1);
+    let n = if !writes_quiet {
+        busy
+    } else if peak_nanos == 0 {
+        avail
+    } else {
+        (avail.saturating_sub(search_cores(peak_nanos)) / folds.max(1)).max(busy)
+    };
+    (n < avail).then_some(n)
 }
 
 #[cfg(shuttle)]
@@ -140,5 +184,41 @@ mod tests {
         assert_eq!(search_cores(S), 1);
         assert_eq!(search_cores(S + 1), 2);
         assert_eq!(search_cores(u64::MAX), (u64::MAX / S + 1) as usize);
+    }
+
+    /// Every row of the table, at its boundaries.
+    #[test]
+    fn a_fold_takes_what_the_searches_leave() {
+        // No search: every core.
+        assert_eq!(threads(10, 0, true, Some(2), 2), None);
+        // What searches leave, split between the folds, rounded down.
+        assert_eq!(threads(10, S, true, Some(2), 1), Some(9));
+        assert_eq!(threads(10, S, true, Some(2), 3), Some(3));
+        assert_eq!(threads(10, S, true, Some(2), 0), Some(9), "no folds is one");
+        assert_eq!(threads(10, S, true, Some(2), usize::MAX), Some(2));
+        // Two folds: half of what one core of searches leaves.
+        assert_eq!(threads(10, 1, true, Some(2), 2), Some(4));
+        assert_eq!(threads(10, S, true, Some(2), 2), Some(4));
+        assert_eq!(threads(11, S, true, Some(2), 2), Some(5));
+        // Three cores of searches.
+        assert_eq!(threads(10, 3 * S, true, Some(2), 2), Some(3));
+        // Searches past what is left: the serving cap, never fewer.
+        assert_eq!(threads(10, 5 * S, true, Some(2), 2), Some(2));
+        assert_eq!(threads(10, 7 * S, true, Some(2), 2), Some(2));
+        assert_eq!(threads(10, u64::MAX, true, Some(2), 2), Some(2));
+        // Writes not quiet: the serving cap, searches or not.
+        assert_eq!(threads(10, 0, false, Some(2), 2), Some(2));
+        assert_eq!(threads(10, 3 * S, false, Some(2), 2), Some(2));
+        // A serving cap of every core holds every core under any load: on a
+        // machine too small to cap a serving fold, none is capped.
+        assert_eq!(threads(10, 3 * S, true, None, 2), None);
+        assert_eq!(threads(2, 0, false, None, 2), None);
+        // One core: a cap cannot leave what is not there.
+        assert_eq!(threads(1, S, true, None, 2), None);
+        assert_eq!(
+            threads(1, S, true, Some(5), 2),
+            None,
+            "a cap past the cores is no cap, never more threads than cores"
+        );
     }
 }
