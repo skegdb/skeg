@@ -1,10 +1,12 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The server's side of a fold's threads: the CPU its searches take,
-//! counted into the window `skeg_vector::fold_load` reads.
+//! The server's side of a fold's threads: the CPU its searches take, and
+//! the cap `skeg_vector::fold_load` turns it into when a fold's build
+//! starts. An explicit `VINDEX.CONSOLIDATE` passes its writes as quiet: an
+//! operator asked for the fold, usually right after the load it folds.
 
-use skeg_vector::fold_load::SearchWindow;
+use skeg_vector::fold_load::{SearchWindow, threads};
 
 static SEARCH_CPU: SearchWindow = SearchWindow::new();
 
@@ -46,4 +48,71 @@ static SPENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 #[cfg(test)]
 pub(crate) fn search_cpu_spent() -> u64 {
     SPENT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The thread cap of a fold of the index in `vdir` starting now.
+pub(crate) fn fold_threads(vdir: &std::path::Path, writes_quiet: bool) -> Option<usize> {
+    let avail = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    let serving = skeg_vector::serving_threads();
+    #[cfg(test)]
+    if let Some(h) = held::held_for(vdir) {
+        return threads(h.cores, h.peak_nanos, writes_quiet, h.serving, h.folds);
+    }
+    #[cfg(not(test))]
+    let _ = vdir;
+    let peak = SEARCH_CPU.peak_at(now_secs());
+    threads(
+        avail,
+        peak,
+        writes_quiet,
+        serving,
+        super::fold_concurrency(),
+    )
+}
+
+/// A machine and the busiest second of its window, held for the indexes
+/// under a path: the process's searches are every test's in the test
+/// binary, and a test's sizes must not hang on the cores of the machine it
+/// runs on. A rayon pool takes the threads it is given, cores or not. The
+/// writes stay the caller's.
+#[cfg(test)]
+pub(crate) mod held {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct Load {
+        pub(crate) cores: usize,
+        pub(crate) serving: Option<usize>,
+        pub(crate) folds: usize,
+        pub(crate) peak_nanos: u64,
+    }
+
+    static HELD: Mutex<Vec<(u64, PathBuf, Load)>> = Mutex::new(Vec::new());
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// Folds under `prefix` see `load` until the guard is dropped.
+    pub(crate) fn hold(prefix: &Path, load: Load) -> Held {
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        HELD.lock().unwrap().push((id, prefix.to_path_buf(), load));
+        Held(id)
+    }
+
+    pub(crate) struct Held(u64);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            HELD.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(id, ..)| *id != self.0);
+        }
+    }
+
+    pub(super) fn held_for(path: &Path) -> Option<Load> {
+        HELD.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(_, p, _)| path.starts_with(p))
+            .map(|(_, _, n)| *n)
+    }
 }
