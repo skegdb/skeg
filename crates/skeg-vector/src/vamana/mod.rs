@@ -2419,6 +2419,20 @@ impl ConsolidateJob {
         index_dir: &Path,
         pace: ConsolidatePace,
     ) -> io::Result<ConsolidateBuilt> {
+        self.build_with_thread_cap(index_dir, consolidate_thread_cap(pace))
+    }
+
+    /// Build on at most `cap` threads, `None` for every core: for a caller
+    /// that weighs the load itself.
+    ///
+    /// # Errors
+    ///
+    /// As [`build_with_threads`](Self::build_with_threads).
+    pub fn build_with_thread_cap(
+        self,
+        index_dir: &Path,
+        cap: Option<usize>,
+    ) -> io::Result<ConsolidateBuilt> {
         let phase_start = std::time::Instant::now();
         let Self {
             lease,
@@ -2492,19 +2506,24 @@ impl ConsolidateJob {
         // sustained ingest throughput (measured: churn drops ~10x during a fold).
         // Confine it to a bounded pool so the foreground keeps making progress.
         let was_patched = patch.is_some();
-        let build = move || match patch {
-            // Keep the surviving base edges, insert only what is new. Edge
-            // repair stays on f32, the choice the recall measurements forced
-            // (int8 pruning scored 0.31 on real data).
-            Some(pb) => build_patched_graph(pb, vectors, ids, &base_origin, dim, &cfg),
-            None => build_disk_graph(vectors, ids, dim, &cfg),
+        #[cfg(any(test, feature = "failpoints"))]
+        let staged = tmp.clone();
+        let build = move || {
+            #[cfg(any(test, feature = "failpoints"))]
+            crate::build_stage!(crate::failpoint::BuildStage::GraphBuilding, &staged);
+            match patch {
+                // Keep the surviving base edges, insert only what is new. Edge
+                // repair stays on f32, the choice the recall measurements forced
+                // (int8 pruning scored 0.31 on real data).
+                Some(pb) => build_patched_graph(pb, vectors, ids, &base_origin, dim, &cfg),
+                None => build_disk_graph(vectors, ids, dim, &cfg),
+            }
         };
-        let rebuilt = match consolidate_thread_cap(pace)
-            .and_then(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().ok())
-        {
-            Some(pool) => pool.install(build),
-            None => build(),
-        };
+        let rebuilt =
+            match cap.and_then(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().ok()) {
+                Some(pool) => pool.install(build),
+                None => build(),
+            };
         let t_graph = phase_start.elapsed();
         save_segment(&rebuilt, &tmp, &versions)?;
         // Open the freshly-saved base HERE (still off-thread): this is where the
@@ -2576,6 +2595,12 @@ pub fn consolidate_threads() -> Option<usize> {
             .ok()
             .and_then(|s| s.parse::<usize>().ok()),
     }
+}
+
+/// The thread cap a serving rebuild takes now, `None` for every core: what
+/// [`ConsolidatePace::Serving`] builds on.
+pub fn serving_threads() -> Option<usize> {
+    consolidate_thread_cap(ConsolidatePace::Serving)
 }
 
 /// Rayon thread cap for a rebuild, or `None` to use every core. An idle one
