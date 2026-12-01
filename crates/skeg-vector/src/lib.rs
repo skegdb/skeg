@@ -155,7 +155,7 @@ pub use vamana::{
 };
 pub use vamana::{
     DEFAULT_SPEED_WINDOW, DEFAULT_VACUUM_GARBAGE, consolidate_threads, install_consolidate_threads,
-    install_speed_window, install_vacuum_garbage, speed_window,
+    install_speed_window, install_vacuum_garbage, serving_threads, speed_window,
 };
 pub use vamana::{
     create_scratch_bytes, entry_cache_bytes, index_fixed_heap_bytes, install_entry_cache,

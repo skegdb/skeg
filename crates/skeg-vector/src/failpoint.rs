@@ -189,6 +189,9 @@ pub enum BuildStage {
     /// The base files were written into the staging directory; its version
     /// column is next.
     BaseWritten,
+    /// A fold's graph build began, on the thread pool the fold was given: a
+    /// hook reads that pool's size with `rayon::current_num_threads`.
+    GraphBuilding,
 }
 
 /// Hooks on [`BuildStage`]s, by path: process-wide, because a build runs on
