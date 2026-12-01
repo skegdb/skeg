@@ -222,3 +222,74 @@ mod tests {
         );
     }
 }
+
+/// The table over every input a machine can give, where the tests above take
+/// its rows: up to 1024 cores, and a busiest second of up to what they can
+/// spend in it. Past that the cap is already the serving one, and the tests
+/// take the saturation.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    const MAX_CORES: usize = 1024;
+
+    fn cores() -> usize {
+        let avail: usize = kani::any();
+        kani::assume((1..=MAX_CORES).contains(&avail));
+        avail
+    }
+
+    fn peak() -> u64 {
+        let p: u64 = kani::any();
+        kani::assume(p <= MAX_CORES as u64 * NANOS_PER_SEC);
+        p
+    }
+
+    /// A cap is one thread at least and fewer than the cores, whatever the
+    /// searches, the writes and the serving cap: rayon reads a pool of zero
+    /// as every core.
+    #[kani::proof]
+    fn a_fold_cap_is_one_thread_at_least_and_fewer_than_the_cores() {
+        let avail = cores();
+        if let Some(n) = threads(avail, peak(), kani::any(), kani::any(), kani::any()) {
+            assert!(n >= 1 && n < avail);
+        }
+    }
+
+    /// More search CPU or more folds never give a fold more threads, and
+    /// writes not quiet never more than quiet ones.
+    #[kani::proof]
+    fn more_load_never_takes_more_threads() {
+        let avail = cores();
+        let serving: Option<usize> = kani::any();
+        let (a, b) = (peak(), peak());
+        kani::assume(a <= b);
+        let quiet: bool = kani::any();
+        let (f, g): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(f <= g);
+        let take =
+            |peak, quiet, folds| threads(avail, peak, quiet, serving, folds).unwrap_or(avail);
+        assert!(take(b, quiet, f) <= take(a, quiet, f));
+        assert!(take(a, false, f) <= take(a, true, f));
+        assert!(take(a, quiet, g) <= take(a, quiet, f));
+    }
+
+    /// No search and quiet writes leave a fold every core.
+    #[kani::proof]
+    fn no_load_is_every_core() {
+        assert_eq!(threads(cores(), 0, true, kani::any(), kani::any()), None);
+    }
+
+    /// CPU spent at `t` is the window's peak at `now` exactly while `now` is
+    /// less than WINDOW_SECS past it.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn spent_cpu_stays_in_the_window_for_its_seconds() {
+        let w = SearchWindow::new();
+        let (t, now, spent): (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
+        kani::assume(t != NEVER && now != NEVER);
+        w.add_at(t, spent);
+        let inside = t <= now && now - t < WINDOW_SECS;
+        assert_eq!(w.peak_at(now), if inside { spent } else { 0 });
+    }
+}

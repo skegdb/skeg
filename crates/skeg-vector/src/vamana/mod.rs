@@ -2640,6 +2640,42 @@ mod thread_cap_tests {
     }
 }
 
+/// The serving cap over every configured count and every core count, where
+/// the test above takes samples. A cap of zero would reach rayon as a pool of
+/// zero threads, which rayon reads as every core: the limit gone without a
+/// word.
+#[cfg(kani)]
+mod thread_cap_proofs {
+    use super::serving_thread_cap as cap;
+
+    #[kani::proof]
+    fn a_serving_cap_is_one_thread_at_least_and_fewer_than_the_cores() {
+        let threads: Option<usize> = kani::any();
+        let avail: usize = kani::any();
+        if let Some(n) = cap(threads, avail) {
+            assert!(n >= 1 && n < avail);
+        }
+    }
+
+    /// A configured count below the cores is taken as it is; zero, or the
+    /// cores or more, is no cap.
+    #[kani::proof]
+    fn a_configured_count_is_taken_or_is_no_cap() {
+        let n: usize = kani::any();
+        let avail: usize = kani::any();
+        assert_eq!(cap(Some(n), avail), (n >= 1 && n < avail).then_some(n));
+    }
+
+    /// Auto is a quarter of the cores, one at least, and no cap when that is
+    /// every core.
+    #[kani::proof]
+    fn auto_is_a_quarter_of_the_cores() {
+        let avail: usize = kani::any();
+        let quarter = (avail / 4).max(1);
+        assert_eq!(cap(None, avail), (quarter < avail).then_some(quarter));
+    }
+}
+
 /// The physical rows an index answers for on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PhysicalRows {
