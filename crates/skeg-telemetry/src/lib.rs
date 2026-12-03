@@ -636,10 +636,13 @@ pub enum Counter {
     /// Payload folds refused a pass: the written file could not be read
     /// back.
     PayloadFoldRefusedUnreadable = 90,
+    /// Value log batches written without waiting for the committer's
+    /// timer, since none of their entries asked for a sync.
+    VlogUnsyncedBatches = 91,
 }
 
 impl Counter {
-    pub const COUNT: usize = 91;
+    pub const COUNT: usize = 92;
     pub const ALL: [Self; Self::COUNT] = [
         Self::CacheHits,
         Self::CacheMisses,
@@ -732,6 +735,7 @@ impl Counter {
         Self::PayloadFoldRefusedCandidateGrowth,
         Self::PayloadFoldRefusedStale,
         Self::PayloadFoldRefusedUnreadable,
+        Self::VlogUnsyncedBatches,
     ];
 
     #[inline]
@@ -832,6 +836,7 @@ impl Counter {
             }
             Self::PayloadFoldRefusedStale => "skeg_payload_fold_refused_stale_total",
             Self::PayloadFoldRefusedUnreadable => "skeg_payload_fold_refused_unreadable_total",
+            Self::VlogUnsyncedBatches => "skeg_vlog_unsynced_batches_total",
         }
     }
 }
