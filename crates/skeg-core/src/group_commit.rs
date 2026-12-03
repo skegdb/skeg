@@ -6,9 +6,10 @@
 //! Async group committer: batches multiple write requests, flushing each batch
 //! at the strongest durability any of its entries requested.
 //!
-//! Flush triggers (whichever fires first):
+//! Flush triggers (whichever fires first, see `commit_trigger`):
 //!   - accumulated bytes ≥ 256 KB
 //!   - accumulated entries ≥ 256
+//!   - no entry asks for a sync and nothing else is queued
 //!   - 200 µs timer since last message
 
 use std::io;
@@ -18,11 +19,10 @@ use skeg_platform::PlatformFile;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Duration, sleep};
 
+use crate::commit_trigger::write_now;
 use crate::failpoint::{self, CommitFailpoint};
 use crate::shared_committer::{SharedCommitter, SharedCommitterEntry};
 
-const MAX_BATCH_BYTES: usize = 256 * 1024; // 256 KB
-const MAX_BATCH_ENTRIES: usize = 256;
 const TIMER_MICROS: u64 = 200;
 
 /// Durability requested for a write. Ordered weakest → strongest.
@@ -407,7 +407,8 @@ async fn committer_task(
                     Some(Msg::Write(req)) => {
                         batch_bytes += req.data.len();
                         batch.push(req);
-                        batch_bytes >= MAX_BATCH_BYTES || batch.len() >= MAX_BATCH_ENTRIES
+                        let unsynced = batch.iter().all(|r| r.durability == Durability::Relaxed);
+                        write_now(batch.len(), batch_bytes, unsynced, rx.is_empty()).is_some()
                     }
                     Some(Msg::Flush(reply_tx)) => {
                         let result = flush_batch(
@@ -1223,6 +1224,56 @@ mod tests {
             syncs < n,
             "expected batching but got {syncs} syncs for {n} entries"
         );
+    }
+
+    /// A batch with nothing to sync is written without waiting for the
+    /// timer. Time is paused: the clock moves only while the committer sleeps.
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_with_nothing_to_sync_does_not_wait_for_the_timer() {
+        let _model = force_per_file().await;
+        let dir = TempDir::new().unwrap();
+        let file = make_file(&dir);
+        let (tx, _task) = queued_committer(file.clone(), 0);
+        let start = tokio::time::Instant::now();
+        let (write, ack) = write_msg(vec![1; 64], Durability::Relaxed);
+        tx.send(write).unwrap();
+        assert_eq!(ack.await.unwrap().unwrap(), (0, 64));
+        assert_eq!(
+            start.elapsed(),
+            Duration::ZERO,
+            "the write waited for the timer"
+        );
+        assert_eq!(file.sync_count(), 0);
+    }
+
+    /// A batch with one entry that syncs, alone or with others, waits for
+    /// the timer and syncs once.
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_that_syncs_still_waits_for_the_timer() {
+        for durabilities in [
+            &[Durability::Kernel][..],
+            &[Durability::Relaxed, Durability::Kernel],
+        ] {
+            let _model = force_per_file().await;
+            let dir = TempDir::new().unwrap();
+            let file = make_file(&dir);
+            let (tx, _task) = queued_committer(file.clone(), 0);
+            let start = tokio::time::Instant::now();
+            let mut acks = Vec::new();
+            for &d in durabilities {
+                let (write, ack) = write_msg(vec![1; 64], d);
+                tx.send(write).unwrap();
+                acks.push(ack);
+            }
+            for ack in acks {
+                ack.await.unwrap().unwrap();
+            }
+            assert!(
+                start.elapsed() >= Duration::from_micros(TIMER_MICROS),
+                "{durabilities:?} did not wait for the timer"
+            );
+            assert_eq!(file.sync_count(), 1, "{durabilities:?}");
+        }
     }
 
     #[tokio::test]
