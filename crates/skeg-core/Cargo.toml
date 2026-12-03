@@ -44,6 +44,8 @@ tempfile = { workspace = true }
 # PerFile and DeviceGlobal dispatch paths regardless of the host
 # platform. Pulled only at test time; release builds do not see it.
 skeg-platform = { path = "../skeg-platform", version = "0.1.6", features = ["testing"] }
+# Paused time: the committer tests tell a timer wait from none.
+tokio = { workspace = true, features = ["test-util"] }
 
 # Shared-committer commit-latency bench. Custom main (`harness = false`)
 # because criterion's iter_custom adds noise on fsync-heavy benches where

@@ -187,6 +187,7 @@ mod section_tests {
     }
 }
 
+pub(crate) mod commit_trigger;
 pub(crate) mod compaction_budget;
 pub mod counter;
 pub(crate) mod dir_lock_retry;

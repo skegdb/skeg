@@ -34,6 +34,7 @@ use skeg_platform::PlatformFile;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::{Duration, Instant, sleep_until};
 
+use crate::commit_trigger::write_now;
 use crate::failpoint::{self, CommitFailpoint};
 use crate::group_commit::{Durability, FlushKind, count_failure};
 
@@ -47,10 +48,6 @@ const BATCH_INBOX_CAP: usize = 8192;
 /// flushes and detaches of the files admitted, however many there are.
 const MAX_ATTACHED_FILES: usize = 4096;
 const _: () = assert!(MAX_ATTACHED_FILES < BATCH_INBOX_CAP);
-/// Maximum number of write entries aggregated into one batch.
-pub(crate) const MAX_BATCH_ENTRIES: usize = 256;
-/// Maximum total payload bytes aggregated into one batch.
-const MAX_BATCH_BYTES: usize = 256 * 1024;
 /// Soft deadline from the arrival of the first entry to the flush of
 /// the batch. Picked to match the per-file committer so the
 /// observable latency profile stays comparable.
@@ -450,7 +447,8 @@ async fn committer_loop(mut rx: mpsc::Receiver<Msg>) {
                             reply,
                             hold,
                         });
-                        if batch.len() >= MAX_BATCH_ENTRIES || batch_bytes >= MAX_BATCH_BYTES {
+                        let unsynced = batch.iter().all(|e| e.durability == Durability::Relaxed);
+                        if write_now(batch.len(), batch_bytes, unsynced, rx.is_empty()).is_some() {
                             should_flush = true;
                         }
                     }
@@ -546,7 +544,7 @@ async fn flush_batch(
     let mut successful_acks: Vec<AckSlot> = Vec::new();
     let mut failed_acks: Vec<(AppendReply, io::Error)> = Vec::new();
     // One entry per file this batch could not commit. Bounded by the number
-    // of files in the batch, itself bounded by MAX_BATCH_ENTRIES.
+    // of files in the batch, itself bounded by `commit_trigger::MAX_BATCH_ENTRIES`.
     let mut failures: Vec<io::Error> = Vec::new();
     let file_count = by_file.len();
 
@@ -803,6 +801,7 @@ fn aggregate(failures: Vec<io::Error>, file_count: usize) -> Option<io::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commit_trigger::MAX_BATCH_ENTRIES;
     use std::path::Path;
     use tempfile::TempDir;
 
@@ -859,6 +858,38 @@ mod tests {
     fn flush_msg() -> (Msg, oneshot::Receiver<io::Result<()>>) {
         let (reply, rx) = oneshot::channel();
         (Msg::Flush { reply }, rx)
+    }
+
+    /// Only a batch with an entry that syncs waits for the deadline. Time is
+    /// paused: the clock moves only while the loop sleeps.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_batch_that_syncs_waits_for_the_deadline() {
+        let cases: [(&[Durability], bool); 3] = [
+            (&[Durability::Relaxed], false),
+            (&[Durability::Kernel], true),
+            (&[Durability::Relaxed, Durability::Kernel], true),
+        ];
+        for (durabilities, waits) in cases {
+            let dir = TempDir::new().unwrap();
+            let (tx, _task) = queued_loop();
+            tx.send(attach_msg(1, make_file(&dir))).await.unwrap();
+            let start = tokio::time::Instant::now();
+            let mut acks = Vec::new();
+            for &d in durabilities {
+                let (m, ack) = append_msg(1, vec![7; 16], d);
+                tx.send(m).await.unwrap();
+                acks.push(ack);
+            }
+            for ack in acks {
+                ack.await.unwrap().unwrap();
+            }
+            assert_eq!(
+                start.elapsed() >= Duration::from_micros(TIMER_MICROS),
+                waits,
+                "{durabilities:?}: waited {:?}",
+                start.elapsed()
+            );
+        }
     }
 
     /// The batch buffer is reused, never shrunk, and never holds more than

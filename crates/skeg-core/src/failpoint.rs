@@ -442,7 +442,7 @@ pub mod batch_buffer {
     /// The entries a batch holds at most: it is flushed when it reaches them.
     #[must_use]
     pub fn bound() -> usize {
-        crate::shared_committer::MAX_BATCH_ENTRIES
+        crate::commit_trigger::MAX_BATCH_ENTRIES
     }
 
     pub(crate) fn flushed(capacity: usize) {
