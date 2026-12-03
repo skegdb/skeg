@@ -19,7 +19,7 @@ use skeg_platform::PlatformFile;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Duration, sleep};
 
-use crate::commit_trigger::write_now;
+use crate::commit_trigger::{WriteNow, write_now};
 use crate::failpoint::{self, CommitFailpoint};
 use crate::shared_committer::{SharedCommitter, SharedCommitterEntry};
 
@@ -408,7 +408,17 @@ async fn committer_task(
                         batch_bytes += req.data.len();
                         batch.push(req);
                         let unsynced = batch.iter().all(|r| r.durability == Durability::Relaxed);
-                        write_now(batch.len(), batch_bytes, unsynced, rx.is_empty()).is_some()
+                        match write_now(batch.len(), batch_bytes, unsynced, rx.is_empty()) {
+                            Some(why) => {
+                                if why == WriteNow::Unsynced {
+                                    skeg_telemetry::tick_counter(
+                                        skeg_telemetry::Counter::VlogUnsyncedBatches,
+                                    );
+                                }
+                                true
+                            }
+                            None => false,
+                        }
                     }
                     Some(Msg::Flush(reply_tx)) => {
                         let result = flush_batch(

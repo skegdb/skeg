@@ -34,7 +34,7 @@ use skeg_platform::PlatformFile;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::{Duration, Instant, sleep_until};
 
-use crate::commit_trigger::write_now;
+use crate::commit_trigger::{WriteNow, write_now};
 use crate::failpoint::{self, CommitFailpoint};
 use crate::group_commit::{Durability, FlushKind, count_failure};
 
@@ -448,7 +448,12 @@ async fn committer_loop(mut rx: mpsc::Receiver<Msg>) {
                             hold,
                         });
                         let unsynced = batch.iter().all(|e| e.durability == Durability::Relaxed);
-                        if write_now(batch.len(), batch_bytes, unsynced, rx.is_empty()).is_some() {
+                        if let Some(why) = write_now(batch.len(), batch_bytes, unsynced, rx.is_empty()) {
+                            if why == WriteNow::Unsynced {
+                                skeg_telemetry::tick_counter(
+                                    skeg_telemetry::Counter::VlogUnsyncedBatches,
+                                );
+                            }
                             should_flush = true;
                         }
                     }
