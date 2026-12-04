@@ -727,12 +727,17 @@ pub(in crate::shard) async fn on_vindex_consolidate(cx: WorkerCx<'_>, name: Stri
             // (`fold_pace`); its writes count as quiet: an operator asked
             // for this fold, usually right after the load it folds.
             let vdir = dir.join(format!("vindex-{name}"));
+            let gate_key = name.clone();
             match try_off_thread_maintenance(
                 &arc,
                 "consolidate",
                 true,
                 super::super::VectorBackend::consolidate_begin,
                 move |job| {
+                    crate::gate_blocking_at!(
+                        crate::failpoint::PlacementFailpoint::ConsolidateBuild,
+                        &gate_key
+                    );
                     let cap = crate::shard::fold_pace::fold_threads(&vdir, true);
                     job.build_with_thread_cap(&vdir, cap)
                 },

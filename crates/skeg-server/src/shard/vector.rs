@@ -2616,62 +2616,68 @@ pub(in crate::shard) mod tests {
     }
 
     /// An explicit `SKEG.VINDEX.CONSOLIDATE` must not block reads on that vindex
-    /// for the duration of the rebuild.
-    ///
-    /// The idle path already builds off-thread via `off_thread_maintenance`
-    /// (brief write lock for begin, `spawn_blocking` for the build, brief lock
-    /// for finish). The explicit command instead called
-    /// `arc.write().backend.consolidate()`, holding the per-vindex write lock
-    /// for the WHOLE rebuild: every query to that vindex queued behind it. On a
-    /// public service taking nightly updates that is minutes of stalled reads.
-    ///
-    /// Timing-based on purpose: the property under test IS "reads proceed while
-    /// the build runs", and there is no way to observe that structurally from
-    /// outside. The margin is wide (a search must be at least 5x faster than the
-    /// consolidate) so it does not flake on a loaded machine.
-    #[tokio::test]
+    /// while it rebuilds: the build runs off the index lock, as idle
+    /// maintenance does, and a read made while the build is parked answers.
+    /// The timeouts only keep a regression from hanging the suite.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn explicit_consolidate_does_not_block_reads() {
+        use crate::failpoint::PlacementFailpoint::ConsolidateBuild;
+        use crate::failpoint::{arm_gate_at, fired_gate_at, release_gate_at, wait_reached};
+        use std::time::Duration;
+
         let dir = TempDir::new().unwrap();
         let shards = ShardSet::open(dir.path(), 1).unwrap();
-        shards.vindex_create("idx", 64, 1, 1).await.unwrap(); // disk
-        // Enough vectors that the rebuild is measurably slower than a search.
-        for id in 0u64..4000 {
+        let name = "consolidate-reads";
+        shards.vindex_create(name, 64, 1, 1).await.unwrap(); // disk
+        for id in 0u64..200 {
             shards
-                .vset("idx", id, tvec(id + 1), 0, None, None)
+                .vset(name, id, tvec(id + 1), 0, None, None)
                 .await
                 .unwrap();
         }
 
-        let reader = {
+        let key = scope_key(0, name);
+        arm_gate_at(ConsolidateBuild, &key);
+        let fold = {
             let s = shards.clone();
-            tokio::spawn(async move {
-                let mut worst = std::time::Duration::ZERO;
-                for i in 0..40u64 {
-                    let t = std::time::Instant::now();
-                    s.vsearch("idx", tvec(i * 7 + 1), 5, 0, 0, false, None)
-                        .await
-                        .unwrap();
-                    worst = worst.max(t.elapsed());
-                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-                }
-                worst
-            })
+            tokio::spawn(async move { s.vindex_consolidate(name).await })
         };
-
-        let t0 = std::time::Instant::now();
-        shards.vindex_consolidate("idx").await.unwrap();
-        let consolidate = t0.elapsed();
-        let worst_read = reader.await.unwrap();
+        let parked = tokio::time::timeout(
+            Duration::from_secs(30),
+            wait_reached(ConsolidateBuild, &key),
+        )
+        .await
+        .is_ok();
+        let read = if parked {
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                shards.vsearch(name, tvec(90), 5, 0, 0, false, None),
+            )
+            .await
+            .ok()
+        } else {
+            None
+        };
+        // Release before judging: a failed assertion must not strand the build.
+        release_gate_at(ConsolidateBuild, &key);
 
         assert!(
-            worst_read * 5 < consolidate,
-            "a read waited {worst_read:?} while the consolidate took \
-             {consolidate:?}: the write lock is held for the whole rebuild"
+            parked && fired_gate_at(ConsolidateBuild, &key),
+            "the explicit consolidate never reached its build"
         );
+        assert!(
+            matches!(&read, Some(Ok(hits)) if hits[0].0 == 89),
+            "a read made while the build was parked did not answer ({read:?}): \
+             the index lock is held"
+        );
+        tokio::time::timeout(Duration::from_secs(30), fold)
+            .await
+            .expect("the consolidate ends once released")
+            .unwrap()
+            .unwrap();
 
-        // and the result must stay correct
         let hits = shards
-            .vsearch("idx", tvec(90), 5, 0, 0, false, None)
+            .vsearch(name, tvec(90), 5, 0, 0, false, None)
             .await
             .unwrap();
         assert_eq!(hits[0].0, 89, "nearest neighbour still found");
