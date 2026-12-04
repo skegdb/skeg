@@ -707,6 +707,10 @@ pub enum PlacementFailpoint {
     /// before it takes the index's placement exclusively to remove its
     /// derived state. Keyed by the index's name.
     DropBeforeRouterState,
+    /// An explicit consolidate's build, on its blocking thread, before it
+    /// starts: the index lock is not held. SYNCHRONOUS: the thread parks.
+    /// Keyed by the scoped index name.
+    ConsolidateBuild,
 }
 
 /// Gates on the read path. A gate is not a refusal: the site PARKS there
@@ -845,6 +849,7 @@ impl PlacementFailpoint {
             Self::RoutedVsetBeforePublish => 1 << 18,
             Self::VsetDone => 1 << 19,
             Self::DropBeforeRouterState => 1 << 20,
+            Self::ConsolidateBuild => 1 << 21,
         }
     }
 }
@@ -875,6 +880,7 @@ const _: () = {
         RoutedVsetBeforePublish,
         VsetDone,
         DropBeforeRouterState,
+        ConsolidateBuild,
     ];
     let mut seen = 0u64;
     let mut i = 0;
