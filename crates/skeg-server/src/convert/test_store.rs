@@ -103,7 +103,10 @@ pub(crate) async fn put(root: &Path, shard: usize, records: &[(Vec<u8>, Vec<u8>)
 }
 
 /// Records written into shard `shard`'s log, its segments preallocated to
-/// `max_segment` bytes: a source every pass over it reads in little.
+/// `max_segment` bytes: a source every pass over it reads in little. Each
+/// record is written `Relaxed` and the closing flush makes them all durable,
+/// one sync for the batch instead of one per record (on macOS a full sync
+/// costs about 17 ms).
 pub(crate) async fn put_within(
     root: &Path,
     shard: usize,
@@ -117,15 +120,24 @@ pub(crate) async fn put_within(
     .await
     .unwrap();
     for (k, v) in records {
-        vlog.set(k, v, skeg_core::Durability::Kernel).await.unwrap();
+        vlog.set(k, v, skeg_core::Durability::Relaxed)
+            .await
+            .unwrap();
     }
     vlog.flush().await.unwrap();
 }
 
 /// Records written each on the shard its key routes to: what a GET reaches.
+/// A shard's records keep their order.
 pub(crate) async fn put_routed(root: &Path, n_shards: usize, records: &[(Vec<u8>, Vec<u8>)]) {
+    let mut by_shard = vec![Vec::new(); n_shards];
     for (k, v) in records {
-        put(root, shard_for(k, n_shards), &[(k.clone(), v.clone())]).await;
+        by_shard[shard_for(k, n_shards)].push((k.clone(), v.clone()));
+    }
+    for (shard, records) in by_shard.iter().enumerate() {
+        if !records.is_empty() {
+            put(root, shard, records).await;
+        }
     }
 }
 
