@@ -1721,18 +1721,30 @@ fn open_segment(
     // The live base files live in dir's current generation slot (or dir
     // itself for a legacy flat layout).
     let bdir = base_dir(dir)?;
-    let graph_bytes = std::fs::read(bdir.join(GRAPH_FILE))?;
+    // A mapped graph is read through the mapping the walk keeps; an owned
+    // one is read into memory once.
+    let (graph_map, graph_owned) = if mmap_graph {
+        (
+            Some(skeg_platform::MappedFile::open(&bdir.join(GRAPH_FILE))?),
+            Vec::new(),
+        )
+    } else {
+        (None, std::fs::read(bdir.join(GRAPH_FILE))?)
+    };
+    let graph_bytes: &[u8] = graph_map
+        .as_ref()
+        .map_or(&graph_owned, skeg_platform::MappedFile::as_bytes);
     if graph_bytes.len() < HEADER_LEN
-        || read_u32(&graph_bytes, 0) != GRAPH_MAGIC
-        || read_u32(&graph_bytes, 4) != FORMAT_VERSION
+        || read_u32(graph_bytes, 0) != GRAPH_MAGIC
+        || read_u32(graph_bytes, 4) != FORMAT_VERSION
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "bad graph.vmn header",
         ));
     }
-    let n = read_u32(&graph_bytes, 8);
-    let dim = read_u32(&graph_bytes, 12) as usize;
+    let n = read_u32(graph_bytes, 8);
+    let dim = read_u32(graph_bytes, 12) as usize;
     // The header is persisted input: a zero dimension there is corrupt
     // data, said as such, before the tier is even consulted.
     if dim == 0 {
@@ -1759,8 +1771,8 @@ fn open_segment(
             format!("cannot open a {dim}-dim index with tier {tier:?}: {e}"),
         )
     })?;
-    let medoid = read_u32(&graph_bytes, 16);
-    let l_search = read_u32(&graph_bytes, 24) as usize;
+    let medoid = read_u32(graph_bytes, 16);
+    let l_search = read_u32(graph_bytes, 24) as usize;
     if let Err(e) = check_l_search(l_search, false) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1811,7 +1823,7 @@ fn open_segment(
         // Whole-file mmap, cast the Node region as `&[Node]` on access.
         // Skip the per-Node parsing - the file IS the in-memory layout
         // (Node is `#[repr(C)] + Pod`, little-endian u32 fields).
-        let file = skeg_platform::MappedFile::open(&bdir.join(GRAPH_FILE))?;
+        let file = graph_map.expect("mapped when mmap_graph");
         // Sanity-check the mapped region covers all `n` nodes.
         let need = nodes_offset + (n as usize) * node_len;
         if file.len() < need {
@@ -1855,7 +1867,7 @@ fn open_segment(
     } else {
         let mut v = Vec::with_capacity(n as usize);
         for _ in 0..n {
-            let degree = read_u32(&graph_bytes, pos);
+            let degree = read_u32(graph_bytes, pos);
             // `degree` indexes `neighbors[..degree]` (a `[u32; MAX_R]`) on
             // every walk; a disk value > MAX_R is an out-of-range slice.
             if degree as usize > MAX_R {
@@ -1863,7 +1875,7 @@ fn open_segment(
             }
             let mut neighbors = [0u32; MAX_R];
             for (k, slot) in neighbors.iter_mut().enumerate() {
-                *slot = read_u32(&graph_bytes, pos + 4 + k * 4);
+                *slot = read_u32(graph_bytes, pos + 4 + k * 4);
             }
             // Neighbor ids index `nodes[id]` / `ids[id]` during a walk.
             if neighbors[..degree as usize].iter().any(|&nb| nb >= n) {
@@ -2166,6 +2178,8 @@ impl RowSlotCache {
 
 #[cfg(test)]
 mod cache_bench;
+#[cfg(test)]
+mod open_segment_tests;
 #[cfg(test)]
 mod query_cache_tests;
 #[cfg(test)]
