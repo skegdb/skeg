@@ -711,6 +711,18 @@ pub(super) fn is_budgeted(label: &str) -> bool {
     matches!(label, "consolidate" | "runs-merge" | "delete-patch" | "ivf")
 }
 
+/// What a build that returned an error means for its job. `Interrupted` is a
+/// build told to stop because what it built could no longer be published (a
+/// fold took a flush's rows): nothing went wrong, so nothing is reported as a
+/// failure.
+fn build_failure(label: &str, e: &std::io::Error) -> Result<MaintenanceOutcome, String> {
+    if e.kind() == std::io::ErrorKind::Interrupted {
+        tracing::info!(job = label, "{e}");
+        return Ok(MaintenanceOutcome::NotNeeded);
+    }
+    Err(format!("{label} build failed: {e}"))
+}
+
 /// The three phases (begin under a short lock, build off the lock, finish under
 /// a short lock), with the error propagated rather than only logged.
 ///
@@ -1067,7 +1079,7 @@ where
             })
             .await;
             return match result {
-                Ok((Err(e), _guards)) => Err(format!("{label} build failed: {e}")),
+                Ok((Err(e), _guards)) => build_failure(label, &e),
                 Err(e) => Err(format!("{label} build task panicked: {e}")),
                 Ok((Ok(_), _)) => unreachable!("the successful build arm returned above"),
             };
@@ -1247,6 +1259,27 @@ where
             skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceFailures);
             MaintenanceOutcome::Failed
         }
+    }
+}
+
+#[cfg(test)]
+mod build_failure_tests {
+    use super::*;
+
+    /// A build stopped because another job took its rows did nothing wrong:
+    /// it is not a failure, and a real error still is.
+    #[test]
+    fn a_stopped_build_is_nothing_to_do_and_an_error_is_a_failure() {
+        let stopped = std::io::Error::new(std::io::ErrorKind::Interrupted, "a fold took its rows");
+        assert!(matches!(
+            build_failure("flush", &stopped),
+            Ok(MaintenanceOutcome::NotNeeded)
+        ));
+        let broken = std::io::Error::other("disk full");
+        assert_eq!(
+            build_failure("flush", &broken).err().as_deref(),
+            Some("flush build failed: disk full")
+        );
     }
 }
 
