@@ -1,9 +1,9 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Opening a segment whose graph is mapped reads the graph through the
-//! mapping: no copy of `graph.vmn` passes through the heap, not even one
-//! freed before the open returns.
+//! Opening a segment never holds `graph.vmn` whole on the heap, not even a
+//! copy freed before the open returns: a mapped graph is read through the
+//! mapping, an owned one a block at a time into its nodes.
 
 use super::*;
 use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
@@ -17,44 +17,51 @@ fn saved_segment(dir: &Path, n: usize) {
         .unwrap();
 }
 
-#[test]
-fn a_mapped_graph_is_not_copied_on_open() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    saved_segment(tmp.path(), 2_000);
-    let graph_len = std::fs::metadata(base_dir(tmp.path()).unwrap().join(GRAPH_FILE))
+fn graph_len(dir: &Path) -> isize {
+    std::fs::metadata(base_dir(dir).unwrap().join(GRAPH_FILE))
         .unwrap()
-        .len() as isize;
+        .len() as isize
+}
 
+/// Bytes `f` allocated and freed again before returning.
+fn transient<T>(f: impl FnOnce() -> T) -> isize {
     reset_peak();
-    let (segment, _, _) = open_segment(tmp.path(), QuantKind::Int8, false, true, false).unwrap();
-    let transient = peak_bytes() - live_bytes();
-    drop(segment);
-
-    assert!(
-        transient < graph_len,
-        "the open held {transient} bytes it freed before returning, \
-         against a graph.vmn of {graph_len}: the mapped graph was copied"
-    );
+    let kept = f();
+    let freed = peak_bytes() - live_bytes();
+    drop(kept);
+    freed
 }
 
 #[test]
-fn an_owned_graph_still_reads_the_file() {
+fn the_graph_is_not_copied_on_open_mapped_or_not() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    saved_segment(tmp.path(), 8_000);
+    let graph_len = graph_len(tmp.path());
+    for mapped in [true, false] {
+        let freed =
+            transient(|| open_segment(tmp.path(), QuantKind::Int8, false, mapped, false).unwrap());
+        // A block at a time: what passes through the heap is a small part
+        // of the file, never a region of it.
+        assert!(
+            freed * 8 < graph_len,
+            "mapped {mapped}: the open held {freed} bytes it freed before \
+             returning, against a graph.vmn of {graph_len}: a region of the \
+             graph was copied"
+        );
+    }
+}
+
+/// The control: the measure sees a whole read of the file.
+#[test]
+fn a_whole_read_of_the_graph_is_seen() {
     let tmp = tempfile::TempDir::new().unwrap();
     saved_segment(tmp.path(), 2_000);
-    let graph_len = std::fs::metadata(base_dir(tmp.path()).unwrap().join(GRAPH_FILE))
-        .unwrap()
-        .len() as isize;
-
-    reset_peak();
-    let (segment, _, _) = open_segment(tmp.path(), QuantKind::Int8, false, false, false).unwrap();
-    let transient = peak_bytes() - live_bytes();
-    drop(segment);
-
-    // The control: the measure sees the read when there is one.
+    let graph_len = graph_len(tmp.path());
+    let path = base_dir(tmp.path()).unwrap().join(GRAPH_FILE);
+    let freed = transient(|| std::fs::read(&path).unwrap().len());
     assert!(
-        transient >= graph_len,
-        "an owned open read graph.vmn into memory, yet the measure saw only \
-         {transient} bytes freed against {graph_len}"
+        freed >= graph_len,
+        "a whole read of graph.vmn freed {freed} bytes against {graph_len}"
     );
 }
 
