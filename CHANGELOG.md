@@ -14,11 +14,13 @@ repository.
 - `SKEG.VINDEX.CONSOLIDATE` builds on the cores that searches leave free instead of a fixed quarter of them, so a consolidate after a bulk load finishes sooner; maintenance folds follow the same rule. ([#56](https://github.com/skegdb/skeg/pull/56), [@lupodevelop](https://github.com/lupodevelop))
 - Writes that ask for no sync, such as the payloads of `SKEG.VMSET`, no longer wait for the group-commit timer; ingest with payloads from one client is back to the 0.7.2 rate. ([#60](https://github.com/skegdb/skeg/pull/60), [@lupodevelop](https://github.com/lupodevelop))
 - Opening a segment, at start and after every flush or fold, no longer holds a second copy of the graph on the heap, which lowers peak memory in every memory profile. ([#63](https://github.com/skegdb/skeg/pull/63), [#65](https://github.com/skegdb/skeg/pull/65), [@lupodevelop](https://github.com/lupodevelop))
+- Ingest from several clients at once is faster: writes to different ids no longer wait on each other, and small writes that ask for no sync skip a thread hand-off. ([#69](https://github.com/skegdb/skeg/pull/69), [@lupodevelop](https://github.com/lupodevelop))
 
 ### Fixed
 
 - macOS: a new log segment no longer reserves its full size on disk, so conversion and verification no longer read hundreds of megabytes of unused space per segment. A full disk now surfaces at the write that needs the space, as `StorageFull`; stores stay compatible both ways with 0.8.0. ([#50](https://github.com/skegdb/skeg/pull/50), [@lupodevelop](https://github.com/lupodevelop))
 - macOS: the server no longer prints a jemalloc `background_thread` warning at every start. ([#53](https://github.com/skegdb/skeg/pull/53), [@GiuseppeSaluto](https://github.com/GiuseppeSaluto))
+- A clean shutdown now saves the log snapshot and the payload indexes, so a restart soon after a bulk load no longer replays the load and rebuilds the payload indexes from the log. ([#68](https://github.com/skegdb/skeg/pull/68), [@lupodevelop](https://github.com/lupodevelop))
 
 ## [0.8.0] - Medb
 
