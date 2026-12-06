@@ -1264,9 +1264,9 @@ impl QuantizedVectors {
         let step = (n / sample_n).max(1);
         let mut sample: Vec<f32> = Vec::with_capacity(sample_n * dim);
         let mut seen = 0usize;
+        let mut unit = vec![0.0f32; dim];
         for_each_row(&mut |row| {
             if seen % step == 0 && sample.len() < sample_n * dim {
-                let mut unit = vec![0.0f32; dim];
                 normalize_into(row, &mut unit);
                 sample.extend_from_slice(&unit);
             }
