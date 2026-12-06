@@ -475,6 +475,20 @@ async fn committer_task(
 /// make durable. For a [`FlushKind::Barrier`] it is only `Ok(())` once
 /// `dirty_bytes` is zero - an empty batch says nothing about what an earlier
 /// `Relaxed` batch left in the page cache.
+/// The largest batch written on the committer's own thread.
+///
+/// The committer runs on its shard's runtime, so a write it awaits goes to the
+/// blocking pool: two thread switches per batch. A batch that asks for no
+/// sync only copies into the page cache, which at this size costs less than
+/// the switches, and under concurrent writes most batches are a few records.
+/// Anything larger, or anything that syncs, still leaves the runtime.
+const INLINE_WRITE_MAX_BYTES: u64 = 64 * 1024;
+
+/// Whether `flush_batch` writes this batch without leaving the runtime.
+fn writes_inline(kind: FlushKind, durability: Durability, bytes: u64) -> bool {
+    kind == FlushKind::Batch && durability == Durability::Relaxed && bytes <= INLINE_WRITE_MAX_BYTES
+}
+
 async fn flush_batch(
     file: &PlatformFile,
     batch: &mut Vec<WriteReq>,
@@ -525,6 +539,8 @@ async fn flush_batch(
     // caller can detect ENOSPC and surface it to its own user.
     let write_result = if failpoint::hit(CommitFailpoint::PerFileBatchWrite, fp_key) {
         Err(failpoint::injected("per-file batch write"))
+    } else if writes_inline(kind, batch_durability, total_bytes) {
+        file.write_vectored_at_sync(*w_offset, &chunks)
     } else {
         file.write_vectored_at(*w_offset, chunks).await
     };
@@ -688,6 +704,30 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Only a batch that asks for no sync, small enough that its write
+    /// lands in the page cache at once, is written on the committer's own
+    /// thread; a barrier, any sync, or a large batch still goes to the
+    /// blocking pool.
+    #[test]
+    fn only_a_small_unsynced_batch_is_written_inline() {
+        let at = INLINE_WRITE_MAX_BYTES;
+        let cases = [
+            (FlushKind::Batch, Durability::Relaxed, 1, true),
+            (FlushKind::Batch, Durability::Relaxed, at, true),
+            (FlushKind::Batch, Durability::Relaxed, at + 1, false),
+            (FlushKind::Batch, Durability::Kernel, 1, false),
+            (FlushKind::Batch, Durability::Power, 1, false),
+            (FlushKind::Barrier, Durability::Relaxed, 1, false),
+        ];
+        for (kind, durability, bytes, inline) in cases {
+            assert_eq!(
+                writes_inline(kind, durability, bytes),
+                inline,
+                "{kind:?} {durability:?} of {bytes} bytes"
+            );
+        }
+    }
+
     /// Most tests in this module check `file.sync_count()` to verify a
     /// flush happened. That contract is per-file and matches the
     /// `PerFile` committer; under `DeviceGlobal` the shared committer
@@ -760,6 +800,47 @@ mod tests {
     fn flush_msg() -> (Msg, oneshot::Receiver<io::Result<()>>) {
         let (tx, rx) = oneshot::channel();
         (Msg::Flush(tx), rx)
+    }
+
+    /// With the blocking pool taken, a small unsynced write is still written
+    /// and answered: it never waits for a pool thread. A batch over the
+    /// inline limit does wait, which is what shows the pool was really taken.
+    #[test]
+    fn a_small_unsynced_write_does_not_wait_for_the_blocking_pool() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let _model = force_per_file().await;
+            let dir = TempDir::new().unwrap();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let taken = tokio::task::spawn_blocking(move || held.recv());
+            tokio::task::yield_now().await;
+
+            let (tx, _task) = queued_committer(make_file(&dir), 0);
+            let (small, small_rx) = write_msg(vec![7u8; 64], Durability::Relaxed);
+            tx.send(small).unwrap();
+            let answered = tokio::time::timeout(Duration::from_secs(5), small_rx).await;
+            assert!(
+                matches!(answered, Ok(Ok(Ok(_)))),
+                "a small unsynced write waited for the blocking pool: {answered:?}"
+            );
+
+            let over = usize::try_from(INLINE_WRITE_MAX_BYTES).unwrap() + 1;
+            let (large, mut large_rx) = write_msg(vec![7u8; over], Durability::Relaxed);
+            tx.send(large).unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                large_rx.try_recv().is_err(),
+                "a write over the inline limit was answered with the pool taken: \
+                 the pool was never really taken"
+            );
+            release.send(()).unwrap();
+            taken.await.unwrap().unwrap();
+            assert!(matches!(large_rx.await, Ok(Ok(_))));
+        });
     }
 
     /// The per-file form of the hold's life: alive until the bytes are on the
