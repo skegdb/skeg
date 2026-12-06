@@ -21,7 +21,22 @@ use super::{
 /// Dense vectors enter distance kernels, quantizers and graph routing. Their
 /// values and f32 squared L2 norm must stay finite: otherwise cosine ordering
 /// can become NaN even when each component is finite.
+///
+/// Every write and search runs this, under the index lock for a write, and
+/// the exact check is a serial sum. So it first asks a question that vectorises
+/// and whose yes settles it: with every component below `sqrt(MAX / 2n)` in
+/// magnitude, no order of summing the squares can reach `MAX`. NaN and the
+/// infinities fail that comparison, so anything it does not clear takes the
+/// exact path and gets the exact answer.
 pub(super) fn validate_finite_vector(vector: &[f32]) -> Result<(), ShardError> {
+    #[allow(clippy::cast_precision_loss)]
+    let bound = (f32::MAX / (2.0 * vector.len().max(1) as f32)).sqrt();
+    if vector
+        .iter()
+        .fold(true, |small, x| small & (x.abs() <= bound))
+    {
+        return Ok(());
+    }
     if let Some((component, value)) = vector.iter().enumerate().find(|(_, x)| !x.is_finite()) {
         return Err(ShardError::InvalidRequest(format!(
             "vector component {component} must be finite, got {value:?}"
