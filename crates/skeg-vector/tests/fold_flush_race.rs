@@ -513,3 +513,74 @@ fn a_fold_finishing_under_a_flush_in_flight_keeps_every_tombstone() {
     s.idx.flush_finish(fbuilt).unwrap().expect_clean();
     check_through(s, &dir, "a fold under a flush in flight");
 }
+
+/// A flush begun before a fold: the fold takes the flush's rows whole, and
+/// once it has committed the run the flush is building can never be
+/// published.
+fn flush_then_fold(s: &mut Store) -> (skeg_vector::FlushJob, skeg_vector::ConsolidateJob) {
+    for i in 0..400 {
+        s.put(1000 + i);
+    }
+    let fjob = s.idx.flush_begin().unwrap().expect("rows to flush");
+    let cjob = s
+        .idx
+        .consolidate_begin()
+        .unwrap()
+        .expect("something to fold");
+    (fjob, cjob)
+}
+
+#[test]
+fn a_flush_a_committed_fold_took_over_stops_building() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let mut s = Store::new(&dir);
+    let (fjob, cjob) = flush_then_fold(&mut s);
+    let cbuilt = cjob.build(&dir).unwrap();
+    s.idx.consolidate_finish(cbuilt).unwrap().expect_clean();
+    let err = fjob
+        .build(&dir)
+        .err()
+        .expect("the flush built a run whose rows a committed fold already published");
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted, "{err}");
+}
+
+/// The stopped flush loses nothing and leaves no copy, with writes landing
+/// while the fold builds, and with or without another flush after it.
+fn stopped_flush(flush_again: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let mut s = Store::new(&dir);
+    let (fjob, cjob) = flush_then_fold(&mut s);
+    // Writes while the fold builds: an overwrite of a row it took, a new one,
+    // and a delete of a row it took.
+    s.put(1003);
+    s.put(5000);
+    s.del(1010);
+    let cbuilt = cjob.build(&dir).unwrap();
+    s.idx.consolidate_finish(cbuilt).unwrap().expect_clean();
+    assert!(fjob.build(&dir).is_err(), "fixture: the flush is stopped");
+    if flush_again && let Some(job) = s.idx.flush_begin().unwrap() {
+        let built = job.build(&dir).unwrap();
+        s.idx.flush_finish(built).unwrap().expect_clean();
+    }
+    check_through(
+        s,
+        &dir,
+        if flush_again {
+            "stopped flush, another flush after it"
+        } else {
+            "stopped flush, nothing after it"
+        },
+    );
+}
+
+#[test]
+fn a_stopped_flush_loses_nothing() {
+    stopped_flush(false);
+}
+
+#[test]
+fn a_stopped_flush_loses_nothing_with_a_flush_after_it() {
+    stopped_flush(true);
+}

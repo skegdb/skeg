@@ -216,6 +216,18 @@ pub(super) fn build_disk_graph(
     VamanaIndex::build(vectors, ids, dim, config)
 }
 
+/// [`build_disk_graph`] that gives up once `stop` is set: `None` then, and
+/// the points not yet inserted are never searched for.
+pub(super) fn build_disk_graph_until(
+    vectors: Vec<f32>,
+    ids: Vec<u64>,
+    dim: usize,
+    config: &VamanaConfig,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Option<VamanaIndex> {
+    VamanaIndex::build_until(vectors, ids, dim, config, stop)
+}
+
 /// Fold the base, runs, and delta into one graph WITHOUT rebuilding the base.
 ///
 /// The from-scratch build runs two full passes over every node, each a greedy
@@ -596,6 +608,7 @@ pub(super) fn run_pass_parallel(
     l_build: usize,
     seed: u64,
     proxy: Option<&Int8WalkProxy>,
+    stop: &std::sync::atomic::AtomicBool,
 ) {
     let mut order: Vec<VecId> = (0..n).collect();
     let mut rng = StdRng::seed_from_u64(seed ^ u64::from(alpha.to_bits()));
@@ -607,6 +620,11 @@ pub(super) fn run_pass_parallel(
     order.par_iter().for_each_init(
         || BuildScratch::with_capacity(cap),
         |scratch, &p| {
+            // Once a build is no longer wanted, the points left are skipped:
+            // the half-built graph is thrown away by the caller.
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
             insert_point_concurrent(
                 graph,
                 source,
@@ -897,6 +915,37 @@ mod tests {
                 node
             })
             .collect()
+    }
+
+    /// A pass told to stop inserts no point: the graph it was handed is left
+    /// exactly as it was, so a stopped build spends nothing more on it.
+    #[test]
+    fn a_stopped_pass_inserts_no_point() {
+        let n = 300u32;
+        let src = crate::source::InMemoryVectorSource::new(random_vectors(n as usize, 8, 7), 8);
+        let mut plain = vec![Node::new(); n as usize];
+        init_random_graph(&mut plain, n, 16, 7);
+        let before: Vec<Vec<VecId>> = plain.iter().map(|x| x.slice().to_vec()).collect();
+        let graph: Vec<Mutex<Node>> = plain.into_iter().map(Mutex::new).collect();
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        run_pass_parallel(&graph, &src, n, 0, 1.2, 16, 32, 7, None, &stop);
+        let after: Vec<Vec<VecId>> = graph
+            .into_iter()
+            .map(|m| m.into_inner().slice().to_vec())
+            .collect();
+        assert_eq!(after, before, "a stopped pass still inserted points");
+
+        // The control: the same pass, not stopped, does change the graph.
+        let mut plain = vec![Node::new(); n as usize];
+        init_random_graph(&mut plain, n, 16, 7);
+        let graph: Vec<Mutex<Node>> = plain.into_iter().map(Mutex::new).collect();
+        let go = std::sync::atomic::AtomicBool::new(false);
+        run_pass_parallel(&graph, &src, n, 0, 1.2, 16, 32, 7, None, &go);
+        let ran: Vec<Vec<VecId>> = graph
+            .into_iter()
+            .map(|m| m.into_inner().slice().to_vec())
+            .collect();
+        assert_ne!(ran, before, "fixture: a pass that runs changes the graph");
     }
 
     /// Every reachable node full (R = 2): the stranded node's nearest one

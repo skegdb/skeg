@@ -1628,6 +1628,14 @@ impl DiskVamanaIndex {
     /// its rows were folded into the base that just committed.
     fn revoke_flush(&mut self, covered: Option<u64>) {
         if covered.is_some() && self.flush_slot.as_ref().map(|(id, _)| *id) == covered {
+            // A build still running can stop: what it builds will be refused.
+            if let Some((_, lease)) = &self.flush_slot
+                && let Some(lease) = lease.upgrade()
+            {
+                lease
+                    .superseded
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             self.flush_slot = None;
             self.flushing.clear();
             self.flushing_ver.clear();

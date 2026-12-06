@@ -47,6 +47,17 @@ fn vec_of(id: u64, version: u64) -> Vec<f32> {
         .collect()
 }
 
+/// A flush's build, or `None` when it was stopped because a fold that took
+/// its rows has committed: such a flush can only be refused, and stopping it
+/// in its build is one way of refusing it.
+fn built_unless_stopped(job: skeg_vector::FlushJob, dir: &Path) -> Option<skeg_vector::FlushBuilt> {
+    match job.build(dir) {
+        Ok(built) => Some(built),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => None,
+        Err(e) => panic!("flush build failed: {e}"),
+    }
+}
+
 fn make(dir: &Path, ids: impl Iterator<Item = u64>) -> DiskVamanaIndex {
     let ids: Vec<u64> = ids.collect();
     let vectors: Vec<f32> = ids.iter().flat_map(|&i| vec_of(i, 0)).collect();
@@ -267,8 +278,9 @@ fn a_flush_finishing_after_a_consolidate_folded_its_rows_serves_the_writes() {
     put(&mut idx, &mut want, 1003, 2);
     del(&mut idx, &mut want, 1004);
     idx.consolidate().unwrap().expect_clean();
-    let built = job.build(&dir).unwrap();
-    if let Ok(o) = idx.flush_finish(built) {
+    if let Some(built) = built_unless_stopped(job, &dir)
+        && let Ok(o) = idx.flush_finish(built)
+    {
         o.expect_clean();
     }
     drop(idx);
@@ -689,8 +701,9 @@ fn a_flush_covered_by_a_background_consolidate_resurrects_nothing() {
     let cjob = idx.consolidate_begin().unwrap().expect("something to fold");
     let cbuilt = cjob.build(&dir).unwrap();
     idx.consolidate_finish(cbuilt).unwrap().expect_clean();
-    let fbuilt = fjob.build(&dir).unwrap();
-    if let Ok(o) = idx.flush_finish(fbuilt) {
+    if let Some(fbuilt) = built_unless_stopped(fjob, &dir)
+        && let Ok(o) = idx.flush_finish(fbuilt)
+    {
         o.expect_clean();
     }
     drop(idx);
@@ -855,11 +868,13 @@ fn a_covered_flush_is_revoked_by_an_uncertified_commit_too() {
         out.cleanup_error().is_some(),
         "the fixture needs an uncertified commit"
     );
-    let fbuilt = fjob.build(&dir).unwrap();
-    assert!(
-        idx.flush_finish(fbuilt).is_err(),
-        "a flush covered by a committed consolidate was accepted"
-    );
+    // Refused either way: stopped in its build, or at its finish.
+    if let Some(fbuilt) = built_unless_stopped(fjob, &dir) {
+        assert!(
+            idx.flush_finish(fbuilt).is_err(),
+            "a flush covered by a committed consolidate was accepted"
+        );
+    }
     drop(idx);
     serves(
         &dir,

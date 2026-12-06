@@ -75,8 +75,8 @@ pub use build::{build_phase_times_ns, reset_build_phase_times};
 
 use build::{
     BUILD_BACKEDGE_NS, BUILD_PRUNE_NS, BUILD_WALK_NS, BuildScratch, SearchList, approximate_medoid,
-    build_disk_graph, build_patched_graph, disk_build_config, greedy_search, init_random_graph,
-    patch_connectivity, patch_graph, run_pass_parallel,
+    build_disk_graph, build_disk_graph_until, build_patched_graph, disk_build_config,
+    greedy_search, init_random_graph, patch_connectivity, patch_graph, run_pass_parallel,
 };
 
 use format::{
@@ -673,6 +673,34 @@ impl VamanaIndex {
         ids: Vec<u64>,
         config: &VamanaConfig,
     ) -> io::Result<Self> {
+        static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        Ok(
+            Self::build_source_until(vectors, metric, ids, config, &NEVER)?
+                .expect("a build nothing can stop finishes"),
+        )
+    }
+
+    /// [`try_build`](Self::try_build) that gives up once `stop` is set,
+    /// answering `None`. Panics where `try_build` does.
+    pub(super) fn build_until(
+        vectors: Vec<f32>,
+        ids: Vec<u64>,
+        dim: usize,
+        config: &VamanaConfig,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Option<Self> {
+        let source = InMemoryVectorSource::new(vectors, dim);
+        Self::build_source_until(Box::new(source), None, ids, config, stop)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn build_source_until(
+        vectors: Box<dyn VectorSource>,
+        metric: Option<Box<dyn VectorSource>>,
+        ids: Vec<u64>,
+        config: &VamanaConfig,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<Option<Self>> {
         check_build_config(config)?;
         assert!(!ids.is_empty(), "Vamana needs at least one vector");
         assert_eq!(vectors.len(), ids.len(), "source/ids length mismatch");
@@ -706,6 +734,7 @@ impl VamanaIndex {
             config.l_build,
             config.seed,
             proxy.as_ref(),
+            stop,
         );
         run_pass_parallel(
             &graph,
@@ -717,12 +746,16 @@ impl VamanaIndex {
             config.l_build,
             config.seed.wrapping_add(1),
             proxy.as_ref(),
+            stop,
         );
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(None);
+        }
         let mut nodes: Vec<Node> = graph.into_iter().map(Mutex::into_inner).collect();
         patch_connectivity(&mut nodes, metric_src, n, medoid, config.r);
         drop(metric);
 
-        Ok(Self {
+        Ok(Some(Self {
             dim,
             n,
             vectors,
@@ -731,7 +764,7 @@ impl VamanaIndex {
             medoid,
             r: config.r,
             l_search: config.l_search,
-        })
+        }))
     }
 
     /// Vector dimension.
@@ -3004,6 +3037,9 @@ pub type FinishResult = io::Result<FinishOutcome>;
 /// before a reopen never matches a reservation made after it.
 struct JobLease {
     id: u64,
+    /// Set when what the job builds can no longer be published: a fold that
+    /// took a flush's rows has committed. The build checks it and stops.
+    superseded: std::sync::atomic::AtomicBool,
 }
 
 static NEXT_JOB_LEASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -3012,6 +3048,7 @@ impl JobLease {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             id: NEXT_JOB_LEASE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            superseded: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -3123,11 +3160,20 @@ impl FlushJob {
         let cfg = disk_build_config(l_search);
         // Always cautious: these two are O(runs) and short, and the window
         // they would open by taking the machine is not worth the seconds saved.
+        let stop = &lease.superseded;
         let rebuilt = match consolidate_thread_cap(ConsolidatePace::Serving)
             .and_then(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().ok())
         {
-            Some(pool) => pool.install(move || build_disk_graph(vectors, ids, dim, &cfg)),
-            None => build_disk_graph(vectors, ids, dim, &cfg),
+            Some(pool) => pool.install(|| build_disk_graph_until(vectors, ids, dim, &cfg, stop)),
+            None => build_disk_graph_until(vectors, ids, dim, &cfg, stop),
+        };
+        // Stopped: the fold that took these rows has published them, and
+        // revoked this reservation.
+        let Some(rebuilt) = rebuilt else {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "flush stopped: a fold published its rows",
+            ));
         };
         save_segment(&rebuilt, &dir, &versions)?;
         let run = DiskVamanaIndex::open_placed(&dir, tier, placement)?.base;
