@@ -6350,11 +6350,12 @@ struct ShardSetInner {
     /// write that one file underneath each other. It also removes the race
     /// where two CREATEs of the same name both find it absent.
     catalog: tokio::sync::Mutex<()>,
-    /// Per-id serialisation for routed point ops: a routed
-    /// vset/vdel is read-await-write on `owners` with shard calls between, so
-    /// concurrent ops on the SAME id could interleave into an untracked
-    /// duplicate or a wrong-shard entry. Ops on one id take its stripe; ops on
-    /// different ids run free; hash-routed vindexes never take a stripe.
+    /// Per-id serialisation of point writes, [`OWNER_STRIPES`] of them. A
+    /// routed vset/vdel is read-await-write on `owners` with shard calls
+    /// between, and a hash-placed vset stages a blob, commits and reclaims
+    /// across awaits, so concurrent ops on the SAME id could interleave. Ops
+    /// on one id take its stripe for the whole span; ops on different ids
+    /// wait on each other only when their ids share a stripe.
     owner_locks: Vec<tokio::sync::Mutex<()>>,
     /// THE PLACEMENT AUTHORITY: one `RwLock` per SCOPED index name, guarding
     /// that index's epoch.
@@ -7351,7 +7352,9 @@ impl ShardSet {
                 versions: parking_lot::RwLock::new(HashMap::new()),
                 memory: memory.clone(),
                 catalog: tokio::sync::Mutex::new(()),
-                owner_locks: (0..256).map(|_| tokio::sync::Mutex::new(())).collect(),
+                owner_locks: (0..OWNER_STRIPES)
+                    .map(|_| tokio::sync::Mutex::new(()))
+                    .collect(),
                 placement: parking_lot::Mutex::new(HashMap::new()),
                 placement_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
                 #[cfg(test)]
@@ -8406,6 +8409,10 @@ mod router_protocol_tests;
 
 #[cfg(test)]
 mod compaction_turn_tests;
+#[cfg(test)]
+mod finite_vector_tests;
+#[cfg(test)]
+mod owner_stripe_tests;
 #[cfg(test)]
 mod shutdown_snapshot_tests;
 #[cfg(test)]
@@ -15981,6 +15988,12 @@ mod tests {
 /// in batches instead of one barrier per vector; sixty-four writers is still a
 /// batch, and the throughput measurement in the CHANGELOG says by how much.
 pub const VMSET_INFLIGHT: usize = 64;
+
+/// How many per-id stripes serialise point writes. Each write holds its
+/// stripe for a round trip to its shard, so two ids that share one queue
+/// behind each other: with a few clients' VMSET windows in flight, 256
+/// stripes made most writes wait for another id's trip.
+const OWNER_STRIPES: usize = 4096;
 
 /// Blocking threads a shard's runtime may run while the store is being
 /// converted: its requests queue for them instead of each starting one.
