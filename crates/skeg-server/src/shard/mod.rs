@@ -8410,6 +8410,8 @@ mod router_protocol_tests;
 #[cfg(test)]
 mod compaction_turn_tests;
 #[cfg(test)]
+mod finite_vector_tests;
+#[cfg(test)]
 mod owner_stripe_tests;
 #[cfg(test)]
 mod shutdown_snapshot_tests;
