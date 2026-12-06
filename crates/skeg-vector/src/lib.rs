@@ -182,6 +182,9 @@ pub(crate) mod counting_allocator {
         /// taken, so a copy made where one already ended is invisible to it
         /// and plain in this.
         static TOTAL: Cell<usize> = const { Cell::new(0) };
+        /// How many allocations this thread has made. A cost paid once per
+        /// row shows in this whatever the row's size.
+        static COUNT: Cell<usize> = const { Cell::new(0) };
         /// The highest `LIVE` has been since the last reset. A measurement
         /// taken after the fact sees what a window KEPT, and a window that
         /// allocated a gigabyte and freed it before returning looks identical
@@ -199,6 +202,7 @@ pub(crate) mod counting_allocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             let pointer = unsafe { System.alloc(layout) };
             if !pointer.is_null() {
+                let _ = COUNT.try_with(|count| count.set(count.get() + 1));
                 add(layout.size() as isize);
             }
             pointer
@@ -245,6 +249,12 @@ pub(crate) mod counting_allocator {
     #[must_use]
     pub fn total_bytes() -> usize {
         TOTAL.with(Cell::get)
+    }
+
+    /// How many allocations this thread has made.
+    #[must_use]
+    pub fn allocations() -> usize {
+        COUNT.with(Cell::get)
     }
 
     /// Start a window: the peak follows what is live from here on.

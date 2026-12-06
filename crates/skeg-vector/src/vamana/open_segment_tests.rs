@@ -89,3 +89,34 @@ fn a_short_graph_is_corrupt_data_mapped_or_not() {
         }
     }
 }
+
+/// Rebuilding the tier from `vectors.bin` streams the rows through buffers
+/// it reuses: whatever the code, the open's thread makes fewer allocations
+/// than the segment has rows. The count is per thread, so the encoding that
+/// tq2 and tq4 spread over the pool is not in it.
+#[test]
+fn the_tier_is_rebuilt_without_an_allocation_per_row() {
+    use crate::counting_allocator::allocations;
+    let n = 2_000;
+    let tmp = tempfile::TempDir::new().unwrap();
+    saved_segment(tmp.path(), n);
+    let cache = base_dir(tmp.path()).unwrap().join(TIER_CACHE_FILE);
+    for tier in [
+        QuantKind::Int8,
+        QuantKind::Pq { m: 4, k: 16 },
+        QuantKind::TurboQuant { bits: 2 },
+    ] {
+        assert!(
+            !cache.exists(),
+            "{tier:?}: a tier cache would skip the rebuild"
+        );
+        let before = allocations();
+        let opened = open_segment(tmp.path(), tier, false, false, false).unwrap();
+        let made = allocations() - before;
+        drop(opened);
+        assert!(
+            made < n,
+            "{tier:?}: the open made {made} allocations for {n} rows: one per row"
+        );
+    }
+}

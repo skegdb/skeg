@@ -1971,7 +1971,12 @@ fn open_segment(
                 for (slot, c) in row.iter_mut().zip(chunk.chunks_exact(4)) {
                     *slot = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                 }
-                emit(&normalized(&row));
+                // As `normalized`, in the buffer already decoded.
+                let norm = row.iter().map(|x| x * x).sum::<f32>().sqrt();
+                if norm != 0.0 {
+                    row.iter_mut().for_each(|x| *x /= norm);
+                }
+                emit(&row);
             }
             done += rows;
         }
