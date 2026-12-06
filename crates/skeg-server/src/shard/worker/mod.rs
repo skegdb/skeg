@@ -1071,6 +1071,21 @@ pub(super) fn run_shard(
                     failures.push(format!(
                         "shard {shard_id}: final flush before shutdown failed: {e}"
                     ));
+                } else if !read_only && !converting {
+                    // The periodic pass runs every few minutes, so a store
+                    // stopped soon after its last writes would leave the next
+                    // open to replay them and to rebuild every payload index
+                    // from the log, one read per row. Saved here, as the open
+                    // saves them, over a log the flush has just made durable.
+                    snapshot_and_payload_indexes(
+                        &vlog,
+                        &vindexes,
+                        &dir,
+                        shard_id,
+                        &mut HashMap::new(),
+                        false,
+                    )
+                    .await;
                 }
                 if failures.is_empty() {
                     Ok(())
