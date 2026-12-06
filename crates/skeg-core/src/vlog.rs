@@ -3954,6 +3954,27 @@ impl VLog {
             .is_some_and(|saved| saved.covers == self.revision())
     }
 
+    /// How far the snapshot on disk is behind the store.
+    ///
+    /// An open after a crash replays every change the snapshot does not
+    /// describe, and whoever derives state from the log (a payload index)
+    /// reads each of them back. This is what decides whether saving now is
+    /// worth a snapshot's cost.
+    #[must_use]
+    pub fn snapshot_lag(&self) -> SnapshotLag {
+        let state = self.revision();
+        // With no snapshot yet every change the index has seen is behind.
+        let covered = self
+            .inner
+            .snapshotted
+            .get()
+            .map_or(0, |saved| saved.covers.0);
+        SnapshotLag {
+            state,
+            changes: state.0.saturating_sub(covered),
+        }
+    }
+
     /// Resolves once a compaction has retired a segment. The retirement
     /// removes the snapshot file, so until a new one is written a crash opens
     /// by reading every segment.
@@ -5802,6 +5823,16 @@ fn prepare_segment(path: &Path, dir: &Path, cap: u64) -> std::io::Result<Platfor
     Ok(file)
 }
 
+/// [`VLog::snapshot_lag`]'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotLag {
+    /// What a snapshot taken now would describe. Equal between two looks
+    /// when nothing was written, deleted, retired or made in between.
+    pub state: (u64, u64),
+    /// Writes and deletes since the snapshot on disk, one each.
+    pub changes: u64,
+}
+
 /// What the last snapshot to succeed says about the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Saved {
@@ -5983,6 +6014,10 @@ impl Drop for InFlightCompaction {
 #[cfg(test)]
 #[path = "vlog_open_bound_tests.rs"]
 mod open_bound_tests;
+
+#[cfg(test)]
+#[path = "vlog_snapshot_lag_tests.rs"]
+mod snapshot_lag_tests;
 
 #[cfg(test)]
 #[path = "vlog_read_tests.rs"]

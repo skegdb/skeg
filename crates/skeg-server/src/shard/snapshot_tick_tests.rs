@@ -750,3 +750,85 @@ async fn a_write_during_the_pass_after_a_retirement_is_not_taken_for_saved() {
         "the write made during the first pass is missing from the file that ended the work"
     );
 }
+
+async fn write_keys(f: &Fixture, prefix: &str, n: u64) {
+    for i in 0..n {
+        f.vlog
+            .set(
+                format!("{prefix}{i}").as_bytes(),
+                b"v",
+                skeg_core::Durability::Relaxed,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// A store that has stopped being written, with enough behind its snapshot,
+/// is due one now: a crash from here on replays nothing.
+#[tokio::test]
+async fn a_store_gone_quiet_with_enough_unsaved_is_due_a_snapshot() {
+    let mut f = Fixture::new(&["a"]).await;
+    f.tick().await;
+    let mut quiet = QuietSnapshot::default();
+    write_keys(&f, "k", QUIET_SNAPSHOT_MIN_CHANGES).await;
+    assert!(
+        !quiet.due(&f.vlog),
+        "the first look only learns where the store is"
+    );
+    assert!(
+        quiet.due(&f.vlog),
+        "nothing was written since the last look and the snapshot is behind"
+    );
+    f.tick().await;
+    assert!(!quiet.due(&f.vlog), "the snapshot just written covers it");
+}
+
+#[tokio::test]
+async fn a_store_still_being_written_is_not_due() {
+    let mut f = Fixture::new(&["a"]).await;
+    f.tick().await;
+    let mut quiet = QuietSnapshot::default();
+    for round in 0..4 {
+        write_keys(&f, &format!("r{round}-"), QUIET_SNAPSHOT_MIN_CHANGES).await;
+        assert!(
+            !quiet.due(&f.vlog),
+            "round {round}: a write since the last look means the load goes on"
+        );
+    }
+}
+
+#[tokio::test]
+async fn too_little_unsaved_waits_for_the_regular_pass() {
+    let mut f = Fixture::new(&["a"]).await;
+    f.tick().await;
+    let mut quiet = QuietSnapshot::default();
+    write_keys(&f, "k", QUIET_SNAPSHOT_MIN_CHANGES - 1).await;
+    assert!(!quiet.due(&f.vlog));
+    assert!(
+        !quiet.due(&f.vlog),
+        "one change short of the least worth a snapshot"
+    );
+    write_keys(&f, "one-more", 1).await;
+    assert!(!quiet.due(&f.vlog), "it was just written");
+    assert!(quiet.due(&f.vlog));
+}
+
+/// A large store is not saved whole again for a burst that is a small part
+/// of it: the snapshot costs what the store holds, not what changed.
+#[tokio::test]
+async fn a_burst_small_beside_the_store_waits_for_the_regular_pass() {
+    let mut f = Fixture::new(&["a"]).await;
+    let burst = QUIET_SNAPSHOT_MIN_CHANGES;
+    write_keys(&f, "held", burst * QUIET_SNAPSHOT_SHARE + 2).await;
+    f.tick().await;
+    let mut quiet = QuietSnapshot::default();
+    // Overwrites: the store holds as much as before.
+    write_keys(&f, "held", burst).await;
+    assert!(!quiet.due(&f.vlog));
+    assert!(
+        !quiet.due(&f.vlog),
+        "{burst} changes against more than {} keys",
+        burst * QUIET_SNAPSHOT_SHARE
+    );
+}

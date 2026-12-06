@@ -654,11 +654,22 @@ pub(super) fn run_shard(
                             // idle store stops rewriting the same bytes.
                             let mut written: HashMap<String, crate::shard::PayloadMemo> =
                                 HashMap::new();
+                            let mut quiet = crate::shard::QuietSnapshot::default();
+                            // A deadline, not a sleep made anew on every turn:
+                            // the looks for quiet come round far more often
+                            // and must not push the regular pass away.
+                            let mut regular = tokio::time::Instant::now() + SNAPSHOT_INTERVAL;
                             loop {
                                 #[cfg(test)]
                                 let wake = tokio::select! {
-                                    () = tokio::time::sleep(SNAPSHOT_INTERVAL) => Some(false),
+                                    () = tokio::time::sleep_until(regular) => Some(false),
                                     () = snapshot_tick.tick.notified() => Some(false),
+                                    () = snapshot_tick.quiet.notified() => {
+                                        if !quiet.due(&svlog) {
+                                            continue;
+                                        }
+                                        Some(false)
+                                    }
                                     () = svlog.segment_retired() => Some(true),
                                     changed = stop.changed() => {
                                         let _ = changed;
@@ -667,13 +678,20 @@ pub(super) fn run_shard(
                                 };
                                 #[cfg(not(test))]
                                 let wake = tokio::select! {
-                                    () = tokio::time::sleep(SNAPSHOT_INTERVAL) => Some(false),
+                                    () = tokio::time::sleep_until(regular) => Some(false),
+                                    () = tokio::time::sleep(crate::shard::SNAPSHOT_QUIET_INTERVAL) => {
+                                        if !quiet.due(&svlog) {
+                                            continue;
+                                        }
+                                        Some(false)
+                                    }
                                     () = svlog.segment_retired() => Some(true),
                                     changed = stop.changed() => {
                                         let _ = changed;
                                         None
                                     }
                                 };
+                                regular = tokio::time::Instant::now() + SNAPSHOT_INTERVAL;
                                 match wake {
                                     None => break,
                                     Some(true) => {
