@@ -1710,6 +1710,39 @@ fn segment_kept_bytes(n: u64, dim: usize, tier: QuantKind) -> u64 {
         .saturating_add(mul(n, 8))
 }
 
+/// `graph.vmn` as `open_segment` reads it.
+enum GraphFile {
+    Mapped(skeg_platform::MappedFile),
+    Owned(File),
+}
+
+/// Bytes of `graph.vmn` an owned open reads at a time.
+const GRAPH_READ_BLOCK: usize = 64 * 1024;
+
+/// Hand `each` the `count` records of `len` bytes that start at `offset`,
+/// read a block of whole records at a time.
+fn for_each_record(
+    file: &File,
+    offset: u64,
+    count: usize,
+    len: usize,
+    mut each: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let per_block = (GRAPH_READ_BLOCK / len).max(1);
+    let mut buf = vec![0u8; per_block.min(count) * len];
+    let mut done = 0;
+    while done < count {
+        let k = per_block.min(count - done);
+        let block = &mut buf[..k * len];
+        file.read_exact_at(block, offset + (done * len) as u64)?;
+        for record in block.chunks_exact(len) {
+            each(record)?;
+        }
+        done += k;
+    }
+    Ok(())
+}
+
 fn open_segment(
     dir: &Path,
     tier: QuantKind,
@@ -1721,30 +1754,37 @@ fn open_segment(
     // The live base files live in dir's current generation slot (or dir
     // itself for a legacy flat layout).
     let bdir = base_dir(dir)?;
-    // A mapped graph is read through the mapping the walk keeps; an owned
-    // one is read into memory once.
-    let (graph_map, graph_owned) = if mmap_graph {
-        (
-            Some(skeg_platform::MappedFile::open(&bdir.join(GRAPH_FILE))?),
-            Vec::new(),
-        )
+    // A mapped graph is read through the mapping the walk keeps. An owned
+    // one is read a block of records at a time straight into the ids and
+    // the nodes: the file never sits whole on the heap.
+    let graph_path = bdir.join(GRAPH_FILE);
+    let graph = if mmap_graph {
+        GraphFile::Mapped(skeg_platform::MappedFile::open(&graph_path)?)
     } else {
-        (None, std::fs::read(bdir.join(GRAPH_FILE))?)
+        GraphFile::Owned(File::open(&graph_path)?)
     };
-    let graph_bytes: &[u8] = graph_map
-        .as_ref()
-        .map_or(&graph_owned, skeg_platform::MappedFile::as_bytes);
-    if graph_bytes.len() < HEADER_LEN
-        || read_u32(graph_bytes, 0) != GRAPH_MAGIC
-        || read_u32(graph_bytes, 4) != FORMAT_VERSION
+    let graph_len = match &graph {
+        GraphFile::Mapped(m) => m.len() as u64,
+        GraphFile::Owned(f) => f.metadata()?.len(),
+    };
+    let mut head = [0u8; HEADER_LEN];
+    if graph_len >= HEADER_LEN as u64 {
+        match &graph {
+            GraphFile::Mapped(m) => head.copy_from_slice(&m.as_bytes()[..HEADER_LEN]),
+            GraphFile::Owned(f) => f.read_exact_at(&mut head, 0)?,
+        }
+    }
+    if graph_len < HEADER_LEN as u64
+        || read_u32(&head, 0) != GRAPH_MAGIC
+        || read_u32(&head, 4) != FORMAT_VERSION
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "bad graph.vmn header",
         ));
     }
-    let n = read_u32(graph_bytes, 8);
-    let dim = read_u32(graph_bytes, 12) as usize;
+    let n = read_u32(&head, 8);
+    let dim = read_u32(&head, 12) as usize;
     // The header is persisted input: a zero dimension there is corrupt
     // data, said as such, before the tier is even consulted.
     if dim == 0 {
@@ -1771,8 +1811,8 @@ fn open_segment(
             format!("cannot open a {dim}-dim index with tier {tier:?}: {e}"),
         )
     })?;
-    let medoid = read_u32(graph_bytes, 16);
-    let l_search = read_u32(graph_bytes, 24) as usize;
+    let medoid = read_u32(&head, 16);
+    let l_search = read_u32(&head, 24) as usize;
     if let Err(e) = check_l_search(l_search, false) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1796,98 +1836,104 @@ fn open_segment(
         })
         .and_then(|body| body.checked_add(HEADER_LEN))
         .ok_or_else(bad)?;
-    if graph_bytes.len() < need {
+    if graph_len < need as u64 {
         return Err(bad());
     }
     if n != 0 && medoid >= n {
         return Err(bad());
     }
 
-    let mut pos = HEADER_LEN;
-    let mut ids = Vec::with_capacity(n as usize);
-    for _ in 0..n {
-        ids.push(u64::from_le_bytes(
-            graph_bytes[pos..pos + 8]
-                .try_into()
-                .expect("8-byte window by construction"),
-        ));
-        pos += 8;
-    }
+    let nodes_offset = HEADER_LEN + n as usize * 8;
+    let id_of = |r: &[u8]| u64::from_le_bytes(r.try_into().expect("8-byte record"));
+    let ids: Vec<u64> = match &graph {
+        GraphFile::Mapped(m) => m.as_bytes()[HEADER_LEN..nodes_offset]
+            .chunks_exact(8)
+            .map(id_of)
+            .collect(),
+        GraphFile::Owned(f) => {
+            let mut ids = Vec::with_capacity(n as usize);
+            for_each_record(f, HEADER_LEN as u64, n as usize, 8, |r| {
+                ids.push(id_of(r));
+                Ok(())
+            })?;
+            ids
+        }
+    };
     debug_assert_eq!(
         node_len,
         4 + MAX_R * 4,
         "Node layout drifted from file format"
     );
-    let nodes_offset = pos;
-    let nodes = if mmap_graph {
+    let nodes = match graph {
         // Whole-file mmap, cast the Node region as `&[Node]` on access.
         // Skip the per-Node parsing - the file IS the in-memory layout
         // (Node is `#[repr(C)] + Pod`, little-endian u32 fields).
-        let file = graph_map.expect("mapped when mmap_graph");
-        // Sanity-check the mapped region covers all `n` nodes.
-        let need = nodes_offset + (n as usize) * node_len;
-        if file.len() < need {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "graph.vmn truncated: nodes region beyond file length",
-            ));
-        }
-        // Greedy walk follows arbitrary out-edges - access is random
-        // across the Node array. `MADV_RANDOM` tells the kernel to
-        // skip read-ahead for pages we won't touch. The call is a
-        // hint, so a failure (sandbox, unusual fs) is only logged.
-        if let Err(e) = file.advise_random() {
-            tracing::debug!("graph mmap MADV_RANDOM failed: {e}");
-        }
-        // Same structural validation the owned path performs, once at open:
-        // a degree past MAX_R or a neighbour past `n` is a corrupt file, and
-        // skipping this pass here would make the mmap route accept graphs
-        // the in-RAM route refuses - the walk would then read
-        // whatever those bytes point at. O(n) over already-mapped pages.
-        {
-            let bytes: &[u8] = &file;
-            for row in 0..n as usize {
-                let base = nodes_offset + row * node_len;
-                let degree = read_u32(bytes, base) as usize;
-                if degree > MAX_R {
-                    return Err(bad());
-                }
-                for k in 0..degree {
-                    if read_u32(bytes, base + 4 + k * 4) >= n {
+        GraphFile::Mapped(file) => {
+            // Sanity-check the mapped region covers all `n` nodes.
+            let need = nodes_offset + (n as usize) * node_len;
+            if file.len() < need {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "graph.vmn truncated: nodes region beyond file length",
+                ));
+            }
+            // Greedy walk follows arbitrary out-edges - access is random
+            // across the Node array. `MADV_RANDOM` tells the kernel to
+            // skip read-ahead for pages we won't touch. The call is a
+            // hint, so a failure (sandbox, unusual fs) is only logged.
+            if let Err(e) = file.advise_random() {
+                tracing::debug!("graph mmap MADV_RANDOM failed: {e}");
+            }
+            // Same structural validation the owned path performs, once at open:
+            // a degree past MAX_R or a neighbour past `n` is a corrupt file, and
+            // skipping this pass here would make the mmap route accept graphs
+            // the in-RAM route refuses - the walk would then read
+            // whatever those bytes point at. O(n) over already-mapped pages.
+            {
+                let bytes: &[u8] = &file;
+                for row in 0..n as usize {
+                    let base = nodes_offset + row * node_len;
+                    let degree = read_u32(bytes, base) as usize;
+                    if degree > MAX_R {
                         return Err(bad());
+                    }
+                    for k in 0..degree {
+                        if read_u32(bytes, base + 4 + k * 4) >= n {
+                            return Err(bad());
+                        }
                     }
                 }
             }
-        }
-        NodeBacking::Mapped {
-            file,
-            offset: nodes_offset,
-            count: n as usize,
-        }
-    } else {
-        let mut v = Vec::with_capacity(n as usize);
-        for _ in 0..n {
-            let degree = read_u32(graph_bytes, pos);
-            // `degree` indexes `neighbors[..degree]` (a `[u32; MAX_R]`) on
-            // every walk; a disk value > MAX_R is an out-of-range slice.
-            if degree as usize > MAX_R {
-                return Err(bad());
+            NodeBacking::Mapped {
+                file,
+                offset: nodes_offset,
+                count: n as usize,
             }
-            let mut neighbors = [0u32; MAX_R];
-            for (k, slot) in neighbors.iter_mut().enumerate() {
-                *slot = read_u32(graph_bytes, pos + 4 + k * 4);
-            }
-            // Neighbor ids index `nodes[id]` / `ids[id]` during a walk.
-            if neighbors[..degree as usize].iter().any(|&nb| nb >= n) {
-                return Err(bad());
-            }
-            v.push(Node { degree, neighbors });
-            pos += node_len;
         }
-        NodeBacking::Owned(v)
+        GraphFile::Owned(f) => {
+            let mut v = Vec::with_capacity(n as usize);
+            for_each_record(&f, nodes_offset as u64, n as usize, node_len, |r| {
+                let degree = read_u32(r, 0);
+                // `degree` indexes `neighbors[..degree]` (a `[u32; MAX_R]`)
+                // on every walk; a disk value > MAX_R is an out-of-range
+                // slice.
+                if degree as usize > MAX_R {
+                    return Err(bad());
+                }
+                let mut neighbors = [0u32; MAX_R];
+                for (k, slot) in neighbors.iter_mut().enumerate() {
+                    *slot = read_u32(r, 4 + k * 4);
+                }
+                // Neighbor ids index `nodes[id]` / `ids[id]` during a walk.
+                if neighbors[..degree as usize].iter().any(|&nb| nb >= n) {
+                    return Err(bad());
+                }
+                v.push(Node { degree, neighbors });
+                Ok(())
+            })?;
+            NodeBacking::Owned(v)
+        }
     };
-    // `pos` is consumed by the in-RAM path; the mmap path skips ahead.
-    let _ = pos;
 
     // vectors.bin: verify header, stream f32 to build the int8 tier.
     let vectors_file = File::open(bdir.join(VECTORS_FILE))?;
