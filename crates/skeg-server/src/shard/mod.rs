@@ -250,6 +250,42 @@ const RETIRED_SNAPSHOT_DELAY: Duration = if cfg!(test) {
     Duration::from_secs(30)
 };
 
+/// How often each shard looks whether it has gone quiet with writes its
+/// snapshot does not cover. A test wakes the look itself.
+#[cfg_attr(test, allow(dead_code))]
+pub(in crate::shard) const SNAPSHOT_QUIET_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The fewest unsaved changes a quiet store is saved for ahead of the regular
+/// pass. An open after a crash reads every one of them back, and for a
+/// payload index that is a read per row.
+const QUIET_SNAPSHOT_MIN_CHANGES: u64 = if cfg!(test) { 8 } else { 1024 };
+
+/// A quiet store is saved early only when its unsaved changes are at least
+/// one in this many of the keys it holds: a snapshot costs what the store
+/// holds, so a small burst on a large store waits for the regular pass.
+const QUIET_SNAPSHOT_SHARE: u64 = 16;
+
+/// Tells a store that has stopped being written with enough behind its
+/// snapshot: the end of a bulk load, which the regular pass would leave
+/// unsaved for minutes.
+#[derive(Default)]
+pub(in crate::shard) struct QuietSnapshot {
+    seen: Option<(u64, u64)>,
+}
+
+impl QuietSnapshot {
+    /// One look, every [`SNAPSHOT_QUIET_INTERVAL`]: true when nothing changed
+    /// since the look before and what is unsaved is worth a snapshot.
+    pub(in crate::shard) fn due(&mut self, vlog: &VLog) -> bool {
+        let lag = vlog.snapshot_lag();
+        let quiet = self.seen == Some(lag.state);
+        self.seen = Some(lag.state);
+        quiet
+            && lag.changes >= QUIET_SNAPSHOT_MIN_CHANGES
+            && lag.changes.saturating_mul(QUIET_SNAPSHOT_SHARE) >= vlog.len() as u64
+    }
+}
+
 /// The least a reclaim for tombstones is worth asking for: below it the
 /// tombstones a recovery holds are too few to matter.
 const TOMBSTONE_RECLAIM_MIN_BYTES: u64 = if cfg!(test) { 1 } else { 64 << 20 };
@@ -6396,6 +6432,8 @@ struct ShardSetInner {
 pub(crate) struct LoopProbe {
     /// Wakes one loop, as its interval would.
     pub tick: tokio::sync::Notify,
+    /// Wakes the snapshot loop for one look at whether the store went quiet.
+    pub quiet: tokio::sync::Notify,
     /// Loops started.
     pub loops: std::sync::atomic::AtomicUsize,
     /// Passes the loops finished.
