@@ -8407,6 +8407,8 @@ mod router_protocol_tests;
 #[cfg(test)]
 mod compaction_turn_tests;
 #[cfg(test)]
+mod shutdown_snapshot_tests;
+#[cfg(test)]
 mod snapshot_tick_tests;
 
 #[cfg(test)]
