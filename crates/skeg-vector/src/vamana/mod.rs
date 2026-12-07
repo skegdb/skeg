@@ -2617,21 +2617,14 @@ impl ConsolidateJob {
                 None => build_disk_graph(vectors, ids, dim, &cfg),
             }
         };
-        let rebuilt =
-            match cap.and_then(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().ok()) {
-                Some(pool) => pool.install(build),
-                None => build(),
-            };
+        let pool = rebuild_pool(cap);
+        let rebuilt = on_pool(pool.as_ref(), build);
         let t_graph = phase_start.elapsed();
-        save_segment(&rebuilt, &tmp, &versions)?;
-        // Open the freshly-saved base HERE (still off-thread): this is where the
-        // O(live) quant-tier build happens now - not on the shard thread in
-        // finish. The vectors.bin fd survives the finish rename (inode), so the
-        // returned segment stays valid after the file moves into place. The
-        // segment only: opening the staging as a whole index would start a WAL
-        // in it, and the install would publish that file with the base.
-        let (base, _, _) =
-            open_segment(&tmp, tier, placement.mmap_tier, placement.mmap_graph, true)?;
+        // Opened HERE, still off-thread: the O(live) quant-tier build happens
+        // now, not on the shard thread in finish. The vectors.bin fd survives
+        // the finish rename (inode), so the segment stays valid after the file
+        // moves into place.
+        let base = save_and_open(pool.as_ref(), &rebuilt, &tmp, &versions, tier, placement)?;
         // Where a fold's seconds actually go. Without this the only lever anyone
         // can reason about is the graph build, which may not be the biggest part.
         tracing::info!(
@@ -2653,6 +2646,48 @@ impl ConsolidateJob {
             wal_offset,
             patched: was_patched,
         })
+    }
+}
+
+/// The pool a rebuild runs on: `cap` threads, or `None` for every core.
+fn rebuild_pool(cap: Option<usize>) -> Option<rayon::ThreadPool> {
+    let pool = cap.and_then(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().ok());
+    #[cfg(any(test, feature = "failpoints"))]
+    if let Some(pool) = &pool {
+        crate::failpoint::REBUILD_POOL_THREADS.store(
+            pool.current_num_threads(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+    pool
+}
+
+/// Save a rebuilt graph in `dir` and open it, the one way every rebuild does.
+///
+/// On the rebuild's pool: opening encodes the segment's tier, and that encode
+/// fans out like the graph build. As a segment, never as an index: opening the
+/// directory as one would start a write-ahead log in it, published with the
+/// segment.
+fn save_and_open(
+    pool: Option<&rayon::ThreadPool>,
+    graph: &VamanaIndex,
+    dir: &Path,
+    versions: &[u64],
+    tier: QuantKind,
+    placement: Placement,
+) -> io::Result<Segment> {
+    save_segment(graph, dir, versions)?;
+    on_pool(pool, || {
+        open_segment(dir, tier, placement.mmap_tier, placement.mmap_graph, true)
+    })
+    .map(|(segment, _, _)| segment)
+}
+
+/// Run `f` on a rebuild's `pool`, or right here when it may take every core.
+fn on_pool<R: Send>(pool: Option<&rayon::ThreadPool>, f: impl FnOnce() -> R + Send) -> R {
+    match pool {
+        Some(pool) => pool.install(f),
+        None => f(),
     }
 }
 
@@ -2953,16 +2988,11 @@ impl RunMergeJob {
             Some(pb) => build_patched_graph(pb, vectors, ids, &base_origin, dim, &cfg),
             None => build_disk_graph(vectors, ids, dim, &cfg),
         };
-        let rebuilt = match consolidate_thread_cap(ConsolidatePace::Serving)
-            .and_then(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().ok())
-        {
-            Some(pool) => pool.install(build),
-            None => build(),
-        };
-        save_segment(&rebuilt, &dir, &versions)?;
-        // Open the merged run HERE (off-thread): the quant-tier build for the
-        // merged run happens now, not on the shard thread in finish.
-        let merged = DiskVamanaIndex::open_placed(&dir, tier, placement)?.base;
+        let pool = rebuild_pool(consolidate_thread_cap(ConsolidatePace::Serving));
+        let rebuilt = on_pool(pool.as_ref(), build);
+        // Opened HERE, off-thread: the quant-tier build for the merged run
+        // happens now, not on the shard thread in finish.
+        let merged = save_and_open(pool.as_ref(), &rebuilt, &dir, &versions, tier, placement)?;
         Ok(RunMergeBuilt {
             lease,
             vacuum_of,
@@ -3161,12 +3191,10 @@ impl FlushJob {
         // Always cautious: these two are O(runs) and short, and the window
         // they would open by taking the machine is not worth the seconds saved.
         let stop = &lease.superseded;
-        let rebuilt = match consolidate_thread_cap(ConsolidatePace::Serving)
-            .and_then(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().ok())
-        {
-            Some(pool) => pool.install(|| build_disk_graph_until(vectors, ids, dim, &cfg, stop)),
-            None => build_disk_graph_until(vectors, ids, dim, &cfg, stop),
-        };
+        let pool = rebuild_pool(consolidate_thread_cap(ConsolidatePace::Serving));
+        let rebuilt = on_pool(pool.as_ref(), || {
+            build_disk_graph_until(vectors, ids, dim, &cfg, stop)
+        });
         // Stopped: the fold that took these rows has published them, and
         // revoked this reservation.
         let Some(rebuilt) = rebuilt else {
@@ -3175,8 +3203,7 @@ impl FlushJob {
                 "flush stopped: a fold published its rows",
             ));
         };
-        save_segment(&rebuilt, &dir, &versions)?;
-        let run = DiskVamanaIndex::open_placed(&dir, tier, placement)?.base;
+        let run = save_and_open(pool.as_ref(), &rebuilt, &dir, &versions, tier, placement)?;
         Ok(FlushBuilt {
             lease,
             run,
@@ -3257,14 +3284,10 @@ impl DeletePatchJob {
         let cfg = disk_build_config(l_search);
         // Same rayon cap as the consolidate: keep a background patch from
         // starving the foreground of every core while it runs.
-        let patched = match consolidate_thread_cap(ConsolidatePace::Serving)
-            .and_then(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().ok())
-        {
-            Some(pool) => {
-                pool.install(|| patch_graph(vectors, ids, adj, &dead, medoid, dim, l_search, &cfg))
-            }
-            None => patch_graph(vectors, ids, adj, &dead, medoid, dim, l_search, &cfg),
-        };
+        let pool = rebuild_pool(consolidate_thread_cap(ConsolidatePace::Serving));
+        let patched = on_pool(pool.as_ref(), || {
+            patch_graph(vectors, ids, adj, &dead, medoid, dim, l_search, &cfg)
+        });
         // `patch_graph` keeps the survivors in old-row order, so filtering the
         // column the same way is what keeps the two aligned.
         let kept: Vec<u64> = versions
@@ -3273,12 +3296,9 @@ impl DeletePatchJob {
             .filter(|&(_, &d)| !d)
             .map(|(&v, _)| v)
             .collect();
-        save_segment(&patched, &tmp, &kept)?;
-        // Open the patched base HERE (off-thread): the O(live) tier rebuild
-        // happens off the shard thread, not in finish. The segment only, as
-        // the consolidate build does: no WAL in the staging.
-        let (base, _, _) =
-            open_segment(&tmp, tier, placement.mmap_tier, placement.mmap_graph, true)?;
+        // Opened HERE, off-thread: the O(live) tier rebuild happens off the
+        // shard thread, not in finish.
+        let base = save_and_open(pool.as_ref(), &patched, &tmp, &kept, tier, placement)?;
         Ok(DeletePatchBuilt {
             lease,
             base,

@@ -360,3 +360,15 @@ pub fn checkpoint(at: AtCheckpoint) {
         f(&at);
     }
 }
+
+/// Threads of the capped pool the last rebuild ran on, and of the pool the
+/// last parallel `TurboQuant` encode ran on: for a test that a rebuild's
+/// encode kept to its pool.
+#[cfg(any(test, feature = "failpoints"))]
+pub static REBUILD_POOL_THREADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// See [`REBUILD_POOL_THREADS`].
+#[cfg(any(test, feature = "failpoints"))]
+pub static TQ_ENCODE_POOL_THREADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
