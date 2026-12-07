@@ -245,6 +245,35 @@ async fn cold_reads_and_durable_writes_report_what_they_cost() {
         });
         let ((start, end, stats), samples) = tokio::join!(maintenance, requests);
 
+        // The same requests once the reclaim is over, on keys nothing else
+        // read: what this device takes to answer them with nothing else
+        // running. The reclaim's tail is judged against it, not against a
+        // figure that holds on one disk and not another. After, so the
+        // measured window sees the store exactly as before.
+        let alone = drive(Instant::now(), 60, 100.0, 4, |i| {
+            let v = &v;
+            async move {
+                let key = format!("k{:06}", (i as u32 * 2 + 1) % keys);
+                let read = matches!(v.get_uncached(key.as_bytes()).await, Ok(Some(_)));
+                let written = v
+                    .set(format!("b{i:06}").as_bytes(), VALUE, Durability::Kernel)
+                    .await
+                    .is_ok();
+                read && written
+            }
+        })
+        .await;
+        assert!(
+            alone.iter().all(|s| s.ok),
+            "a request failed with nothing else running"
+        );
+        let mut alone_ms: Vec<f64> = alone
+            .iter()
+            .map(|s| s.total().as_secs_f64() * 1e3)
+            .collect();
+        alone_ms.sort_by(f64::total_cmp);
+        let alone_p99 = alone_ms[((alone_ms.len() - 1) as f64 * 0.99).round() as usize];
+
         let misses = v.disk_reads() - reads_before;
         assert!(
             misses > 0,
@@ -268,7 +297,7 @@ async fn cold_reads_and_durable_writes_report_what_they_cost() {
         );
         println!(
             "cold read + durable write during: {during:?}\n  {}\n  after: {after:?}\n  \
-         misses={misses} reclaim={stats:?}",
+         misses={misses} reclaim={stats:?} alone_p99_ms={alone_p99}",
             split(&samples, window, Phase::During)
         );
         let Verdict::Measured { p99_ms, .. } = during else {
@@ -277,11 +306,13 @@ async fn cold_reads_and_durable_writes_report_what_they_cost() {
             }
             panic!("not enough requests landed in the reclaim's window: {during:?}");
         };
-        // A durable write waits for the device; the budget says how long a caller
-        // may be asked to wait for one while the store is also tidying itself.
+        // A durable write waits for the device, whatever the store does; what
+        // the reclaim may add is a bounded share of that wait, never a stall.
+        let budget = 3.0 * alone_p99 + 20.0;
         assert!(
-            p99_ms < 100.0,
-            "a cold read plus a durable write during a reclaim reached {p99_ms} ms at p99"
+            p99_ms < budget,
+            "a cold read plus a durable write during a reclaim reached {p99_ms} ms at p99, \
+             against {alone_p99} ms with nothing else running"
         );
         assert!(
             stats.reclaimed_bytes > 0,
