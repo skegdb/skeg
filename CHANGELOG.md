@@ -21,6 +21,9 @@ repository.
 - macOS: a new log segment no longer reserves its full size on disk, so conversion and verification no longer read hundreds of megabytes of unused space per segment. A full disk now surfaces at the write that needs the space, as `StorageFull`; stores stay compatible both ways with 0.8.0. ([#50](https://github.com/skegdb/skeg/pull/50), [@lupodevelop](https://github.com/lupodevelop))
 - macOS: the server no longer prints a jemalloc `background_thread` warning at every start. ([#53](https://github.com/skegdb/skeg/pull/53), [@GiuseppeSaluto](https://github.com/GiuseppeSaluto))
 - A clean shutdown now saves the log snapshot and the payload indexes, so a restart soon after a bulk load no longer replays the load and rebuilds the payload indexes from the log. ([#68](https://github.com/skegdb/skeg/pull/68), [@lupodevelop](https://github.com/lupodevelop))
+- A crash soon after a bulk load no longer makes the next start replay the load: a store that stops receiving writes saves its snapshot within seconds. ([#72](https://github.com/skegdb/skeg/pull/72), [@lupodevelop](https://github.com/lupodevelop))
+- Stopping the server right after a consolidate no longer waits for a flush whose rows the consolidate already took, and that flush is no longer logged as an error. ([#74](https://github.com/skegdb/skeg/pull/74), [@lupodevelop](https://github.com/lupodevelop))
+- A consolidate, flush, run merge or delete patch keeps to its thread cap for the whole job, and runs no longer carry an empty write-ahead log. ([#75](https://github.com/skegdb/skeg/pull/75), [@lupodevelop](https://github.com/lupodevelop))
 
 ## [0.8.0] - Medb
 
