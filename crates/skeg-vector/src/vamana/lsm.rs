@@ -29,7 +29,7 @@ enum VacuumRule {
     UnderPressure,
 }
 
-use super::format::{GRAPH_FILE, HEADER_LEN, save_segment};
+use super::format::{GRAPH_FILE, HEADER_LEN};
 use super::wal::{
     DELTA_LOG_FILE, DeltaWalFormat, DeltaWalOp, decode_wal, decode_wal_payload, write_framed_wal,
 };
@@ -71,16 +71,21 @@ impl DiskVamanaIndex {
         }
         let staging = BuildDirGuard::create(&self.dir, "flushing")?;
         let seq = self.run_seq;
-        let run_dir = self.dir.join(format!("run-{seq}"));
         self.run_seq += 1;
         let rebuilt = build_disk_graph(vectors, ids, self.dim, &disk_build_config(self.l_search));
-        save_segment(&rebuilt, &staging.path, &versions)?;
+        // Opened in the staging, as every rebuild opens what it built; the
+        // segment's files follow the publish's rename.
+        let run = super::save_and_open(
+            None,
+            &rebuilt,
+            &staging.path,
+            &versions,
+            self.tier,
+            self.placement,
+        )?;
         self.check_incarnation()?;
         self.publish_run(&staging.path, seq)?;
-        // Open the run with this index's tier and keep only its base segment; the
-        // rest of the opened index (an empty delta/WAL over the run dir) is dropped.
-        let run = Self::open_placed(&run_dir, self.tier, self.placement)?;
-        self.runs.push(run.base);
+        self.runs.push(run);
         self.run_dirs.push(seq);
         self.delta.clear();
         self.delta_ver.clear();

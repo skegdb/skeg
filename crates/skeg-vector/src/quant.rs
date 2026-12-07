@@ -1457,6 +1457,11 @@ impl QuantizedVectors {
             let mut buf: Vec<f32> = Vec::with_capacity(TQ_PAR_CHUNK_ROWS * dim);
             let flush = |buf: &[f32], codes_buf: &mut Vec<u8>, scales: &mut Vec<f32>| {
                 let rows = buf.len() / dim;
+                #[cfg(any(test, feature = "failpoints"))]
+                crate::failpoint::TQ_ENCODE_POOL_THREADS.store(
+                    rayon::current_num_threads(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
                 let out: Vec<(Vec<u8>, f32)> = (0..rows)
                     .into_par_iter()
                     .map(|j| {
