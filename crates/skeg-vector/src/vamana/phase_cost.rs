@@ -5144,7 +5144,15 @@ fn pct_ms(v: &[u64], p: f64) -> f64 {
 /// the wait in the latency but not in the service.
 #[test]
 fn the_cell_rejects_without_throttling_the_generator() {
-    let serve = |_: usize| std::thread::sleep(std::time::Duration::from_millis(5));
+    // What each call really took: a 5 ms sleep on a loaded machine sleeps far
+    // longer, and the service is judged against the work done, not the 5 ms
+    // asked for.
+    let work = std::sync::Mutex::new(Vec::<u64>::new());
+    let serve = |_: usize| {
+        let at = std::time::Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        work.lock().unwrap().push(at.elapsed().as_nanos() as u64);
+    };
     let c = run_cell(
         400.0,
         1,
@@ -5180,10 +5188,15 @@ fn the_cell_rejects_without_throttling_the_generator() {
         pct_ms(&c.lag, 0.5),
         pct_ms(&c.lag, 0.99)
     );
+    // The service is the work and not the wait: its median is the work's,
+    // give or take the measuring, while every queued request waited a
+    // whole service or more on top.
+    let mut work = work.into_inner().unwrap();
+    work.sort_unstable();
+    let (service, done) = (pct_ms(&c.svc, 0.5), pct_ms(&work, 0.5));
     assert!(
-        pct_ms(&c.svc, 0.5) >= 4.0 && pct_ms(&c.svc, 0.5) < 20.0,
-        "service {:.2} ms",
-        pct_ms(&c.svc, 0.5)
+        service >= done && service < done + 2.0,
+        "service {service:.2} ms against {done:.2} ms of work per call"
     );
     assert!(
         pct_ms(&c.lat, 0.99) > pct_ms(&c.svc, 0.99),
