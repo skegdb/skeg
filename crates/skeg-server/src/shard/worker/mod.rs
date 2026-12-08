@@ -911,10 +911,15 @@ pub(super) fn run_shard(
                     // Built, measured and dropped unpolled: nothing of it runs.
                     std::mem::size_of_val(&make_task(probe, permit))
                 };
-                // A process serves one store, its shards' paths a byte apart at
-                // most: the longest. A test's process starts many stores, and
-                // expects the last one's.
-                let credit = admitted_bytes(task_bytes) + dir.as_os_str().len() as u64;
+                // The task's own bytes, the copy of the shard's directory it
+                // takes, and the reply's block while the task holds its end:
+                // the caller's promise for that block goes with the caller,
+                // which may finish first. A process serves one store, its
+                // shards' paths a byte apart at most: the longest. A test's
+                // process starts many stores, and expects the last one's.
+                let credit = admitted_bytes(task_bytes)
+                    + dir.as_os_str().len() as u64
+                    + crate::shard::reply_bytes();
                 #[cfg(not(test))]
                 TASK_CREDIT.fetch_max(credit, std::sync::atomic::Ordering::Relaxed);
                 #[cfg(test)]
@@ -977,10 +982,7 @@ pub(super) fn run_shard(
                             ),
                             std::sync::atomic::Ordering::AcqRel,
                         );
-                        // And the copy of the shard's directory the task takes.
-                        match memory
-                            .try_reserve(admitted_bytes(task_bytes) + dir.as_os_str().len() as u64)
-                        {
+                        match memory.try_reserve(credit) {
                             Ok(credit) => Some(credit),
                             Err(e) => {
                                 let _ = msg.reply.send(ShardResp::Refused(
