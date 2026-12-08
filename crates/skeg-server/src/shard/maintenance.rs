@@ -356,7 +356,10 @@ async fn maintenance_tick_admitted(
                     "flush",
                     shard_id,
                     wait,
-                    super::VectorBackend::flush_begin,
+                    |b| {
+                        let cap = super::flush_rows_cap(b.dim());
+                        b.flush_begin_at_most(cap)
+                    },
                     move |job| job.build(&d),
                     super::VectorBackend::flush_finish,
                 )
