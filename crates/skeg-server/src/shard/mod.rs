@@ -205,6 +205,8 @@ pub(crate) use vector::tests::write_legacy_registry_named;
 pub use vector::{ProbeCost, SearchExplain};
 mod vindex;
 mod worker;
+#[cfg(test)]
+pub(crate) use worker::serving;
 mod writable;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
