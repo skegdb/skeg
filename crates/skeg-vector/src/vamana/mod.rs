@@ -2552,49 +2552,15 @@ impl ConsolidateJob {
         } = self;
         let tmp = staging.start(index_dir)?.to_path_buf();
         let base_file = seg_files[0].try_clone()?;
-        // Assemble the survivor set in id order (near-neighbours land at nearby
-        // rows so the re-rank stays cache-local). Reads happen HERE, off-thread:
-        // delta from RAM, base/run survivors from the duped `vectors.bin` fds.
-        enum Src {
-            Delta(usize),
-            Seg(usize, u32),
-        }
-        let total = delta_ids.len() + survivors.len();
-        let mut items: Vec<(u64, Src, u64)> = Vec::with_capacity(total);
-        for (i, &id) in delta_ids.iter().enumerate() {
-            items.push((id, Src::Delta(i), delta_versions[i]));
-        }
-        for (id, seg, row, version) in survivors {
-            items.push((id, Src::Seg(seg, row), version));
-        }
-        items.sort_unstable_by_key(|&(id, _, _)| id);
-        let mut vectors: Vec<f32> = Vec::with_capacity(total * dim);
-        let mut ids: Vec<u64> = Vec::with_capacity(total);
-        let mut versions: Vec<u64> = Vec::with_capacity(total);
-        // Per new row: the OLD base row it came from, or `u32::MAX` for a row
-        // that is new to the base (delta or run). This is what lets the patched
-        // route tell "keep your edges" from "insert yourself".
-        let mut base_origin: Vec<u32> = Vec::with_capacity(total);
-        let mut buf = vec![0u8; dim * 4];
-        for (id, src, version) in items {
-            match src {
-                Src::Delta(i) => {
-                    vectors.extend_from_slice(&delta_vectors[i * dim..(i + 1) * dim]);
-                    base_origin.push(u32::MAX);
-                }
-                Src::Seg(seg, row) => {
-                    let off = HEADER_LEN as u64 + u64::from(row) * dim as u64 * 4;
-                    seg_files[seg].read_exact_at(&mut buf, off)?;
-                    vectors.extend(
-                        buf.chunks_exact(4)
-                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
-                    );
-                    base_origin.push(if seg == 0 { row } else { u32::MAX });
-                }
-            }
-            ids.push(id);
-            versions.push(version);
-        }
+        let (vectors, ids, versions, base_origin) = assemble_fold_rows(
+            delta_vectors,
+            &delta_ids,
+            &delta_versions,
+            survivors,
+            &seg_files,
+            dim,
+        )?;
+        drop((delta_ids, delta_versions));
         let t_read = phase_start.elapsed();
         let cfg = disk_build_config(l_search);
         // Cap the build's rayon parallelism. The consolidate runs off the request
@@ -2647,6 +2613,63 @@ impl ConsolidateJob {
             patched: was_patched,
         })
     }
+}
+
+/// The rows a fold builds from, in id order (near neighbours land at nearby
+/// rows, so the re-rank stays cache-local): the delta's from the copy the
+/// fold's begin took, the base's and runs' read from their `vectors.bin`.
+/// Returns the vectors, ids, versions, and for each row the base row it came
+/// from (`u32::MAX` for a row new to the base).
+///
+/// Takes the delta copy by value, so it is freed when this returns: the graph
+/// build that follows holds the assembled rows for the rest of the fold, and
+/// the delta itself stays in memory, served, until the fold's finish.
+fn assemble_fold_rows(
+    delta_vectors: Vec<f32>,
+    delta_ids: &[u64],
+    delta_versions: &[u64],
+    survivors: Vec<(u64, usize, u32, u64)>,
+    seg_files: &[File],
+    dim: usize,
+) -> io::Result<(Vec<f32>, Vec<u64>, Vec<u64>, Vec<u32>)> {
+    enum Src {
+        Delta(usize),
+        Seg(usize, u32),
+    }
+    let total = delta_ids.len() + survivors.len();
+    let mut items: Vec<(u64, Src, u64)> = Vec::with_capacity(total);
+    for (i, &id) in delta_ids.iter().enumerate() {
+        items.push((id, Src::Delta(i), delta_versions[i]));
+    }
+    for (id, seg, row, version) in survivors {
+        items.push((id, Src::Seg(seg, row), version));
+    }
+    items.sort_unstable_by_key(|&(id, _, _)| id);
+    let mut vectors: Vec<f32> = Vec::with_capacity(total * dim);
+    let mut ids: Vec<u64> = Vec::with_capacity(total);
+    let mut versions: Vec<u64> = Vec::with_capacity(total);
+    let mut base_origin: Vec<u32> = Vec::with_capacity(total);
+    let mut buf = vec![0u8; dim * 4];
+    for (id, src, version) in items {
+        match src {
+            Src::Delta(i) => {
+                vectors.extend_from_slice(&delta_vectors[i * dim..(i + 1) * dim]);
+                base_origin.push(u32::MAX);
+            }
+            Src::Seg(seg, row) => {
+                let off = HEADER_LEN as u64 + u64::from(row) * dim as u64 * 4;
+                seg_files[seg].read_exact_at(&mut buf, off)?;
+                vectors.extend(
+                    buf.chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                );
+                base_origin.push(if seg == 0 { row } else { u32::MAX });
+            }
+        }
+        ids.push(id);
+        versions.push(version);
+    }
+    Ok((vectors, ids, versions, base_origin))
 }
 
 /// The pool a rebuild runs on: `cap` threads, or `None` for every core.
