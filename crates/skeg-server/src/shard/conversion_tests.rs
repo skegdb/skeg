@@ -2443,7 +2443,19 @@ fn a_request_s_task_is_covered_from_before_it_is_spawned() {
         std::time::Duration::from_secs(30),
     );
     let ask = || ShardReq::VindexExists { name: "r".into() };
+    let idle = budget.reserved();
     rt.block_on(s.call_for_test(0, ask())).unwrap();
+    // The warming request is answered before its task lets its credit go: a
+    // release inside the watch, of credit whose memory went before it, would
+    // read as a deficit. Watched once it has all come back.
+    let settled = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while budget.reserved() != idle {
+        assert!(
+            std::time::Instant::now() < settled,
+            "the warming request kept its credit"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     // Built before the watch: a request's own fields are its caller's to
     // charge, not the task's.
     let asked = ask();
