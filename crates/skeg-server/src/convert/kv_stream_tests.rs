@@ -247,6 +247,12 @@ fn a_value_read_then_its_write_refused_stays_covered_and_is_not_sent() {
         let governor = budget.governor();
         let s =
             ShardSet::open_for_conversion(dest.path(), 1, false, Arc::clone(&governor)).unwrap();
+        // The worker's own startup is not the write's: watched only once it
+        // serves.
+        crate::shard::serving::wait(
+            &[dest.path().join("shard-0")],
+            std::time::Duration::from_secs(30),
+        );
         let stats = KvStats::default();
         budget
             .asks()

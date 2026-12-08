@@ -109,7 +109,7 @@ pub(in crate::shard) static TASK_CREDIT: std::sync::atomic::AtomicU64 =
 /// and entered its request loop, past what it allocates once after its
 /// readiness. A test that watches allocations waits here, not on a timer.
 #[cfg(test)]
-pub(in crate::shard) mod serving {
+pub(crate) mod serving {
     use std::path::{Path, PathBuf};
     use std::sync::{Condvar, Mutex};
 
@@ -140,7 +140,7 @@ pub(in crate::shard) mod serving {
     /// # Panics
     ///
     /// If one has not within `bound`: a shard that never starts.
-    pub(in crate::shard) fn wait(dirs: &[PathBuf], bound: std::time::Duration) {
+    pub(crate) fn wait(dirs: &[PathBuf], bound: std::time::Duration) {
         let deadline = std::time::Instant::now() + bound;
         let mut seen = ENTERED
             .0
