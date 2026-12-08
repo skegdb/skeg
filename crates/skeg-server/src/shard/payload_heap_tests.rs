@@ -682,20 +682,18 @@ fn the_row_list_goes_before_its_credit() {
 
 /// A rebuild dropped after its private payload is built, before
 /// publication, frees that payload before its credit goes back. Unlike a rebuild dropped
-/// half-way, there is accumulated payload heap to destroy.
+/// half-way, there is accumulated payload heap to destroy. Judged at two
+/// sizes, as its siblings are: a payload that outlives its credit grows with
+/// the rows, the process's own allocations around it do not.
 #[test]
 fn a_built_private_rebuild_frees_heap_before_returning_credit() {
-    if child_size().is_none() {
-        let d = deficit_in_child(
+    let Some(rows) = child_size() else {
+        return does_not_grow(
             "a_built_private_rebuild_frees_heap_before_returning_credit",
-            4000,
+            2_000,
+            8_000,
         );
-        assert!(
-            d <= NOISE,
-            "built private payload outlived its credit: deficit {d}"
-        );
-        return;
-    }
+    };
     let memory = crate::memory::MemoryGovernor::unlimited_for_tests();
     let m = memory.clone();
     let dir = tempfile::TempDir::new().unwrap();
@@ -705,7 +703,7 @@ fn a_built_private_rebuild_frees_heap_before_returning_credit() {
         // cannot mask the private payload's release ordering.
         let fixture = crate::memory::MemoryGovernor::unlimited_for_tests();
         let vlog = VLog::open(path.as_path()).await.unwrap();
-        let entry = cold_entry(&vlog, &fixture, 4000, 0).await;
+        let entry = cold_entry(&vlog, &fixture, rows, 0).await;
         // Reopened, so the reads read (see L2): served from the write-through
         // cache, every value read is promoted to a shared `Bytes` once, and
         // that header stays with the cache's entry, not with the rebuild.
