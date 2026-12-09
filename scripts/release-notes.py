@@ -25,7 +25,9 @@ import subprocess
 import sys
 
 MAX_BODY = 125000  # GitHub's limit for a release body, in characters
-LOGO = "assets/skeg-logo.png"
+# The README's logo: the colour one on a dark theme, the black one elsewhere.
+LOGO_DARK = "assets/skeg-logo-color.svg"
+LOGO_LIGHT = "assets/skeg-logo-black.svg"
 
 
 class Refused(Exception):
@@ -104,7 +106,10 @@ def contributors(repo, since, until):
 
 def render(body, repo, ref, contributors, changelog_ref):
     parts = [
-        f'<p align="center"><img src="https://raw.githubusercontent.com/{repo}/{ref}/{LOGO}" alt="Skeg" width="160"></p>',
+        f'<p align="center"><picture>'
+        f'<source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/{repo}/{ref}/{LOGO_DARK}">'
+        f'<img src="https://raw.githubusercontent.com/{repo}/{ref}/{LOGO_LIGHT}" alt="Skeg" width="320">'
+        f'</picture></p>',
         body,
     ]
     if contributors:

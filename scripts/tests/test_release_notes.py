@@ -3,6 +3,7 @@
 
 import importlib.util
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -120,9 +121,25 @@ class RenderTests(unittest.TestCase):
 
     def test_the_logo_and_the_links_are_pinned_to_the_released_ref(self):
         text = self.render()
-        self.assertIn("https://raw.githubusercontent.com/skegdb/skeg/v0.8.0/assets/skeg-logo.png", text)
+        prefix = "https://raw.githubusercontent.com/skegdb/skeg/v0.8.0/"
+        logos = re.findall(r'(?:src|srcset)="([^"]+)"', text)
+        self.assertTrue(logos)
+        for url in logos:
+            self.assertTrue(url.startswith(prefix), url)
         self.assertIn("https://github.com/skegdb/skeg/blob/v0.8.0/CHANGELOG.md", text)
         self.assertNotIn("/main/", text)
+
+    def test_the_logo_is_the_readme_s(self):
+        # Both themes' files, as the README shows them, and each in the repository.
+        repo = SCRIPTS.parent
+        readme = (repo / "README.md").read_text()
+        shown = re.findall(r'(?:src|srcset)="(assets/[^"]+)"', readme)
+        self.assertTrue(shown)
+        text = self.render()
+        released = [u.split("/v0.8.0/", 1)[1] for u in re.findall(r'(?:src|srcset)="([^"]+)"', text)]
+        self.assertEqual(released, shown)
+        for path in released:
+            self.assertTrue((repo / path).is_file(), path)
 
     def test_the_body_comes_before_the_thanks(self):
         text = self.render()
