@@ -904,8 +904,34 @@ const WRITE_JITTER: i64 = 160 << 10;
 /// run, by some 330 KB, on either side. A copy the write holds is there in
 /// every repeat, so the least of them keeps it; the reopen stays in it only
 /// if every repeat catches it, which on macOS, where one run in two does, is
-/// one in 128.
-const WRITE_REPEATS: usize = 7;
+/// one in 2048. At ten thousand rows the repeats spread over some 400 KB on
+/// Linux, near a copy's size: the more of them, the steadier their least.
+const WRITE_REPEATS: usize = 11;
+/// How far below the median of its repeats the destination's measurement
+/// may fall and still be one of them. Now and then a phase's heap is read
+/// from a start taken while something of the run before it was still live,
+/// and reads up to 1.3 MB low; the repeats otherwise sit within some 150 KB
+/// of one another, or 330 KB above with the reopen. A copy the write holds
+/// raises every repeat of its size, the median with them.
+const WRITE_LOW_READ: i64 = 500 << 10;
+
+/// The least of `heaps` once those read low ([`WRITE_LOW_READ`]) are set
+/// aside; most of them are kept.
+fn least_read(mut heaps: Vec<i64>, what: &str) -> i64 {
+    heaps.sort_unstable();
+    let median = heaps[heaps.len() / 2];
+    let kept: Vec<i64> = heaps
+        .iter()
+        .copied()
+        .filter(|h| *h >= median - WRITE_LOW_READ)
+        .collect();
+    assert!(
+        kept.len() > heaps.len() / 2,
+        "{what}: most repeats read low: {heaps:?}"
+    );
+    kept[0]
+}
+
 /// The runs of the routed write's watch: the sorts small, so that both
 /// sizes spill, at ten times the rows; and the sorts as a conversion has
 /// them, measured.
@@ -1034,10 +1060,7 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
                 };
                 let (rows, heap) = (f("rows="), f("heap_peak="));
                 alone_runs += 1;
-                alone
-                    .entry(rows)
-                    .and_modify(|least: &mut i64| *least = (*least).min(heap))
-                    .or_insert(heap);
+                alone.entry(rows).or_insert_with(Vec::new).push(heap);
             }
             if let Some(at) = l.find("convert-phase name=write-routed-emit ") {
                 emitted.push(
@@ -1078,6 +1101,10 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
             "{stdout}\n{stderr}"
         );
         assert_eq!(alone_runs, small_runs * WRITE_REPEATS, "{stderr}");
+        let alone: std::collections::BTreeMap<i64, i64> = alone
+            .into_iter()
+            .map(|(rows, heaps)| (rows, least_read(heaps, &format!("alone at {rows}"))))
+            .collect();
         let (small, large) = (WRITE_RUNS[0].1 as i64, WRITE_RUNS[1].1 as i64);
         let grown = alone[&large] - alone[&small];
         assert!(
@@ -1096,13 +1123,25 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
             assert_eq!(field(l, "deficit"), 0, "{l}");
             assert_eq!(field(l, "reserved"), 0, "{l}");
         }
+        // The emission's low reads carry their sign: the vectors' phase they
+        // fall in rose no higher than the verdict's heap, so it saw no write.
+        // A copy the write holds raises that phase, so such a repeat cannot
+        // be one that holds it. Most of the repeats are kept.
         let least_emitted = |rows: i64| -> i64 {
-            let heaps: Vec<i64> = lines
+            let runs: Vec<&String> = lines
                 .iter()
                 .filter(|l| l.contains("sorts=small ") && field(l, "rows") == rows)
+                .collect();
+            assert_eq!(runs.len(), WRITE_REPEATS, "{rows}: {lines:?}");
+            let heaps: Vec<i64> = runs
+                .iter()
+                .filter(|l| field(l, "vectors_heap") > field(l, "verdict_heap"))
                 .map(|l| field(l, "emit_heap"))
                 .collect();
-            assert_eq!(heaps.len(), WRITE_REPEATS, "{rows}: {lines:?}");
+            assert!(
+                heaps.len() > WRITE_REPEATS / 2,
+                "{rows}: most repeats saw no write: {lines:?}"
+            );
             heaps.into_iter().min().unwrap()
         };
         let small = [least_emitted(small), least_emitted(large)];
