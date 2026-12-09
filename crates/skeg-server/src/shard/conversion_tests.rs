@@ -2627,44 +2627,45 @@ fn reply_after_the_reap(test: &str, take: bool) {
     };
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
-    // An attempt the shard answers within the caller's first poll holds
-    // nothing back and shows nothing: another is made, a bounded number. On a
-    // loaded host the caller is often descheduled between its send and its
-    // wait, long enough for the answer.
-    let mut seen = None;
-    for _ in 0..100 {
-        // The warm-up's, or the last attempt's, task reaped and its credit
-        // back before the watch.
-        settled();
-        // The test's own box around the call, made before the watch: not the
-        // caller's to charge.
-        let mut call = Box::pin(s.call_for_test(0, ask()));
-        let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
-        if call.as_mut().poll(&mut cx).is_ready() {
-            let _ = watch.finish();
-            continue;
-        }
-        // Held back until the shard has answered and reaped the task: every
-        // credit but the caller's own is back.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while governor.reserved_bytes() > super::reply_bytes() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the shard never reaped the request"
-            );
-            std::thread::yield_now();
-        }
-        if take {
-            let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut cx) else {
-                panic!("not answered after the reap")
-            };
-            answer.unwrap();
-        }
-        drop(call);
-        seen = Some(watch.finish());
-        break;
+    // The warm-up's task reaped and its credit back before the watch.
+    settled();
+    // A call's steps, as `call_via` takes them, with the caller's wait for
+    // its answer held back until the shard has answered and reaped the task:
+    // a call polled whole may find its answer already there.
+    // The request itself is the caller's, made before the watch as a caller
+    // makes it before the call.
+    let req = ask();
+    let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
+    let req = s.admit(req).unwrap();
+    let (tx, mut reply) = s.reply_channel(&req).unwrap();
+    let sender = s.sender(0).unwrap();
+    {
+        // Pinned on the stack: nothing of the test's own on the heap.
+        let send = std::pin::pin!(sender.send(super::ShardMsg::new(req, tx)));
+        let std::task::Poll::Ready(sent) = send.poll(&mut cx) else {
+            panic!("the shard's inbox is full")
+        };
+        sent.unwrap();
     }
-    let seen = seen.expect("every attempt was answered within its first poll");
+    // Every credit but the caller's own is back.
+    let own = reply._credit.as_ref().map_or(0, |c| c.bytes());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while governor.reserved_bytes() != own {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the shard never reaped the request"
+        );
+        std::thread::yield_now();
+    }
+    if take {
+        let std::task::Poll::Ready(answer) = std::pin::Pin::new(&mut reply).poll(&mut cx) else {
+            panic!("not answered after the reap")
+        };
+        answer.unwrap();
+    }
+    drop(reply);
+    drop(sender);
+    let seen = watch.finish();
     rt.block_on(s.shutdown()).unwrap();
     println!("REPLY-WATCH deficit={}", seen.deficit);
 }
