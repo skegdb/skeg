@@ -2628,9 +2628,11 @@ fn reply_after_the_reap(test: &str, take: bool) {
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
     // An attempt the shard answers within the caller's first poll holds
-    // nothing back and shows nothing: another is made, a bounded number.
+    // nothing back and shows nothing: another is made, a bounded number. On a
+    // loaded host the caller is often descheduled between its send and its
+    // wait, long enough for the answer.
     let mut seen = None;
-    for _ in 0..10 {
+    for _ in 0..100 {
         // The warm-up's, or the last attempt's, task reaped and its credit
         // back before the watch.
         settled();
