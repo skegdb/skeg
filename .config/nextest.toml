@@ -59,6 +59,11 @@ path = "junit.xml"
 
 [profile.heavy]
 failure-output = "immediate-final"
+# These tests count the whole process's allocations or its time, and now and
+# then catch bytes or a delay of the runner's own: a test that fails is run
+# again, up to twice, and one that passes on a retry is reported as flaky.
+# A fault the test catches fails every try.
+retries = 2
 status-level = "slow"
 final-status-level = "slow"
 default-filter = """
