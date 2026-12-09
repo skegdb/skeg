@@ -222,14 +222,17 @@ async fn repeated_accept_errors_back_off_and_a_shutdown_ends_the_wait() {
     let faults = vec![libc::EMFILE; 100_000];
     let srv = Running::start(&ingress, &faults).await;
     let key = srv.key();
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // The waits double from 1 ms to the 1 s cap, which the eleventh failure
+    // starts at about 1 s in: stopped at 1.3 s, waiting it out takes some
+    // 700 ms more, well past what a stop costs on a loaded host.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
     let attempts = accept_attempts(&key);
-    assert!(attempts >= 5, "{attempts} accepts in 600 ms: not retried");
-    assert!(attempts <= 13, "{attempts} accepts in 600 ms: no backoff");
+    assert!(attempts >= 8, "{attempts} accepts in 1.3 s: not retried");
+    assert!(attempts <= 14, "{attempts} accepts in 1.3 s: no backoff");
     let start = Instant::now();
     srv.stop().await.expect("a run stopped while backing off");
     assert!(
-        start.elapsed() < Duration::from_millis(200),
+        start.elapsed() < Duration::from_millis(500),
         "the shutdown waited out the backoff: {:?}",
         start.elapsed()
     );
