@@ -2759,6 +2759,17 @@ pub fn serving_threads() -> Option<usize> {
     consolidate_thread_cap(ConsolidatePace::Serving)
 }
 
+/// The rebuild threads the operator set, as a cap: `None` when unset, 0, or
+/// at or past the cores, none of which caps anything.
+pub fn configured_thread_cap() -> Option<usize> {
+    let avail = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    configured_cap(consolidate_threads(), avail)
+}
+
+fn configured_cap(threads: Option<usize>, avail: usize) -> Option<usize> {
+    threads.filter(|&n| n >= 1 && n < avail)
+}
+
 /// Rayon thread cap for a rebuild, or `None` to use every core. An idle one
 /// takes every core; a serving one [`consolidate_threads`].
 fn consolidate_thread_cap(pace: ConsolidatePace) -> Option<usize> {
@@ -2783,6 +2794,19 @@ fn serving_thread_cap(threads: Option<usize>, avail: usize) -> Option<usize> {
 #[cfg(test)]
 mod thread_cap_tests {
     use super::serving_thread_cap as cap;
+
+    /// Only a count from one to below the cores is the operator's cap: unset,
+    /// 0 and every core or more cap nothing, `auto` included.
+    #[test]
+    fn a_configured_count_caps_only_between_one_and_the_cores() {
+        use super::configured_cap as set;
+        assert_eq!(set(None, 8), None);
+        assert_eq!(set(Some(0), 8), None);
+        assert_eq!(set(Some(1), 8), Some(1));
+        assert_eq!(set(Some(7), 8), Some(7));
+        assert_eq!(set(Some(8), 8), None);
+        assert_eq!(set(Some(9), 8), None);
+    }
 
     #[test]
     fn auto_takes_a_quarter_and_zero_or_every_core_is_no_cap() {
