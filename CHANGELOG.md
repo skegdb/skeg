@@ -13,11 +13,11 @@ repository.
 
 ### Changed
 
-- `SKEG.VINDEX.CONSOLIDATE` builds on the cores that searches leave free instead of a fixed quarter of them, so a consolidate after a bulk load finishes sooner; maintenance folds follow the same rule. ([#56](https://github.com/skegdb/skeg/pull/56), [@lupodevelop](https://github.com/lupodevelop))
+- `SKEG.VINDEX.CONSOLIDATE` builds on the cores that searches leave free instead of a fixed quarter of them, so a consolidate after a bulk load finishes sooner; maintenance folds follow the same rule. A count set in `maintenance.consolidate_threads` still caps both. ([#56](https://github.com/skegdb/skeg/pull/56), [@lupodevelop](https://github.com/lupodevelop))
 - Writes that ask for no sync, such as the payloads of `SKEG.VMSET`, no longer wait for the group-commit timer; ingest with payloads from one client is back to the 0.7.2 rate. ([#60](https://github.com/skegdb/skeg/pull/60), [@lupodevelop](https://github.com/lupodevelop))
 - Opening a segment, at start and after every flush or fold, no longer holds a second copy of the graph on the heap, which lowers peak memory in every memory profile. ([#63](https://github.com/skegdb/skeg/pull/63), [#65](https://github.com/skegdb/skeg/pull/65), [@lupodevelop](https://github.com/lupodevelop))
 - Ingest from several clients at once is faster: writes to different ids no longer wait on each other, and small writes that ask for no sync skip a thread hand-off. ([#69](https://github.com/skegdb/skeg/pull/69), [@lupodevelop](https://github.com/lupodevelop))
-- A bulk load keeps each flush to a bounded number of rows, and a fold frees its copy of the new rows before it builds the graph, which lowers peak memory during and after a large load. ([#79](https://github.com/skegdb/skeg/pull/79), [@lupodevelop](https://github.com/lupodevelop))
+- A fold frees its copy of the new rows before it builds the graph, which lowers peak memory during and after a large load. ([#79](https://github.com/skegdb/skeg/pull/79), [@lupodevelop](https://github.com/lupodevelop))
 
 ### Fixed
 
