@@ -26,12 +26,18 @@ fn load(peak_nanos: u64) -> held::Load {
         serving: SERVING,
         folds: FOLDS,
         peak_nanos,
+        limit: None,
     }
 }
 
 /// The threads each shard's graph build ran on, one consolidate of a
 /// two-shard store whose window's busiest second held `peak` of search CPU.
 async fn built_on(peak: u64) -> Vec<usize> {
+    built_under(load(peak)).await
+}
+
+/// [`built_on`] on the machine `load` holds.
+async fn built_under(load: held::Load) -> Vec<usize> {
     let dir = tempfile::TempDir::new().unwrap();
     let s = ShardSet::open(dir.path(), 2).unwrap();
     s.vindex_create("bulk", 4, 1, 1).await.unwrap();
@@ -57,7 +63,7 @@ async fn built_on(peak: u64) -> Vec<usize> {
             }
         })
     };
-    let held = held::hold(dir.path(), load(peak));
+    let held = held::hold(dir.path(), load);
     s.vindex_consolidate("bulk").await.unwrap();
     drop((hook, held));
     s.shutdown().await.unwrap();
@@ -87,6 +93,31 @@ async fn an_explicit_consolidate_takes_what_the_searches_leave() {
         built_on(0).await,
         vec![rayon::current_num_threads(); 2],
         "no search: no cap, the global pool"
+    );
+}
+
+/// An operator's `consolidate_threads` caps an explicit consolidate, which
+/// the searches alone would size past it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_explicit_consolidate_keeps_to_the_operator_s_count() {
+    let limit = 2;
+    assert!(
+        expected(SEC, true) > limit,
+        "the searches alone size past it"
+    );
+    let held = held::Load {
+        limit: Some(limit),
+        ..load(SEC)
+    };
+    assert_eq!(built_under(held).await, vec![limit; 2]);
+    let idle = held::Load {
+        limit: Some(limit),
+        ..load(0)
+    };
+    assert_eq!(
+        built_under(idle).await,
+        vec![limit; 2],
+        "no search: still the count"
     );
 }
 
