@@ -172,6 +172,10 @@ fn bound_centroid(centroid: &mut [f32]) {
     }
 }
 
+/// The parts k-means sums its sample in, whatever the pool: one partial sum
+/// of every centroid each.
+const KMEANS_PARTS: usize = 16;
+
 impl IvfRouter {
     /// A sensible cell count for `n` vectors: ~√n, clamped to [64, 65536].
     #[must_use]
@@ -203,37 +207,36 @@ impl IvfRouter {
             bound_centroid(&mut cent[c * dim..c * dim + dim]);
         }
         for _ in 0..iters {
-            // Parallel assign+accumulate over the sample.
-            let (sums, counts) = (0..sample)
+            // Parallel assign+accumulate over the sample, in a fixed number of
+            // parts summed in order: float sums that followed the pool's split
+            // would give another router on another pool.
+            let part = sample.div_ceil(KMEANS_PARTS);
+            let partial: Vec<(Vec<f32>, Vec<u32>)> = (0..KMEANS_PARTS)
                 .into_par_iter()
-                .map(|si| {
-                    let r = (si * sstep) % n as usize;
-                    let c = nearest(&cent, n_cells, dim, vec_at(r));
-                    (c, r)
-                })
-                .fold(
-                    || (vec![0.0f32; n_cells * dim], vec![0u32; n_cells]),
-                    |(mut s, mut cnt), (c, r)| {
-                        let v = vec_at(r);
+                .map(|p| {
+                    let mut s = vec![0.0f32; n_cells * dim];
+                    let mut cnt = vec![0u32; n_cells];
+                    for si in (p * part).min(sample)..((p + 1) * part).min(sample) {
+                        let v = vec_at((si * sstep) % n as usize);
+                        let c = nearest(&cent, n_cells, dim, v);
                         for j in 0..dim {
                             s[c * dim + j] += v[j];
                         }
                         cnt[c] += 1;
-                        (s, cnt)
-                    },
-                )
-                .reduce(
-                    || (vec![0.0f32; n_cells * dim], vec![0u32; n_cells]),
-                    |(mut sa, mut ca), (sb, cb)| {
-                        for i in 0..n_cells * dim {
-                            sa[i] += sb[i];
-                        }
-                        for c in 0..n_cells {
-                            ca[c] += cb[c];
-                        }
-                        (sa, ca)
-                    },
-                );
+                    }
+                    (s, cnt)
+                })
+                .collect();
+            let mut sums = vec![0.0f32; n_cells * dim];
+            let mut counts = vec![0u32; n_cells];
+            for (s, cnt) in partial {
+                for i in 0..n_cells * dim {
+                    sums[i] += s[i];
+                }
+                for c in 0..n_cells {
+                    counts[c] += cnt[c];
+                }
+            }
             for c in 0..n_cells {
                 if counts[c] > 0 {
                     let inv = 1.0 / counts[c] as f32;
