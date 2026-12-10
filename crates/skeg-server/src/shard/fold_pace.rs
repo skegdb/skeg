@@ -6,7 +6,7 @@
 //! starts. An explicit `VINDEX.CONSOLIDATE` passes its writes as quiet: an
 //! operator asked for the fold, usually right after the load it folds.
 
-use skeg_vector::fold_load::{SearchWindow, threads};
+use skeg_vector::fold_load::{SearchWindow, threads, within};
 
 static SEARCH_CPU: SearchWindow = SearchWindow::new();
 
@@ -50,24 +50,28 @@ pub(crate) fn search_cpu_spent() -> u64 {
     SPENT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The thread cap of a fold of the index in `vdir` starting now.
+/// The thread cap of a fold of the index in `vdir` starting now, never past
+/// the operator's `consolidate_threads`.
 pub(crate) fn fold_threads(vdir: &std::path::Path, writes_quiet: bool) -> Option<usize> {
-    let avail = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
-    let serving = skeg_vector::serving_threads();
+    let machine = || {
+        (
+            std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get),
+            SEARCH_CPU.peak_at(now_secs()),
+            skeg_vector::serving_threads(),
+            super::fold_concurrency(),
+            skeg_vector::configured_thread_cap(),
+        )
+    };
     #[cfg(test)]
-    if let Some(h) = held::held_for(vdir) {
-        return threads(h.cores, h.peak_nanos, writes_quiet, h.serving, h.folds);
-    }
+    let (cores, peak, serving, folds, limit) = held::held_for(vdir).map_or_else(machine, |h| {
+        (h.cores, h.peak_nanos, h.serving, h.folds, h.limit)
+    });
     #[cfg(not(test))]
-    let _ = vdir;
-    let peak = SEARCH_CPU.peak_at(now_secs());
-    threads(
-        avail,
-        peak,
-        writes_quiet,
-        serving,
-        super::fold_concurrency(),
-    )
+    let (cores, peak, serving, folds, limit) = {
+        let _ = vdir;
+        machine()
+    };
+    within(threads(cores, peak, writes_quiet, serving, folds), limit)
 }
 
 /// A machine and the busiest second of its window, held for the indexes
@@ -86,6 +90,8 @@ pub(crate) mod held {
         pub(crate) serving: Option<usize>,
         pub(crate) folds: usize,
         pub(crate) peak_nanos: u64,
+        /// The operator's `consolidate_threads`, as a cap.
+        pub(crate) limit: Option<usize>,
     }
 
     static HELD: Mutex<Vec<(u64, PathBuf, Load)>> = Mutex::new(Vec::new());

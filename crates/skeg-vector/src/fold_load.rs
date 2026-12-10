@@ -59,6 +59,16 @@ pub fn threads(
     (n < avail).then_some(n)
 }
 
+/// A fold's thread cap `threads` ([`threads`]; `None` is every core) held
+/// to the operator's `limit`, if one is set.
+pub fn within(threads: Option<usize>, limit: Option<usize>) -> Option<usize> {
+    match (threads, limit) {
+        (Some(t), Some(l)) => Some(t.min(l)),
+        (None, l) => l,
+        (t, None) => t,
+    }
+}
+
 #[cfg(shuttle)]
 use shuttle::sync::atomic::AtomicU64;
 #[cfg(not(shuttle))]
@@ -220,6 +230,27 @@ mod tests {
             None,
             "a cap past the cores is no cap, never more threads than cores"
         );
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::within;
+
+    /// An operator's thread count caps every fold, sized by its searches or
+    /// not; with none set, the size stands.
+    #[test]
+    fn an_operator_s_count_caps_the_fold() {
+        assert_eq!(within(Some(7), Some(2)), Some(2));
+        assert_eq!(
+            within(None, Some(2)),
+            Some(2),
+            "every core is past any count"
+        );
+        assert_eq!(within(Some(2), Some(7)), Some(2));
+        assert_eq!(within(Some(3), Some(3)), Some(3));
+        assert_eq!(within(Some(7), None), Some(7));
+        assert_eq!(within(None, None), None);
     }
 }
 
