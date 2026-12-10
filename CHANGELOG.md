@@ -11,6 +11,16 @@ repository.
 
 ## [0.8.1] - 2026-12-10
 
+### Crates
+
+| crate | from | to | why |
+|---|---|---|---|
+| skeg-platform | 0.1.6 | 0.1.7 | macOS: a new file's length is set without reserving its blocks |
+| skeg-telemetry | 0.3.0 | **0.4.0** | `Counter` grew `VlogUnsyncedBatches` and is not `non_exhaustive` |
+| skeg-core | 0.3.5 | 0.3.6 | additive (`snapshot_lag`); unsynced batches skip the committer's timer; snapshot when quiet |
+| skeg-vector | 0.2.0 | 0.2.1 | additive (fold thread sizing, `build_with_thread_cap`); bounded flushes; lower peak memory on open and fold |
+| skeg-server | 0.8.0 | 0.8.1 | the changes below |
+
 ### Changed
 
 - `SKEG.VINDEX.CONSOLIDATE` builds on the cores that searches leave free instead of a fixed quarter of them, so a consolidate after a bulk load finishes sooner; maintenance folds follow the same rule. A count set in `maintenance.consolidate_threads` still caps both. ([#56](https://github.com/skegdb/skeg/pull/56), [@lupodevelop](https://github.com/lupodevelop))

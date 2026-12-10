@@ -1,6 +1,6 @@
 [package]
 name = "skeg-server"
-version = "0.8.0"
+version = "0.8.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -29,12 +29,12 @@ serde_json = "1"
 skeg-tenant = { path = "../skeg-tenant", version = "0.1.4", optional = true }
 ahash = { workspace = true }
 skeg-proto = { path = "../skeg-proto", version = "0.3" }
-skeg-core = { path = "../skeg-core", version = "0.3.5" }
-skeg-platform = { path = "../skeg-platform", version = "0.1.6" }
+skeg-core = { path = "../skeg-core", version = "0.3.6" }
+skeg-platform = { path = "../skeg-platform", version = "0.1.7" }
 crc32c = { workspace = true }
-skeg-vector = { path = "../skeg-vector", version = "0.2" }
+skeg-vector = { path = "../skeg-vector", version = "0.2.1" }
 skeg-resp3 = { path = "../skeg-resp3", version = "0.3" }
-skeg-telemetry = { path = "../skeg-telemetry", version = "0.3" }
+skeg-telemetry = { path = "../skeg-telemetry", version = "0.4" }
 socket2 = "0.5"
 tokio = { workspace = true }
 # `std`: `catch_unwind` around the routed pool's work.
@@ -99,7 +99,7 @@ libc = "0.2"
 # The slowloris gate opens a thousand sockets of its own, so the TEST process
 # needs the descriptor headroom too - the default soft limit is 256 on macOS.
 # `testing`: the sync log a conversion's destination tests read.
-skeg-platform = { path = "../skeg-platform", version = "0.1.6", features = ["testing"] }
+skeg-platform = { path = "../skeg-platform", version = "0.1.7", features = ["testing"] }
 # The crate itself, with failpoints on. An integration test is its own crate
 # and links the library through this entry, so `cargo test -p skeg-server`
 # builds the tested library WITH the failpoints while `cargo build` does not.
