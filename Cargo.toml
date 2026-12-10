@@ -25,8 +25,7 @@ resolver = "2"
 # `version` field; release.yml diffs each crate's tree against the
 # previous tag and skips `cargo publish` when nothing changed.
 edition = "2024"
-# Edition 2024 stabilised in 1.85; a few 1.86 niceties in use.
-rust-version = "1.88"
+rust-version = "1.100"
 license = "Apache-2.0"
 repository = "https://github.com/skegdb/skeg"
 authors = ["skeg contributors"]
@@ -35,17 +34,10 @@ authors = ["skeg contributors"]
 # Private cache benchmark: do not instrument allocations while timing.
 # `loom`, `shuttle`: extracted kernels are built against their primitives.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(skeg_rerank_bench)', 'cfg(loom)', 'cfg(shuttle)', 'cfg(kani)'] }
-# Allow muting lints that exist in newer rustc but not in MSRV
-# stable. Without this, CI rustc (older than the dev toolchain) errors
-# on the `clippy::manual_is_multiple_of` allow below as `unknown lint`.
-unknown_lints = "allow"
 
 [workspace.lints.clippy]
-# Two lints muted because their stable/unstable status flips across
-# the MSRV (1.88) and the toolchain newer contributors use. Keeping
-# them as warn-only would make CI green on one and red on the other.
-uninlined_format_args = "allow"   # 1.88 deny vs 1.93 noise; cosmetic
-manual_is_multiple_of = "allow"   # 1.93 asks for `.is_multiple_of()` which is unstable < 1.87
+uninlined_format_args = "allow"   # style only
+manual_is_multiple_of = "allow"   # style only
 type_complexity = "allow"          # tuples in tests and per-signature task sizes read fine
 manual_async_fn = "allow"          # `Work::run` and its kin promise `Send` in the signature
 chunks_exact_to_as_chunks = "allow" # 1.98 style-only churn; both forms have identical bounds

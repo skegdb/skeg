@@ -192,12 +192,10 @@ impl WriterStats {
         self.writer_credit.fetch_sub(bytes, Ordering::AcqRel);
     }
 
-    // `try_update`, which replaces `fetch_update`, is newer than the MSRV.
-    #[allow(deprecated)]
     fn pipeline_peak(&self, peak: u64) {
         let _ = self
             .pipeline_full_min
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |min| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |min| {
                 (min == 0 || peak < min).then_some(peak)
             });
     }

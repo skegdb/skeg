@@ -15,17 +15,13 @@
 //! unsafe is allowed in this crate (NEON intrinsics + raw-pointer loads);
 //! every unsafe block documents the bounds invariant that makes it sound.
 //!
-//! The optional `avx512` feature (off by default) uses
-//! intrinsics stabilised in Rust 1.89, one point release above this crate's
-//! baseline MSRV (1.88) - enabling the feature already requires that newer
-//! toolchain, so `clippy::incompatible_msrv` is silenced only for the code
-//! it gates, not the crate as a whole.
+//! The optional `avx512` feature (off by default) compiles the AVX-512
+//! kernels in; they are chosen at runtime only where the CPU has them.
 //!
 //! Measured on an EPYC 4564P (Zen 4, 2026-08-08): AVX-512 wins on hamming
 //! (2.74 ns vs 4.05 ns), the int8 dot (14.2 ns vs 32.7 ns) and `tq1_masked_sum`
 //! (49 ns vs 559 ns). The tq2/tq4 ADC kernels keep their table in a register
 //! and permute it (`vpermps`) instead of gathering it from memory.
-#![cfg_attr(feature = "avx512", allow(clippy::incompatible_msrv))]
 
 pub mod block;
 pub use block::{

@@ -14,15 +14,14 @@ cd "$(dirname "$0")/.."
 
 # The members and their features come from cargo itself, so a crate or a
 # feature added to the workspace is documented without anyone editing this
-# script. `avx512` is left out of the full set: its kernels need Rust 1.89,
-# above the MSRV this runs on, and are documented by the x86 job's toolchain.
+# script.
 members=$(cargo metadata --locked --no-deps --format-version 1 \
     | python3 -c 'import json, sys; print("\n".join(sorted(p["name"] for p in json.load(sys.stdin)["packages"])))')
 full_features() {
     cargo metadata --locked --no-deps --format-version 1 | python3 -c '
 import json, sys
 p = next(p for p in json.load(sys.stdin)["packages"] if p["name"] == sys.argv[1])
-print(",".join(sorted(f for f in p["features"] if f != "avx512")))' "$1"
+print(",".join(sorted(p["features"])))' "$1"
 }
 [ -n "$members" ] || { echo "no workspace members from cargo metadata" >&2; exit 2; }
 
@@ -41,5 +40,5 @@ for crate in $members; do
         fi
     done
 done
-[ "$failed" -eq 0 ] && echo "rustdoc: $(echo "$members" | wc -l | tr -d ' ') crates clean at -D warnings, default and every feature but avx512"
+[ "$failed" -eq 0 ] && echo "rustdoc: $(echo "$members" | wc -l | tr -d ' ') crates clean at -D warnings, default and every feature"
 exit "$failed"

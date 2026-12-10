@@ -12,7 +12,7 @@
   <a href="https://crates.io/crates/skeg-server"><img src="https://img.shields.io/crates/v/skeg-server.svg" alt="crates.io"></a>
   <a href="https://github.com/skegdb/skeg/releases"><img src="https://img.shields.io/github/v/release/skegdb/skeg.svg" alt="Latest release"></a>
   <a href="https://github.com/skegdb/skeg/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/skegdb/skeg/ci.yml?branch=main" alt="CI on main"></a>
-  <img src="https://img.shields.io/badge/MSRV-1.88-orange.svg" alt="Minimum Rust version 1.88">
+  <img src="https://img.shields.io/badge/MSRV-1.100-orange.svg" alt="Minimum Rust version 1.100">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0"></a>
 </p>
 <!-- markdownlint-enable MD033 MD041 -->
