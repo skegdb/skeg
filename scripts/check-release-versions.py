@@ -57,14 +57,24 @@ def published_versions(name):
             return set()
         raise
 
-def changelog_table_mismatches(versions):
-    """Rows of the CHANGELOG 'Upgrading' table whose 'to' column disagrees with the manifest."""
+def changelog_table_mismatches(versions, text=None):
+    """Rows of the crates table in the CHANGELOG section of the version being
+    released (skeg-server's) whose 'to' column disagrees with the manifest.
+    Older sections keep the versions they shipped."""
     bad = []
-    try:
-        text = open(os.path.join(ROOT, "CHANGELOG.md")).read()
-    except FileNotFoundError:
-        return ["CHANGELOG.md missing"]
-    for m in re.finditer(r"^\| (skeg-[a-z-]+) \| [^|]* \| ([^|]*) \|", text, re.M):
+    if text is None:
+        try:
+            text = open(os.path.join(ROOT, "CHANGELOG.md")).read()
+        except FileNotFoundError:
+            return ["CHANGELOG.md missing"]
+    version = versions["skeg-server"]
+    head = re.search(r"^## \[" + re.escape(version) + r"\].*$", text, re.M)
+    if not head:
+        return [f"CHANGELOG has no section for {version}"]
+    rest = text[head.end():]
+    end = re.search(r"^## \[", rest, re.M)
+    section = rest[:end.start()] if end else rest
+    for m in re.finditer(r"^\| (skeg-[a-z-]+) \| [^|]* \| ([^|]*) \|", section, re.M):
         crate, to = m.group(1), m.group(2).strip().strip("*")
         if "not published" in to or crate not in versions:
             continue
