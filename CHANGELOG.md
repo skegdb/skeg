@@ -29,7 +29,7 @@ repository.
 - Opening a segment, at start and after every flush or fold, no longer holds a second copy of the graph on the heap, which lowers peak memory in every memory profile. ([#63](https://github.com/skegdb/skeg/pull/63), [#65](https://github.com/skegdb/skeg/pull/65), [@lupodevelop](https://github.com/lupodevelop))
 - Ingest from several clients at once is faster: writes to different ids no longer wait on each other, and small writes that ask for no sync skip a thread hand-off. ([#69](https://github.com/skegdb/skeg/pull/69), [@lupodevelop](https://github.com/lupodevelop))
 - A fold frees its copy of the new rows before it builds the graph, which lowers peak memory during and after a large load. ([#79](https://github.com/skegdb/skeg/pull/79), [@lupodevelop](https://github.com/lupodevelop))
-- Building from source needs Rust 1.100 (was 1.88); the published binaries and images are unaffected. ([@lupodevelop](https://github.com/lupodevelop))
+- Building from source needs Rust 1.100 (was 1.88); the published binaries and images are unaffected. ([#87](https://github.com/skegdb/skeg/pull/87), [@lupodevelop](https://github.com/lupodevelop))
 
 ### Fixed
 
