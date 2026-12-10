@@ -9,12 +9,15 @@ repository.
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-10
+
 ### Changed
 
 - `SKEG.VINDEX.CONSOLIDATE` builds on the cores that searches leave free instead of a fixed quarter of them, so a consolidate after a bulk load finishes sooner; maintenance folds follow the same rule. ([#56](https://github.com/skegdb/skeg/pull/56), [@lupodevelop](https://github.com/lupodevelop))
 - Writes that ask for no sync, such as the payloads of `SKEG.VMSET`, no longer wait for the group-commit timer; ingest with payloads from one client is back to the 0.7.2 rate. ([#60](https://github.com/skegdb/skeg/pull/60), [@lupodevelop](https://github.com/lupodevelop))
 - Opening a segment, at start and after every flush or fold, no longer holds a second copy of the graph on the heap, which lowers peak memory in every memory profile. ([#63](https://github.com/skegdb/skeg/pull/63), [#65](https://github.com/skegdb/skeg/pull/65), [@lupodevelop](https://github.com/lupodevelop))
 - Ingest from several clients at once is faster: writes to different ids no longer wait on each other, and small writes that ask for no sync skip a thread hand-off. ([#69](https://github.com/skegdb/skeg/pull/69), [@lupodevelop](https://github.com/lupodevelop))
+- A bulk load keeps each flush to a bounded number of rows, and a fold frees its copy of the new rows before it builds the graph, which lowers peak memory during and after a large load. ([#79](https://github.com/skegdb/skeg/pull/79), [@lupodevelop](https://github.com/lupodevelop))
 
 ### Fixed
 
@@ -24,6 +27,8 @@ repository.
 - A crash soon after a bulk load no longer makes the next start replay the load: a store that stops receiving writes saves its snapshot within seconds. ([#72](https://github.com/skegdb/skeg/pull/72), [@lupodevelop](https://github.com/lupodevelop))
 - Stopping the server right after a consolidate no longer waits for a flush whose rows the consolidate already took, and that flush is no longer logged as an error. ([#74](https://github.com/skegdb/skeg/pull/74), [@lupodevelop](https://github.com/lupodevelop))
 - A consolidate, flush, run merge or delete patch keeps to its thread cap for the whole job, and runs no longer carry an empty write-ahead log. ([#75](https://github.com/skegdb/skeg/pull/75), [@lupodevelop](https://github.com/lupodevelop))
+- `skeg convert`: the answer channel of each request to a shard stays within the conversion's memory budget until both ends are gone. ([#80](https://github.com/skegdb/skeg/pull/80), [@lupodevelop](https://github.com/lupodevelop))
+- Release pages show the current logo. ([#81](https://github.com/skegdb/skeg/pull/81), [@lupodevelop](https://github.com/lupodevelop))
 
 ## [0.8.0] - Medb
 
