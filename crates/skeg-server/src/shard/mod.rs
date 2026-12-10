@@ -400,23 +400,6 @@ const IDLE_CONSOLIDATE_MIN: usize = 4096;
 /// ingest never blocks on a run build.
 pub(crate) const FLUSH_ROWS: usize = 4096;
 
-/// The vectors one flush of a serving index takes at most, in bytes. A load
-/// faster than the sweep leaves a delta far larger than [`FLUSH_ROWS`]; one
-/// flush of all of it would build a graph the size of a fold's, beside the
-/// fold that takes the same rows. Capped, it leaves the rest for the next.
-#[cfg(not(test))]
-pub(crate) const FLUSH_BYTES: usize = 16 << 20;
-// In tests, large enough that a fixture of a few flushes' rows at 64
-// dimensions still flushes whole.
-#[cfg(test)]
-pub(crate) const FLUSH_BYTES: usize = 4 << 20;
-
-/// The rows one flush takes at most for vectors of `dim` dimensions:
-/// [`FLUSH_BYTES`] of them, and never fewer than [`FLUSH_ROWS`].
-pub(crate) fn flush_rows_cap(dim: usize) -> usize {
-    (FLUSH_BYTES / (4 * dim.max(1))).max(FLUSH_ROWS)
-}
-
 /// The most rows one flush of a store a conversion writes takes. A write to
 /// an index whose delta holds this many waits for the flush that takes them.
 pub(crate) const CONVERSION_FLUSH_ROWS: usize = 1024;
@@ -8494,7 +8477,7 @@ mod rebuild_cost_tests;
 mod vmset_cancel_tests;
 
 #[cfg(test)]
-mod flush_cap_tests;
+mod flush_whole_tests;
 #[cfg(test)]
 mod payload_barrier_tests;
 
