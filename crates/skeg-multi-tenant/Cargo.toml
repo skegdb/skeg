@@ -6,7 +6,7 @@ name = "skeg-multi-tenant"
 # rust-version match the rest of the engine; license is identical.
 version = "0.1.1"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.100"
 license = "Apache-2.0"
 authors = ["skeg contributors"]
 repository = "https://github.com/skegdb/skeg"

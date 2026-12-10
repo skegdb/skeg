@@ -132,7 +132,7 @@ impl SearchWindow {
                 Err(seen) => held = seen,
             }
         }
-        let _ = self.nanos[i].fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_add(nanos)));
+        let _ = self.nanos[i].try_update(Relaxed, Relaxed, |n| Some(n.saturating_add(nanos)));
     }
 
     /// The busiest second of the window that ends at second `now`.

@@ -7845,15 +7845,13 @@ impl ShardSet {
     /// off disk can never be reissued even if the allocator was seeded from a
     /// map that had not seen it. The result is strictly greater, so a user
     /// write always beats every copy of the row that already exists.
-    // `try_update`, which replaces `fetch_update`, is newer than the MSRV.
-    #[allow(deprecated)]
     fn next_version(&self, name: &str, at_least: u64, id: u64) -> Result<u64, ShardError> {
         use std::sync::atomic::Ordering;
         let c = self.version_counter(name);
         c.fetch_max(at_least, Ordering::SeqCst);
         // Checked: at the last version there is no next one, and a counter
         // that wrapped would hand out versions every copy beats.
-        c.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
+        c.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
             .map(|previous| previous + 1)
             .map_err(|_| last_version_reached(name, id))
     }

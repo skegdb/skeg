@@ -40,6 +40,9 @@ const TQ_LEVELS: usize = 1 << TQ_BITS;
 
 /// Joel Max (1960) optimal Lloyd-Max centroids for N(0, 1) with 16 levels,
 /// ordered ascending. Symmetric around zero.
+// 1.6180 is a table value, not the golden ratio; changing it would change
+// the quantization of stored vectors.
+#[allow(clippy::approx_constant)]
 const LM_CENTROIDS_N01: [f32; TQ_LEVELS] = [
     -2.7326, -2.0691, -1.6180, -1.2562, -0.9424, -0.6568, -0.3881, -0.1284, 0.1284, 0.3881, 0.6568,
     0.9424, 1.2562, 1.6180, 2.0691, 2.7326,

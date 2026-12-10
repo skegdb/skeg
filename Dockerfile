@@ -1,9 +1,8 @@
 # syntax=docker/dockerfile:1.7
 
 # ---------- builder ----------------------------------------------------------
-# RUST_VERSION defaults to the workspace MSRV. The AVX-512 kernels need 1.89,
-# so the avx512 image passes --build-arg RUST_VERSION=1.89.
-ARG RUST_VERSION=1.88
+# RUST_VERSION defaults to the toolchain the release builds with.
+ARG RUST_VERSION=1.100.1
 FROM rust:${RUST_VERSION}-bookworm AS builder
 WORKDIR /src
 

@@ -221,10 +221,9 @@ jobs:
             runner: ubuntu-latest
             # The amd64 image carries the AVX-512 kernels. They are chosen at
             # runtime only where the CPU has them, so this image still runs on
-            # any x86_64 machine; compiling them is what needs 1.89. On arm64
-            # the feature compiles to nothing, so it is not passed there.
+            # any x86_64 machine. On arm64 the feature compiles to nothing, so
+            # it is not passed there.
             build_args: |
-              RUST_VERSION=1.89
               CARGO_FEATURES=avx512
     permissions:
       contents: read

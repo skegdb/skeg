@@ -104,7 +104,7 @@ jobs:
           # Fixed, not the moving `stable`, and the same in every job of this
           # workflow: the binaries are built by the toolchain they were tested and
           # soaked with. The multi-package `cargo package` and `cargo publish`
-          # below need at least 1.96 (1.88 refuses them).
+          # below need at least 1.96.
           toolchain: '1.100.1'
       - name: changed crates carry unpublished versions; the tag names the product version
         # On a tag push the tag must be exactly v<skeg-server version>: every
@@ -225,7 +225,7 @@ jobs:
           # Fixed, not the moving `stable`, and the same in every job of this
           # workflow: the binaries are built by the toolchain they were tested and
           # soaked with. The multi-package `cargo package` and `cargo publish`
-          # below need at least 1.96 (1.88 refuses them).
+          # below need at least 1.96.
           toolchain: '1.100.1'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: publish changed crates on the committed lockfile
@@ -289,8 +289,7 @@ jobs:
         # well, because kernel selection is a runtime CPU check: on a machine
         # without AVX-512 they are never chosen, which the x86 CI job proves by
         # running this build on an AVX2-only runner. The Cargo feature stays
-        # opt-in for a different audience - building it needs Rust 1.89, above
-        # the 1.88 MSRV promised to people compiling from source.
+        # opt-in for people compiling from source.
         include:
           - target: aarch64-apple-darwin
             runner: macos-latest
