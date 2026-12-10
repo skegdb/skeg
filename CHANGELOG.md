@@ -18,7 +18,7 @@ repository.
 | skeg-platform | 0.1.6 | 0.1.7 | macOS: a new file's length is set without reserving its blocks |
 | skeg-telemetry | 0.3.0 | **0.4.0** | `Counter` grew `VlogUnsyncedBatches` and is not `non_exhaustive` |
 | skeg-core | 0.3.5 | 0.3.6 | additive (`snapshot_lag`); unsynced batches skip the committer's timer; snapshot when quiet |
-| skeg-vector | 0.2.0 | 0.2.1 | additive (fold thread sizing, `build_with_thread_cap`); bounded flushes; lower peak memory on open and fold |
+| skeg-vector | 0.2.0 | 0.2.1 | additive (fold thread sizing, `build_with_thread_cap`, `fold_load::within`, `configured_thread_cap`); lower peak memory on open and fold |
 | skeg-server | 0.8.0 | 0.8.1 | the changes below |
 
 ### Changed
