@@ -669,6 +669,25 @@ mod tests {
         c.iter().map(|x| x.to_bits()).collect()
     }
 
+    /// The same vectors give the same router, byte for byte, whatever the
+    /// pool: a reopen rebuilds it to check the one it adopts.
+    #[test]
+    fn a_router_does_not_hang_on_its_pool() {
+        let (n, dim) = (6000u32, 8);
+        let data = flat(&(0..n).map(|r| spread(r, dim)).collect::<Vec<_>>());
+        let on = |threads: usize| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| IvfRouter::build(&data, n, dim, 16, 4).to_bytes())
+        };
+        let one = on(1);
+        for threads in [2, 3, 8] {
+            assert!(one == on(threads), "{threads} threads built another router");
+        }
+    }
+
     fn bounded(c: &[f32]) -> Vec<f32> {
         let mut c = c.to_vec();
         bound_centroid(&mut c);
