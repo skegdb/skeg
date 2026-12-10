@@ -1,6 +1,6 @@
 [package]
 name = "skeg-vector"
-version = "0.2.0"
+version = "0.2.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -24,8 +24,8 @@ bench-jemalloc = ["dep:tikv-jemallocator"]
 [dependencies]
 tikv-jemallocator = { workspace = true, optional = true }
 skeg-simd = { path = "../skeg-simd", version = "0.1.7" }
-skeg-platform = { path = "../skeg-platform", version = "0.1.6" }
-skeg-telemetry = { path = "../skeg-telemetry", version = "0.3" }
+skeg-platform = { path = "../skeg-platform", version = "0.1.7" }
+skeg-telemetry = { path = "../skeg-telemetry", version = "0.4" }
 parking_lot = { workspace = true }
 smallvec = { workspace = true }
 fixedbitset = { workspace = true }

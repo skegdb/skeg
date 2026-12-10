@@ -49,7 +49,7 @@ Set `SKEG_VERSION` to the image tag you have verified for deployment. Then
 validate the Compose file and start Skeg.
 
 ```sh
-export SKEG_VERSION=0.8.0
+export SKEG_VERSION=0.8.1
 docker compose config --quiet
 docker compose up -d skeg
 docker compose ps skeg

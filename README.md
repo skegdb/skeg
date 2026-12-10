@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-<p align="center"><strong>Skeg · 0.8.0 · Medb</strong></p>
+<p align="center"><strong>Skeg · 0.8.1 · Medb</strong></p>
 
 <p align="center">
   <a href="https://crates.io/crates/skeg-server"><img src="https://img.shields.io/crates/v/skeg-server.svg" alt="crates.io"></a>
@@ -34,13 +34,13 @@ for the supported command subset.
 ## Install
 
 Choose the archive for your machine from the
-[0.8.0 release](https://github.com/skegdb/skeg/releases/tag/v0.8.0).
+[0.8.1 release](https://github.com/skegdb/skeg/releases/tag/v0.8.1).
 
 | Platform | Archive |
 | --- | --- |
-| macOS on Apple Silicon | [`skeg-v0.8.0-aarch64-apple-darwin.tar.gz`](https://github.com/skegdb/skeg/releases/download/v0.8.0/skeg-v0.8.0-aarch64-apple-darwin.tar.gz) |
-| Linux on ARM64 | [`skeg-v0.8.0-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/skegdb/skeg/releases/download/v0.8.0/skeg-v0.8.0-aarch64-unknown-linux-gnu.tar.gz) |
-| Linux on x86-64 | [`skeg-v0.8.0-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/skegdb/skeg/releases/download/v0.8.0/skeg-v0.8.0-x86_64-unknown-linux-gnu.tar.gz) |
+| macOS on Apple Silicon | [`skeg-v0.8.1-aarch64-apple-darwin.tar.gz`](https://github.com/skegdb/skeg/releases/download/v0.8.1/skeg-v0.8.1-aarch64-apple-darwin.tar.gz) |
+| Linux on ARM64 | [`skeg-v0.8.1-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/skegdb/skeg/releases/download/v0.8.1/skeg-v0.8.1-aarch64-unknown-linux-gnu.tar.gz) |
+| Linux on x86-64 | [`skeg-v0.8.1-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/skegdb/skeg/releases/download/v0.8.1/skeg-v0.8.1-x86_64-unknown-linux-gnu.tar.gz) |
 
 Each archive contains the `skeg` executable and has a separate `.sha256` file
 on the release page. Below you can also start the Docker image, which is built
@@ -49,7 +49,7 @@ for Linux on ARM64 and x86-64.
 To build and install the server with Cargo:
 
 ```sh
-cargo install skeg-server --version 0.8.0 --locked
+cargo install skeg-server --version 0.8.1 --locked
 ```
 
 ## Quickstart
@@ -72,7 +72,7 @@ the published host port on loopback:
 ```sh
 docker run -d --name skeg -p 127.0.0.1:6379:6379 \
   -v skeg-data:/var/lib/skeg -e SKEG_ALLOW_UNAUTHENTICATED_NETWORK=1 \
-  ghcr.io/skegdb/skeg:0.8.0
+  ghcr.io/skegdb/skeg:0.8.1
 ```
 
 Run `redis-cli -3 PING` to check that the server responds with `PONG`.

@@ -1,6 +1,6 @@
 [package]
 name = "skeg-core"
-version = "0.3.5"
+version = "0.3.6"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,8 +12,8 @@ keywords = ["kv-store", "vlog", "lsm", "skeg", "database"]
 categories = ["database", "data-structures"]
 
 [dependencies]
-skeg-platform = { path = "../skeg-platform", version = "0.1.6" }
-skeg-telemetry = { path = "../skeg-telemetry", version = "0.3", default-features = false, features = ["stats"] }
+skeg-platform = { path = "../skeg-platform", version = "0.1.7" }
+skeg-telemetry = { path = "../skeg-telemetry", version = "0.4", default-features = false, features = ["stats"] }
 bytes = { workspace = true }
 xxhash-rust = { workspace = true }
 crc32c = { workspace = true }
@@ -43,7 +43,7 @@ tempfile = { workspace = true }
 # `skeg-platform::durability` so committer tests can exercise both the
 # PerFile and DeviceGlobal dispatch paths regardless of the host
 # platform. Pulled only at test time; release builds do not see it.
-skeg-platform = { path = "../skeg-platform", version = "0.1.6", features = ["testing"] }
+skeg-platform = { path = "../skeg-platform", version = "0.1.7", features = ["testing"] }
 # Paused time: the committer tests tell a timer wait from none.
 tokio = { workspace = true, features = ["test-util"] }
 
