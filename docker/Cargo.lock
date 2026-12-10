@@ -1574,7 +1574,7 @@ dependencies = [
 
 [[package]]
 name = "skeg-core"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "ahash",
  "bytes",
@@ -1595,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "skeg-platform"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "io-uring",
  "libc",
@@ -1625,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "skeg-server"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "ahash",
  "bytes",
@@ -1669,7 +1669,7 @@ dependencies = [
 
 [[package]]
 name = "skeg-telemetry"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "criterion",
  "tiny_http",
@@ -1695,7 +1695,7 @@ dependencies = [
 
 [[package]]
 name = "skeg-vector"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ahash",
  "bytemuck",
