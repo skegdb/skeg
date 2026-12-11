@@ -11,12 +11,10 @@ members = [
     "crates/skeg-telemetry",
     "crates/skeg-tenant",
     "crates/skeg-server-tenant",
-    "crates/skeg-multi-tenant",
     "crates/repo-audit",
 ]
-# Fuzz and vendored adapters have their own workspace manifests. The
-# live-attach graph resolves entirely inside this checkout through the patches below.
-exclude = ["fuzz", "vendor/skeg-rigging", "vendor/skeg-rigging-net"]
+# Fuzz has its own workspace manifest.
+exclude = ["fuzz"]
 resolver = "2"
 
 [workspace.package]
@@ -127,19 +125,3 @@ incremental = false
 [profile.dev.package.sha2]
 opt-level = 3
 
-[patch.crates-io]
-# Candidate adapters are vendored until their compatible registry versions ship.
-# vendor/SOURCES.json pins origin commits and every file; CI verifies it.
-# Engine dependencies still resolve to this workspace's exact implementation.
-skeg-rigging = { path = "vendor/skeg-rigging/crates/skeg-rigging" }
-skeg-rigging-skeg = { path = "vendor/skeg-rigging/crates/skeg-rigging-skeg" }
-skeg-rigging-net = { path = "vendor/skeg-rigging-net/crates/skeg-rigging-net" }
-skeg-rigging-net-resp3 = { path = "vendor/skeg-rigging-net/crates/skeg-rigging-net-resp3" }
-skeg-resp3 = { path = "crates/skeg-resp3" }
-skeg-vector = { path = "crates/skeg-vector" }
-skeg-simd = { path = "crates/skeg-simd" }
-skeg-platform = { path = "crates/skeg-platform" }
-
-# Loopback / cross-repo integration tests live in the skeg-testing
-# repository (https://github.com/skegdb/skeg-testing). This workspace
-# is fully self-contained.

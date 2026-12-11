@@ -15,8 +15,8 @@ Multi-tenancy is a profile of the server, not a second executable: `skeg`
 with no tenant flags serves the single-tenant profile, and the
 same command with `--tenant-auth <auth.kdb> --tenant-strict` resolves and
 isolates tenants. There is nothing to install separately and nothing an
-operator can start by mistake. The crates behind it are `skeg-tenant` (the
-tenant model) and `skeg-multi-tenant`; `skeg-server-tenant` remains only as a
+operator can start by mistake. The crate behind it is `skeg-tenant` (the
+tenant model); `skeg-server-tenant` remains only as a
 compatibility re-export for code that named its `AuthStoreBackend`.
 
 ```sh

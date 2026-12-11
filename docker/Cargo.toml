@@ -1,9 +1,6 @@
 # Docker's self-contained server build graph.
 #
-# This is deliberately a restricted workspace: `skeg-multi-tenant`'s optional
-# Rigging integration belongs to the SDK release graph, not to the RESP3 server
-# artifact. Keeping it out means the server image does not need vendored SDK
-# adapters. Update this manifest and its lockfile
+# Only the crates the server binary needs. Update this manifest and its lockfile
 # whenever the root workspace fields or a server dependency changes.
 
 [workspace]

@@ -81,10 +81,6 @@ Dir[File.join(root, '.github/workflows/*.yml')].each do |path|
   if File.read(path).include?('tar -czf') && !File.read(path).include?('COPYFILE_DISABLE=1 tar -czf')
     fails << "#{File.basename(path)} may package AppleDouble metadata instead of exactly one executable"
   end
-  workflow.fetch('jobs').each do |name, job|
-    next unless job.to_yaml.match?(/cargo (build|test|clippy|publish|rustc)/)
-    fails << "#{File.basename(path)}:#{name} omits exact ecosystem checkout" unless job.to_yaml.include?('checkout-ecosystem.sh')
-  end
   File.read(path).scan(/uses:\s*([^\s#]+)/).flatten.each do |ref|
     next if ref.start_with?('./')
     fails << "mutable action ref #{ref}" unless ref.match?(/@[a-f0-9]{40}\z/)

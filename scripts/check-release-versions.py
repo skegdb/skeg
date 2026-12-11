@@ -19,8 +19,6 @@ import json, os, re, subprocess, sys, urllib.request
 
 CRATES = ["skeg-proto", "skeg-simd", "skeg-platform", "skeg-config", "skeg-telemetry", "skeg-resp3",
           "skeg-core", "skeg-vector", "skeg-tenant", "skeg-server", "skeg-server-tenant"]
-# skeg-multi-tenant is not published by this release (skeg-rigging-skeg 0.1.4 pins the
-# engine to ^0.1); it rejoins the list when the workflow's publish loop does.
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 def sh(*a):
