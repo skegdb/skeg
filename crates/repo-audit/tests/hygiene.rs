@@ -24,8 +24,7 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Every source file opens with the copyright notice and the SPDX identifier.
-/// Vendored snapshots are excluded: they must stay byte-identical to their
-/// origin. So are the fixtures that record how an old store was generated.
+/// The fixtures that record how an old store was generated are excluded.
 #[test]
 fn every_source_file_carries_the_license() {
     const HEADER: &str =

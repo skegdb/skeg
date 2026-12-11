@@ -5,8 +5,7 @@
 # outside the workspace, resolved against the registry plus the sibling
 # packages produced earlier in publish order - never against the workspace
 # and never through its `[patch.crates-io]`, which `cargo package` ignores
-# anyway. Catches a crate that only builds thanks to the workspace patch (the
-# skeg-multi-tenant / skeg-rigging-skeg engine duplicate), a packaged manifest
+# anyway. Catches a crate that only builds thanks to the workspace, a packaged manifest
 # missing files, and a dependency requirement that does not admit the sibling
 # version this release puts on the index.
 #
@@ -17,7 +16,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
-# skeg-multi-tenant is out of this release (see release.yml): pass it explicitly to check it.
 ORDER=(skeg-proto skeg-simd skeg-platform skeg-config skeg-telemetry skeg-resp3 skeg-core skeg-vector skeg-tenant skeg-server skeg-server-tenant)
 [ $# -gt 0 ] && ORDER=("$@")
 SCRATCH="${VERIFY_SCRATCH:-$(mktemp -d "${TMPDIR:-/tmp}/skeg-verify.XXXXXX")}"
@@ -63,12 +61,6 @@ for crate in "${ORDER[@]}"; do
   fi
   (cd "$dir" && cargo tree -e normal -d 2>/dev/null | grep -E '^skeg-' | sed 's/^/   duplicate: /' || true)
   patch_lines="${patch_lines}${crate} = { path = \"${dir}\" }\n"
-  # The workspace already patches skeg-platform/simd/vector to its own tree
-  # (for skeg-rigging-skeg's registry dependency); a second patch for the
-  # same crate at a DIFFERENT path collides, and the manifest patch alone
-  # does not cover a member's rewritten path dependency. Same path, no
-  # collision: for those three the package step resolves the workspace
-  # tree, which is what the extracted package was made from.
   # For the PACKAGE step every sibling is patched at its workspace path: a
   # workspace-patched crate pulls its own path dependencies from the tree,
   # and the same crate reached through an extracted copy would collide in

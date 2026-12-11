@@ -26,9 +26,6 @@ jobs:
         run: |
           files=$(git diff --name-only "$BASE" HEAD 2>/dev/null) || files=
           echo "docs=$(printf '%s\n' "$files" | python3 scripts/docs-only.py)" >> "$GITHUB_OUTPUT"
-      - name: exact ecosystem candidate
-        if: steps.scope.outputs.docs != 'true'
-        run: bash scripts/checkout-ecosystem.sh
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable 2026-11-15
         if: steps.scope.outputs.docs != 'true'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

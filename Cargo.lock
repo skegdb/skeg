@@ -185,8 +185,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ad534f4357a5264cce5019c989cf66a4f0dc4e0d1b1d15f8aacec0ff7360273"
 dependencies = [
  "find-msvc-tools",
- "jobserver",
- "libc",
  "shlex",
 ]
 
@@ -875,16 +873,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
-name = "jobserver"
-version = "0.1.35"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
-dependencies = [
- "getrandom 0.4.3",
- "libc",
-]
-
-[[package]]
 name = "js-sys"
 version = "0.3.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1150,12 +1138,6 @@ name = "pin-project-lite"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
-
-[[package]]
-name = "pkg-config"
-version = "0.3.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plotters"
@@ -1619,22 +1601,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "skeg-multi-tenant"
-version = "0.1.1"
-dependencies = [
- "bytes",
- "skeg-resp3",
- "skeg-rigging",
- "skeg-rigging-net",
- "skeg-rigging-net-resp3",
- "skeg-rigging-skeg",
- "skeg-tenant",
- "skeg-vector",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
 name = "skeg-platform"
 version = "0.1.7"
 dependencies = [
@@ -1661,54 +1627,6 @@ version = "0.3.0"
 dependencies = [
  "bytes",
  "proptest",
- "thiserror",
-]
-
-[[package]]
-name = "skeg-rigging"
-version = "0.1.5"
-dependencies = [
- "bytes",
- "thiserror",
-]
-
-[[package]]
-name = "skeg-rigging-net"
-version = "0.1.2"
-dependencies = [
- "bytes",
- "crc32c",
- "serde",
- "serde_json",
- "skeg-rigging",
- "thiserror",
- "zstd",
-]
-
-[[package]]
-name = "skeg-rigging-net-resp3"
-version = "0.1.2"
-dependencies = [
- "bytes",
- "parking_lot",
- "serde",
- "serde_json",
- "skeg-resp3",
- "skeg-rigging",
- "skeg-rigging-net",
- "thiserror",
-]
-
-[[package]]
-name = "skeg-rigging-skeg"
-version = "0.1.5"
-dependencies = [
- "bytes",
- "parking_lot",
- "serde",
- "serde_json",
- "skeg-rigging",
- "skeg-vector",
  "thiserror",
 ]
 
@@ -2671,31 +2589,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zstd"
-version = "0.13.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e91ee311a569c327171651566e07972200e76fcfe2242a4fa446149a3881c08a"
-dependencies = [
- "zstd-safe",
-]
-
-[[package]]
-name = "zstd-safe"
-version = "7.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f49c4d5f0abb602a93fb8736af2a4f4dd9512e36f7f570d66e65ff867ed3b9d"
-dependencies = [
- "zstd-sys",
-]
-
-[[package]]
-name = "zstd-sys"
-version = "2.0.16+zstd.1.5.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91e19ebc2adc8f83e43039e79776e3fda8ca919132d68a1fed6a5faca2683748"
-dependencies = [
- "cc",
- "pkg-config",
-]

@@ -97,8 +97,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: exact ecosystem candidate
-        run: bash scripts/checkout-ecosystem.sh
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable 2026-11-15
         with:
           # Fixed, not the moving `stable`, and the same in every job of this
@@ -139,8 +137,6 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: exact ecosystem candidate
-        run: bash scripts/checkout-ecosystem.sh
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable 2026-11-15
         with:
           toolchain: '1.100.1'
@@ -187,8 +183,6 @@ jobs:
         partition: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: exact ecosystem candidate
-        run: bash scripts/checkout-ecosystem.sh
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable 2026-11-15
         with:
           toolchain: '1.100.1'
@@ -218,8 +212,6 @@ jobs:
           # Full history + tags needed to diff each crate against the
           # previous release and skip unchanged ones.
           fetch-depth: 0
-      - name: exact ecosystem candidate
-        run: bash scripts/checkout-ecosystem.sh
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable 2026-11-15
         with:
           # Fixed, not the moving `stable`, and the same in every job of this
@@ -251,10 +243,6 @@ jobs:
           # on another branch would make the diff lie about what changed.
           prev_tag=$(git tag --merged HEAD --sort=-creatordate | grep -E '^v[0-9]' | grep -v "^${GITHUB_REF_NAME}\$" | head -n 1 || true)
           echo "previous tag: ${prev_tag:-none}"
-          # skeg-multi-tenant is NOT published by this release: its registry
-          # dependency skeg-rigging-skeg 0.1.4 requires skeg-vector ^0.1, so a
-          # published copy would embed the previous engine. It ships once
-          # skeg-rigging-skeg depends on skeg-vector 0.2.
           args=""; present=""
           for crate in skeg-proto skeg-simd skeg-platform skeg-config skeg-telemetry skeg-resp3 skeg-core skeg-vector skeg-tenant skeg-server skeg-server-tenant; do
             if [ -n "$prev_tag" ] && git diff --quiet "$prev_tag" HEAD -- "crates/$crate"; then
@@ -303,8 +291,6 @@ jobs:
     needs: [guard, test]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: exact ecosystem candidate
-        run: bash scripts/checkout-ecosystem.sh
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable 2026-11-15
         with:
           toolchain: '1.100.1'
