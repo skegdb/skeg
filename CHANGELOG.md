@@ -9,6 +9,10 @@ repository.
 
 ## [Unreleased]
 
+### Removed
+
+- `skeg-multi-tenant` leaves the repository: it was a leftover from the old `skeg-tenant` repository, nothing in skeg uses it, and the multi-tenant server lives in `skeg-server`. Version 0.1.0 stays on crates.io. ([#88](https://github.com/skegdb/skeg/pull/88), [@lupodevelop](https://github.com/lupodevelop))
+
 ## [0.8.1] - 2026-12-10
 
 ### Crates
