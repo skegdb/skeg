@@ -298,7 +298,11 @@ unsafe fn byte_popcount_neon(a: &[u8], b: &[u8], and: bool) -> u32 {
             while i + 16 <= n {
                 let va = vld1q_u8(a.as_ptr().add(i));
                 let vb = vld1q_u8(b.as_ptr().add(i));
-                let bits = if and { vandq_u8(va, vb) } else { veorq_u8(va, vb) };
+                let bits = if and {
+                    vandq_u8(va, vb)
+                } else {
+                    veorq_u8(va, vb)
+                };
                 acc = vpadalq_u8(acc, vcntq_u8(bits));
                 i += 16;
             }
@@ -406,7 +410,10 @@ pub(crate) fn popcnt_u64x4_avx2(v: std::arch::x86_64::__m256i) -> std::arch::x86
     let mask = _mm256_set1_epi8(0x0f);
     let low = _mm256_and_si256(v, mask);
     let high = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
-    let counts = _mm256_add_epi8(_mm256_shuffle_epi8(lut, low), _mm256_shuffle_epi8(lut, high));
+    let counts = _mm256_add_epi8(
+        _mm256_shuffle_epi8(lut, low),
+        _mm256_shuffle_epi8(lut, high),
+    );
     _mm256_sad_epu8(counts, _mm256_setzero_si256())
 }
 
@@ -450,7 +457,11 @@ unsafe fn popcount_chunks_avx2(a: &[u8], b: &[u8], i: &mut usize, and: bool) -> 
         if *i + 32 <= n {
             let va = _mm256_loadu_si256(a.as_ptr().add(*i).cast());
             let vb = _mm256_loadu_si256(b.as_ptr().add(*i).cast());
-            let bits = if and { _mm256_and_si256(va, vb) } else { _mm256_xor_si256(va, vb) };
+            let bits = if and {
+                _mm256_and_si256(va, vb)
+            } else {
+                _mm256_xor_si256(va, vb)
+            };
             let mut l = [0u64; 4];
             _mm256_storeu_si256(l.as_mut_ptr().cast(), popcnt_u64x4_avx2(bits));
             total += l.iter().sum::<u64>();
@@ -459,7 +470,11 @@ unsafe fn popcount_chunks_avx2(a: &[u8], b: &[u8], i: &mut usize, and: bool) -> 
         if *i + 16 <= n {
             let va = _mm_loadu_si128(a.as_ptr().add(*i).cast());
             let vb = _mm_loadu_si128(b.as_ptr().add(*i).cast());
-            let bits = if and { _mm_and_si128(va, vb) } else { _mm_xor_si128(va, vb) };
+            let bits = if and {
+                _mm_and_si128(va, vb)
+            } else {
+                _mm_xor_si128(va, vb)
+            };
             let mut l = [0u64; 2];
             _mm_storeu_si128(l.as_mut_ptr().cast(), popcnt_u64x2_sse(bits));
             total += l.iter().sum::<u64>();
@@ -1512,8 +1527,12 @@ mod tests {
     /// Every length up to 300 and past the u16 flush window, at every start
     /// offset mod 16, for the XOR and AND popcount kernels of each ISA.
     fn popcount_cases() -> Vec<(Vec<u8>, Vec<u8>)> {
-        let a: Vec<u8> = (0..1100).map(|i| (i as u8).wrapping_mul(37) ^ (i >> 8) as u8).collect();
-        let b: Vec<u8> = (0..1100).map(|i| (i as u8).wrapping_mul(53).wrapping_add(11)).collect();
+        let a: Vec<u8> = (0..1100)
+            .map(|i| (i as u8).wrapping_mul(37) ^ (i >> 8) as u8)
+            .collect();
+        let b: Vec<u8> = (0..1100)
+            .map(|i| (i as u8).wrapping_mul(53).wrapping_add(11))
+            .collect();
         let mut cases = Vec::new();
         for n in 0..=300 {
             let off = n % 16;
@@ -1525,10 +1544,19 @@ mod tests {
         cases
     }
 
-    fn assert_popcount_kernels(name: &str, xor: impl Fn(&[u8], &[u8]) -> u32, and: impl Fn(&[u8], &[u8]) -> u32) {
+    fn assert_popcount_kernels(
+        name: &str,
+        xor: impl Fn(&[u8], &[u8]) -> u32,
+        and: impl Fn(&[u8], &[u8]) -> u32,
+    ) {
         for (a, b) in popcount_cases() {
             let want_and: u32 = a.iter().zip(&b).map(|(&x, &y)| (x & y).count_ones()).sum();
-            assert_eq!(xor(&a, &b), hamming_binary_scalar(&a, &b), "{name} xor, len {}", a.len());
+            assert_eq!(
+                xor(&a, &b),
+                hamming_binary_scalar(&a, &b),
+                "{name} xor, len {}",
+                a.len()
+            );
             assert_eq!(and(&a, &b), want_and, "{name} and, len {}", a.len());
         }
     }
