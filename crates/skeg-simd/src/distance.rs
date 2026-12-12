@@ -370,7 +370,11 @@ unsafe fn byte_popcount_avx2(a: &[u8], b: &[u8], and: bool) -> u32 {
         lanes.into_iter().sum::<u64>()
     };
     // SAFETY: AVX2 and equal lengths are this function's contract.
-    let total = total + unsafe { popcount_chunks_avx2(a, b, &mut i, and) };
+    let total = if a.len() - i >= 16 {
+        total + unsafe { popcount_chunks_avx2(a, b, &mut i, and) }
+    } else {
+        total
+    };
     let tail: u64 = a[i..]
         .iter()
         .zip(&b[i..])
@@ -432,6 +436,7 @@ pub(crate) fn popcnt_u64x2_sse(v: std::arch::x86_64::__m128i) -> std::arch::x86_
 /// length.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+#[inline]
 unsafe fn popcount_chunks_avx2(a: &[u8], b: &[u8], i: &mut usize, and: bool) -> u64 {
     use std::arch::x86_64::{
         _mm_and_si128, _mm_loadu_si128, _mm_storeu_si128, _mm_xor_si128, _mm256_and_si256,
