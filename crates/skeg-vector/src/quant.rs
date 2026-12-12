@@ -313,21 +313,21 @@ fn quantize_query_i8(q: &[f32]) -> (Vec<i8>, f32) {
     (q.iter().map(|x| (x / scale).round() as i8).collect(), scale)
 }
 
-/// The 2- and 4-bit ADC run the i8-query sdot kernels by default
-/// (3.76x/3.59x at dim 1024; recall gated on 50k real mxbai embeddings:
-/// 0.9968 -> 0.9970, the query quantisation costs nothing measurable).
-/// `SKEG_TQ_QI8=0` restores the f32 widening kernels.
+/// The 2- and 4-bit ADC run the i8-query kernels by default where they
+/// exist (NEON sdot, AVX2 maddubs; recall gated on 50k real mxbai
+/// embeddings: 0.9968 -> 0.9970, the query quantisation costs nothing
+/// measurable). `SKEG_TQ_QI8=0` restores the f32 widening kernels.
 fn tq_qi8_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        // The i8-query kernels exist as NEON sdot only. On any other arch the
-        // dispatch would land on the scalar i32 loop and LOSE to the measured
-        // AVX2/AVX-512 f32 kernels, so the i8 query is not even built there:
-        // x86 keeps its own proven path until it grows a VNNI/maddubs kernel
-        // (tracked; needs an x86 box in the measurement loop first).
+        // Without a SIMD i8-query kernel the dispatch would land on the scalar
+        // i32 loop, which loses to the f32 kernels, so the i8 query is not
+        // built there.
         #[cfg(target_arch = "aarch64")]
         let arch_ok = std::arch::is_aarch64_feature_detected!("dotprod");
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        let arch_ok = std::is_x86_feature_detected!("avx2");
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let arch_ok = false;
         arch_ok && !std::env::var("SKEG_TQ_QI8").is_ok_and(|v| v == "0")
     })

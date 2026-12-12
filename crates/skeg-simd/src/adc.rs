@@ -1127,7 +1127,133 @@ fn adc_qi8<const BITS: usize>(
             return unsafe { adc_qi8_sdot::<BITS>(code, centroids_i8, q_i8, dim) };
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was checked immediately above.
+            return unsafe { adc_qi8_avx2::<BITS>(code, centroids_i8, q_i8, dim) };
+        }
+    }
     adc_qi8_scalar::<BITS>(code, centroids_i8, q_i8, dim)
+}
+
+/// Expand the `BITS`-wide codes of coordinates `base..base + 32` into 32
+/// byte indices, in coordinate order.
+///
+/// # Safety
+///
+/// The current CPU must support AVX2, and `code` must hold the
+/// `(base + 32) * BITS / 8` bytes the block covers.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn unpack_indices32_avx2<const BITS: usize>(
+    code: &[u8],
+    base: usize,
+) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::{
+        _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_srli_epi16, _mm_unpackhi_epi8,
+        _mm_unpacklo_epi8, _mm256_and_si256, _mm256_or_si256, _mm256_set_m128i,
+        _mm256_set1_epi8, _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_setr_epi8,
+        _mm256_shuffle_epi8, _mm256_srli_epi16,
+    };
+    const { assert!(BITS == 2 || BITS == 4, "only 2-bit and 4-bit codes") }
+    if BITS == 4 {
+        // 16 bytes -> 32 nibbles, low nibble first.
+        // SAFETY: reads `code[base / 2..base / 2 + 16]`, inside the block.
+        let packed = unsafe { _mm_loadu_si128(code.as_ptr().add(base / 2).cast()) };
+        let low = _mm_and_si128(packed, _mm_set1_epi8(0x0F));
+        let high = _mm_and_si128(_mm_srli_epi16(packed, 4), _mm_set1_epi8(0x0F));
+        _mm256_set_m128i(_mm_unpackhi_epi8(low, high), _mm_unpacklo_epi8(low, high))
+    } else {
+        // 8 bytes -> 32 pairs: each byte is copied to four lanes, and lane k
+        // of the four keeps bits 2k..2k+2. 16-bit shifts pull bits in from
+        // the neighbouring byte only above bit 1, which the mask drops.
+        let word = u64::from_le_bytes(
+            code[base / 4..base / 4 + 8]
+                .try_into()
+                .expect("slice is exactly 8 bytes"),
+        );
+        let spread = _mm256_shuffle_epi8(
+            _mm256_set1_epi64x(word as i64),
+            _mm256_setr_epi8(
+                0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6,
+                7, 7, 7, 7,
+            ),
+        );
+        // Lane k of each group of four: byte masks for the 0, 2, 4, 6 shifts.
+        let lane = |k: u32| _mm256_set1_epi32((0xFF_u32 << (8 * k)).cast_signed());
+        let picked = _mm256_or_si256(
+            _mm256_or_si256(
+                _mm256_and_si256(spread, lane(0)),
+                _mm256_and_si256(_mm256_srli_epi16(spread, 2), lane(1)),
+            ),
+            _mm256_or_si256(
+                _mm256_and_si256(_mm256_srli_epi16(spread, 4), lane(2)),
+                _mm256_and_si256(_mm256_srli_epi16(spread, 6), lane(3)),
+            ),
+        );
+        _mm256_and_si256(picked, _mm256_set1_epi8(0x03))
+    }
+}
+
+/// AVX2 kernel for [`tq2_adc_qi8`] and [`tq4_adc_qi8`]: 32 coordinates per
+/// step, `vpshufb` decodes the indices to i8 levels, and `vpmaddubsw` takes
+/// `|q|` as the unsigned operand and the level with the sign of `q` as the
+/// signed one, so every product is `q * level` exactly. Pair sums are at most
+/// `2 * 128 * 127`, under the i16 saturation limit, and `vpmaddwd` widens them
+/// to i32. A table holding -128 cannot take the sign of a negative `q` in i8,
+/// so such a table is scored by the scalar reference.
+///
+/// # Safety
+///
+/// The current CPU must support AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[must_use]
+unsafe fn adc_qi8_avx2<const BITS: usize>(
+    code: &[u8],
+    centroids_i8: &[i8; 16],
+    q_i8: &[i8],
+    dim: usize,
+) -> i32 {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm256_abs_epi8, _mm256_add_epi32, _mm256_broadcastsi128_si256,
+        _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_set1_epi16,
+        _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sign_epi8, _mm256_storeu_si256,
+    };
+    assert_eq!(code.len(), dim * BITS / 8, "code length");
+    assert_eq!(q_i8.len(), dim, "query length");
+    if centroids_i8.contains(&i8::MIN) {
+        return adc_qi8_scalar::<BITS>(code, centroids_i8, q_i8, dim);
+    }
+    let block = dim - dim % 32;
+    let mut base = 0;
+    // SAFETY: each block covers coordinates `base..base + 32` with
+    // `base + 32 <= block <= dim`: the query load reads 32 bytes inside
+    // `q_i8`, and the code bytes are inside `code` by the length assert. The
+    // table load reads the 16 bytes of `centroids_i8`; the store targets a
+    // local array.
+    let sum = unsafe {
+        let lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(centroids_i8.as_ptr().cast()));
+        let ones = _mm256_set1_epi16(1);
+        let mut acc = _mm256_setzero_si256();
+        while base < block {
+            let levels = _mm256_shuffle_epi8(lut, unpack_indices32_avx2::<BITS>(code, base));
+            let q = _mm256_loadu_si256(q_i8.as_ptr().add(base).cast());
+            let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(q), _mm256_sign_epi8(levels, q));
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pairs, ones));
+            base += 32;
+        }
+        let mut lanes = [0i32; 8];
+        _mm256_storeu_si256(lanes.as_mut_ptr().cast(), acc);
+        lanes.iter().sum::<i32>()
+    };
+    let mut tail = 0i32;
+    for i in block..dim {
+        tail += i32::from(q_i8[i]) * i32::from(centroids_i8[code_index::<BITS>(code, i)]);
+    }
+    sum + tail
 }
 
 /// Portable scalar reference for [`tq2_adc_qi8`]. Oracle in proptest.
@@ -1267,7 +1393,74 @@ pub fn tq1_masked_dot_qi8(code: &[u8], q_i8: &[i8], dim: usize) -> i32 {
             return unsafe { tq1_masked_dot_qi8_sdot(code, q_i8, dim) };
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was checked immediately above.
+            return unsafe { tq1_masked_dot_qi8_avx2(code, q_i8, dim) };
+        }
+    }
     tq1_masked_dot_qi8_scalar(code, q_i8, dim)
+}
+
+/// AVX2 kernel for [`tq1_masked_dot_qi8`]: 32 coordinates per step. Each of
+/// the 4 code bytes is copied to 8 lanes and tested against its bit, the
+/// query bytes outside the mask are zeroed, and `vpmaddubsw` against ones
+/// followed by `vpmaddwd` sums them exactly into i32 lanes.
+///
+/// # Safety
+///
+/// The current CPU must support AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[must_use]
+unsafe fn tq1_masked_dot_qi8_avx2(code: &[u8], q_i8: &[i8], dim: usize) -> i32 {
+    use std::arch::x86_64::{
+        _mm256_add_epi32, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256,
+        _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_set1_epi8, _mm256_set1_epi16,
+        _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_setr_epi8, _mm256_setzero_si256,
+        _mm256_shuffle_epi8, _mm256_storeu_si256,
+    };
+    assert_eq!(code.len(), dim / 8, "code length");
+    assert_eq!(q_i8.len(), dim, "query length");
+    let block = dim - dim % 32;
+    let mut base = 0;
+    // SAFETY: each block reads the 32 query bytes `base..base + 32` with
+    // `base + 32 <= block <= dim`, and the 4 code bytes from a bounds-checked
+    // slice; the store targets a local array.
+    let sum = unsafe {
+        let spread = _mm256_setr_epi8(
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3,
+            3, 3, 3,
+        );
+        let bit = _mm256_set1_epi64x(i64::from_le_bytes([1, 2, 4, 8, 16, 32, 64, 128]));
+        let ones_u8 = _mm256_set1_epi8(1);
+        let ones_i16 = _mm256_set1_epi16(1);
+        let mut acc = _mm256_setzero_si256();
+        while base < block {
+            let word = u32::from_le_bytes(
+                code[base / 8..base / 8 + 4]
+                    .try_into()
+                    .expect("slice is exactly 4 bytes"),
+            );
+            let bytes = _mm256_shuffle_epi8(_mm256_set1_epi32(word.cast_signed()), spread);
+            let set = _mm256_cmpeq_epi8(_mm256_and_si256(bytes, bit), bit);
+            let q = _mm256_and_si256(_mm256_loadu_si256(q_i8.as_ptr().add(base).cast()), set);
+            let pairs = _mm256_maddubs_epi16(ones_u8, q);
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pairs, ones_i16));
+            base += 32;
+        }
+        let mut lanes = [0i32; 8];
+        _mm256_storeu_si256(lanes.as_mut_ptr().cast(), acc);
+        lanes.iter().sum::<i32>()
+    };
+    let mut tail = 0i32;
+    for i in block..dim {
+        if (code[i / 8] >> (i % 8)) & 1 == 1 {
+            tail += i32::from(q_i8[i]);
+        }
+    }
+    sum + tail
 }
 
 /// Portable scalar reference for [`tq1_masked_dot_qi8`]. Oracle in tests.
@@ -1654,6 +1847,103 @@ mod qi8_tests {
                 );
             }
         }
+    }
+
+    /// Every packable dim up to 300 plus long ones, random codes and queries
+    /// over the full i8 range, and extreme inputs: query bytes at -128 and
+    /// 127, centroids at -127, 127 and -128 (outside what
+    /// `quantise_centroids_i8` produces, still scored exactly).
+    fn qi8_cases<const BITS: usize>() -> Vec<(Vec<u8>, [i8; 16], Vec<i8>, usize)> {
+        let mut next = bytes(0x452821e638d01377 ^ BITS as u64);
+        let per_byte = 8 / BITS;
+        let tables: [[i8; 16]; 4] = [
+            std::array::from_fn(|i| (i as i8 - 8) * 15),
+            std::array::from_fn(|i| if i % 2 == 0 { 127 } else { -127 }),
+            std::array::from_fn(|i| if i == 1 { -128 } else { (i as i8) * 9 - 60 }),
+            [-128; 16],
+        ];
+        let mut cases = Vec::new();
+        for dim in (per_byte..=300).step_by(per_byte).chain([1024, 1536, 3072]) {
+            for (t, table) in tables.iter().enumerate() {
+                let code: Vec<u8> = (0..dim / per_byte).map(|_| next()).collect();
+                let q: Vec<i8> = match t {
+                    1 => vec![-128; dim],
+                    3 => vec![127; dim],
+                    _ => (0..dim).map(|_| next() as i8).collect(),
+                };
+                cases.push((code, *table, q, dim));
+            }
+        }
+        cases
+    }
+
+    fn assert_qi8_kernel<const BITS: usize>(name: &str, kernel: impl Fn(&[u8], &[i8; 16], &[i8], usize) -> i32) {
+        for (code, table, q, dim) in qi8_cases::<BITS>() {
+            assert_eq!(
+                kernel(&code, &table, &q, dim),
+                adc_qi8_scalar::<BITS>(&code, &table, &q, dim),
+                "{name} tq{BITS} dim {dim} table {table:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn qi8_dispatch_matches_scalar_at_every_dim() {
+        assert_qi8_kernel::<2>("dispatch", tq2_adc_qi8);
+        assert_qi8_kernel::<4>("dispatch", tq4_adc_qi8);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn qi8_avx2_matches_scalar_at_every_dim() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // SAFETY: AVX2 was checked above; the cases have valid layouts.
+        assert_qi8_kernel::<2>("avx2", |c, t, q, d| unsafe { adc_qi8_avx2::<2>(c, t, q, d) });
+        assert_qi8_kernel::<4>("avx2", |c, t, q, d| unsafe { adc_qi8_avx2::<4>(c, t, q, d) });
+    }
+
+    /// Every 1-bit dim up to 512 plus long ones, random masks and queries,
+    /// full and empty masks, and query bytes at -128 and 127.
+    fn assert_tq1_masked_kernel(name: &str, kernel: impl Fn(&[u8], &[i8], usize) -> i32) {
+        let mut next = bytes(0xa4093822299f31d0);
+        for dim in (8..=512).step_by(8).chain([1024, 1536, 3072]) {
+            let masks: [Vec<u8>; 3] = [
+                (0..dim / 8).map(|_| next()).collect(),
+                vec![0xFF; dim / 8],
+                vec![0x00; dim / 8],
+            ];
+            let queries: [Vec<i8>; 3] = [
+                (0..dim).map(|_| next() as i8).collect(),
+                vec![-128; dim],
+                vec![127; dim],
+            ];
+            for code in &masks {
+                for q in &queries {
+                    assert_eq!(
+                        kernel(code, q, dim),
+                        tq1_masked_dot_qi8_scalar(code, q, dim),
+                        "{name} dim {dim}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tq1_masked_qi8_dispatch_matches_scalar_at_every_dim() {
+        assert_tq1_masked_kernel("dispatch", tq1_masked_dot_qi8);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn tq1_masked_qi8_avx2_matches_scalar_at_every_dim() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // SAFETY: AVX2 was checked above; the cases have valid layouts.
+        assert_tq1_masked_kernel("avx2", |c, q, d| unsafe { tq1_masked_dot_qi8_avx2(c, q, d) });
     }
 
     /// A dim a codec cannot pack is refused as a layout, before any length:
