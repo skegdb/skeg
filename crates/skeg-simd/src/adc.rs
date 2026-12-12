@@ -51,19 +51,15 @@ macro_rules! by_plane_count {
 #[must_use]
 pub fn tq1_bitplane_score_neon(planes: &[u8], b: u8, bytes: usize, code: &[u8]) -> (u64, u32) {
     assert_tq1_bitplane_layout(planes, b, bytes, code);
-    by_plane_count!(
-        b,
-        tq1_bitplane_fused_neon(planes, bytes, code),
-        {
-            let code_pc = crate::distance::and_popcnt_neon(code, code);
-            let mut weighted = 0u64;
-            for p in 0..b as usize {
-                let plane = &planes[p * bytes..(p + 1) * bytes];
-                weighted += u64::from(crate::distance::and_popcnt_neon(plane, code)) << p;
-            }
-            (weighted, code_pc)
+    by_plane_count!(b, tq1_bitplane_fused_neon(planes, bytes, code), {
+        let code_pc = crate::distance::and_popcnt_neon(code, code);
+        let mut weighted = 0u64;
+        for p in 0..b as usize {
+            let plane = &planes[p * bytes..(p + 1) * bytes];
+            weighted += u64::from(crate::distance::and_popcnt_neon(plane, code)) << p;
         }
-    )
+        (weighted, code_pc)
+    })
 }
 
 /// One-pass bit-plane score over `B` planes. The caller has checked the
@@ -136,23 +132,24 @@ fn finish_bitplane(plane_pc: &[u64], code_pc: u64) -> (u64, u32) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[must_use]
-pub unsafe fn tq1_bitplane_score_avx2(planes: &[u8], b: u8, bytes: usize, code: &[u8]) -> (u64, u32) {
+pub unsafe fn tq1_bitplane_score_avx2(
+    planes: &[u8],
+    b: u8,
+    bytes: usize,
+    code: &[u8],
+) -> (u64, u32) {
     assert_tq1_bitplane_layout(planes, b, bytes, code);
     // SAFETY: AVX2 is this function's contract; the layout was checked above.
     unsafe {
-        by_plane_count!(
-            b,
-            tq1_bitplane_fused_avx2(planes, bytes, code),
-            {
-                let code_pc = crate::distance::and_popcnt_avx2(code, code);
-                let mut weighted = 0u64;
-                for p in 0..b as usize {
-                    let plane = &planes[p * bytes..(p + 1) * bytes];
-                    weighted += u64::from(crate::distance::and_popcnt_avx2(plane, code)) << p;
-                }
-                (weighted, code_pc)
+        by_plane_count!(b, tq1_bitplane_fused_avx2(planes, bytes, code), {
+            let code_pc = crate::distance::and_popcnt_avx2(code, code);
+            let mut weighted = 0u64;
+            for p in 0..b as usize {
+                let plane = &planes[p * bytes..(p + 1) * bytes];
+                weighted += u64::from(crate::distance::and_popcnt_avx2(plane, code)) << p;
             }
-        )
+            (weighted, code_pc)
+        })
     }
 }
 
@@ -162,8 +159,8 @@ pub unsafe fn tq1_bitplane_score_avx2(planes: &[u8], b: u8, bytes: usize, code: 
 #[target_feature(enable = "avx2")]
 fn tq1_bitplane_fused_avx2<const B: usize>(planes: &[u8], bytes: usize, code: &[u8]) -> (u64, u32) {
     use std::arch::x86_64::{
-        __m128i, __m256i, _mm_and_si128, _mm_loadu_si128, _mm_storeu_si128, _mm256_add_epi64, _mm256_and_si256, _mm256_loadu_si256,
-        _mm256_setzero_si256, _mm256_storeu_si256,
+        __m128i, __m256i, _mm_and_si128, _mm_loadu_si128, _mm_storeu_si128, _mm256_add_epi64,
+        _mm256_and_si256, _mm256_loadu_si256, _mm256_setzero_si256, _mm256_storeu_si256,
     };
     fn lanes4(v: __m256i) -> u64 {
         let mut l = [0u64; 4];
@@ -192,7 +189,10 @@ fn tq1_bitplane_fused_avx2<const B: usize>(planes: &[u8], bytes: usize, code: &[
             code_acc = _mm256_add_epi64(code_acc, crate::distance::popcnt_u64x4_avx2(c));
             for (p, acc_p) in acc.iter_mut().enumerate() {
                 let plane = _mm256_loadu_si256(planes.as_ptr().add(p * bytes + i).cast());
-                *acc_p = _mm256_add_epi64(*acc_p, crate::distance::popcnt_u64x4_avx2(_mm256_and_si256(plane, c)));
+                *acc_p = _mm256_add_epi64(
+                    *acc_p,
+                    crate::distance::popcnt_u64x4_avx2(_mm256_and_si256(plane, c)),
+                );
             }
             i += 32;
         }
@@ -245,19 +245,15 @@ pub unsafe fn tq1_bitplane_score_avx512(
     // SAFETY: the AVX-512 features are this function's contract; the layout
     // was checked above.
     unsafe {
-        by_plane_count!(
-            b,
-            tq1_bitplane_fused_avx512(planes, bytes, code),
-            {
-                let code_pc = crate::distance::and_popcnt_avx512(code, code);
-                let mut weighted = 0u64;
-                for p in 0..b as usize {
-                    let plane = &planes[p * bytes..(p + 1) * bytes];
-                    weighted += u64::from(crate::distance::and_popcnt_avx512(plane, code)) << p;
-                }
-                (weighted, code_pc)
+        by_plane_count!(b, tq1_bitplane_fused_avx512(planes, bytes, code), {
+            let code_pc = crate::distance::and_popcnt_avx512(code, code);
+            let mut weighted = 0u64;
+            for p in 0..b as usize {
+                let plane = &planes[p * bytes..(p + 1) * bytes];
+                weighted += u64::from(crate::distance::and_popcnt_avx512(plane, code)) << p;
             }
-        )
+            (weighted, code_pc)
+        })
     }
 }
 
@@ -265,7 +261,11 @@ pub unsafe fn tq1_bitplane_score_avx512(
 /// the layout and selected the features.
 #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 #[target_feature(enable = "avx512f,avx512bw,avx512vpopcntdq")]
-fn tq1_bitplane_fused_avx512<const B: usize>(planes: &[u8], bytes: usize, code: &[u8]) -> (u64, u32) {
+fn tq1_bitplane_fused_avx512<const B: usize>(
+    planes: &[u8],
+    bytes: usize,
+    code: &[u8],
+) -> (u64, u32) {
     use std::arch::x86_64::{
         __m512i, _mm512_add_epi64, _mm512_and_si512, _mm512_loadu_si512, _mm512_maskz_loadu_epi8,
         _mm512_popcnt_epi64, _mm512_setzero_si512, _mm512_storeu_si512,
@@ -292,7 +292,8 @@ fn tq1_bitplane_fused_avx512<const B: usize>(planes: &[u8], bytes: usize, code: 
             let c = _mm512_maskz_loadu_epi8(mask, code.as_ptr().add(i).cast());
             code_acc = _mm512_add_epi64(code_acc, _mm512_popcnt_epi64(c));
             for (p, acc_p) in acc.iter_mut().enumerate() {
-                let plane = _mm512_maskz_loadu_epi8(mask, planes.as_ptr().add(p * bytes + i).cast());
+                let plane =
+                    _mm512_maskz_loadu_epi8(mask, planes.as_ptr().add(p * bytes + i).cast());
                 *acc_p = _mm512_add_epi64(*acc_p, _mm512_popcnt_epi64(_mm512_and_si512(plane, c)));
             }
         }
@@ -1153,9 +1154,9 @@ unsafe fn unpack_indices32_avx2<const BITS: usize>(
 ) -> std::arch::x86_64::__m256i {
     use std::arch::x86_64::{
         _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_srli_epi16, _mm_unpackhi_epi8,
-        _mm_unpacklo_epi8, _mm256_and_si256, _mm256_or_si256, _mm256_set_m128i,
-        _mm256_set1_epi8, _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_setr_epi8,
-        _mm256_shuffle_epi8, _mm256_srli_epi16,
+        _mm_unpacklo_epi8, _mm256_and_si256, _mm256_or_si256, _mm256_set_m128i, _mm256_set1_epi8,
+        _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_setr_epi8, _mm256_shuffle_epi8,
+        _mm256_srli_epi16,
     };
     const { assert!(BITS == 2 || BITS == 4, "only 2-bit and 4-bit codes") }
     if BITS == 4 {
@@ -1877,7 +1878,10 @@ mod qi8_tests {
         cases
     }
 
-    fn assert_qi8_kernel<const BITS: usize>(name: &str, kernel: impl Fn(&[u8], &[i8; 16], &[i8], usize) -> i32) {
+    fn assert_qi8_kernel<const BITS: usize>(
+        name: &str,
+        kernel: impl Fn(&[u8], &[i8; 16], &[i8], usize) -> i32,
+    ) {
         for (code, table, q, dim) in qi8_cases::<BITS>() {
             assert_eq!(
                 kernel(&code, &table, &q, dim),
@@ -1900,8 +1904,12 @@ mod qi8_tests {
             return;
         }
         // SAFETY: AVX2 was checked above; the cases have valid layouts.
-        assert_qi8_kernel::<2>("avx2", |c, t, q, d| unsafe { adc_qi8_avx2::<2>(c, t, q, d) });
-        assert_qi8_kernel::<4>("avx2", |c, t, q, d| unsafe { adc_qi8_avx2::<4>(c, t, q, d) });
+        assert_qi8_kernel::<2>("avx2", |c, t, q, d| unsafe {
+            adc_qi8_avx2::<2>(c, t, q, d)
+        });
+        assert_qi8_kernel::<4>("avx2", |c, t, q, d| unsafe {
+            adc_qi8_avx2::<4>(c, t, q, d)
+        });
     }
 
     /// Every 1-bit dim up to 512 plus long ones, random masks and queries,
@@ -1943,7 +1951,9 @@ mod qi8_tests {
             return;
         }
         // SAFETY: AVX2 was checked above; the cases have valid layouts.
-        assert_tq1_masked_kernel("avx2", |c, q, d| unsafe { tq1_masked_dot_qi8_avx2(c, q, d) });
+        assert_tq1_masked_kernel("avx2", |c, q, d| unsafe {
+            tq1_masked_dot_qi8_avx2(c, q, d)
+        });
     }
 
     /// A dim a codec cannot pack is refused as a layout, before any length:
@@ -2505,7 +2515,10 @@ mod tests {
         cases
     }
 
-    fn assert_tq1_bitplane_kernel(name: &str, kernel: impl Fn(&[u8], u8, usize, &[u8]) -> (u64, u32)) {
+    fn assert_tq1_bitplane_kernel(
+        name: &str,
+        kernel: impl Fn(&[u8], u8, usize, &[u8]) -> (u64, u32),
+    ) {
         for (planes, b, bytes, code) in tq1_bitplane_cases() {
             assert_eq!(
                 kernel(&planes, b, bytes, &code),
@@ -2533,7 +2546,9 @@ mod tests {
             return;
         }
         // SAFETY: AVX2 was checked above.
-        assert_tq1_bitplane_kernel("avx2", |p, b, n, c| unsafe { tq1_bitplane_score_avx2(p, b, n, c) });
+        assert_tq1_bitplane_kernel("avx2", |p, b, n, c| unsafe {
+            tq1_bitplane_score_avx2(p, b, n, c)
+        });
     }
 
     #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
@@ -2546,7 +2561,9 @@ mod tests {
             return;
         }
         // SAFETY: the three features were checked above.
-        assert_tq1_bitplane_kernel("avx512", |p, b, n, c| unsafe { tq1_bitplane_score_avx512(p, b, n, c) });
+        assert_tq1_bitplane_kernel("avx512", |p, b, n, c| unsafe {
+            tq1_bitplane_score_avx512(p, b, n, c)
+        });
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -2557,8 +2574,9 @@ mod tests {
         }
         let planes = vec![0u8; 1];
         // SAFETY: AVX2 was checked above; the layout check runs before any load.
-        let payload = std::panic::catch_unwind(|| unsafe { tq1_bitplane_score_avx2(&planes, 1, 1, &[]) })
-            .expect_err("the AVX2 bit-plane kernel accepted a code shorter than bytes");
+        let payload =
+            std::panic::catch_unwind(|| unsafe { tq1_bitplane_score_avx2(&planes, 1, 1, &[]) })
+                .expect_err("the AVX2 bit-plane kernel accepted a code shorter than bytes");
         assert!(panic_message(&payload).contains("code length"));
     }
 

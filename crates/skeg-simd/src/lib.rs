@@ -70,14 +70,14 @@ pub use adc::{
     tq2_adc_i8, tq2_adc_i8_scalar, tq2_adc_qi8, tq2_adc_qi8_scalar, tq4_adc_i8, tq4_adc_i8_scalar,
     tq4_adc_qi8,
 };
-#[cfg(target_arch = "aarch64")]
-pub use adc::{tq1_bitplane_score_neon, tq1_masked_sum_neon, tq2_adc_i8_neon, tq4_adc_i8_neon};
 #[cfg(target_arch = "x86_64")]
 pub use adc::{tq1_bitplane_score_avx2, tq1_masked_sum_avx2, tq2_adc_i8_avx2, tq4_adc_i8_avx2};
 #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 pub use adc::{
     tq1_bitplane_score_avx512, tq1_masked_sum_avx512, tq2_adc_i8_avx512, tq4_adc_i8_avx512,
 };
+#[cfg(target_arch = "aarch64")]
+pub use adc::{tq1_bitplane_score_neon, tq1_masked_sum_neon, tq2_adc_i8_neon, tq4_adc_i8_neon};
 
 /// Name of the active SIMD backend, for observability and tests.
 #[must_use]
