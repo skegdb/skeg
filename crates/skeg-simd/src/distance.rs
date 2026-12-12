@@ -289,6 +289,22 @@ unsafe fn byte_popcount_neon(a: &[u8], b: &[u8], and: bool) -> u32 {
             }
         }
     }
+    // Up to three 16-byte chunks left: a u16 lane gains at most 48.
+    if i + 16 <= n {
+        // SAFETY: each load reads 16 bytes at `i + 16 <= n`, in bounds for
+        // both slices (equal lengths). Reads only.
+        unsafe {
+            let mut acc = vdupq_n_u16(0);
+            while i + 16 <= n {
+                let va = vld1q_u8(a.as_ptr().add(i));
+                let vb = vld1q_u8(b.as_ptr().add(i));
+                let bits = if and { vandq_u8(va, vb) } else { veorq_u8(va, vb) };
+                acc = vpadalq_u8(acc, vcntq_u8(bits));
+                i += 16;
+            }
+            sum += vaddlvq_u16(acc);
+        }
+    }
     for i in i..n {
         sum += if and {
             (a[i] & b[i]).count_ones()
@@ -353,6 +369,8 @@ unsafe fn byte_popcount_avx2(a: &[u8], b: &[u8], and: bool) -> u32 {
         _mm256_storeu_si256(lanes.as_mut_ptr().cast(), acc);
         lanes.into_iter().sum::<u64>()
     };
+    // SAFETY: AVX2 and equal lengths are this function's contract.
+    let total = total + unsafe { popcount_chunks_avx2(a, b, &mut i, and) };
     let tail: u64 = a[i..]
         .iter()
         .zip(&b[i..])
@@ -365,6 +383,85 @@ unsafe fn byte_popcount_avx2(a: &[u8], b: &[u8], and: bool) -> u32 {
         })
         .sum();
     (total + tail) as u32
+}
+
+/// Per-64-bit-lane bit counts of `v`, AVX2: a nibble lookup per byte, then
+/// `vpsadbw` sums each 8-byte group.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(crate) fn popcnt_u64x4_avx2(v: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::{
+        _mm256_add_epi8, _mm256_and_si256, _mm256_sad_epu8, _mm256_set1_epi8, _mm256_setr_epi8,
+        _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16,
+    };
+    let lut = _mm256_setr_epi8(
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3,
+        3, 4,
+    );
+    let mask = _mm256_set1_epi8(0x0f);
+    let low = _mm256_and_si256(v, mask);
+    let high = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
+    let counts = _mm256_add_epi8(_mm256_shuffle_epi8(lut, low), _mm256_shuffle_epi8(lut, high));
+    _mm256_sad_epu8(counts, _mm256_setzero_si256())
+}
+
+/// The 128-bit form of [`popcnt_u64x4_avx2`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(crate) fn popcnt_u64x2_sse(v: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::{
+        _mm_add_epi8, _mm_and_si128, _mm_sad_epu8, _mm_set1_epi8, _mm_setr_epi8, _mm_setzero_si128,
+        _mm_shuffle_epi8, _mm_srli_epi16,
+    };
+    let lut = _mm_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
+    let mask = _mm_set1_epi8(0x0f);
+    let low = _mm_and_si128(v, mask);
+    let high = _mm_and_si128(_mm_srli_epi16(v, 4), mask);
+    let counts = _mm_add_epi8(_mm_shuffle_epi8(lut, low), _mm_shuffle_epi8(lut, high));
+    _mm_sad_epu8(counts, _mm_setzero_si128())
+}
+
+/// Counts the remaining whole 32- and 16-byte chunks after the 64-byte loop
+/// of [`byte_popcount_avx2`] (at most one of each), advancing `i`.
+///
+/// # Safety
+///
+/// The current CPU must support AVX2, and both slices must have the same
+/// length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn popcount_chunks_avx2(a: &[u8], b: &[u8], i: &mut usize, and: bool) -> u64 {
+    use std::arch::x86_64::{
+        _mm_and_si128, _mm_loadu_si128, _mm_storeu_si128, _mm_xor_si128, _mm256_and_si256,
+        _mm256_loadu_si256, _mm256_storeu_si256, _mm256_xor_si256,
+    };
+    let n = a.len();
+    let mut total = 0u64;
+    // SAFETY: each load reads 32 (or 16) bytes at `*i + 32 <= n` (or
+    // `*i + 16 <= n`), in bounds for both slices. Stores target local arrays.
+    unsafe {
+        if *i + 32 <= n {
+            let va = _mm256_loadu_si256(a.as_ptr().add(*i).cast());
+            let vb = _mm256_loadu_si256(b.as_ptr().add(*i).cast());
+            let bits = if and { _mm256_and_si256(va, vb) } else { _mm256_xor_si256(va, vb) };
+            let mut l = [0u64; 4];
+            _mm256_storeu_si256(l.as_mut_ptr().cast(), popcnt_u64x4_avx2(bits));
+            total += l.iter().sum::<u64>();
+            *i += 32;
+        }
+        if *i + 16 <= n {
+            let va = _mm_loadu_si128(a.as_ptr().add(*i).cast());
+            let vb = _mm_loadu_si128(b.as_ptr().add(*i).cast());
+            let bits = if and { _mm_and_si128(va, vb) } else { _mm_xor_si128(va, vb) };
+            let mut l = [0u64; 2];
+            _mm_storeu_si128(l.as_mut_ptr().cast(), popcnt_u64x2_sse(bits));
+            total += l.iter().sum::<u64>();
+            *i += 16;
+        }
+    }
+    total
 }
 
 /// Hamming distance (popcount of XOR), AVX2.
@@ -406,15 +503,16 @@ pub(crate) unsafe fn and_popcnt_avx2(a: &[u8], b: &[u8]) -> u32 {
 unsafe fn byte_popcount_avx512(a: &[u8], b: &[u8], and: bool) -> u32 {
     assert_popcount_domain(a.len());
     use std::arch::x86_64::{
-        _mm512_add_epi64, _mm512_and_si512, _mm512_loadu_si512, _mm512_popcnt_epi64,
-        _mm512_setzero_si512, _mm512_storeu_si512, _mm512_xor_si512,
+        _mm512_add_epi64, _mm512_and_si512, _mm512_loadu_si512, _mm512_maskz_loadu_epi8,
+        _mm512_popcnt_epi64, _mm512_setzero_si512, _mm512_storeu_si512, _mm512_xor_si512,
     };
 
     let block = a.len() - (a.len() % 64);
     let mut i = 0;
-    // SAFETY: the caller selected AVX-512F/BW/VPOPCNTDQ. Each load reads 64
-    // bytes at `i < block <= a.len() == b.len()`. `lanes` is a
-    // fully-initialised stack array read back immediately.
+    // SAFETY: the caller selected AVX-512F/BW/VPOPCNTDQ. Each full load reads
+    // 64 bytes at `i < block <= a.len() == b.len()`; the masked loads enable
+    // only the `a.len() - i < 64` live bytes. `lanes` is a fully-initialised
+    // stack array read back immediately.
     let total = unsafe {
         let mut acc = _mm512_setzero_si512();
         while i < block {
@@ -430,22 +528,24 @@ unsafe fn byte_popcount_avx512(a: &[u8], b: &[u8], and: bool) -> u32 {
             acc = _mm512_add_epi64(acc, _mm512_popcnt_epi64(combined));
             i += 64;
         }
+        // The last partial chunk is a masked load: masked-off bytes are not
+        // read, so nothing past the slices is touched.
+        if i < a.len() {
+            let mask = (1u64 << (a.len() - i)) - 1;
+            let va = _mm512_maskz_loadu_epi8(mask, a.as_ptr().add(i).cast());
+            let vb = _mm512_maskz_loadu_epi8(mask, b.as_ptr().add(i).cast());
+            let combined = if and {
+                _mm512_and_si512(va, vb)
+            } else {
+                _mm512_xor_si512(va, vb)
+            };
+            acc = _mm512_add_epi64(acc, _mm512_popcnt_epi64(combined));
+        }
         let mut lanes = [0u64; 8];
         _mm512_storeu_si512(lanes.as_mut_ptr().cast(), acc);
         lanes.into_iter().sum::<u64>()
     };
-    let tail: u64 = a[i..]
-        .iter()
-        .zip(&b[i..])
-        .map(|(&x, &y)| {
-            u64::from(if and {
-                (x & y).count_ones()
-            } else {
-                (x ^ y).count_ones()
-            })
-        })
-        .sum();
-    (total + tail) as u32
+    total as u32
 }
 
 /// Hamming distance (popcount of XOR), AVX-512.
@@ -1402,6 +1502,67 @@ mod tests {
         assert_eq!(hamming_binary(&a, &b), unsafe {
             hamming_binary_avx512(&a, &b)
         });
+    }
+
+    /// Every length up to 300 and past the u16 flush window, at every start
+    /// offset mod 16, for the XOR and AND popcount kernels of each ISA.
+    fn popcount_cases() -> Vec<(Vec<u8>, Vec<u8>)> {
+        let a: Vec<u8> = (0..1100).map(|i| (i as u8).wrapping_mul(37) ^ (i >> 8) as u8).collect();
+        let b: Vec<u8> = (0..1100).map(|i| (i as u8).wrapping_mul(53).wrapping_add(11)).collect();
+        let mut cases = Vec::new();
+        for n in 0..=300 {
+            let off = n % 16;
+            cases.push((a[off..off + n].to_vec(), b[off + 1..off + 1 + n].to_vec()));
+        }
+        for n in [4095 * 64, 4095 * 64 + 16, 4096 * 64 + 17] {
+            cases.push((vec![0xFF; n], vec![0x0F; n]));
+        }
+        cases
+    }
+
+    fn assert_popcount_kernels(name: &str, xor: impl Fn(&[u8], &[u8]) -> u32, and: impl Fn(&[u8], &[u8]) -> u32) {
+        for (a, b) in popcount_cases() {
+            let want_and: u32 = a.iter().zip(&b).map(|(&x, &y)| (x & y).count_ones()).sum();
+            assert_eq!(xor(&a, &b), hamming_binary_scalar(&a, &b), "{name} xor, len {}", a.len());
+            assert_eq!(and(&a, &b), want_and, "{name} and, len {}", a.len());
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_popcount_kernels_match_scalar_at_every_length() {
+        assert_popcount_kernels("neon", hamming_binary_neon, and_popcnt_neon);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_popcount_kernels_match_scalar_at_every_length() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // SAFETY: AVX2 was checked above; the cases have equal lengths.
+        assert_popcount_kernels(
+            "avx2",
+            |a, b| unsafe { hamming_binary_avx2(a, b) },
+            |a, b| unsafe { and_popcnt_avx2(a, b) },
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[test]
+    fn avx512_popcount_kernels_match_scalar_at_every_length() {
+        if !(std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("avx512vpopcntdq"))
+        {
+            return;
+        }
+        // SAFETY: the three features were checked above; equal lengths.
+        assert_popcount_kernels(
+            "avx512",
+            |a, b| unsafe { hamming_binary_avx512(a, b) },
+            |a, b| unsafe { and_popcnt_avx512(a, b) },
+        );
     }
 
     // ── proptest: NEON kernels must match their scalar reference ─────────────
