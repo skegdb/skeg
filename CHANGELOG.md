@@ -9,6 +9,11 @@ repository.
 
 ## [Unreleased]
 
+### Changed
+
+- tq1 bit-plane scoring, the default tq1 walk, is faster on NEON, AVX2 and AVX-512, and so are Hamming distances on short codes. ([@lupodevelop](https://github.com/lupodevelop))
+- On x86 with AVX2, tq2 and tq4 indexes and the tq1 asymmetric mode score with an 8-bit query, as ARM already did: lower query latency, recall within 0.003 on the sets measured. `SKEG_TQ_QI8=0` restores the previous kernels. ([@lupodevelop](https://github.com/lupodevelop))
+
 ### Removed
 
 - `skeg-multi-tenant` leaves the repository: it was a leftover from the old `skeg-tenant` repository, nothing in skeg uses it, and the multi-tenant server lives in `skeg-server`. Version 0.1.0 stays on crates.io. ([#88](https://github.com/skegdb/skeg/pull/88), [@lupodevelop](https://github.com/lupodevelop))
