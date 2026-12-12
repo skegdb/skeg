@@ -840,8 +840,30 @@ fn bench_walk_pattern(c: &mut Criterion) {
     g.finish();
 }
 
+/// Popcount kernels at the code sizes the engine uses: tq1 bit-plane scores
+/// (bytes = dim / 8, 4 planes by default) and binary Hamming distances.
+fn bench_popcount_shapes(c: &mut Criterion) {
+    let mut g = c.benchmark_group("popcount_shapes");
+    for dim in [384usize, 768, 1024, 1536, 3072] {
+        let bytes = dim / 8;
+        let code = fill(bytes, 91);
+        for b in [4u8, 8] {
+            let planes = fill(usize::from(b) * bytes, 92 + u64::from(b));
+            g.bench_function(format!("tq1_bitplane_b{b}_d{dim}"), |x| {
+                x.iter(|| tq1_bitplane_score(black_box(&planes), b, bytes, black_box(&code)));
+            });
+        }
+        let other = fill(bytes, 93);
+        g.bench_function(format!("hamming_d{dim}"), |x| {
+            x.iter(|| hamming_binary(black_box(&code), black_box(&other)));
+        });
+    }
+    g.finish();
+}
+
 criterion_group!(
     benches,
+    bench_popcount_shapes,
     bench_kernels,
     bench_adc,
     bench_rotation,
