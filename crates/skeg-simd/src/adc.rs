@@ -1128,6 +1128,14 @@ fn adc_qi8<const BITS: usize>(
             return unsafe { adc_qi8_sdot::<BITS>(code, centroids_i8, q_i8, dim) };
         }
     }
+    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    {
+        if avx512_qi8_supported() {
+            // SAFETY: every feature the kernel is compiled with was checked
+            // immediately above.
+            return unsafe { adc_qi8_avx512::<BITS>(code, centroids_i8, q_i8, dim) };
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx2") {
@@ -1136,6 +1144,74 @@ fn adc_qi8<const BITS: usize>(
         }
     }
     adc_qi8_scalar::<BITS>(code, centroids_i8, q_i8, dim)
+}
+
+/// The features the AVX-512 i8-query kernels are compiled with.
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+fn avx512_qi8_supported() -> bool {
+    std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("avx512vnni")
+        && std::is_x86_feature_detected!("avx2")
+}
+
+/// AVX-512 VNNI kernel for [`tq2_adc_qi8`] and [`tq4_adc_qi8`]: 64
+/// coordinates per step. The indices are decoded as in [`adc_qi8_avx2`],
+/// `vpshufb` maps them to levels, the levels take the sign of `q` through a
+/// masked subtraction, and `vpdpbusd` adds `|q| * level` in groups of four
+/// straight into i32 lanes, without saturation. A table holding -128 is
+/// scored by the scalar reference, as in the AVX2 kernel.
+///
+/// # Safety
+///
+/// The current CPU must support AVX-512F/BW/VNNI and AVX2.
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2")]
+#[must_use]
+unsafe fn adc_qi8_avx512<const BITS: usize>(
+    code: &[u8],
+    centroids_i8: &[i8; 16],
+    q_i8: &[i8],
+    dim: usize,
+) -> i32 {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm512_abs_epi8, _mm512_broadcast_i32x4, _mm512_castsi256_si512,
+        _mm512_dpbusd_epi32, _mm512_inserti64x4, _mm512_loadu_si512, _mm512_mask_sub_epi8,
+        _mm512_movepi8_mask, _mm512_reduce_add_epi32, _mm512_setzero_si512, _mm512_shuffle_epi8,
+    };
+    assert_eq!(code.len(), dim * BITS / 8, "code length");
+    assert_eq!(q_i8.len(), dim, "query length");
+    if centroids_i8.contains(&i8::MIN) {
+        return adc_qi8_scalar::<BITS>(code, centroids_i8, q_i8, dim);
+    }
+    let block = dim - dim % 64;
+    let mut base = 0;
+    // SAFETY: each block covers coordinates `base..base + 64` with
+    // `base + 64 <= block <= dim`: the query load reads 64 bytes inside
+    // `q_i8`, and both 32-coordinate decodes read code bytes inside `code` by
+    // the length assert. The table load reads the 16 bytes of `centroids_i8`.
+    let sum = unsafe {
+        let lut = _mm512_broadcast_i32x4(_mm_loadu_si128(centroids_i8.as_ptr().cast()));
+        let zero = _mm512_setzero_si512();
+        let mut acc = _mm512_setzero_si512();
+        while base < block {
+            let idx = _mm512_inserti64x4::<1>(
+                _mm512_castsi256_si512(unpack_indices32_avx2::<BITS>(code, base)),
+                unpack_indices32_avx2::<BITS>(code, base + 32),
+            );
+            let levels = _mm512_shuffle_epi8(lut, idx);
+            let q = _mm512_loadu_si512(q_i8.as_ptr().add(base).cast());
+            let signed = _mm512_mask_sub_epi8(levels, _mm512_movepi8_mask(q), zero, levels);
+            acc = _mm512_dpbusd_epi32(acc, _mm512_abs_epi8(q), signed);
+            base += 64;
+        }
+        _mm512_reduce_add_epi32(acc)
+    };
+    let mut tail = 0i32;
+    for i in block..dim {
+        tail += i32::from(q_i8[i]) * i32::from(centroids_i8[code_index::<BITS>(code, i)]);
+    }
+    sum + tail
 }
 
 /// Expand the `BITS`-wide codes of coordinates `base..base + 32` into 32
@@ -1394,6 +1470,14 @@ pub fn tq1_masked_dot_qi8(code: &[u8], q_i8: &[i8], dim: usize) -> i32 {
             return unsafe { tq1_masked_dot_qi8_sdot(code, q_i8, dim) };
         }
     }
+    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    {
+        if avx512_qi8_supported() {
+            // SAFETY: every feature the kernel is compiled with was checked
+            // immediately above.
+            return unsafe { tq1_masked_dot_qi8_avx512(code, q_i8, dim) };
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx2") {
@@ -1402,6 +1486,53 @@ pub fn tq1_masked_dot_qi8(code: &[u8], q_i8: &[i8], dim: usize) -> i32 {
         }
     }
     tq1_masked_dot_qi8_scalar(code, q_i8, dim)
+}
+
+/// AVX-512 VNNI kernel for [`tq1_masked_dot_qi8`]: 64 coordinates per step.
+/// The 8 code bytes, read as a little-endian u64, are the byte mask itself
+/// (bit `i` keeps query byte `i`), and `vpdpbusd` against ones sums the kept
+/// bytes into i32 lanes.
+///
+/// # Safety
+///
+/// The current CPU must support AVX-512F/BW/VNNI and AVX2.
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2")]
+#[must_use]
+unsafe fn tq1_masked_dot_qi8_avx512(code: &[u8], q_i8: &[i8], dim: usize) -> i32 {
+    use std::arch::x86_64::{
+        _mm512_dpbusd_epi32, _mm512_maskz_loadu_epi8, _mm512_reduce_add_epi32, _mm512_set1_epi8,
+        _mm512_setzero_si512,
+    };
+    assert_eq!(code.len(), dim / 8, "code length");
+    assert_eq!(q_i8.len(), dim, "query length");
+    let block = dim - dim % 64;
+    let mut base = 0;
+    // SAFETY: each block reads only the query bytes selected by the mask, all
+    // inside `base..base + 64` with `base + 64 <= block <= dim`; the 8 code
+    // bytes come from a bounds-checked slice.
+    let sum = unsafe {
+        let ones = _mm512_set1_epi8(1);
+        let mut acc = _mm512_setzero_si512();
+        while base < block {
+            let mask = u64::from_le_bytes(
+                code[base / 8..base / 8 + 8]
+                    .try_into()
+                    .expect("slice is exactly 8 bytes"),
+            );
+            let q = _mm512_maskz_loadu_epi8(mask, q_i8.as_ptr().add(base).cast());
+            acc = _mm512_dpbusd_epi32(acc, ones, q);
+            base += 64;
+        }
+        _mm512_reduce_add_epi32(acc)
+    };
+    let mut tail = 0i32;
+    for i in block..dim {
+        if (code[i / 8] >> (i % 8)) & 1 == 1 {
+            tail += i32::from(q_i8[i]);
+        }
+    }
+    sum + tail
 }
 
 /// AVX2 kernel for [`tq1_masked_dot_qi8`]: 32 coordinates per step. Each of
@@ -1953,6 +2084,24 @@ mod qi8_tests {
         // SAFETY: AVX2 was checked above; the cases have valid layouts.
         assert_tq1_masked_kernel("avx2", |c, q, d| unsafe {
             tq1_masked_dot_qi8_avx2(c, q, d)
+        });
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[test]
+    fn qi8_avx512_matches_scalar_at_every_dim() {
+        if !avx512_qi8_supported() {
+            return;
+        }
+        // SAFETY: the kernel's features were checked above; valid layouts.
+        assert_qi8_kernel::<2>("avx512", |c, t, q, d| unsafe {
+            adc_qi8_avx512::<2>(c, t, q, d)
+        });
+        assert_qi8_kernel::<4>("avx512", |c, t, q, d| unsafe {
+            adc_qi8_avx512::<4>(c, t, q, d)
+        });
+        assert_tq1_masked_kernel("avx512", |c, q, d| unsafe {
+            tq1_masked_dot_qi8_avx512(c, q, d)
         });
     }
 
