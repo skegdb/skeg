@@ -12,7 +12,7 @@ repository.
 ### Changed
 
 - tq1 bit-plane scoring, the default tq1 walk, is faster on NEON, AVX2 and AVX-512, and so are Hamming distances on short codes. ([@lupodevelop](https://github.com/lupodevelop))
-- On x86 with AVX2, tq2 and tq4 indexes and the tq1 asymmetric mode score with an 8-bit query, as ARM already did: lower query latency, recall within 0.003 on the sets measured. `SKEG_TQ_QI8=0` restores the previous kernels. ([@lupodevelop](https://github.com/lupodevelop))
+- On x86 with AVX2, and with AVX-512 VNNI in builds with the `avx512` feature, tq2 and tq4 indexes and the tq1 asymmetric mode score with an 8-bit query, as ARM already did: lower query latency, recall within 0.003 on the sets measured. `SKEG_TQ_QI8=0` restores the previous kernels. ([@lupodevelop](https://github.com/lupodevelop))
 
 ### Removed
 
