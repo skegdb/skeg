@@ -1185,14 +1185,17 @@ unsafe fn adc_qi8_avx512<const BITS: usize>(
     if centroids_i8.contains(&i8::MIN) {
         return adc_qi8_scalar::<BITS>(code, centroids_i8, q_i8, dim);
     }
+    if dim < 64 {
+        // SAFETY: AVX2 is among the features this function requires.
+        return unsafe { adc_qi8_avx2::<BITS>(code, centroids_i8, q_i8, dim) };
+    }
     let block = dim - dim % 64;
     let mut base = 0;
-    // SAFETY: each block covers coordinates `base..base + 64` with
-    // `base + 64 <= block <= dim`: the query load reads 64 bytes inside
-    // `q_i8`, and both 32-coordinate decodes read code bytes inside `code` by
-    // the length assert. In the partial block the masked load reads only the
-    // `dim - base < 64` live query bytes and the decodes read a local copy.
-    // The table load reads the 16 bytes of `centroids_i8`.
+    // SAFETY: every block, the last overlapping one included, covers
+    // coordinates `start..start + 64` with `start + 64 <= dim`: the query load
+    // reads 64 bytes inside `q_i8`, and both 32-coordinate decodes read code
+    // bytes inside `code` by the length assert. The table load reads the 16
+    // bytes of `centroids_i8`.
     unsafe {
         let lut = _mm512_broadcast_i32x4(_mm_loadu_si128(centroids_i8.as_ptr().cast()));
         let zero = _mm512_setzero_si512();
@@ -1208,25 +1211,33 @@ unsafe fn adc_qi8_avx512<const BITS: usize>(
             acc = _mm512_dpbusd_epi32(acc, _mm512_abs_epi8(q), signed);
             base += 64;
         }
-        // The last partial block: the code bytes from a zero-padded copy, the
-        // query through a masked load that zeroes the lanes past `dim`, so the
-        // padded lanes add 0.
+        // The remaining coordinates run as one block that ends at `dim` and
+        // overlaps the last full one; its first `skip` query lanes, already
+        // counted, are zeroed.
         if base < dim {
-            let mut code_tail = [0u8; 32];
-            let code_from = base * BITS / 8;
-            code_tail[..code.len() - code_from].copy_from_slice(&code[code_from..]);
+            let start = dim - 64;
+            let skip = base - start;
             let idx = _mm512_inserti64x4::<1>(
-                _mm512_castsi256_si512(unpack_indices32_avx2::<BITS>(&code_tail, 0)),
-                unpack_indices32_avx2::<BITS>(&code_tail, 32),
+                _mm512_castsi256_si512(unpack_indices32_avx2::<BITS>(code, start)),
+                unpack_indices32_avx2::<BITS>(code, start + 32),
             );
             let levels = _mm512_shuffle_epi8(lut, idx);
-            let live = (1u64 << (dim - base)) - 1;
-            let q = _mm512_maskz_loadu_epi8(live, q_i8.as_ptr().add(base).cast());
+            let q = _mm512_maskz_loadu_epi8(!0u64 << skip, q_i8.as_ptr().add(start).cast());
             let signed = _mm512_mask_sub_epi8(levels, _mm512_movepi8_mask(q), zero, levels);
             acc = _mm512_dpbusd_epi32(acc, _mm512_abs_epi8(q), signed);
         }
         _mm512_reduce_add_epi32(acc)
     }
+}
+
+/// The byte vector `0, 1, ..., 31`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn lane_index_avx2() -> std::arch::x86_64::__m256i {
+    std::arch::x86_64::_mm256_setr_epi8(
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+        25, 26, 27, 28, 29, 30, 31,
+    )
 }
 
 /// Expand the `BITS`-wide codes of coordinates `base..base + 32` into 32
@@ -1310,22 +1321,23 @@ unsafe fn adc_qi8_avx2<const BITS: usize>(
     dim: usize,
 ) -> i32 {
     use std::arch::x86_64::{
-        _mm_loadu_si128, _mm256_abs_epi8, _mm256_add_epi32, _mm256_broadcastsi128_si256,
-        _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_set1_epi16,
-        _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sign_epi8, _mm256_storeu_si256,
+        _mm_loadu_si128, _mm256_abs_epi8, _mm256_add_epi32, _mm256_and_si256,
+        _mm256_broadcastsi128_si256, _mm256_cmpgt_epi8, _mm256_loadu_si256, _mm256_madd_epi16,
+        _mm256_maddubs_epi16, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_setzero_si256,
+        _mm256_shuffle_epi8, _mm256_sign_epi8, _mm256_storeu_si256,
     };
     assert_eq!(code.len(), dim * BITS / 8, "code length");
     assert_eq!(q_i8.len(), dim, "query length");
-    if centroids_i8.contains(&i8::MIN) {
+    if centroids_i8.contains(&i8::MIN) || dim < 32 {
         return adc_qi8_scalar::<BITS>(code, centroids_i8, q_i8, dim);
     }
     let block = dim - dim % 32;
     let mut base = 0;
-    // SAFETY: each block covers coordinates `base..base + 32` with
-    // `base + 32 <= block <= dim`: the query load reads 32 bytes inside
-    // `q_i8`, and the code bytes are inside `code` by the length assert. The
-    // partial block reads 32-byte local copies. The table load reads the 16
-    // bytes of `centroids_i8`; the store targets a local array.
+    // SAFETY: every block, the last overlapping one included, covers
+    // coordinates `start..start + 32` with `start + 32 <= dim`: the query load
+    // reads 32 bytes inside `q_i8`, and the code bytes are inside `code` by
+    // the length assert. The table load reads the 16 bytes of `centroids_i8`;
+    // the store targets a local array.
     unsafe {
         let lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(centroids_i8.as_ptr().cast()));
         let ones = _mm256_set1_epi16(1);
@@ -1337,16 +1349,15 @@ unsafe fn adc_qi8_avx2<const BITS: usize>(
             acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pairs, ones));
             base += 32;
         }
-        // The last partial block runs from zero-padded copies: padded query
-        // bytes are zero, so whatever level a padded index decodes to adds 0.
+        // The remaining coordinates run as one block that ends at `dim` and
+        // overlaps the last full one; its first `skip` query lanes, already
+        // counted, are zeroed.
         if base < dim {
-            let mut code_tail = [0u8; 32];
-            let mut q_tail = [0i8; 32];
-            let code_from = base * BITS / 8;
-            code_tail[..code.len() - code_from].copy_from_slice(&code[code_from..]);
-            q_tail[..dim - base].copy_from_slice(&q_i8[base..]);
-            let levels = _mm256_shuffle_epi8(lut, unpack_indices32_avx2::<BITS>(&code_tail, 0));
-            let q = _mm256_loadu_si256(q_tail.as_ptr().cast());
+            let start = dim - 32;
+            let skip = i8::try_from(base - start).expect("skip is below 32");
+            let live = _mm256_cmpgt_epi8(lane_index_avx2(), _mm256_set1_epi8(skip - 1));
+            let levels = _mm256_shuffle_epi8(lut, unpack_indices32_avx2::<BITS>(code, start));
+            let q = _mm256_and_si256(_mm256_loadu_si256(q_i8.as_ptr().add(start).cast()), live);
             let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(q), _mm256_sign_epi8(levels, q));
             acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pairs, ones));
         }
@@ -1529,13 +1540,15 @@ unsafe fn tq1_masked_dot_qi8_avx512(code: &[u8], q_i8: &[i8], dim: usize) -> i32
     };
     assert_eq!(code.len(), dim / 8, "code length");
     assert_eq!(q_i8.len(), dim, "query length");
+    if dim < 64 {
+        // SAFETY: AVX2 is among the features this function requires.
+        return unsafe { tq1_masked_dot_qi8_avx2(code, q_i8, dim) };
+    }
     let block = dim - dim % 64;
     let mut base = 0;
-    // SAFETY: each load reads only the query bytes its mask selects. In full
-    // blocks they lie in `base..base + 64` with `base + 64 <= block <= dim`;
-    // in the partial block the mask comes from the `(dim - base) / 8`
-    // remaining code bytes, so it selects bytes below `dim` only. The code
-    // bytes come from bounds-checked slices.
+    // SAFETY: each load reads only the query bytes its mask selects, inside
+    // `start..start + 64` with `start + 64 <= dim`, the last overlapping block
+    // included. The code bytes come from bounds-checked slices.
     unsafe {
         let ones = _mm512_set1_epi8(1);
         let mut acc = _mm512_setzero_si512();
@@ -1549,13 +1562,17 @@ unsafe fn tq1_masked_dot_qi8_avx512(code: &[u8], q_i8: &[i8], dim: usize) -> i32
             acc = _mm512_dpbusd_epi32(acc, ones, q);
             base += 64;
         }
-        // The last partial block: the remaining code bytes, zero-extended,
-        // are a mask that selects only live query bytes.
+        // The remaining coordinates run as one block that ends at `dim` and
+        // overlaps the last full one; the mask drops its first `skip` lanes,
+        // already counted.
         if base < dim {
-            let mut word = [0u8; 8];
-            word[..(dim - base) / 8].copy_from_slice(&code[base / 8..]);
-            let q =
-                _mm512_maskz_loadu_epi8(u64::from_le_bytes(word), q_i8.as_ptr().add(base).cast());
+            let start = dim - 64;
+            let mask = u64::from_le_bytes(
+                code[start / 8..start / 8 + 8]
+                    .try_into()
+                    .expect("slice is exactly 8 bytes"),
+            ) & (!0u64 << (base - start));
+            let q = _mm512_maskz_loadu_epi8(mask, q_i8.as_ptr().add(start).cast());
             acc = _mm512_dpbusd_epi32(acc, ones, q);
         }
         _mm512_reduce_add_epi32(acc)
@@ -1582,12 +1599,14 @@ unsafe fn tq1_masked_dot_qi8_avx2(code: &[u8], q_i8: &[i8], dim: usize) -> i32 {
     };
     assert_eq!(code.len(), dim / 8, "code length");
     assert_eq!(q_i8.len(), dim, "query length");
+    if dim < 32 {
+        return tq1_masked_dot_qi8_scalar(code, q_i8, dim);
+    }
     let block = dim - dim % 32;
     let mut base = 0;
-    // SAFETY: each block reads the 32 query bytes `base..base + 32` with
-    // `base + 32 <= block <= dim`, and the 4 code bytes from a bounds-checked
-    // slice; the partial block reads local copies; the store targets a local
-    // array.
+    // SAFETY: each block, the last overlapping one included, reads the 32
+    // query bytes `start..start + 32` with `start + 32 <= dim`, and the 4 code
+    // bytes from a bounds-checked slice; the store targets a local array.
     unsafe {
         let spread = _mm256_setr_epi8(
             0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3,
@@ -1610,19 +1629,19 @@ unsafe fn tq1_masked_dot_qi8_avx2(code: &[u8], q_i8: &[i8], dim: usize) -> i32 {
             acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pairs, ones_i16));
             base += 32;
         }
-        // The last partial block from zero-padded copies: padded query bytes
-        // are zero and padded code bits are clear.
+        // The remaining coordinates run as one block that ends at `dim` and
+        // overlaps the last full one; the mask drops its first `skip` lanes,
+        // already counted.
         if base < dim {
-            let mut word = [0u8; 4];
-            let mut q_tail = [0i8; 32];
-            word[..(dim - base) / 8].copy_from_slice(&code[base / 8..]);
-            q_tail[..dim - base].copy_from_slice(&q_i8[base..]);
-            let bytes = _mm256_shuffle_epi8(
-                _mm256_set1_epi32(u32::from_le_bytes(word).cast_signed()),
-                spread,
-            );
+            let start = dim - 32;
+            let word = u32::from_le_bytes(
+                code[start / 8..start / 8 + 4]
+                    .try_into()
+                    .expect("slice is exactly 4 bytes"),
+            ) & (!0u32 << (base - start));
+            let bytes = _mm256_shuffle_epi8(_mm256_set1_epi32(word.cast_signed()), spread);
             let set = _mm256_cmpeq_epi8(_mm256_and_si256(bytes, bit), bit);
-            let q = _mm256_and_si256(_mm256_loadu_si256(q_tail.as_ptr().cast()), set);
+            let q = _mm256_and_si256(_mm256_loadu_si256(q_i8.as_ptr().add(start).cast()), set);
             let pairs = _mm256_maddubs_epi16(ones_u8, q);
             acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pairs, ones_i16));
         }
