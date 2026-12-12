@@ -1177,7 +1177,8 @@ unsafe fn adc_qi8_avx512<const BITS: usize>(
     use std::arch::x86_64::{
         _mm_loadu_si128, _mm512_abs_epi8, _mm512_broadcast_i32x4, _mm512_castsi256_si512,
         _mm512_dpbusd_epi32, _mm512_inserti64x4, _mm512_loadu_si512, _mm512_mask_sub_epi8,
-        _mm512_movepi8_mask, _mm512_reduce_add_epi32, _mm512_setzero_si512, _mm512_shuffle_epi8,
+        _mm512_maskz_loadu_epi8, _mm512_movepi8_mask, _mm512_reduce_add_epi32,
+        _mm512_setzero_si512, _mm512_shuffle_epi8,
     };
     assert_eq!(code.len(), dim * BITS / 8, "code length");
     assert_eq!(q_i8.len(), dim, "query length");
@@ -1189,8 +1190,10 @@ unsafe fn adc_qi8_avx512<const BITS: usize>(
     // SAFETY: each block covers coordinates `base..base + 64` with
     // `base + 64 <= block <= dim`: the query load reads 64 bytes inside
     // `q_i8`, and both 32-coordinate decodes read code bytes inside `code` by
-    // the length assert. The table load reads the 16 bytes of `centroids_i8`.
-    let sum = unsafe {
+    // the length assert. In the partial block the masked load reads only the
+    // `dim - base < 64` live query bytes and the decodes read a local copy.
+    // The table load reads the 16 bytes of `centroids_i8`.
+    unsafe {
         let lut = _mm512_broadcast_i32x4(_mm_loadu_si128(centroids_i8.as_ptr().cast()));
         let zero = _mm512_setzero_si512();
         let mut acc = _mm512_setzero_si512();
@@ -1205,13 +1208,25 @@ unsafe fn adc_qi8_avx512<const BITS: usize>(
             acc = _mm512_dpbusd_epi32(acc, _mm512_abs_epi8(q), signed);
             base += 64;
         }
+        // The last partial block: the code bytes from a zero-padded copy, the
+        // query through a masked load that zeroes the lanes past `dim`, so the
+        // padded lanes add 0.
+        if base < dim {
+            let mut code_tail = [0u8; 32];
+            let code_from = base * BITS / 8;
+            code_tail[..code.len() - code_from].copy_from_slice(&code[code_from..]);
+            let idx = _mm512_inserti64x4::<1>(
+                _mm512_castsi256_si512(unpack_indices32_avx2::<BITS>(&code_tail, 0)),
+                unpack_indices32_avx2::<BITS>(&code_tail, 32),
+            );
+            let levels = _mm512_shuffle_epi8(lut, idx);
+            let live = (1u64 << (dim - base)) - 1;
+            let q = _mm512_maskz_loadu_epi8(live, q_i8.as_ptr().add(base).cast());
+            let signed = _mm512_mask_sub_epi8(levels, _mm512_movepi8_mask(q), zero, levels);
+            acc = _mm512_dpbusd_epi32(acc, _mm512_abs_epi8(q), signed);
+        }
         _mm512_reduce_add_epi32(acc)
-    };
-    let mut tail = 0i32;
-    for i in block..dim {
-        tail += i32::from(q_i8[i]) * i32::from(centroids_i8[code_index::<BITS>(code, i)]);
     }
-    sum + tail
 }
 
 /// Expand the `BITS`-wide codes of coordinates `base..base + 32` into 32
@@ -1309,9 +1324,9 @@ unsafe fn adc_qi8_avx2<const BITS: usize>(
     // SAFETY: each block covers coordinates `base..base + 32` with
     // `base + 32 <= block <= dim`: the query load reads 32 bytes inside
     // `q_i8`, and the code bytes are inside `code` by the length assert. The
-    // table load reads the 16 bytes of `centroids_i8`; the store targets a
-    // local array.
-    let sum = unsafe {
+    // partial block reads 32-byte local copies. The table load reads the 16
+    // bytes of `centroids_i8`; the store targets a local array.
+    unsafe {
         let lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(centroids_i8.as_ptr().cast()));
         let ones = _mm256_set1_epi16(1);
         let mut acc = _mm256_setzero_si256();
@@ -1322,15 +1337,23 @@ unsafe fn adc_qi8_avx2<const BITS: usize>(
             acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pairs, ones));
             base += 32;
         }
+        // The last partial block runs from zero-padded copies: padded query
+        // bytes are zero, so whatever level a padded index decodes to adds 0.
+        if base < dim {
+            let mut code_tail = [0u8; 32];
+            let mut q_tail = [0i8; 32];
+            let code_from = base * BITS / 8;
+            code_tail[..code.len() - code_from].copy_from_slice(&code[code_from..]);
+            q_tail[..dim - base].copy_from_slice(&q_i8[base..]);
+            let levels = _mm256_shuffle_epi8(lut, unpack_indices32_avx2::<BITS>(&code_tail, 0));
+            let q = _mm256_loadu_si256(q_tail.as_ptr().cast());
+            let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(q), _mm256_sign_epi8(levels, q));
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pairs, ones));
+        }
         let mut lanes = [0i32; 8];
         _mm256_storeu_si256(lanes.as_mut_ptr().cast(), acc);
         lanes.iter().sum::<i32>()
-    };
-    let mut tail = 0i32;
-    for i in block..dim {
-        tail += i32::from(q_i8[i]) * i32::from(centroids_i8[code_index::<BITS>(code, i)]);
     }
-    sum + tail
 }
 
 /// Portable scalar reference for [`tq2_adc_qi8`]. Oracle in proptest.
@@ -1508,10 +1531,12 @@ unsafe fn tq1_masked_dot_qi8_avx512(code: &[u8], q_i8: &[i8], dim: usize) -> i32
     assert_eq!(q_i8.len(), dim, "query length");
     let block = dim - dim % 64;
     let mut base = 0;
-    // SAFETY: each block reads only the query bytes selected by the mask, all
-    // inside `base..base + 64` with `base + 64 <= block <= dim`; the 8 code
-    // bytes come from a bounds-checked slice.
-    let sum = unsafe {
+    // SAFETY: each load reads only the query bytes its mask selects. In full
+    // blocks they lie in `base..base + 64` with `base + 64 <= block <= dim`;
+    // in the partial block the mask comes from the `(dim - base) / 8`
+    // remaining code bytes, so it selects bytes below `dim` only. The code
+    // bytes come from bounds-checked slices.
+    unsafe {
         let ones = _mm512_set1_epi8(1);
         let mut acc = _mm512_setzero_si512();
         while base < block {
@@ -1524,15 +1549,17 @@ unsafe fn tq1_masked_dot_qi8_avx512(code: &[u8], q_i8: &[i8], dim: usize) -> i32
             acc = _mm512_dpbusd_epi32(acc, ones, q);
             base += 64;
         }
-        _mm512_reduce_add_epi32(acc)
-    };
-    let mut tail = 0i32;
-    for i in block..dim {
-        if (code[i / 8] >> (i % 8)) & 1 == 1 {
-            tail += i32::from(q_i8[i]);
+        // The last partial block: the remaining code bytes, zero-extended,
+        // are a mask that selects only live query bytes.
+        if base < dim {
+            let mut word = [0u8; 8];
+            word[..(dim - base) / 8].copy_from_slice(&code[base / 8..]);
+            let q =
+                _mm512_maskz_loadu_epi8(u64::from_le_bytes(word), q_i8.as_ptr().add(base).cast());
+            acc = _mm512_dpbusd_epi32(acc, ones, q);
         }
+        _mm512_reduce_add_epi32(acc)
     }
-    sum + tail
 }
 
 /// AVX2 kernel for [`tq1_masked_dot_qi8`]: 32 coordinates per step. Each of
@@ -1559,8 +1586,9 @@ unsafe fn tq1_masked_dot_qi8_avx2(code: &[u8], q_i8: &[i8], dim: usize) -> i32 {
     let mut base = 0;
     // SAFETY: each block reads the 32 query bytes `base..base + 32` with
     // `base + 32 <= block <= dim`, and the 4 code bytes from a bounds-checked
-    // slice; the store targets a local array.
-    let sum = unsafe {
+    // slice; the partial block reads local copies; the store targets a local
+    // array.
+    unsafe {
         let spread = _mm256_setr_epi8(
             0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3,
             3, 3, 3,
@@ -1582,17 +1610,26 @@ unsafe fn tq1_masked_dot_qi8_avx2(code: &[u8], q_i8: &[i8], dim: usize) -> i32 {
             acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pairs, ones_i16));
             base += 32;
         }
+        // The last partial block from zero-padded copies: padded query bytes
+        // are zero and padded code bits are clear.
+        if base < dim {
+            let mut word = [0u8; 4];
+            let mut q_tail = [0i8; 32];
+            word[..(dim - base) / 8].copy_from_slice(&code[base / 8..]);
+            q_tail[..dim - base].copy_from_slice(&q_i8[base..]);
+            let bytes = _mm256_shuffle_epi8(
+                _mm256_set1_epi32(u32::from_le_bytes(word).cast_signed()),
+                spread,
+            );
+            let set = _mm256_cmpeq_epi8(_mm256_and_si256(bytes, bit), bit);
+            let q = _mm256_and_si256(_mm256_loadu_si256(q_tail.as_ptr().cast()), set);
+            let pairs = _mm256_maddubs_epi16(ones_u8, q);
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pairs, ones_i16));
+        }
         let mut lanes = [0i32; 8];
         _mm256_storeu_si256(lanes.as_mut_ptr().cast(), acc);
         lanes.iter().sum::<i32>()
-    };
-    let mut tail = 0i32;
-    for i in block..dim {
-        if (code[i / 8] >> (i % 8)) & 1 == 1 {
-            tail += i32::from(q_i8[i]);
-        }
     }
-    sum + tail
 }
 
 /// Portable scalar reference for [`tq1_masked_dot_qi8`]. Oracle in tests.
