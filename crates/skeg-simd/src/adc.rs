@@ -2047,7 +2047,13 @@ mod qi8_tests {
         let tables: [[i8; 16]; 4] = [
             std::array::from_fn(|i| (i as i8 - 8) * 15),
             std::array::from_fn(|i| if i % 2 == 0 { 127 } else { -127 }),
-            std::array::from_fn(|i| if i == 1 { -128 } else { (i as i8) * 9 - 60 }),
+            std::array::from_fn(|i| {
+                if i == 1 {
+                    -128
+                } else {
+                    (i as i32 * 9 - 60) as i8
+                }
+            }),
             [-128; 16],
         ];
         let mut cases = Vec::new();
