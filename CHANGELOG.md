@@ -18,6 +18,10 @@ repository.
 
 - `skeg-multi-tenant` leaves the repository: it was a leftover from the old `skeg-tenant` repository, nothing in skeg uses it, and the multi-tenant server lives in `skeg-server`. Version 0.1.0 stays on crates.io. ([#88](https://github.com/skegdb/skeg/pull/88), [@lupodevelop](https://github.com/lupodevelop))
 
+### Fixed
+
+- `SKEG.VINDEX.INFO`, `CREATE ... IFNOTEXISTS`, `VSEARCH` and consolidate sent while another client creates or drops the same index wait for that to finish and answer from the result, instead of failing with `INDEX_FAULT`. ([#48](https://github.com/skegdb/skeg/issues/48), [@lupodevelop](https://github.com/lupodevelop))
+
 ## [0.8.1] - 2026-12-10
 
 ### Crates
