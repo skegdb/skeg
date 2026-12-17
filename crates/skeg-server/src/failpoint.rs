@@ -711,6 +711,13 @@ pub enum PlacementFailpoint {
     /// starts: the index lock is not held. SYNCHRONOUS: the thread parks.
     /// Keyed by the scoped index name.
     ConsolidateBuild,
+    /// The shard worker, a vindex create received, before it makes the
+    /// index: the other shards free to finish theirs. Keyed by the shard's
+    /// directory.
+    VindexCreateHeld,
+    /// The shard worker, a vindex drop received, before it removes the
+    /// index. Keyed by the shard's directory.
+    VindexDropHeld,
 }
 
 /// Gates on the read path. A gate is not a refusal: the site PARKS there
@@ -850,6 +857,8 @@ impl PlacementFailpoint {
             Self::VsetDone => 1 << 19,
             Self::DropBeforeRouterState => 1 << 20,
             Self::ConsolidateBuild => 1 << 21,
+            Self::VindexCreateHeld => 1 << 22,
+            Self::VindexDropHeld => 1 << 23,
         }
     }
 }
@@ -881,6 +890,8 @@ const _: () = {
         VsetDone,
         DropBeforeRouterState,
         ConsolidateBuild,
+        VindexCreateHeld,
+        VindexDropHeld,
     ];
     let mut seen = 0u64;
     let mut i = 0;

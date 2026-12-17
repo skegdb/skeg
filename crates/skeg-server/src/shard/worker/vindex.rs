@@ -284,6 +284,10 @@ pub(in crate::shard) async fn on_vindex_create(
 ) -> ShardResp {
     #[cfg(test)]
     crate::shard::create_crash_tests::probe("S", cx.dir);
+    crate::gate_at!(
+        crate::failpoint::PlacementFailpoint::VindexCreateHeld,
+        &cx.dir.display().to_string()
+    );
     let Some(kind) = super::super::code_policy::select_create_kind(kind, disk) else {
         return ShardResp::Err(format!(
             "kind {kind:?} is not supported by the disk backend"
@@ -506,6 +510,10 @@ pub(in crate::shard) async fn on_vindex_drop(
     credit: DropCredit,
     require_present: bool,
 ) -> ShardResp {
+    crate::gate_at!(
+        crate::failpoint::PlacementFailpoint::VindexDropHeld,
+        &cx.dir.display().to_string()
+    );
     let WorkerCx {
         vlog,
         provenance: cx_provenance,
