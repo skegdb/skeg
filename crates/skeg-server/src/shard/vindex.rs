@@ -509,8 +509,12 @@ impl ShardSet {
         self.writable()?;
         validate_vindex_name(name)?;
         let name = name.to_owned();
-        self.broadcast(&name, || ShardReq::VindexConsolidate { name: name.clone() })
-            .await
+        let once = || self.broadcast(&name, || ShardReq::VindexConsolidate { name: name.clone() });
+        let done = once().await;
+        match self.wait_if_partial(&done).await {
+            Some(_catalog) => once().await,
+            None => done,
+        }
     }
 
     /// `SKEG.VINDEX.INFO` for an already SCOPED name.
@@ -539,6 +543,24 @@ impl ShardSet {
         &self,
         scoped: &str,
     ) -> Result<Option<VindexInfoRow>, ShardError> {
+        let info = self.vindex_info_once(scoped).await;
+        match self.wait_if_partial(&info).await {
+            Some(_catalog) => self.vindex_info_once(scoped).await,
+            None => info,
+        }
+    }
+
+    /// [`vindex_info_scoped`](Self::vindex_info_scoped) for a caller that
+    /// holds the catalogue lock, so no CREATE or DROP is halfway.
+    pub(super) async fn vindex_info_held(
+        &self,
+        scoped: &str,
+        _catalog: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<Option<VindexInfoRow>, ShardError> {
+        self.vindex_info_once(scoped).await
+    }
+
+    async fn vindex_info_once(&self, scoped: &str) -> Result<Option<VindexInfoRow>, ShardError> {
         let mut rows: Vec<(usize, VindexInfoRow)> = Vec::new();
         let mut absent: Vec<usize> = Vec::new();
         for shard in 0..self.inner.n {
