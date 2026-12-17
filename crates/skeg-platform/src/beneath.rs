@@ -11,7 +11,6 @@
 //! `openat` that refuses a link, so what it opens is what the tree holds
 //! under those names, and nothing a link points at.
 
-use std::ffi::CString;
 use std::fs::File;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -114,8 +113,7 @@ impl Dir {
     /// A name that is not a plain name, not a link, or the `readlinkat` error.
     pub fn read_link_at(&self, name: &std::ffi::OsStr) -> io::Result<Vec<u8>> {
         plain(name)?;
-        let c = CString::new(name.as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in a name"))?;
+        let c = cstr(name.as_bytes())?;
         let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
         // SAFETY: valid descriptor, NUL-terminated name, a buffer of the
         // length given.
@@ -546,8 +544,30 @@ pub mod sync_log {
     }
 }
 
-fn cstr(b: &[u8]) -> io::Result<CString> {
-    CString::new(b).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in a name"))
+/// A name as a NUL-terminated string on the stack. A name beneath a
+/// directory is at most 255 bytes on Linux and macOS, so working by name
+/// takes no heap: a reader charged for its memory needs no credit for it.
+struct CName([u8; 256]);
+
+impl CName {
+    fn as_ptr(&self) -> *const libc::c_char {
+        self.0.as_ptr().cast()
+    }
+}
+
+fn cstr(b: &[u8]) -> io::Result<CName> {
+    if b.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a NUL in a name",
+        ));
+    }
+    let mut buf = [0u8; 256];
+    if b.len() >= buf.len() {
+        return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+    }
+    buf[..b.len()].copy_from_slice(b);
+    Ok(CName(buf))
 }
 
 /// A single plain name: not empty, no separator, not `.` or `..`.
@@ -570,8 +590,7 @@ fn kind_at(dir: &File, name: &[u8]) -> io::Result<Kind> {
 /// `stat` of `name` in `dir` without following it; of `dir` itself for an
 /// empty name.
 fn stat_at(dir: &File, name: &[u8]) -> io::Result<Stat> {
-    let c = CString::new(name)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in a name"))?;
+    let c = cstr(name)?;
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
     let rc = if name.is_empty() {
         // SAFETY: valid descriptor and a buffer `fstat` fills on success.
@@ -629,8 +648,7 @@ fn errno_location() -> *mut libc::c_int {
 }
 
 fn openat(dir: &File, name: &[u8], flags: libc::c_int) -> io::Result<File> {
-    let name = CString::new(name)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in a name"))?;
+    let name = cstr(name)?;
     // SAFETY: `dir` is an open descriptor, `name` a NUL-terminated string
     // that outlives the call; `openat` returns a new descriptor we own, or -1.
     let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
@@ -645,6 +663,16 @@ fn openat(dir: &File, name: &[u8], flags: libc::c_int) -> io::Result<File> {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    /// The longest name keeps its terminator; one byte more is refused
+    /// before it could take the terminator's place.
+    #[test]
+    fn a_name_keeps_its_terminator_up_to_the_limit() {
+        let c = cstr(&[b'n'; 255]).unwrap();
+        assert_eq!(c.0[255], 0);
+        let err = cstr(&[b'n'; 256]).err().unwrap();
+        assert_eq!(err.raw_os_error(), Some(libc::ENAMETOOLONG));
+    }
 
     fn tree() -> tempfile::TempDir {
         let d = tempfile::TempDir::new().unwrap();
@@ -707,7 +735,7 @@ mod tests {
     fn a_fifo_is_refused_without_waiting() {
         let d = tree();
         let fifo = d.path().join("a/fifo");
-        let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
         // SAFETY: a valid NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         let e = Dir::open(d.path())
@@ -722,7 +750,7 @@ mod tests {
     fn a_fifo_is_not_a_root() {
         let d = tempfile::TempDir::new().unwrap();
         let fifo = d.path().join("root");
-        let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
         // SAFETY: a valid NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         let (tx, rx) = std::sync::mpsc::channel();
