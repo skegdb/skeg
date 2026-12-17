@@ -845,20 +845,36 @@ impl ShardSet {
         explain: bool,
     ) -> Result<(PayloadAnswer, SearchExplain), ShardError> {
         let mut trace = crate::diag_timing::SearchTrace::start(name);
-        let out = self
+        let mut out = self
             .vsearch_traced(
                 name,
-                query,
+                &query,
                 k,
                 l_search,
                 tenant,
                 want_payload,
-                filter,
+                filter.as_ref(),
                 probe,
                 explain,
                 &mut trace,
             )
             .await;
+        if let Some(_catalog) = self.wait_if_partial(&out).await {
+            out = self
+                .vsearch_traced(
+                    name,
+                    &query,
+                    k,
+                    l_search,
+                    tenant,
+                    want_payload,
+                    filter.as_ref(),
+                    probe,
+                    explain,
+                    &mut trace,
+                )
+                .await;
+        }
         trace.finish(out.is_ok());
         out
     }
@@ -867,12 +883,12 @@ impl ShardSet {
     async fn vsearch_traced(
         &self,
         name: &str,
-        query: Vec<f32>,
+        query: &[f32],
         k: usize,
         l_search: u32,
         tenant: u128,
         want_payload: bool,
-        filter: Option<Filter>,
+        filter: Option<&Filter>,
         probe: usize,
         explain: bool,
         trace: &mut crate::diag_timing::SearchTrace,
@@ -900,13 +916,13 @@ impl ShardSet {
         // The client waits for the scatter, every reply, and the merge: that
         // whole span is the search, and it is what the histogram must observe.
         let started = std::time::Instant::now();
-        let targets: Vec<usize> = match (&filter, probe, self.router(name)) {
+        let targets: Vec<usize> = match (filter, probe, self.router(name)) {
             (None, p, Some(router)) if p > 0 && p < self.inner.n => {
                 let cn = |v: &[f32]| {
                     let n = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
                     v.iter().map(|x| x / n).collect::<Vec<f32>>()
                 };
-                let qn = cn(&query);
+                let qn = cn(query);
                 let mut sims: Vec<(f32, usize)> = (0..router.k)
                     .map(|j| {
                         let c = &router.centroids[j * router.dim..(j + 1) * router.dim];
@@ -959,12 +975,12 @@ impl ShardSet {
             let sender = self.sender(shard)?;
             let req = ShardReq::Vsearch {
                 name: name.to_owned(),
-                query: query.clone(),
+                query: query.to_vec(),
                 k,
                 l_search,
                 tenant,
                 want_payload,
-                filter: filter.clone(),
+                filter: filter.cloned(),
                 explain,
                 #[allow(clippy::cast_possible_truncation)] // n <= 255 shards
                 authority: routed.then(|| super::Authority {

@@ -158,7 +158,7 @@ impl ShardSet {
         );
         let catalog = self.inner.catalog.lock().await;
         let current = self
-            .vindex_info_scoped(&job.name)
+            .vindex_info_held(&job.name, &catalog)
             .await?
             .map(|row| IndexGeneration::new(row.generation));
         if current != Some(job.generation) {

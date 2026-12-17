@@ -74,6 +74,8 @@
 //! is widened further than that.
 
 mod blobs;
+#[cfg(test)]
+mod catalogue_race_tests;
 pub(crate) mod code_policy;
 mod conversion;
 #[cfg(test)]
@@ -7585,6 +7587,22 @@ impl ShardSet {
 
     async fn call(&self, shard: usize, req: ShardReq) -> Result<ShardResp, ShardError> {
         self.call_via(|| self.sender(shard), req).await
+    }
+
+    /// The catalogue lock, when `result` found the index on some shards and
+    /// not the others; the caller asks again while it holds it. CREATE and
+    /// DROP change an index on every shard under this lock, so an index
+    /// caught halfway by one of them is whole or gone once the lock is free,
+    /// and one still partial with the lock held is a real fault. Never
+    /// called with the lock held: the wait would never end.
+    async fn wait_if_partial<T>(
+        &self,
+        result: &Result<T, ShardError>,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        match result {
+            Err(ShardError::IndexIncomplete { .. }) => Some(self.inner.catalog.lock().await),
+            _ => None,
+        }
     }
 
     /// [`call`](Self::call) through a sender the caller kept: an admitted
