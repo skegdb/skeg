@@ -2085,6 +2085,7 @@ pub(crate) mod counting_allocator {
                 Ordering::Acquire,
             );
             assert!(taken.is_ok(), "a process watch inside a process watch");
+            skeg_core::failpoint::detach_gate::prime();
             let credit = i64::try_from(governor.reserved_bytes()).expect("a credit within i64");
             MARGIN.store(credit, Ordering::Release);
             LOWEST.store(credit.min(0), Ordering::Release);

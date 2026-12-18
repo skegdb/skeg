@@ -370,6 +370,17 @@ pub mod detach_gate {
         *c
     }
 
+    /// Use every lock of the gate once. On some platforms (macOS) a lock
+    /// allocates on its first use, and a detach that first reaches the gate
+    /// while a test measures the heap would put that on what it measures.
+    pub fn prime() {
+        // `try_lock`: the caller may hold the gate closed.
+        drop(GATE.try_lock());
+        let _ = counts();
+        let _ = table();
+        MOVED.notify_all();
+    }
+
     fn moved(f: impl FnOnce(&mut (u64, u64))) {
         f(&mut COUNTS.lock().unwrap_or_else(PoisonError::into_inner));
         MOVED.notify_all();
