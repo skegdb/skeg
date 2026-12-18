@@ -411,9 +411,11 @@ fn the_drain_check_sees_a_live_group() {
     );
 }
 
-/// Retries the EMFILE child waits for: Linux keeps failing the queued
-/// connection until descriptors are free; macOS fails it once and drops it.
-const RETRIES_OUT_OF_DESCRIPTORS: u64 = if cfg!(target_os = "macos") { 1 } else { 4 };
+/// Retries the EMFILE child waits for: one. Linux keeps the connection
+/// queued and fails each accept until a descriptor is free, but the server's
+/// own background work may free one at any retry; macOS fails it once and
+/// drops it. Retries one after another are the injected errors' test.
+const RETRIES_OUT_OF_DESCRIPTORS: u64 = 1;
 
 fn emfile_child() {
     let lim = libc::rlimit {
