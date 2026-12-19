@@ -30,15 +30,12 @@
 //!
 //! # Two things that surprise a reader
 //!
-//! **`Node`, `MAX_R`, `dist` and `normalized` stayed here**, even though the
+//! **`Node`, `MAX_R` and `normalized` stayed here**, even though the
 //! algorithms using them moved out. `Node` and `MAX_R` are used about equally
 //! by this file and by [`build`], so they are shared vocabulary and belong
-//! where both can see them without importing. `dist` and `normalized` are not:
-//! the first is mostly the builder's, the second mostly the reader's. They
-//! stay anyway, because each has callers in more than one file and moving a
-//! two-line function to its heaviest user buys a smaller parent at the cost of
-//! a cross-module import per function. That is a judgement about churn rather
-//! than a rule, and it is worth revisiting when `search` and `build` settle.
+//! where both can see them without importing. `normalized` is mostly the
+//! reader's, and stays because it has callers in more than one file. Distances
+//! are not here at all: every one goes through [`crate::Space`].
 //!
 //! The segment filenames in [`format`] stayed for the stronger reason: 18 of
 //! the 26 items there are still called from this file, so that module is
@@ -107,6 +104,7 @@ use skeg_platform::advise_sequential_file;
 use skeg_simd::{cosine_f32, dot_int8};
 use smallvec::SmallVec;
 
+use crate::Space;
 use crate::VectorVersion;
 use crate::ivf_router::IvfRouter;
 use crate::quant::{MAX_VECTOR_DIM, QuantKind, QuantizedVectors, Tq1ProxyMode};
@@ -148,11 +146,6 @@ fn check_l_search(l_search: usize, zero_means_default: bool) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-
-/// Vamana distance: `1 - cosine`, so smaller means closer.
-fn dist(a: &[f32], b: &[f32]) -> f32 {
-    1.0 - cosine_f32(a, b)
 }
 
 /// Unit-normalised copy of `v`. The int8 proxy used by the on-disk graph walk
@@ -368,6 +361,8 @@ pub struct VamanaConfig {
     pub medoid_sample: usize,
     /// RNG seed - the build is deterministic given the seed.
     pub seed: u64,
+    /// The space edges are chosen in.
+    pub space: Space,
 }
 
 impl Default for VamanaConfig {
@@ -380,6 +375,7 @@ impl Default for VamanaConfig {
             alpha2: 1.2,
             medoid_sample: 1000,
             seed: 0x42,
+            space: Space::Cosine,
         }
     }
 }
@@ -516,7 +512,7 @@ struct Int8WalkProxy {
 }
 
 impl Int8WalkProxy {
-    fn build(source: &dyn VectorSource, n: u32, dim: usize) -> Self {
+    fn build(source: &dyn VectorSource, n: u32, dim: usize, space: Space) -> Self {
         let mut data = vec![0i8; n as usize * dim];
         let mut factor = vec![0f32; n as usize];
         data.par_chunks_mut(dim)
@@ -525,7 +521,7 @@ impl Int8WalkProxy {
             .for_each(|(v, (row_q, f))| {
                 let row = source.row(v as u32);
                 let max_abs = row.iter().fold(0f32, |m, x| m.max(x.abs()));
-                let norm = row.iter().map(|x| x * x).sum::<f32>().sqrt();
+                let norm = space.proxy_divisor(row);
                 if max_abs == 0.0 || norm == 0.0 {
                     return;
                 }
@@ -569,6 +565,7 @@ pub struct VamanaIndex {
     medoid: VecId,
     r: usize,
     l_search: usize,
+    space: Space,
 }
 
 impl VamanaIndex {
@@ -717,13 +714,14 @@ impl VamanaIndex {
 
         let mut plain = vec![Node::new(); n as usize];
         init_random_graph(&mut plain, n, config.r, config.seed);
-        let medoid = approximate_medoid(metric_src, n, config.medoid_sample, config.seed);
+        let space = config.space;
+        let medoid = approximate_medoid(metric_src, n, config.medoid_sample, config.seed, space);
 
         // Both passes run in parallel across the rayon pool; the graph is a
         // Vec<Mutex<Node>> for the duration of the build, then unwrapped.
         let graph: Vec<Mutex<Node>> = plain.into_iter().map(Mutex::new).collect();
         let proxy = build_int8_walk_enabled()
-            .then(|| Int8WalkProxy::build(metric_src, n, metric_src.dim()));
+            .then(|| Int8WalkProxy::build(metric_src, n, metric_src.dim(), space));
         run_pass_parallel(
             &graph,
             metric_src,
@@ -734,6 +732,7 @@ impl VamanaIndex {
             config.l_build,
             config.seed,
             proxy.as_ref(),
+            space,
             stop,
         );
         run_pass_parallel(
@@ -746,13 +745,14 @@ impl VamanaIndex {
             config.l_build,
             config.seed.wrapping_add(1),
             proxy.as_ref(),
+            space,
             stop,
         );
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(None);
         }
         let mut nodes: Vec<Node> = graph.into_iter().map(Mutex::into_inner).collect();
-        patch_connectivity(&mut nodes, metric_src, n, medoid, config.r);
+        patch_connectivity(&mut nodes, metric_src, n, medoid, config.r, space);
         drop(metric);
 
         Ok(Some(Self {
@@ -764,6 +764,7 @@ impl VamanaIndex {
             medoid,
             r: config.r,
             l_search: config.l_search,
+            space,
         }))
     }
 
@@ -840,7 +841,7 @@ impl VamanaIndex {
             &[self.medoid],
             list_size,
             early,
-            |id| dist(query, self.vectors.row(id)),
+            |id| self.space.distance(query, self.vectors.row(id)),
             |id| self.nodes[id as usize].slice().iter().copied().collect(),
             None, // in-RAM search: no filter admission
             &mut visited,
@@ -849,7 +850,7 @@ impl VamanaIndex {
         );
         list.iter()
             .take(k)
-            .map(|(d, id)| (self.ids[id as usize], 1.0 - d))
+            .map(|(d, id)| (self.ids[id as usize], self.space.score_of(d)))
             .collect()
     }
 
@@ -6385,7 +6386,7 @@ mod tests {
         let mut scored: Vec<(OrderedFloat<f32>, u64)> = (0..n)
             .map(|i| {
                 (
-                    OrderedFloat(dist(query, row(vectors, i as u32, dim))),
+                    OrderedFloat(Space::Cosine.distance(query, row(vectors, i as u32, dim))),
                     i as u64,
                 )
             })

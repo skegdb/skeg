@@ -2012,11 +2012,12 @@ mod tests {
     use rand::rngs::StdRng;
 
     use crate::QuantKind;
+    use crate::Space;
     use crate::vamana::tests::{
         fill_past_flush, folded_fixture, random_vectors, row, stick_marker, unstick_marker,
     };
     use crate::vamana::wal::{DELTA_WAL_V3_MAGIC, PayloadRef};
-    use crate::vamana::{VamanaConfig, VamanaIndex, cosine_f32, dist};
+    use crate::vamana::{VamanaConfig, VamanaIndex, cosine_f32};
 
     /// Row `id`'s vector in the flush tests below.
     fn vec_of(id: u64) -> Vec<f32> {
@@ -2974,7 +2975,7 @@ mod tests {
             }
             let mut truth: Vec<(OrderedFloat<f32>, u64)> = live
                 .iter()
-                .map(|&id| (OrderedFloat(dist(&q, &vec_for(id))), id))
+                .map(|&id| (OrderedFloat(Space::Cosine.distance(&q, &vec_for(id))), id))
                 .collect();
             truth.sort_unstable();
             let want: AHashSet<u64> = truth[..10].iter().map(|&(_, id)| id).collect();

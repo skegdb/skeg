@@ -89,13 +89,19 @@ impl Space {
 
     /// [`prepare`](Self::prepare) into the buffer it is given.
     pub fn prepare_in_place(self, v: &mut [f32]) {
+        let divisor = self.proxy_divisor(v);
+        if divisor != 0.0 {
+            v.iter_mut().for_each(|x| *x /= divisor);
+        }
+    }
+
+    /// What [`prepare`](Self::prepare) divides `v` by, for a proxy that folds
+    /// the division into a per-row factor instead of rewriting the row: the
+    /// norm for cosine. Zero means `v` is left as it is.
+    #[must_use]
+    pub fn proxy_divisor(self, v: &[f32]) -> f32 {
         match self {
-            Self::Cosine => {
-                let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-                if norm != 0.0 {
-                    v.iter_mut().for_each(|x| *x /= norm);
-                }
-            }
+            Self::Cosine => v.iter().map(|x| x * x).sum::<f32>().sqrt(),
         }
     }
 
