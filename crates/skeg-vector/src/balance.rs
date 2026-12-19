@@ -1,16 +1,17 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Balanced cosine k-means for semantic shard assignment (SPANN-style):
-//! Lloyd iterations where the assignment cost is `-cos(x, c_j) + lambda *
-//! size_j / target`, so a growing cluster prices itself out and the
-//! partition stays foldable-sized everywhere. Pure and deterministic
-//! (seeded): the reshard job feeds it a sample, ships the centroids.
+//! Balanced k-means for semantic shard assignment (SPANN-style), in the
+//! index's space: Lloyd iterations where the assignment cost is
+//! `-sim(x, c_j) + lambda * size_j / target`, so a growing cluster prices
+//! itself out and the partition stays foldable-sized everywhere. Pure and
+//! deterministic (seeded): the reshard job feeds it a sample, ships the
+//! centroids.
 
+use crate::Space;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
-use skeg_simd::cosine_f32;
 
 /// Train `k` balanced centroids over `n` row-major unit vectors.
 ///
@@ -30,6 +31,7 @@ pub fn balanced_kmeans(
     lambda: f32,
     iters: usize,
     seed: u64,
+    space: Space,
 ) -> Vec<f32> {
     assert!(n > 0 && dim > 0 && k > 0 && k <= n, "bad kmeans shape");
     assert_eq!(data.len(), n * dim, "data/n/dim mismatch");
@@ -42,7 +44,7 @@ pub fn balanced_kmeans(
     for &i in order.iter().take(k) {
         centroids.extend_from_slice(row(i));
     }
-    normalize_rows(&mut centroids, k, dim);
+    prepare_rows(&mut centroids, k, dim, space);
 
     let target = n as f32 / k as f32;
     let mut assign = vec![0usize; n];
@@ -57,7 +59,7 @@ pub fn balanced_kmeans(
             let mut best_cost = f32::INFINITY;
             for j in 0..k {
                 let c = &centroids[j * dim..(j + 1) * dim];
-                let cost = -cosine_f32(x, c) + lambda * sizes[j] / target;
+                let cost = -space.similarity(x, c) + lambda * sizes[j] / target;
                 if cost < best_cost {
                     best_cost = cost;
                     best = j;
@@ -80,19 +82,19 @@ pub fn balanced_kmeans(
                 centroids[j * dim..(j + 1) * dim].copy_from_slice(&sums[j * dim..(j + 1) * dim]);
             }
         }
-        normalize_rows(&mut centroids, k, dim);
+        prepare_rows(&mut centroids, k, dim, space);
     }
     centroids
 }
 
-/// Assign one vector: the nearest centroid by cosine (no balance term - at
+/// Assign one vector: the nearest centroid in `space` (no balance term - at
 /// query/write time the partition is what it is).
 #[must_use]
-pub fn nearest_centroid(x: &[f32], centroids: &[f32], k: usize, dim: usize) -> usize {
+pub fn nearest_centroid(x: &[f32], centroids: &[f32], k: usize, dim: usize, space: Space) -> usize {
     let mut best = 0usize;
     let mut best_cos = f32::NEG_INFINITY;
     for j in 0..k {
-        let c = cosine_f32(x, &centroids[j * dim..(j + 1) * dim]);
+        let c = space.similarity(x, &centroids[j * dim..(j + 1) * dim]);
         if c > best_cos {
             best_cos = c;
             best = j;
@@ -101,15 +103,9 @@ pub fn nearest_centroid(x: &[f32], centroids: &[f32], k: usize, dim: usize) -> u
     best
 }
 
-fn normalize_rows(v: &mut [f32], k: usize, dim: usize) {
+fn prepare_rows(v: &mut [f32], k: usize, dim: usize, space: Space) {
     for j in 0..k {
-        let r = &mut v[j * dim..(j + 1) * dim];
-        let norm = r.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if norm > 0.0 {
-            for x in r {
-                *x /= norm;
-            }
-        }
+        space.prepare_in_place(&mut v[j * dim..(j + 1) * dim]);
     }
 }
 
@@ -150,12 +146,18 @@ mod tests {
         let skew = |cent: &[f32]| {
             let mut sizes = vec![0usize; k];
             for i in 0..n {
-                sizes[nearest_centroid(&data[i * dim..(i + 1) * dim], cent, k, dim)] += 1;
+                sizes[nearest_centroid(
+                    &data[i * dim..(i + 1) * dim],
+                    cent,
+                    k,
+                    dim,
+                    Space::Cosine,
+                )] += 1;
             }
             *sizes.iter().max().unwrap() as f32 / (n as f32 / k as f32)
         };
-        let plain = balanced_kmeans(&data, n, dim, k, 0.0, 12, 42);
-        let balanced = balanced_kmeans(&data, n, dim, k, 0.4, 12, 42);
+        let plain = balanced_kmeans(&data, n, dim, k, 0.0, 12, 42, Space::Cosine);
+        let balanced = balanced_kmeans(&data, n, dim, k, 0.4, 12, 42, Space::Cosine);
         assert!(
             skew(&balanced) < skew(&plain),
             "lambda must reduce skew: balanced {} vs plain {}",
@@ -173,8 +175,8 @@ mod tests {
     #[test]
     fn training_is_deterministic() {
         let data = imbalanced_clusters(&[100, 100, 100, 100], 8, 0.1, 7);
-        let a = balanced_kmeans(&data, 400, 8, 4, 0.2, 8, 9);
-        let b = balanced_kmeans(&data, 400, 8, 4, 0.2, 8, 9);
+        let a = balanced_kmeans(&data, 400, 8, 4, 0.2, 8, 9, Space::Cosine);
+        let b = balanced_kmeans(&data, 400, 8, 4, 0.2, 8, 9, Space::Cosine);
         assert_eq!(a, b);
     }
 }

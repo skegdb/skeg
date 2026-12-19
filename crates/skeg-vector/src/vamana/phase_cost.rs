@@ -6077,7 +6077,8 @@ fn integrated_install() {
     // The same preparation, timed on its own: from the sidecar as the open
     // does it, so the measurement is the work and not a copy of it.
     let bytes = std::fs::read(dir.join(super::format::IVF_FILE)).expect("sidecar");
-    let mut bare = crate::ivf_router::IvfRouter::from_bytes(&bytes).expect("sidecar parses");
+    let mut bare = crate::ivf_router::IvfRouter::from_bytes(&bytes, crate::Space::Cosine)
+        .expect("sidecar parses");
     let without_members = bare.heap_bytes();
     let t = Instant::now();
     bare.attach_members(&disk.base.ids);

@@ -248,7 +248,16 @@ impl ShardSet {
             let armed: Result<(), ()> =
                 crate::fp_check_at!(WriteFailpoint::PlacementTrainingPanic, &key, Err(()));
             armed.expect("placement training failpoint");
-            skeg_vector::balanced_kmeans(&data, n, dim, k, lambda, iters, 0x5eed_5eed)
+            skeg_vector::balanced_kmeans(
+                &data,
+                n,
+                dim,
+                k,
+                lambda,
+                iters,
+                0x5eed_5eed,
+                skeg_vector::Space::Cosine,
+            )
         })
         .await
         .map_err(|e| ShardError::Storage(format!("router training for '{name}' failed: {e}")))?;

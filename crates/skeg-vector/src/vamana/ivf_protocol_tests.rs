@@ -30,6 +30,7 @@ const LIVE: BaseIdentity = BaseIdentity {
     id: Some(ID),
     n: ROWS,
     dim: DIM,
+    space: crate::Space::Cosine,
 };
 const BUDGET: usize = 2_000_000;
 
@@ -37,7 +38,7 @@ fn router() -> IvfRouter {
     let data: Vec<f32> = (0..ROWS * DIM)
         .map(|i| ((i * 13) % 31) as f32 / 31.0 + 0.01)
         .collect();
-    IvfRouter::build(&data, ROWS as u32, DIM, CELLS, 2)
+    IvfRouter::build(&data, ROWS as u32, DIM, CELLS, 2, crate::Space::Cosine)
 }
 
 /// A sidecar of `id` around `body`, its checksum right whatever the body is.
@@ -356,12 +357,16 @@ fn a_crash_during_a_publish_leaves_one_router_whole() {
     let before = std::fs::read(ivf::sidecar_path(tmp.path())).unwrap();
     let id = base_generation_id(tmp.path()).unwrap().unwrap();
     let vectors: Vec<f32> = (0..64 * 8).map(|i| ((i * 7) % 89) as f32 / 89.0).collect();
-    let next = encode_sidecar(&IvfRouter::build(&vectors, 64, 8, 5, 2), id);
+    let next = encode_sidecar(
+        &IvfRouter::build(&vectors, 64, 8, 5, 2, crate::Space::Cosine),
+        id,
+    );
     assert_ne!(before, next);
     let identity = BaseIdentity {
         id: Some(id),
         n: 64,
         dim: 8,
+        space: crate::Space::Cosine,
     };
     every_crash_of(
         tmp.path(),
@@ -400,6 +405,7 @@ fn a_crash_during_the_first_publish_leaves_none_or_the_router() {
         id: Some(id),
         n: 64,
         dim: 8,
+        space: crate::Space::Cosine,
     };
     every_crash_of(
         tmp.path(),
@@ -443,6 +449,7 @@ fn a_crash_while_a_legacy_base_gets_its_id_leaves_no_sidecar_without_it() {
                             id: Some(id),
                             n: 64,
                             dim: 8,
+                            space: crate::Space::Cosine,
                         },
                     )
                     .map(drop)
@@ -1014,11 +1021,12 @@ fn a_centroid_finite_in_one_kernel_s_order_and_not_in_another_s_is_refused() {
         c.iter().map(|x| x * x).sum::<f32>().is_finite(),
         "the fixture is finite in the scalar order"
     );
-    assert!(IvfRouter::from_bytes(&two_cells(&c)).is_none());
+    assert!(IvfRouter::from_bytes(&two_cells(&c), crate::Space::Cosine).is_none());
     let two = BaseIdentity {
         id: Some(ID),
         n: 2,
         dim: 16,
+        space: crate::Space::Cosine,
     };
     assert_eq!(
         check_sidecar(&sealed(ID, &two_cells(&c)), two).err(),
@@ -1056,7 +1064,7 @@ fn a_centroid_at_the_limit_ranks_right_on_every_kernel_and_past_it_is_refused() 
             let c = scaled(LIMIT * (1.0 - 1e-6));
             let q = direction(&c);
             let what = format!("dim {dim}, seed {seed}");
-            let router = IvfRouter::from_bytes(&two_cells(&c))
+            let router = IvfRouter::from_bytes(&two_cells(&c), crate::Space::Cosine)
                 .unwrap_or_else(|| panic!("{what}: under the limit, refused"));
             for (kernel, score) in [
                 ("scalar", skeg_simd::cosine_f32_scalar(&q, &c)),
@@ -1072,7 +1080,11 @@ fn a_centroid_at_the_limit_ranks_right_on_every_kernel_and_past_it_is_refused() 
                 assert_eq!(order[0], 0, "{what}: its cell is not first: {order:?}");
             }
             assert!(
-                IvfRouter::from_bytes(&two_cells(&scaled(LIMIT * (1.0 + 1e-6)))).is_none(),
+                IvfRouter::from_bytes(
+                    &two_cells(&scaled(LIMIT * (1.0 + 1e-6))),
+                    crate::Space::Cosine
+                )
+                .is_none(),
                 "{what}: over the limit, admitted"
             );
         }
@@ -1095,20 +1107,22 @@ fn a_centroid_whose_norm_overflows_is_refused_and_the_largest_admitted_ranks_rig
         b
     };
     assert!(
-        IvfRouter::from_bytes(&body(f32::MAX)).is_none(),
+        IvfRouter::from_bytes(&body(f32::MAX), crate::Space::Cosine).is_none(),
         "a norm that overflows"
     );
     let two = BaseIdentity {
         id: Some(ID),
         n: 2,
         dim: 4,
+        space: crate::Space::Cosine,
     };
     assert_eq!(
         check_sidecar(&sealed(ID, &body(f32::MAX)), two).err(),
         Some(V::Body)
     );
     let far = (f32::MAX * 0.49 / 4.0).sqrt();
-    let router = IvfRouter::from_bytes(&body(far)).expect("the largest admitted centroid");
+    let router = IvfRouter::from_bytes(&body(far), crate::Space::Cosine)
+        .expect("the largest admitted centroid");
     let (_, order) = router.ranked_cells(&[h, h, 0.0, 0.0], &[0, 1]);
     assert_eq!(
         order[0], 1,
@@ -1127,7 +1141,7 @@ fn more_cells_than_rows_is_not_this_base_s_shape() {
         b
     };
     assert!(
-        IvfRouter::from_bytes(&body(ROWS + 1)).is_some(),
+        IvfRouter::from_bytes(&body(ROWS + 1), crate::Space::Cosine).is_some(),
         "the body is well formed"
     );
     assert_eq!(
@@ -1149,7 +1163,10 @@ fn a_sidecar_past_what_the_base_allows_is_refused_before_it_is_read() {
     let vectors: Vec<f32> = (0..64 * 8)
         .map(|i| ((i * 7) % 89) as f32 / 89.0 + 0.01)
         .collect();
-    let mut full = encode_sidecar(&IvfRouter::build(&vectors, 64, 8, 64, 2), id);
+    let mut full = encode_sidecar(
+        &IvfRouter::build(&vectors, 64, 8, 64, 2, crate::Space::Cosine),
+        id,
+    );
     assert_eq!(
         full.len() as u64,
         sidecar_limit(64, 8),
@@ -1171,7 +1188,8 @@ fn a_sidecar_past_what_the_base_allows_is_refused_before_it_is_read() {
             BaseIdentity {
                 id: Some(id),
                 n: 64,
-                dim: 8
+                dim: 8,
+                space: crate::Space::Cosine,
             }
         )
         .err(),

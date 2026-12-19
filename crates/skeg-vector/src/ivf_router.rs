@@ -15,15 +15,17 @@
 //! cells - so a filter whose matches cluster AWAY from the query is still found
 //! (validated: correlated 1% recall 0.69 -> ~1.0 vs query-centric probing).
 
+use crate::Space;
 use ahash::AHashMap;
 use rayon::prelude::*;
-use skeg_simd::cosine_f32;
 
 /// A coarse k-means partition + per-vector cell assignment. RAM-resident and
 /// small: `n_cells * dim` f32 centroids + one u32 per vector.
 pub struct IvfRouter {
     centroids: Vec<f32>, // n_cells * dim, row-major
     dim: usize,
+    /// The space cells are ranked and rows assigned in.
+    space: Space,
     n_cells: usize,
     /// Cell id for each vector row (index = vector row).
     cell_of: Vec<u32>,
@@ -190,7 +192,14 @@ impl IvfRouter {
     /// # Panics
     /// Panics if `n == 0` or `dim == 0`.
     #[must_use]
-    pub fn build(data: &[f32], n: u32, dim: usize, n_cells: usize, iters: usize) -> Self {
+    pub fn build(
+        data: &[f32],
+        n: u32,
+        dim: usize,
+        n_cells: usize,
+        iters: usize,
+        space: Space,
+    ) -> Self {
         assert!(n > 0 && dim > 0, "ivf build needs vectors");
         assert_eq!(data.len(), n as usize * dim, "data/n/dim mismatch");
         let n_cells = n_cells.min(n as usize).max(1);
@@ -218,7 +227,7 @@ impl IvfRouter {
                     let mut cnt = vec![0u32; n_cells];
                     for si in (p * part).min(sample)..((p + 1) * part).min(sample) {
                         let v = vec_at((si * sstep) % n as usize);
-                        let c = nearest(&cent, n_cells, dim, v);
+                        let c = nearest(space, &cent, n_cells, dim, v);
                         for j in 0..dim {
                             s[c * dim + j] += v[j];
                         }
@@ -250,11 +259,12 @@ impl IvfRouter {
         // Final assignment of EVERY vector, in parallel.
         let cell_of: Vec<u32> = (0..n as usize)
             .into_par_iter()
-            .map(|r| nearest(&cent, n_cells, dim, vec_at(r)) as u32)
+            .map(|r| nearest(space, &cent, n_cells, dim, vec_at(r)) as u32)
             .collect();
         Self {
             centroids: cent,
             dim,
+            space,
             n_cells,
             cell_of,
             zone: None,
@@ -317,7 +327,7 @@ impl IvfRouter {
             .keys()
             .map(|&c| {
                 let ce = &self.centroids[c as usize * self.dim..c as usize * self.dim + self.dim];
-                (cosine_f32(query, ce), c)
+                (self.space.similarity(query, ce), c)
             })
             .collect();
         // Score descending, then cell id ascending. Without the second key
@@ -373,7 +383,7 @@ impl IvfRouter {
         let mut cells: Vec<(f32, u32)> = (0..self.n_cells)
             .map(|c| {
                 let ce = &self.centroids[c * self.dim..c * self.dim + self.dim];
-                (cosine_f32(query, ce), c as u32)
+                (self.space.similarity(query, ce), c as u32)
             })
             .collect();
         // The same total order `ranked_cells` imposes, for the same reason:
@@ -517,7 +527,7 @@ impl IvfRouter {
             }
             let covered = z.min[c] >= lo && z.max[c] <= hi;
             let ce = &self.centroids[c * self.dim..c * self.dim + self.dim];
-            cells.push((cosine_f32(query, ce), c, covered));
+            cells.push((self.space.similarity(query, ce), c, covered));
         }
         // Total order, as in `probe`: score, then cell id.
         cells.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -589,7 +599,7 @@ impl IvfRouter {
     /// Inverse of [`to_bytes`](Self::to_bytes). Returns `None` on a malformed or
     /// truncated buffer.
     #[must_use]
-    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+    pub fn from_bytes(b: &[u8], space: Space) -> Option<Self> {
         if b.len() < 12 {
             return None;
         }
@@ -633,6 +643,7 @@ impl IvfRouter {
         Some(Self {
             centroids,
             dim,
+            space,
             n_cells,
             cell_of,
             zone: None,
@@ -641,11 +652,11 @@ impl IvfRouter {
     }
 }
 
-fn nearest(cent: &[f32], n_cells: usize, dim: usize, v: &[f32]) -> usize {
+fn nearest(space: Space, cent: &[f32], n_cells: usize, dim: usize, v: &[f32]) -> usize {
     let mut best = 0;
     let mut bd = f32::NEG_INFINITY;
     for c in 0..n_cells {
-        let d = cosine_f32(v, &cent[c * dim..c * dim + dim]);
+        let d = space.similarity(v, &cent[c * dim..c * dim + dim]);
         if d > bd {
             bd = d;
             best = c;
@@ -657,6 +668,7 @@ fn nearest(cent: &[f32], n_cells: usize, dim: usize, v: &[f32]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use skeg_simd::cosine_f32;
 
     fn spread(r: u32, dim: usize) -> Vec<f32> {
         // Deterministic pseudo-random unit vector (no rng dep).
@@ -683,7 +695,7 @@ mod tests {
                 .num_threads(threads)
                 .build()
                 .unwrap()
-                .install(|| IvfRouter::build(&data, n, dim, 16, 4).to_bytes())
+                .install(|| IvfRouter::build(&data, n, dim, 16, 4, Space::Cosine).to_bytes())
         };
         let one = on(1);
         for threads in [2, 3, 8] {
@@ -777,7 +789,7 @@ mod tests {
         let rows: Vec<Vec<f32>> = (0..64)
             .map(|r| spread(r, 8).iter().map(|x| x * 1_000.0).collect())
             .collect();
-        let ivf = IvfRouter::build(&flat(&rows), 64, 8, 4, 0);
+        let ivf = IvfRouter::build(&flat(&rows), 64, 8, 4, 0, Space::Cosine);
         for c in 0..4 {
             assert_eq!(
                 bits(&ivf.centroids[c * 8..c * 8 + 8]),
@@ -838,7 +850,7 @@ mod tests {
                 _ => vec![0.0, 1.0, 0.25 * (r - 4) as f32, 0.0],
             })
             .collect();
-        let ivf = IvfRouter::build(&flat(&rows), 8, 4, 2, 0);
+        let ivf = IvfRouter::build(&flat(&rows), 8, 4, 2, 0, Space::Cosine);
         assert_eq!(
             ivf.cell_of[1..4],
             [0, 0, 0],
@@ -865,7 +877,7 @@ mod tests {
                 _ => vec![0.0, 1.0, 0.25 * (r - 51) as f32, 0.0],
             })
             .collect();
-        let ivf = IvfRouter::build(&flat(&rows), 102, 4, 2, 2);
+        let ivf = IvfRouter::build(&flat(&rows), 102, 4, 2, 2, Space::Cosine);
         assert_eq!(
             ivf.cell_of[0..3],
             [0, 0, 0],
@@ -926,7 +938,8 @@ mod tests {
                 }
                 random += 1;
                 random_differ += u32::from(
-                    nearest(&original, 16, dim, &row) != nearest(&reduced, 16, dim, &row),
+                    nearest(Space::Cosine, &original, 16, dim, &row)
+                        != nearest(Space::Cosine, &reduced, 16, dim, &row),
                 );
                 // A row close to a centroid's direction: a clear winner.
                 let home = (r % 16) as usize;
@@ -945,7 +958,8 @@ mod tests {
                 }
                 near += 1;
                 near_differ += u32::from(
-                    nearest(&original, 16, dim, &close) != nearest(&reduced, 16, dim, &close),
+                    nearest(Space::Cosine, &original, 16, dim, &close)
+                        != nearest(Space::Cosine, &reduced, 16, dim, &close),
                 );
             }
             eprintln!(
@@ -972,7 +986,14 @@ mod tests {
         let n = 4000u32;
         let row = |r: u32| spread(r, dim);
         let data: Vec<f32> = (0..n).flat_map(|r| spread(r, dim)).collect();
-        let ivf = IvfRouter::build(&data, n, dim, IvfRouter::cells_for(n as usize), 6);
+        let ivf = IvfRouter::build(
+            &data,
+            n,
+            dim,
+            IvfRouter::cells_for(n as usize),
+            6,
+            Space::Cosine,
+        );
         let s: Vec<u64> = (0..u64::from(n)).filter(|id| id % 4 == 0).collect(); // 25%
         let query = spread(123_456, dim);
         let shortlist = ivf.probe(&query, &s, 120);
@@ -996,7 +1017,7 @@ mod tests {
     #[test]
     fn probe_returns_all_when_budget_exceeds_s() {
         let data: Vec<f32> = (0..500u32).flat_map(|r| spread(r, 8)).collect();
-        let ivf = IvfRouter::build(&data, 500, 8, 64, 4);
+        let ivf = IvfRouter::build(&data, 500, 8, 64, 4, Space::Cosine);
         let s: Vec<u64> = (0..50).collect();
         assert_eq!(ivf.probe(&spread(1, 8), &s, 1000).len(), 50);
     }
@@ -1012,6 +1033,7 @@ mod tests {
             dim,
             IvfRouter::cells_for(n as usize),
             4,
+            Space::Cosine,
         );
         let attr: Vec<u64> = (0..u64::from(n)).collect();
         ivf.set_zonemap(&attr);
@@ -1048,10 +1070,10 @@ mod tests {
         let dim = 4;
         let n = 32u32;
         let data: Vec<f32> = (0..n as usize * dim).map(|i| (i % 13) as f32).collect();
-        let r = IvfRouter::build(&data, n, dim, 4, 2);
+        let r = IvfRouter::build(&data, n, dim, 4, 2, Space::Cosine);
         let good = r.to_bytes();
         assert!(
-            IvfRouter::from_bytes(&good).is_some(),
+            IvfRouter::from_bytes(&good, Space::Cosine).is_some(),
             "the fixture must load"
         );
 
@@ -1065,7 +1087,7 @@ mod tests {
                 let off = 12 + at * 4;
                 bytes[off..off + 4].copy_from_slice(&bad.to_le_bytes());
                 assert!(
-                    IvfRouter::from_bytes(&bytes).is_none(),
+                    IvfRouter::from_bytes(&bytes, Space::Cosine).is_none(),
                     "{case} at centroid word {at} was accepted"
                 );
             }
@@ -1088,7 +1110,7 @@ mod tests {
         let data: Vec<f32> = (0..n as usize * dim)
             .map(|i| ((i * 7) % 29) as f32 / 29.0)
             .collect();
-        let mut r = IvfRouter::build(&data, n, dim, 4, 3);
+        let mut r = IvfRouter::build(&data, n, dim, 4, 3, Space::Cosine);
         let s: Vec<u64> = (0..u64::from(n)).collect();
         let q = vec![0.5f32; dim];
         let before = r.probe(&q, &s, 8);
@@ -1126,7 +1148,7 @@ mod tests {
     /// them apart.
     fn one_big_cell(n: u32, dim: usize) -> IvfRouter {
         let data: Vec<f32> = (0..n as usize * dim).map(|_| 1.0).collect();
-        IvfRouter::build(&data, n, dim, 1, 1)
+        IvfRouter::build(&data, n, dim, 1, 1, Space::Cosine)
     }
 
     /// The budget is a ceiling, not a checkpoint.
@@ -1289,7 +1311,14 @@ mod tests {
         let dim = 16;
         let n = 4000u32;
         let data: Vec<f32> = (0..n).flat_map(|r| spread(r, dim)).collect();
-        let mut ivf = IvfRouter::build(&data, n, dim, IvfRouter::cells_for(n as usize), 6);
+        let mut ivf = IvfRouter::build(
+            &data,
+            n,
+            dim,
+            IvfRouter::cells_for(n as usize),
+            6,
+            Space::Cosine,
+        );
         // Distinct ids in an order unrelated to the rows.
         let ids: Vec<u64> = (0..u64::from(n)).map(|r| (r * 7919) % 100_003).collect();
         ivf.attach_members(&ids);
