@@ -641,9 +641,15 @@ mod tests {
         let mut idx = index_with_row_indexed_state(tmp.path(), 64);
         // A second, independent read of the same base: what a rebuild hands
         // over, without needing a rebuild to produce it.
-        let (base, _, _) =
-            super::super::open_segment(tmp.path(), crate::QuantKind::Int8, false, false, false)
-                .unwrap();
+        let (base, _, _) = super::super::open_segment(
+            tmp.path(),
+            crate::QuantKind::Int8,
+            false,
+            false,
+            false,
+            crate::Space::Cosine,
+        )
+        .unwrap();
         idx.adopt_base(base);
         assert!(idx.ivf.is_none(), "the router survived a base swap");
         assert!(
@@ -756,9 +762,15 @@ mod tests {
         VamanaIndex::build(vectors, ids, dim, &VamanaConfig::default())
             .save(other.path())
             .unwrap();
-        let (base, _, _) =
-            super::super::open_segment(other.path(), crate::QuantKind::Int8, false, false, false)
-                .unwrap();
+        let (base, _, _) = super::super::open_segment(
+            other.path(),
+            crate::QuantKind::Int8,
+            false,
+            false,
+            false,
+            crate::Space::Cosine,
+        )
+        .unwrap();
         let mut idx = idx;
         idx.adopt_base(base);
         assert_eq!(idx.base.main_n as usize, n, "same cardinality, other ids");
@@ -837,9 +849,15 @@ mod tests {
         let resident = idx.resident_bytes();
         assert!(resident as u64 >= with.router_heap);
 
-        let (base, _, _) =
-            super::super::open_segment(tmp.path(), crate::QuantKind::Int8, false, false, false)
-                .unwrap();
+        let (base, _, _) = super::super::open_segment(
+            tmp.path(),
+            crate::QuantKind::Int8,
+            false,
+            false,
+            false,
+            crate::Space::Cosine,
+        )
+        .unwrap();
         idx.adopt_base(base);
         assert_eq!(idx.memory_breakdown().router_heap, 0, "released");
         assert!(idx.resident_bytes() < resident);

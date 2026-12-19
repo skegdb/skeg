@@ -72,7 +72,12 @@ impl DiskVamanaIndex {
         let staging = BuildDirGuard::create(&self.dir, "flushing")?;
         let seq = self.run_seq;
         self.run_seq += 1;
-        let rebuilt = build_disk_graph(vectors, ids, self.dim, &disk_build_config(self.l_search));
+        let rebuilt = build_disk_graph(
+            vectors,
+            ids,
+            self.dim,
+            &disk_build_config(self.l_search, self.space),
+        );
         // Opened in the staging, as every rebuild opens what it built; the
         // segment's files follow the publish's rename.
         let run = super::save_and_open(
@@ -444,6 +449,7 @@ impl DiskVamanaIndex {
             seg_files,
             dim: self.dim,
             l_search: self.l_search,
+            space: self.space,
             tier: self.tier,
             placement: self.placement,
             run_seq_high: self.run_seq,
@@ -1162,6 +1168,7 @@ impl DiskVamanaIndex {
                 seg_files: Vec::new(),
                 dim: self.dim,
                 l_search: self.l_search,
+                space: self.space,
                 tier: self.tier,
                 placement: self.placement,
                 merged_seq: self.run_seq,
@@ -1228,6 +1235,7 @@ impl DiskVamanaIndex {
             seg_files,
             dim: self.dim,
             l_search: self.l_search,
+            space: self.space,
             tier: self.tier,
             placement: self.placement,
             merged_seq,
@@ -1390,6 +1398,7 @@ impl DiskVamanaIndex {
             versions,
             dim: self.dim,
             l_search: self.l_search,
+            space: self.space,
             tier: self.tier,
             placement: self.placement,
             seq,
@@ -1947,6 +1956,7 @@ impl DiskVamanaIndex {
             medoid: self.base.medoid,
             dim: self.dim,
             l_search: self.l_search,
+            space: self.space,
             tier: self.tier,
             placement: self.placement,
         }))
@@ -2017,7 +2027,8 @@ mod tests {
         fill_past_flush, folded_fixture, random_vectors, row, stick_marker, unstick_marker,
     };
     use crate::vamana::wal::{DELTA_WAL_V3_MAGIC, PayloadRef};
-    use crate::vamana::{VamanaConfig, VamanaIndex, cosine_f32};
+    use crate::vamana::{VamanaConfig, VamanaIndex};
+    use skeg_simd::cosine_f32;
 
     /// Row `id`'s vector in the flush tests below.
     fn vec_of(id: u64) -> Vec<f32> {

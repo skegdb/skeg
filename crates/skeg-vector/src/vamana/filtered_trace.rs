@@ -23,7 +23,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use super::cosine_f32;
+use skeg_simd::cosine_f32;
 
 /// What the planner did with the match set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

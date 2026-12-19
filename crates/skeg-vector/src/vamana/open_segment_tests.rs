@@ -38,8 +38,17 @@ fn the_graph_is_not_copied_on_open_mapped_or_not() {
     saved_segment(tmp.path(), 8_000);
     let graph_len = graph_len(tmp.path());
     for mapped in [true, false] {
-        let freed =
-            transient(|| open_segment(tmp.path(), QuantKind::Int8, false, mapped, false).unwrap());
+        let freed = transient(|| {
+            open_segment(
+                tmp.path(),
+                QuantKind::Int8,
+                false,
+                mapped,
+                false,
+                crate::Space::Cosine,
+            )
+            .unwrap()
+        });
         // A block at a time: what passes through the heap is a small part
         // of the file, never a region of it.
         assert!(
@@ -78,9 +87,16 @@ fn a_short_graph_is_corrupt_data_mapped_or_not() {
                 .unwrap()
                 .set_len(keep)
                 .unwrap();
-            let err = open_segment(tmp.path(), QuantKind::Int8, false, mapped, false)
-                .err()
-                .expect("a short graph.vmn opened");
+            let err = open_segment(
+                tmp.path(),
+                QuantKind::Int8,
+                false,
+                mapped,
+                false,
+                crate::Space::Cosine,
+            )
+            .err()
+            .expect("a short graph.vmn opened");
             assert_eq!(
                 err.kind(),
                 io::ErrorKind::InvalidData,
@@ -111,7 +127,8 @@ fn the_tier_is_rebuilt_without_an_allocation_per_row() {
             "{tier:?}: a tier cache would skip the rebuild"
         );
         let before = allocations();
-        let opened = open_segment(tmp.path(), tier, false, false, false).unwrap();
+        let opened =
+            open_segment(tmp.path(), tier, false, false, false, crate::Space::Cosine).unwrap();
         let made = allocations() - before;
         drop(opened);
         assert!(

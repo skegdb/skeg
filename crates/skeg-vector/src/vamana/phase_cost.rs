@@ -836,7 +836,7 @@ fn replay_gated_walk(
     use super::{MAX_R, VecId};
 
     let seg = &disk.base;
-    let qn = super::normalized(q);
+    let qn = crate::Space::Cosine.prepare(q);
     let code = seg.quant.quantize_query_with_mode(&qn, None);
     assert!(!code.is_tq1_hybrid(), "the replay skips the hybrid rescore");
     let list_size = l.max(k).saturating_mul(4).min(seg.main_n as usize);

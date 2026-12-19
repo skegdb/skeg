@@ -30,12 +30,11 @@
 //!
 //! # Two things that surprise a reader
 //!
-//! **`Node`, `MAX_R` and `normalized` stayed here**, even though the
-//! algorithms using them moved out. `Node` and `MAX_R` are used about equally
-//! by this file and by [`build`], so they are shared vocabulary and belong
-//! where both can see them without importing. `normalized` is mostly the
-//! reader's, and stays because it has callers in more than one file. Distances
-//! are not here at all: every one goes through [`crate::Space`].
+//! **`Node` and `MAX_R` stayed here**, even though the algorithms using them
+//! moved out. They are used about equally by this file and by [`build`], so
+//! they are shared vocabulary and belong where both can see them without
+//! importing. Distances and query preparation are not here at all: every one
+//! goes through [`crate::Space`].
 //!
 //! The segment filenames in [`format`] stayed for the stronger reason: 18 of
 //! the 26 items there are still called from this file, so that module is
@@ -101,7 +100,7 @@ use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use skeg_platform::advise_sequential_file;
-use skeg_simd::{cosine_f32, dot_int8};
+use skeg_simd::dot_int8;
 use smallvec::SmallVec;
 
 use crate::Space;
@@ -146,17 +145,6 @@ fn check_l_search(l_search: usize, zero_means_default: bool) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-
-/// Unit-normalised copy of `v`. The int8 proxy used by the on-disk graph walk
-/// is a dot product, which only tracks the cosine ordering on unit vectors.
-fn normalized(v: &[f32]) -> Vec<f32> {
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm == 0.0 {
-        v.to_vec()
-    } else {
-        v.iter().map(|x| x / norm).collect()
-    }
 }
 
 // -- graph node ----------------------------------------------------------------
@@ -1783,6 +1771,7 @@ fn open_segment(
     mmap_tier: bool,
     mmap_graph: bool,
     cache_writable: bool,
+    space: Space,
 ) -> io::Result<(Segment, usize, usize)> {
     // graph.vmn
     // The live base files live in dir's current generation slot (or dir
@@ -1986,8 +1975,8 @@ fn open_segment(
         ));
     }
 
-    // Build the int8 tier from unit-normalised vectors (so its dot-product
-    // proxy tracks the cosine ordering the graph was built with). The file
+    // Build the tier from vectors prepared by the index's space (so its
+    // proxy tracks the ordering the graph was built with). The file
     // is read in fixed chunks and quantised on the fly: peak open-path RAM
     // is one chunk plus the int8 tier, never a transient the size of the
     // f32 set (at 1M x 1024 that balloon was ~8 GiB and inflated serve RSS
@@ -2005,11 +1994,7 @@ fn open_segment(
                 for (slot, c) in row.iter_mut().zip(chunk.chunks_exact(4)) {
                     *slot = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                 }
-                // As `normalized`, in the buffer already decoded.
-                let norm = row.iter().map(|x| x * x).sum::<f32>().sqrt();
-                if norm != 0.0 {
-                    row.iter_mut().for_each(|x| *x /= norm);
-                }
+                space.prepare_in_place(&mut row);
                 emit(&row);
             }
             done += rows;
@@ -2444,6 +2429,7 @@ pub struct ConsolidateJob {
     dim: usize,
     /// The index's own `L`, written into the header of what this builds.
     l_search: usize,
+    space: Space,
     tier: QuantKind,
     placement: Placement,
     run_seq_high: u64,
@@ -2544,6 +2530,7 @@ impl ConsolidateJob {
             seg_files,
             dim,
             l_search,
+            space,
             tier,
             placement,
             run_seq_high,
@@ -2563,7 +2550,7 @@ impl ConsolidateJob {
         )?;
         drop((delta_ids, delta_versions));
         let t_read = phase_start.elapsed();
-        let cfg = disk_build_config(l_search);
+        let cfg = disk_build_config(l_search, space);
         // Cap the build's rayon parallelism. The consolidate runs off the request
         // path on a background thread, but `build_disk_graph` fans out over the
         // GLOBAL rayon pool (all cores), so while it runs it starves the
@@ -2702,7 +2689,14 @@ fn save_and_open(
 ) -> io::Result<Segment> {
     save_segment(graph, dir, versions)?;
     on_pool(pool, || {
-        open_segment(dir, tier, placement.mmap_tier, placement.mmap_graph, true)
+        open_segment(
+            dir,
+            tier,
+            placement.mmap_tier,
+            placement.mmap_graph,
+            true,
+            graph.space,
+        )
     })
     .map(|(segment, _, _)| segment)
 }
@@ -2949,6 +2943,7 @@ pub struct RunMergeJob {
     dim: usize,
     /// The index's own `L`, written into the header of what this builds.
     l_search: usize,
+    space: Space,
     tier: QuantKind,
     placement: Placement,
     merged_seq: u64,
@@ -2995,6 +2990,7 @@ impl RunMergeJob {
             seg_files,
             dim,
             l_search,
+            space,
             tier,
             placement,
             merged_seq,
@@ -3027,7 +3023,7 @@ impl RunMergeJob {
             );
             base_origin.push(if seg == donor_seg { row } else { u32::MAX });
         }
-        let cfg = disk_build_config(l_search);
+        let cfg = disk_build_config(l_search, space);
         // Always cautious: these two are O(runs) and short, and the window
         // they would open by taking the machine is not worth the seconds saved.
         let build = move || match patch {
@@ -3141,6 +3137,7 @@ pub struct FlushJob {
     dim: usize,
     /// The index's own `L`, written into the header of what this builds.
     l_search: usize,
+    space: Space,
     tier: QuantKind,
     placement: Placement,
     seq: u64,
@@ -3230,12 +3227,13 @@ impl FlushJob {
             versions,
             dim,
             l_search,
+            space,
             tier,
             placement,
             seq,
         } = self;
         let dir = staging.start(index_dir)?.to_path_buf();
-        let cfg = disk_build_config(l_search);
+        let cfg = disk_build_config(l_search, space);
         // Always cautious: these two are O(runs) and short, and the window
         // they would open by taking the machine is not worth the seconds saved.
         let stop = &lease.superseded;
@@ -3287,6 +3285,7 @@ pub struct DeletePatchJob {
     medoid: VecId,
     dim: usize,
     l_search: usize,
+    space: Space,
     tier: QuantKind,
     placement: Placement,
 }
@@ -3322,6 +3321,7 @@ impl DeletePatchJob {
             medoid,
             dim,
             l_search,
+            space,
             tier,
             placement,
         } = self;
@@ -3329,7 +3329,7 @@ impl DeletePatchJob {
         let base_file = seg_file.try_clone()?;
         // O(live) vector read, OFF-THREAD (was on the shard thread in begin).
         let vectors = read_f32_rows_sequential(&seg_file, 0, n_rows, dim)?;
-        let cfg = disk_build_config(l_search);
+        let cfg = disk_build_config(l_search, space);
         // Same rayon cap as the consolidate: keep a background patch from
         // starving the foreground of every core while it runs.
         let pool = rebuild_pool(consolidate_thread_cap(ConsolidatePace::Serving));
@@ -3405,6 +3405,7 @@ pub struct Placement {
 pub struct DiskVamanaIndex {
     dim: usize,
     l_search: usize,
+    space: Space,
     /// The immutable base segment. Future LSM runs join it as more segments.
     base: Segment,
     /// Semantic entry cache of the base: query sketch -> the base rows where
@@ -4035,7 +4036,9 @@ impl DiskVamanaIndex {
         if !read_only {
             fsx::sync_dir(dir)?;
         }
-        let (base, dim, l_search) = open_segment(dir, tier, mmap_tier, mmap_graph, !read_only)?;
+        let space = Space::Cosine;
+        let (base, dim, l_search) =
+            open_segment(dir, tier, mmap_tier, mmap_graph, !read_only, space)?;
 
         // Reopen the durable runs. A run directory with a `run.ok` marker was
         // fully written and fsynced before the WAL was compacted past it: it
@@ -4057,6 +4060,7 @@ impl DiskVamanaIndex {
                 mmap_tier,
                 mmap_graph,
                 !read_only,
+                space,
             )?;
             if rdim != dim {
                 return Err(io::Error::new(
@@ -4128,6 +4132,7 @@ impl DiskVamanaIndex {
         let mut index = Self {
             dim,
             l_search,
+            space,
             base,
             entry_cache: new_entry_cache(),
             base_epoch: 0,
@@ -4869,7 +4874,7 @@ impl DiskVamanaIndex {
         let mut scored: Vec<(u64, f32)> = Vec::new();
         for &id in ids {
             if let Some(v) = self.get(id)? {
-                scored.push((id, cosine_f32(query, &v)));
+                scored.push((id, self.space.similarity(query, &v)));
             }
         }
         scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
@@ -4954,7 +4959,10 @@ impl DiskVamanaIndex {
         let mut scored: Vec<(f32, u64)> = Vec::with_capacity(cand.len());
         for (_p, row) in cand {
             let v = self.read_vector(&self.base, row)?;
-            scored.push((cosine_f32(query, &v), self.base.ids[row as usize]));
+            scored.push((
+                self.space.similarity(query, &v),
+                self.base.ids[row as usize],
+            ));
         }
         stats.rerank_ns = phase_t0.elapsed().as_nanos() as u64;
         #[cfg(all(test, not(feature = "bench-jemalloc")))]
@@ -5069,7 +5077,7 @@ impl DiskVamanaIndex {
                 match copy {
                     // In memory, f32 already: straight to the finalists.
                     Some(Current::Mem(v)) => {
-                        scored.push((cosine_f32(query, v), id));
+                        scored.push((self.space.similarity(query, v), id));
                         stats.resolved_mem += 1;
                     }
                     Some(Current::Row(0, row)) => {
@@ -5133,7 +5141,7 @@ impl DiskVamanaIndex {
                 &self.runs[seg_idx - 1]
             };
             let v = self.read_vector(seg, row)?;
-            scored.push((cosine_f32(query, &v), seg.ids[row as usize]));
+            scored.push((self.space.similarity(query, &v), seg.ids[row as usize]));
         }
         stats.rerank_ns = phase_t0.elapsed().as_nanos() as u64;
         #[cfg(all(test, not(feature = "bench-jemalloc")))]
@@ -6558,7 +6566,10 @@ mod tests {
                 let mut truth: Vec<(f32, u64)> = (lo..=hi)
                     .map(|id| {
                         (
-                            cosine_f32(&q, &vectors[id as usize * dim..id as usize * dim + dim]),
+                            skeg_simd::cosine_f32(
+                                &q,
+                                &vectors[id as usize * dim..id as usize * dim + dim],
+                            ),
                             id,
                         )
                     })
