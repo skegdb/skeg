@@ -473,10 +473,14 @@ mod credit_tests {
         use skeg_core::failpoint::detach_gate;
         let root = tempfile::TempDir::new().unwrap();
         crate::convert::test_store::write(root.path(), 1, &[]);
-        // The writing store's files are detached by the shared committer on
-        // its own thread, held at the gate here and let go inside the watch:
-        // a detach that ends while another store opens is not the open's.
-        let gate = detach_gate::close();
+        // Where a shared committer runs, the writing store's files are
+        // detached by it on its own thread, held at the gate here and let go
+        // inside the watch: a detach that ends while another store opens is
+        // not the open's. Per-file durability has no shared committer, and
+        // nothing reaches the gate.
+        let shared = skeg_platform::resolve_durability_model()
+            == skeg_platform::DurabilityModel::DeviceGlobal;
+        let gate = shared.then(detach_gate::close);
         let (entered, done) = detach_gate::counts();
         rt.block_on(async {
             let log = VLog::open(&root.path().join("shard-0")).await.unwrap();
@@ -485,7 +489,9 @@ mod credit_tests {
                 .unwrap();
             log.flush().await.unwrap();
         });
-        detach_gate::wait(|e, _| e > entered);
+        if shared {
+            detach_gate::wait(|e, _| e > entered);
+        }
         let locks = crate::convert::lock_reopened(root.path()).unwrap();
         let budget = Budget::new(1 << 30).unwrap();
         let governor = budget.governor();
@@ -493,10 +499,12 @@ mod credit_tests {
             rt.block_on(async {
                 crate::counting_allocator::deficit_trace::arm();
                 let watch = crate::counting_allocator::ProcessWatch::arm(&governor);
-                drop(gate);
-                let mut done = detach_gate::wait(|_, d| d > done).1;
-                while detach_gate::table().0 != 0 {
-                    done = detach_gate::wait(|_, d| d > done).1;
+                if let Some(gate) = gate {
+                    drop(gate);
+                    let mut done = detach_gate::wait(|_, d| d > done).1;
+                    while detach_gate::table().0 != 0 {
+                        done = detach_gate::wait(|_, d| d > done).1;
+                    }
                 }
                 let kv = SourceKv::open(&locks, 0, &budget).await.unwrap();
                 drop(kv);
