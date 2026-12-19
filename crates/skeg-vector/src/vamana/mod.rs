@@ -3163,6 +3163,7 @@ pub struct IvfJob {
     dim: usize,
     n_cells: usize,
     iters: usize,
+    space: Space,
 }
 
 /// Output of [`IvfJob::build`]: the built router, ready for
@@ -3197,6 +3198,7 @@ impl IvfJob {
             dim,
             n_cells,
             iters,
+            space,
         } = self;
         let all = read_f32_rows_sequential(&seg_file, 0, n as usize, dim)?;
         let n_cells = if n_cells == 0 {
@@ -3204,7 +3206,7 @@ impl IvfJob {
         } else {
             n_cells
         };
-        let router = IvfRouter::build(&all, n, dim, n_cells, iters);
+        let router = IvfRouter::build(&all, n, dim, n_cells, iters, space);
         Ok(IvfBuilt {
             router,
             base_file: seg_file,

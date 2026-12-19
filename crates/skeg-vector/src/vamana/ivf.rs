@@ -59,6 +59,8 @@ pub(super) struct BaseIdentity {
     pub id: Option<[u8; 16]>,
     pub n: usize,
     pub dim: usize,
+    /// The base's space: a router read back ranks cells in it.
+    pub space: crate::Space,
 }
 
 /// The persistent identity of the base generation in `bdir`, if it has one.
@@ -148,7 +150,7 @@ pub(super) fn check_sidecar(
     if base.id.is_none_or(|id| bytes[8..SIDECAR_HEAD] != id) {
         return Err(V::Generation);
     }
-    let router = IvfRouter::from_bytes(&bytes[SIDECAR_HEAD..end]).ok_or(V::Body)?;
+    let router = IvfRouter::from_bytes(&bytes[SIDECAR_HEAD..end], base.space).ok_or(V::Body)?;
     if router.len() != base.n || router.dim() != base.dim || router.n_cells() > base.n {
         return Err(V::Shape);
     }
@@ -315,7 +317,7 @@ impl DiskVamanaIndex {
         } else {
             n_cells
         };
-        let router = IvfRouter::build(&all, n, dim, n_cells, iters);
+        let router = IvfRouter::build(&all, n, dim, n_cells, iters, self.space);
         Ok(self.persist_and_install(router))
     }
 
@@ -395,6 +397,7 @@ impl DiskVamanaIndex {
             dim: self.dim,
             n_cells,
             iters,
+            space: self.space,
         }))
     }
 
@@ -526,6 +529,7 @@ impl DiskVamanaIndex {
             id,
             n: self.base.main_n as usize,
             dim: self.dim,
+            space: self.space,
         };
         check_sidecar(&bytes, base).map(Some)
     }
@@ -895,6 +899,7 @@ mod tests {
             id: super::base_generation_id(&bdir).unwrap(),
             n,
             dim: 8,
+            space: crate::Space::Cosine,
         }
     }
 
@@ -1157,12 +1162,26 @@ mod tests {
 
         // Shape and body are checked on an intact sidecar of this generation.
         let id = live.id.unwrap();
-        let wide = crate::ivf_router::IvfRouter::build(&vec![0.5; 64 * 4], 64, 4, 4, 2);
+        let wide = crate::ivf_router::IvfRouter::build(
+            &vec![0.5; 64 * 4],
+            64,
+            4,
+            4,
+            2,
+            crate::Space::Cosine,
+        );
         assert_eq!(
             super::check_sidecar(&super::encode_sidecar(&wide, id), live).err(),
             Some(V::Shape)
         );
-        let short = crate::ivf_router::IvfRouter::build(&vec![0.5; 63 * 8], 63, 8, 4, 2);
+        let short = crate::ivf_router::IvfRouter::build(
+            &vec![0.5; 63 * 8],
+            63,
+            8,
+            4,
+            2,
+            crate::Space::Cosine,
+        );
         assert_eq!(
             super::check_sidecar(&super::encode_sidecar(&short, id), live).err(),
             Some(V::Shape)
@@ -1282,6 +1301,7 @@ mod tests {
             8,
             5,
             2,
+            crate::Space::Cosine,
         );
         let next = super::encode_sidecar(&rebuilt, id);
         assert_ne!(
@@ -1730,7 +1750,14 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let idx = index_with_row_indexed_state(tmp.path(), 64);
         drop(idx);
-        let wrong = crate::ivf_router::IvfRouter::build(&vec![0.5; 64 * 4], 64, 4, 4, 2);
+        let wrong = crate::ivf_router::IvfRouter::build(
+            &vec![0.5; 64 * 4],
+            64,
+            4,
+            4,
+            2,
+            crate::Space::Cosine,
+        );
         let id = identity_of(tmp.path(), 64).id.unwrap();
         std::fs::write(sidecar(tmp.path()), super::encode_sidecar(&wrong, id)).unwrap();
         let reopened = DiskVamanaIndex::open(tmp.path()).unwrap();

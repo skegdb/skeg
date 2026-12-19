@@ -136,8 +136,8 @@ fn finite_vectors_keep_the_same_best_id_when_k_crosses_the_switch() {
     }
     // Finite inputs, finite norms: opposite tiny dot products underflow only
     // in the final division, yielding the two signs of zero.
-    assert_eq!(index.cosine(&q, 0).to_bits(), (-0.0f32).to_bits());
-    assert_eq!(index.cosine(&q, 1).to_bits(), 0.0f32.to_bits());
+    assert_eq!(index.score(&q, 0).to_bits(), (-0.0f32).to_bits());
+    assert_eq!(index.score(&q, 1).to_bits(), 0.0f32.to_bits());
     let ids: Vec<u64> = (0..64).collect();
     let narrow = index.score_ids(&q, &ids, 1);
     let wide = index.score_ids(&q, &ids, 4);

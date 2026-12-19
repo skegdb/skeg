@@ -74,7 +74,13 @@ impl Router {
         if x.len() != self.dim {
             return 0;
         }
-        skeg_vector::nearest_centroid(x, &self.centroids, self.k, self.dim)
+        skeg_vector::nearest_centroid(
+            x,
+            &self.centroids,
+            self.k,
+            self.dim,
+            skeg_vector::Space::Cosine,
+        )
     }
 
     /// Serialise to `path` (write + rename, fsynced). Always V2: a file this

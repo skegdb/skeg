@@ -14,10 +14,10 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::time::Instant;
 
+use crate::Space;
 use ahash::AHashMap;
 use fixedbitset::FixedBitSet;
 use ordered_float::OrderedFloat;
-use skeg_simd::cosine_f32;
 
 use crate::VectorVersion;
 use crate::quant::{QuantKind, QuantizedVectors};
@@ -112,6 +112,8 @@ fn rerank_width(k: usize) -> usize {
 pub struct FlatIndex {
     dim: usize,
     kind: QuantKind,
+    /// The space queries are scored in.
+    space: Space,
     /// Row-major f32 vectors, the precise source of truth. `n * dim` floats.
     f32_data: Vec<f32>,
     /// External id per row.
@@ -169,6 +171,7 @@ impl FlatIndex {
         Self {
             dim,
             kind,
+            space: Space::Cosine,
             f32_data: Vec::new(),
             ids: Vec::new(),
             versions: Vec::new(),
@@ -423,7 +426,7 @@ impl FlatIndex {
                     continue;
                 }
                 candidates += 1;
-                select.offer((id, self.cosine(query, row)));
+                select.offer((id, self.score(query, row)));
             }
             select.finish()
         } else {
@@ -435,7 +438,7 @@ impl FlatIndex {
                 if !self.live.contains(row) {
                     continue;
                 }
-                all.push((id, self.cosine(query, row)));
+                all.push((id, self.score(query, row)));
             }
             candidates = all.len() as u64;
             Self::best_k(all, k)
@@ -626,7 +629,7 @@ impl FlatIndex {
         stats: &mut SearchStats,
     ) -> Vec<(u64, f32)> {
         let t0 = Instant::now();
-        let top = self.select_top_k(k, exclude, |row| OrderedFloat(self.cosine(query, row)));
+        let top = self.select_top_k(k, exclude, |row| OrderedFloat(self.score(query, row)));
         stats.candidates = self.live_count as u64;
         stats.score_ns = t0.elapsed().as_nanos() as u64;
         top.into_iter()
@@ -658,7 +661,7 @@ impl FlatIndex {
         stats.rerank_reads = candidates.len() as u64;
         let scored: Vec<(u64, f32)> = candidates
             .into_iter()
-            .map(|(_, row)| (self.ids[row], self.cosine(query, row)))
+            .map(|(_, row)| (self.ids[row], self.score(query, row)))
             .collect();
         let scored = Self::best_k(scored, k);
         stats.rerank_ns = t_rerank.elapsed().as_nanos() as u64;
@@ -671,9 +674,10 @@ impl FlatIndex {
             && !exclude.is_some_and(|e| e(self.ids[row], VectorVersion::new(self.versions[row])))
     }
 
-    /// Exact cosine between `query` and the f32 vector stored at `row`.
-    fn cosine(&self, query: &[f32], row: usize) -> f32 {
-        cosine_f32(query, &self.f32_data[row * self.dim..(row + 1) * self.dim])
+    /// Exact score of `query` against the f32 vector stored at `row`.
+    fn score(&self, query: &[f32], row: usize) -> f32 {
+        self.space
+            .similarity(query, &self.f32_data[row * self.dim..(row + 1) * self.dim])
     }
 
     /// Search using the block-32 SIMD scoring path for `TurboQuant`
@@ -765,16 +769,9 @@ impl FlatIndex {
         let n_groups = self.dim / 2;
         let block_stride = n_groups * TQ4_BLOCK;
 
-        // Per-query LUT pre-compute: unit-normalise + rotate the
-        // query so the inner product over the rotated codes tracks
-        // cosine.
-        let mut unit = vec![0.0f32; self.dim];
-        let norm = query.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if norm > 0.0 {
-            for (o, &x) in unit.iter_mut().zip(query) {
-                *o = x / norm;
-            }
-        }
+        // Per-query LUT pre-compute: prepare + rotate the query so the
+        // inner product over the rotated codes tracks the space's order.
+        let unit = self.space.prepare(query);
         let q_rot = quant.tq4_rotate_query(&unit).expect("guarded above");
         let centroids_slice = quant.tq4_centroids().expect("guarded above");
         let mut centroids: [f32; 16] = [0.0; 16];
@@ -856,7 +853,7 @@ impl FlatIndex {
         // vectors. Same pattern as the row-major search path.
         let scored: Vec<(u64, f32)> = cands
             .into_iter()
-            .map(|Reverse((_, row))| (self.ids[row], self.cosine(query, row)))
+            .map(|Reverse((_, row))| (self.ids[row], self.score(query, row)))
             .collect();
         let scored = Self::best_k(scored, k);
         stats.rerank_ns = t_rerank.elapsed().as_nanos() as u64;
