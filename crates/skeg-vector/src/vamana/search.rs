@@ -21,8 +21,8 @@ use crate::visited::VisitedBitset;
 use super::build::greedy_search;
 use super::{
     DiskVamanaIndex, EarlyTerm, MAX_R, RUN_DEBT_FALLBACK, Segment, Tq1ProxyController,
-    Tq1ProxyMode, VecId, adaptive_rr, adaptive_rr_tq24, no_rerank, normalized, query_sketch,
-    rerank_floor, rerank_mult, speed_enabled, speed_window,
+    Tq1ProxyMode, VecId, adaptive_rr, adaptive_rr_tq24, no_rerank, query_sketch, rerank_floor,
+    rerank_mult, speed_enabled, speed_window,
 };
 
 /// Candidate budget the router narrows `s` down to before scoring.
@@ -392,7 +392,7 @@ impl DiskVamanaIndex {
         let mut all_cand: Vec<(f32, usize, VecId)> = Vec::new();
         // One normalize per search, not one per segment plus one for the IVF
         // seeds (dim-sized alloc + sqrt each).
-        let qn = normalized(query);
+        let qn = self.space.prepare(query);
         for (seg_idx, seg) in segs.iter().enumerate() {
             if seg.main_n == 0 {
                 continue;
@@ -552,8 +552,8 @@ impl DiskVamanaIndex {
         // Global re-rank: best-by-proxy first across every segment, bounded disk
         // reads, dedup by id (a later segment can re-surface the same id).
         all_cand.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        // The query's norm once, not per row: the same bits (`cosine_f32_normed`).
-        let q_norm = skeg_simd::norm_f32(query);
+        // The query's part once, not per row: the same bits as a full comparison.
+        let q_norm = self.space.query_norm(query);
         let rerank_span = tracing::info_span!(
             "vsearch.rerank",
             candidates = all_cand.len(),
@@ -573,7 +573,11 @@ impl DiskVamanaIndex {
         // tq1 asym family: per-vector reconstruction-quality bound (opt-in).
         // tq2/tq4: cosine-scaled proxy with a flat conservative margin
         // (default on). Other tiers report neither and never skip.
-        let adaptive = if matches!(self.base.quant.tq1_proxy_mode(), Some(m) if m != Tq1ProxyMode::Popcount)
+        // The early stop compares a cosine estimate from the code against the
+        // k-th exact score: it needs a space whose scores are bounded.
+        let adaptive = if self.space.score_bounds().is_none() {
+            None
+        } else if matches!(self.base.quant.tq1_proxy_mode(), Some(m) if m != Tq1ProxyMode::Popcount)
         {
             adaptive_rr()
         } else if self.base.quant.turboquant_cos_scaled_bits().is_some() {
@@ -672,7 +676,7 @@ impl DiskVamanaIndex {
             }
             let v = self.read_vector(seg, row)?;
             disk_reads += 1;
-            let c = skeg_simd::cosine_f32_normed(query, q_norm, &v);
+            let c = self.space.similarity_normed(query, q_norm, &v);
             if adaptive.is_some() {
                 topk.push(std::cmp::Reverse(OrderedFloat(c)));
                 if topk.len() > k {
@@ -690,7 +694,7 @@ impl DiskVamanaIndex {
         for (&id, v) in &self.delta {
             if matches.is_none_or(|m| m(id)) && !excluded(id) {
                 scored.push((
-                    OrderedFloat(skeg_simd::cosine_f32_normed(query, q_norm, v)),
+                    OrderedFloat(self.space.similarity_normed(query, q_norm, v)),
                     id,
                 ));
             }
@@ -700,7 +704,7 @@ impl DiskVamanaIndex {
         for (&id, v) in &self.flushing {
             if !self.delta.contains_key(&id) && matches.is_none_or(|m| m(id)) && !excluded(id) {
                 scored.push((
-                    OrderedFloat(skeg_simd::cosine_f32_normed(query, q_norm, v)),
+                    OrderedFloat(self.space.similarity_normed(query, q_norm, v)),
                     id,
                 ));
             }
@@ -883,7 +887,7 @@ impl DiskVamanaIndex {
             s.len(),
             "reference: match set outside the base"
         );
-        let q = normalized(query);
+        let q = self.space.prepare(query);
         let short_rows = router.probe(&q, &s_rows, shortlist().max(rerank));
         self.score_routed_shortlist(query, &short_rows, k, rerank)
             .map(|(h, _)| h)
@@ -1013,7 +1017,7 @@ impl DiskVamanaIndex {
                 // are still scored against their newest vector by
                 // score_ids_quantized). Self-heals at the next consolidate, which
                 // folds runs/delta and rebuilds the router.
-                let q = normalized(query);
+                let q = self.space.prepare(query);
                 let t_route = Instant::now();
                 let short_rows = match (marking && sorted_unique)
                     .then(|| router.probe_marked(&q, &marked, budget))
@@ -1115,7 +1119,7 @@ impl DiskVamanaIndex {
         };
         if router.estimate_range_count(lo, hi) >= RANGE_MIN {
             // Wide: zone-map path, no id set built.
-            let q = normalized(query);
+            let q = self.space.prepare(query);
             let short_rows = router.probe_range(&q, lo, hi, attr, shortlist.max(rerank));
             let ids: Vec<u64> = short_rows
                 .iter()
@@ -1149,10 +1153,10 @@ impl DiskVamanaIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vamana::cosine_f32;
     use crate::vamana::tests::{fill_past_flush, random_vectors, row};
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
+    use skeg_simd::cosine_f32;
 
     use crate::vamana::tests::brute_force;
     use crate::vamana::{VamanaConfig, VamanaIndex, entry_cache_enabled};
@@ -1835,8 +1839,8 @@ mod routed_plan {
             .map(|id| u64::from(idx.base.id_to_main_row[id]))
             .collect();
         assert_ne!(
-            router.probe_marked(&super::normalized(&q), &marked, budget),
-            Some(router.probe(&super::normalized(&q), &rows, budget)),
+            router.probe_marked(&crate::Space::Cosine.prepare(&q), &marked, budget),
+            Some(router.probe(&crate::Space::Cosine.prepare(&q), &rows, budget)),
             "the two agree here, so the fallback proves nothing"
         );
     }

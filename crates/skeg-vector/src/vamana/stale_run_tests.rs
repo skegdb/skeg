@@ -11,6 +11,7 @@ use std::path::Path;
 use super::tests::{random_vectors, stick_marker, unstick_marker};
 use super::*;
 use crate::QuantKind;
+use skeg_simd::cosine_f32;
 
 const DIM: usize = 16;
 const ID: u64 = 51;

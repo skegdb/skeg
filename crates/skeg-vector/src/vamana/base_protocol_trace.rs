@@ -553,7 +553,7 @@ fn opening_the_segment_equals_opening_the_whole_index() {
         let pristine = tmp.path().join("base");
         saved_base(&pristine);
         if cached {
-            open_segment(&pristine, TIER, false, false, true).unwrap();
+            open_segment(&pristine, TIER, false, false, true, crate::Space::Cosine).unwrap();
             assert!(
                 pristine.join(super::TIER_CACHE_FILE).is_file(),
                 "{what}: fixture"
@@ -564,7 +564,8 @@ fn opening_the_segment_equals_opening_the_whole_index() {
         copy_dir(&pristine, &direct);
         let a = DiskVamanaIndex::open_with_tier(&whole, TIER).unwrap();
         let rec = record(&direct);
-        let (b, bdim, bl) = open_segment(&direct, TIER, false, false, true).unwrap();
+        let (b, bdim, bl) =
+            open_segment(&direct, TIER, false, false, true, crate::Space::Cosine).unwrap();
         let trace = rec.finish();
         same_segment((&a.base, a.dim, a.l_search), (&b, bdim, bl), what);
         let ops = trace.ops().unwrap_or_else(|e| panic!("{what}: {e}"));
