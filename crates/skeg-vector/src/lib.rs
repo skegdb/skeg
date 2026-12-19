@@ -56,6 +56,7 @@ mod ivf_router;
 mod quant;
 pub mod query_cache;
 mod source;
+mod space;
 mod tq1_control;
 mod turboquant;
 mod vamana;
@@ -143,6 +144,7 @@ pub use query_cache::{
     install_query_cache_budget, process_query_cache,
 };
 pub use source::{InMemoryVectorSource, MmapVectorSource, VectorSource};
+pub use space::Space;
 pub use tq1_control::{SHADOW_EVERY, Tq1ProxyController};
 pub use turboquant::{FastRotation, Rotation, TurboQuant1, TurboQuant2, TurboQuant4};
 pub use vamana::{
