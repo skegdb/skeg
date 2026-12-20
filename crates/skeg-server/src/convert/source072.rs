@@ -32,6 +32,7 @@ use super::SourceLocks;
 const REGISTRY: &str = "vindexes.registry";
 const REGISTRY_V2_MAGIC: &[u8] = b"SVI2";
 const REGISTRY_V3_MAGIC: &[u8] = b"SVI3";
+const REGISTRY_V4_MAGIC: &[u8] = b"SVI4";
 const GRAPH: &str = "graph.vmn";
 const VECTORS: &str = "vectors.bin";
 const DELTA_LOG: &str = "delta.log";
@@ -81,6 +82,8 @@ pub enum DefectKind {
     /// A name that would not name one directory beneath the shard.
     RegistryNameUnsafe,
     RegistryDuplicateName,
+    /// An `SVI4` entry whose contract does not decode.
+    RegistryBadContract,
     /// Registered, and no directory holds it: possibly an index lost.
     EntryWithoutDirectory,
     /// A directory no entry names: an index no 0.7 server would serve.
@@ -144,6 +147,9 @@ pub enum RegistryFormat {
     /// `SVI3` (0.8), then as `SVI2` with each entry's generation, sixteen
     /// bytes little-endian, after the tier byte.
     V3,
+    /// `SVI4` (0.8.2), then as `SVI3` with each entry's contract after its
+    /// generation, or a zero `u16` where none was written.
+    V4,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,7 +288,9 @@ fn safe_name(name: &str) -> bool {
 /// trusted for an allocation; every length is checked against the bytes.
 #[must_use]
 pub fn decode_registry(file: &Path, bytes: &[u8]) -> (Registry, Vec<Defect>) {
-    let (format, mut pos) = if bytes.starts_with(REGISTRY_V3_MAGIC) {
+    let (format, mut pos) = if bytes.starts_with(REGISTRY_V4_MAGIC) {
+        (RegistryFormat::V4, REGISTRY_V4_MAGIC.len())
+    } else if bytes.starts_with(REGISTRY_V3_MAGIC) {
         (RegistryFormat::V3, REGISTRY_V3_MAGIC.len())
     } else if bytes.starts_with(REGISTRY_V2_MAGIC) {
         (RegistryFormat::V2, REGISTRY_V2_MAGIC.len())
@@ -309,6 +317,8 @@ pub fn decode_registry(file: &Path, bytes: &[u8]) -> (Registry, Vec<Defect>) {
         RegistryFormat::Legacy => 4,
         RegistryFormat::V2 => 4 + 1,
         RegistryFormat::V3 => 4 + 1 + 16,
+        // The contract's first two bytes; the rest is checked as it decodes.
+        RegistryFormat::V4 => 4 + 1 + 16 + 2,
     };
     let mut seen = BTreeSet::new();
     for n in 0..count {
@@ -332,7 +342,7 @@ pub fn decode_registry(file: &Path, bytes: &[u8]) -> (Registry, Vec<Defect>) {
             pos += 1;
             bytes[pos - 1]
         });
-        let generation = if format == RegistryFormat::V3 {
+        let generation = if matches!(format, RegistryFormat::V3 | RegistryFormat::V4) {
             let mut g = [0u8; 16];
             g.copy_from_slice(&bytes[pos..pos + 16]);
             pos += 16;
@@ -340,6 +350,32 @@ pub fn decode_registry(file: &Path, bytes: &[u8]) -> (Registry, Vec<Defect>) {
         } else {
             0
         };
+        // shortcut: the contract is checked and skipped, not kept; a source
+        // whose indexes are not cosine needs it carried before it converts.
+        // Checked here on its own terms, not by the engine's decoder: its
+        // length (`[u16 len][entries][u32 crc32c]`, at most 512 bytes) and the
+        // CRC over the length and the entries. A zero length is no contract.
+        if format == RegistryFormat::V4 {
+            let clen = usize::from(u16_at(bytes, pos));
+            let total = if clen == 0 { 2 } else { 2 + clen + 4 };
+            let whole = (clen == 0 || total <= 512)
+                .then(|| bytes.get(pos..pos + total))
+                .flatten();
+            let sound = whole.is_some_and(|c| {
+                clen == 0 || crc32c::crc32c(&c[..2 + clen]).to_le_bytes() == c[2 + clen..]
+            });
+            if !sound {
+                // Its length cannot be trusted, so nothing after it can.
+                defects.push(defect(
+                    file,
+                    Some(pos),
+                    DefectKind::RegistryBadContract,
+                    format!("entry {n}: a contract of {clen} bytes that is cut, too long or fails its CRC"),
+                ));
+                return (reg, defects);
+            }
+            pos += total;
+        }
         let Ok(name) = std::str::from_utf8(raw) else {
             defects.push(defect(
                 file,
