@@ -49,6 +49,7 @@ pub static malloc_conf: Option<&'static core::ffi::c_char> = Some(unsafe {
 });
 
 mod balance;
+pub mod contract;
 pub mod failpoint;
 mod flat;
 pub mod fold_load;
