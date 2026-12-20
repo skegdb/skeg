@@ -609,6 +609,57 @@ fn a_registry_decodes_in_both_forms() {
     }
 }
 
+/// One `SVI4` registry: `docs` with the contract given, `none` without one.
+fn svi4(contract: &[u8]) -> Vec<u8> {
+    let tq2 = skeg_vector::QuantKind::TurboQuant { bits: 2 }
+        .to_wire()
+        .unwrap();
+    let mut b = b"SVI4".to_vec();
+    b.extend_from_slice(&2u32.to_le_bytes());
+    for (name, c) in [(&b"docs"[..], contract), (b"none", &[0, 0][..])] {
+        b.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        b.extend_from_slice(name);
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.push(tq2);
+        b.extend_from_slice(&5u128.to_le_bytes());
+        b.extend_from_slice(c);
+    }
+    b
+}
+
+fn tq2_contract() -> Vec<u8> {
+    skeg_vector::contract::IndexContract::legacy_cosine(
+        skeg_vector::QuantKind::TurboQuant { bits: 2 },
+        64,
+    )
+    .encode()
+    .unwrap()
+}
+
+/// `SVI4`, written by 0.8.2: `SVI3` with each entry's contract after its
+/// generation, or a zero length where none was written.
+#[test]
+fn a_registry_of_0_8_2_decodes_past_each_contract() {
+    let (r, d) = reg(&svi4(&tq2_contract()));
+    assert!(d.is_empty(), "{d:?}");
+    assert_eq!(r.format, RegistryFormat::V4);
+    let got: Vec<_> = r
+        .entries
+        .iter()
+        .map(|e| (e.name.as_str(), e.generation))
+        .collect();
+    assert_eq!(got, [("docs", 5), ("none", 5)]);
+}
+
+#[test]
+fn a_contract_that_does_not_decode_is_a_defect() {
+    let mut c = tq2_contract();
+    let last = c.len() - 1;
+    c[last] ^= 1;
+    let (_, d) = reg(&svi4(&c));
+    assert!(d.contains(&DefectKind::RegistryBadContract), "{d:?}");
+}
+
 /// `SVI3`, written by 0.8: each entry carries its generation, sixteen bytes
 /// little-endian after the tier byte. A cut generation is a cut entry.
 #[test]
