@@ -130,10 +130,18 @@ fn lists(root: &Path, id: usize) -> bool {
 fn unlist(root: &Path, id: usize) {
     let sdir = shard(root, id);
     let entries = read_registry(&sdir).unwrap();
-    let rows: Vec<(&str, usize, u8, super::IndexGeneration)> = entries
+    let rows: Vec<crate::shard::registry::RegistryRecord<'_>> = entries
         .iter()
         .filter(|e| e.name != NAME)
-        .map(|e| (e.name.as_str(), e.dim, e.kind.unwrap_or(0), e.generation))
+        .map(|e| {
+            (
+                e.name.as_str(),
+                e.dim,
+                e.kind.unwrap_or(0),
+                e.generation,
+                e.contract.as_ref(),
+            )
+        })
         .collect();
     write_registry(&sdir, &rows).unwrap();
 }

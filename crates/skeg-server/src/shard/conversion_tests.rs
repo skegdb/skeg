@@ -1550,6 +1550,7 @@ fn a_create_s_ledgers_are_copied_within_their_promise() {
         disk: true,
         persistence: Persistence::Durable,
         l_search: 64,
+        contract: None,
         incarnation: Incarnation::of(IndexGeneration::new(g), LegacyForm::Of07),
     };
     let catalogue = parking_lot::RwLock::new(IdentityCatalogue::new());
