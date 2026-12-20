@@ -1586,7 +1586,7 @@ mod tests {
         let mut bytes = std::fs::read(&p).unwrap();
         assert_eq!(
             (&bytes[..4], &bytes[10..13]),
-            (&b"SVI3"[..], &b"idx"[..]),
+            (&b"SVI4"[..], &b"idx"[..]),
             "fixture: the catalogue layout"
         );
         assert_eq!(

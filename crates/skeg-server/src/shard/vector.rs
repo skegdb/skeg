@@ -4249,6 +4249,7 @@ pub(in crate::shard) mod tests {
                 entry.dim,
                 entry.kind.unwrap_or(4),
                 mint_generation(),
+                entry.contract.as_ref(),
             )],
         )
         .unwrap();

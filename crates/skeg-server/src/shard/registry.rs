@@ -12,6 +12,7 @@ use std::path::Path;
 
 use parking_lot::RwLock;
 use skeg_vector::QuantKind;
+use skeg_vector::contract::{IndexContract, MAX_CONTRACT_BYTES};
 
 use super::{IdentityCatalogue, IndexGeneration, scope_key, unscope_key, validate_vindex_name};
 
@@ -19,6 +20,12 @@ pub(super) const VINDEX_REGISTRY: &str = "vindexes.registry";
 pub(super) const VINDEX_REGISTRY_V2_MAGIC: [u8; 4] = *b"SVI2";
 /// V3 adds the 16-byte [`IndexGeneration`] to every record.
 const VINDEX_REGISTRY_V3_MAGIC: [u8; 4] = *b"SVI3";
+/// V4 adds the index's [`IndexContract`] to every record.
+const VINDEX_REGISTRY_V4_MAGIC: [u8; 4] = *b"SVI4";
+
+/// The `u16` that stands where a record's contract would start when none was
+/// written. A contract opens with the length of its entries, never zero.
+const NO_CONTRACT: [u8; 2] = [0, 0];
 
 /// The most vindexes one shard will hold.
 ///
@@ -28,9 +35,9 @@ const VINDEX_REGISTRY_V3_MAGIC: [u8; 4] = *b"SVI3";
 pub(crate) const MAX_VINDEXES_PER_SHARD: usize = 1024;
 
 /// The widest a single registry record can be: a 2-byte name length, a name
-/// at the cap `validate_vindex_name` enforces, a 4-byte dim, a 1-byte tier
-/// and a 16-byte generation.
-const MAX_REGISTRY_RECORD: usize = 2 + super::MAX_VINDEX_NAME + 4 + 1 + 16;
+/// at the cap `validate_vindex_name` enforces, a 4-byte dim, a 1-byte tier,
+/// a 16-byte generation and a contract at its cap.
+const MAX_REGISTRY_RECORD: usize = 2 + super::MAX_VINDEX_NAME + 4 + 1 + 16 + MAX_CONTRACT_BYTES;
 
 /// What the registry may weigh: magic, count, and every record at its widest.
 ///
@@ -52,19 +59,34 @@ pub(super) struct RegistryEntry {
     /// [`IndexGeneration::LEGACY`] for a `SVI2` (or older) file, which
     /// recorded no such thing.
     pub(super) generation: IndexGeneration,
+    /// The index's contract. `None` for a record written without one (every
+    /// record older than `SVI4`): the open resolves it from the tier byte and
+    /// the graph header, as those builds did.
+    pub(super) contract: Option<IndexContract>,
 }
 
-/// Rewrite the versioned registry: `[SVI3][u32 count]` then
-/// `[u16 nlen][name][u32 dim][u8 kind][u128 generation]` per disk-backed
-/// VINDEX.
+/// One record as the writer takes it: name, dim, tier byte, generation and
+/// contract.
+pub(super) type RegistryRecord<'a> = (
+    &'a str,
+    usize,
+    u8,
+    IndexGeneration,
+    Option<&'a IndexContract>,
+);
+
+/// Rewrite the versioned registry: `[SVI4][u32 count]` then
+/// `[u16 nlen][name][u32 dim][u8 kind][u128 generation][contract]` per
+/// disk-backed VINDEX, the contract being [`IndexContract::encode`] or
+/// [`NO_CONTRACT`].
 ///
-/// The generation is the LAST field of the record on purpose: an older reader
-/// would still walk the fields before it correctly, so the only thing that
-/// stops it opening this file is the magic - a refusal, not a misparse.
+/// New fields go at the END of the record: an older reader would still walk
+/// the fields before them correctly, so the only thing that stops it opening
+/// this file is the magic - a refusal, not a misparse.
 #[allow(clippy::cast_possible_truncation)] // index names are short, dims fit u32
 pub(super) fn write_registry(
     dir: &Path,
-    entries: &[(&str, usize, u8, IndexGeneration)],
+    entries: &[RegistryRecord<'_>],
 ) -> Result<(), RegistryWriteError> {
     write_registry_io(dir, entries).map_err(|error| RegistryWriteError {
         error,
@@ -145,10 +167,7 @@ impl From<RegistryWriteError> for std::io::Error {
 
 /// Everything up to and including the rename that publishes the registry.
 #[allow(clippy::cast_possible_truncation)] // index names are short, dims fit u32
-fn write_registry_io(
-    dir: &Path,
-    entries: &[(&str, usize, u8, IndexGeneration)],
-) -> std::io::Result<()> {
+fn write_registry_io(dir: &Path, entries: &[RegistryRecord<'_>]) -> std::io::Result<()> {
     let bad = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
     // Refuse BEFORE publishing. The reader enforces the same bound, and a file
     // the writer is willing to produce but the reader will not accept is the
@@ -160,11 +179,11 @@ fn write_registry_io(
         )));
     }
     let mut buf = Vec::new();
-    buf.extend_from_slice(&VINDEX_REGISTRY_V3_MAGIC);
+    buf.extend_from_slice(&VINDEX_REGISTRY_V4_MAGIC);
     let count =
         u32::try_from(entries.len()).map_err(|_| bad("entry count overflows u32".to_owned()))?;
     buf.extend_from_slice(&count.to_le_bytes());
-    for (name, dim, kind, generation) in entries {
+    for (name, dim, kind, generation, contract) in entries {
         // Checked, not `as`: a silent truncation writes a length that does not
         // match the bytes beside it, and the reader then walks off into the
         // next record.
@@ -177,6 +196,23 @@ fn write_registry_io(
         buf.extend_from_slice(&dim32.to_le_bytes());
         buf.push(*kind);
         buf.extend_from_slice(&generation.get().to_le_bytes());
+        match contract {
+            Some(contract) => {
+                // The tier byte is read by builds that know no contract; the
+                // two must name one code.
+                if contract.code.to_wire() != Some(*kind) {
+                    return Err(bad(format!(
+                        "vindex '{name}': tier byte {kind} and contract code {:?} disagree",
+                        contract.code
+                    )));
+                }
+                let bytes = contract
+                    .encode()
+                    .map_err(|e| bad(format!("vindex '{name}': {e}")))?;
+                buf.extend_from_slice(&bytes);
+            }
+            None => buf.extend_from_slice(&NO_CONTRACT),
+        }
     }
     if buf.len() as u64 > MAX_REGISTRY_BYTES {
         return Err(bad(format!(
@@ -225,15 +261,19 @@ pub(super) fn read_registry(dir: &Path) -> std::io::Result<Vec<RegistryEntry>> {
     };
     let bad = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
 
-    // Three shapes, oldest last: V3 (tier + generation), V2 (tier), and the
-    // original headerless count. All three are READ; only V3 is written.
-    let (mut pos, versioned, generational) = if bytes.starts_with(&VINDEX_REGISTRY_V3_MAGIC) {
-        (4usize, true, true)
-    } else if bytes.starts_with(&VINDEX_REGISTRY_V2_MAGIC) {
-        (4usize, true, false)
-    } else {
-        (0usize, false, false)
-    };
+    // Four shapes, oldest last: V4 (tier + generation + contract), V3 (tier
+    // + generation), V2 (tier), and the original headerless count. All four
+    // are READ; only V4 is written.
+    let (mut pos, versioned, generational, contracted) =
+        if bytes.starts_with(&VINDEX_REGISTRY_V4_MAGIC) {
+            (4usize, true, true, true)
+        } else if bytes.starts_with(&VINDEX_REGISTRY_V3_MAGIC) {
+            (4usize, true, true, false)
+        } else if bytes.starts_with(&VINDEX_REGISTRY_V2_MAGIC) {
+            (4usize, true, false, false)
+        } else {
+            (0usize, false, false, false)
+        };
     if bytes.len() < pos + 4 {
         return Err(bad(format!(
             "{} is {} bytes: too short to hold an entry count",
@@ -260,7 +300,12 @@ pub(super) fn read_registry(dir: &Path) -> std::io::Result<Vec<RegistryEntry>> {
         }
         let nlen = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
         pos += 2;
-        let tail = 4 + usize::from(versioned) + if generational { 16 } else { 0 };
+        // The contract's own length is checked when it is decoded; here only
+        // its first two bytes, which every record has.
+        let tail = 4
+            + usize::from(versioned)
+            + if generational { 16 } else { 0 }
+            + if contracted { 2 } else { 0 };
         if pos + nlen + tail > bytes.len() {
             return Err(short());
         }
@@ -335,11 +380,34 @@ pub(super) fn read_registry(dir: &Path) -> std::io::Result<Vec<RegistryEntry>> {
         } else {
             IndexGeneration::LEGACY
         };
+        let contract = if !contracted || bytes[pos..pos + 2] == NO_CONTRACT {
+            pos += if contracted { 2 } else { 0 };
+            None
+        } else {
+            let (contract, used) = IndexContract::decode(&bytes[pos..]).map_err(|e| {
+                bad(format!(
+                    "{} entry {i} ({name}) has a contract this build cannot \
+                     read: {e}. Refusing to open it under a guessed one.",
+                    path.display()
+                ))
+            })?;
+            pos += used;
+            if contract.code.to_wire() != kind {
+                return Err(bad(format!(
+                    "{} entry {i} ({name}) names tier byte {kind:?} but its \
+                     contract names code {:?}",
+                    path.display(),
+                    contract.code
+                )));
+            }
+            Some(contract)
+        };
         out.push(RegistryEntry {
             name,
             dim,
             kind,
             generation,
+            contract,
         });
     }
     if pos != bytes.len() {
@@ -351,6 +419,35 @@ pub(super) fn read_registry(dir: &Path) -> std::io::Result<Vec<RegistryEntry>> {
         )));
     }
     Ok(out)
+}
+
+/// The contract an index reopened from `entry` runs under, given the code it
+/// opened at and the `L` its graph header carries.
+///
+/// A recorded contract is the source, and the files are held to it: a header
+/// `L` that differs, or a contract this build does not serve, refuses the
+/// open. Its code needs no check here: the reader holds it to the tier byte
+/// the open takes its code from. A record without one gets the contract the
+/// builds that wrote it used: cosine, that code, that `L`.
+///
+/// # Errors
+/// What disagrees, or what this build does not serve.
+pub(super) fn open_contract(
+    entry: &RegistryEntry,
+    code: QuantKind,
+    header_l: u32,
+) -> Result<IndexContract, String> {
+    let Some(contract) = entry.contract else {
+        return Ok(IndexContract::legacy_cosine(code, header_l));
+    };
+    if contract.search.l != header_l {
+        return Err(format!(
+            "its contract names L {} but its graph header carries {header_l}",
+            contract.search.l
+        ));
+    }
+    contract.supported().map_err(|e| e.to_string())?;
+    Ok(contract)
 }
 
 /// Rewrite the registry (best-effort).
@@ -404,15 +501,21 @@ pub(super) fn persist_registry_removing(
             });
         }
     };
-    let mut by_name: BTreeMap<String, (usize, u8, IndexGeneration)> = existing
-        .into_iter()
-        .map(|entry| {
-            (
-                entry.name,
-                (entry.dim, entry.kind.unwrap_or(1), entry.generation),
-            )
-        })
-        .collect();
+    let mut by_name: BTreeMap<String, (usize, u8, IndexGeneration, Option<IndexContract>)> =
+        existing
+            .into_iter()
+            .map(|entry| {
+                (
+                    entry.name,
+                    (
+                        entry.dim,
+                        entry.kind.unwrap_or(1),
+                        entry.generation,
+                        entry.contract,
+                    ),
+                )
+            })
+            .collect();
     // The catalogue, not the resident map: it names every index this shard
     // holds, open or evicted, and carries the fields the registry persists,
     // so no index has to be opened - and no index's lock has to be taken -
@@ -435,6 +538,7 @@ pub(super) fn persist_registry_removing(
                     identity.dim as usize,
                     identity.kind,
                     identity.incarnation.generation(),
+                    identity.contract,
                 ),
             );
         }
@@ -447,9 +551,11 @@ pub(super) fn persist_registry_removing(
         by_name.remove(gone);
     }
     by_name.retain(|name, _| dir.join(format!("vindex-{name}")).exists());
-    let entries: Vec<(&str, usize, u8, IndexGeneration)> = by_name
+    let entries: Vec<RegistryRecord<'_>> = by_name
         .iter()
-        .map(|(name, (dim, kind, generation))| (name.as_str(), *dim, *kind, *generation))
+        .map(|(name, (dim, kind, generation, contract))| {
+            (name.as_str(), *dim, *kind, *generation, contract.as_ref())
+        })
         .collect();
     write_registry(dir, &entries)
 }

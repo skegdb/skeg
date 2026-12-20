@@ -164,15 +164,15 @@ async fn a_registry_key_that_does_not_round_trip_is_an_open_error() {
     );
 }
 
-/// Rewrite one name in a V3 (`SVI3`) registry file, keeping every other field.
+/// Rewrite one name in a V4 (`SVI4`) registry file, keeping every other field.
 /// Byte surgery on purpose: the point is to plant a key the server would never
 /// write, which means going around the writer.
 fn rename_registry_entry(path: &std::path::Path, from: &str, to: &str) {
     let bytes = std::fs::read(path).unwrap();
     assert_eq!(
         &bytes[..4],
-        b"SVI3",
-        "this helper only knows the V3 registry"
+        b"SVI4",
+        "this helper only knows the V4 registry"
     );
     let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
     let mut out = Vec::with_capacity(bytes.len() + to.len());
@@ -193,11 +193,14 @@ fn rename_registry_entry(path: &std::path::Path, from: &str, to: &str) {
         #[allow(clippy::cast_possible_truncation)]
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
         out.extend_from_slice(name.as_bytes());
-        // dim (4) + tier (1) + generation (16), copied verbatim.
-        out.extend_from_slice(&bytes[pos..pos + 21]);
-        pos += 21;
+        // dim (4) + tier (1) + generation (16), then the contract: its
+        // length, its entries and their CRC, or a zero length alone.
+        let clen = u16::from_le_bytes(bytes[pos + 21..pos + 23].try_into().unwrap()) as usize;
+        let fixed = 21 + if clen == 0 { 2 } else { 2 + clen + 4 };
+        out.extend_from_slice(&bytes[pos..pos + fixed]);
+        pos += fixed;
     }
-    assert_eq!(pos, bytes.len(), "the registry did not parse as V3");
+    assert_eq!(pos, bytes.len(), "the registry did not parse as V4");
     assert_eq!(renamed, 1, "expected exactly one '{from}' entry to rename");
     std::fs::write(path, out).unwrap();
 }

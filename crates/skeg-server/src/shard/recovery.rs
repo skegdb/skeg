@@ -367,6 +367,14 @@ pub(super) fn recover_vindexes(
         idx.set_auto_flush(false); // flushed off-thread by the maintenance loop
         warn_code_fallbacks(&idx, &entry.name);
         let generation = entry.generation;
+        #[allow(clippy::cast_possible_truncation)] // L is u32 on disk
+        let contract = super::registry::open_contract(&entry, open_tier, idx.l_search() as u32)
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("shard {shard_id}: vindex '{}': {e}", entry.name),
+                )
+            })?;
         let vindex = match engine {
             Some((need, promise)) => {
                 // Past its bound, the index holds heap nobody admitted: the
@@ -395,7 +403,8 @@ pub(super) fn recover_vindexes(
                 generation,
                 Arc::clone(memory),
             ),
-        };
+        }
+        .with_contract(contract);
         let lock = crate::shard::index_lock::IndexLock::new(&entry.name, vindex);
         set.insert(entry.name, Arc::new(lock));
     }
@@ -516,6 +525,9 @@ pub(super) async fn get_or_reopen(
         entry.touch();
         return Ok(Some(entry));
     }
+    #[allow(clippy::cast_possible_truncation)] // L is u32 on disk
+    let contract = super::registry::open_contract(&registry, open_tier, idx.l_search() as u32)
+        .map_err(|e| ReopenFailure::unreadable(name, e))?;
     idx.set_auto_flush(false); // flushed off-thread by the maintenance loop
     let entry: VectorEntry = Arc::new(crate::shard::index_lock::IndexLock::new(
         name,
@@ -525,7 +537,8 @@ pub(super) async fn get_or_reopen(
             kind,
             registry.generation,
             Arc::clone(memory),
-        ),
+        )
+        .with_contract(contract),
     ));
     entry.touch();
     w.insert(name.to_owned(), entry.clone());

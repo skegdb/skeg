@@ -495,6 +495,9 @@ struct Vindex {
     /// Quantization kind accepted at creation or resolved from the registry;
     /// a CREATE never substitutes another representation.
     kind: u8,
+    /// The contract of a disk index: what the registry records and the open
+    /// is held to. `None` for a flat one, which is never recorded.
+    contract: Option<skeg_vector::contract::IndexContract>,
     /// Which incarnation of this name the open index is. Minted at
     /// `VINDEX.CREATE`, persisted in the registry, and part of every payload
     /// blob key this index writes.
@@ -847,8 +850,20 @@ impl Vindex {
             VectorBackend::Flat(_) => Persistence::Ephemeral,
             VectorBackend::Disk(_) => Persistence::Durable,
         };
+        // Every disk index this build creates is cosine at the built-in
+        // parameters, so its contract follows from its code and its `L`. An
+        // index reopened from a registry that records one takes that instead
+        // ([`Self::with_contract`]).
+        #[allow(clippy::cast_possible_truncation)] // L is u32 on disk
+        let contract = match &backend {
+            VectorBackend::Flat(_) => None,
+            VectorBackend::Disk(d) => QuantKind::from_wire(kind).map(|code| {
+                skeg_vector::contract::IndexContract::legacy_cosine(code, d.l_search() as u32)
+            }),
+        };
         Self {
             backend,
+            contract,
             governor,
             persistence,
             memory: None,
@@ -884,6 +899,13 @@ impl Vindex {
     /// carry what the REQUEST said; nothing else should need it.
     fn with_persistence(mut self, persistence: Persistence) -> Self {
         self.persistence = persistence;
+        self
+    }
+
+    /// Take the contract the registry records, instead of the one `new_at`
+    /// derives.
+    fn with_contract(mut self, contract: skeg_vector::contract::IndexContract) -> Self {
+        self.contract = Some(contract);
         self
     }
 
@@ -947,6 +969,7 @@ impl Vindex {
             disk,
             persistence: self.persistence,
             l_search,
+            contract: self.contract,
             incarnation: Incarnation::of(self.generation, self.legacy_form()),
         }
     }
@@ -2456,6 +2479,8 @@ pub struct IndexIdentity {
     /// the algorithm its searches use.
     pub persistence: Persistence,
     pub l_search: u32,
+    /// What the registry records for a disk index; `None` for a flat one.
+    pub contract: Option<skeg_vector::contract::IndexContract>,
     pub incarnation: Incarnation,
 }
 
@@ -2566,7 +2591,8 @@ impl IndexIdentity {
         let same_configuration = self.dim == other.dim
             && self.kind == other.kind
             && self.disk == other.disk
-            && self.l_search == other.l_search;
+            && self.l_search == other.l_search
+            && self.contract == other.contract;
         if !same_configuration {
             return Agreement::Different;
         }
@@ -8520,7 +8546,11 @@ mod tests {
         for (shard, dim) in [(0usize, 128usize), (1, 256)] {
             let sdir = dir.path().join(format!("shard-{shard}"));
             std::fs::create_dir_all(&sdir).unwrap();
-            write_registry(&sdir, &[("docs", dim, 1, super::IndexGeneration::LEGACY)]).unwrap();
+            write_registry(
+                &sdir,
+                &[("docs", dim, 1, super::IndexGeneration::LEGACY, None)],
+            )
+            .unwrap();
         }
         let dims = super::registered_dims(dir.path(), 2).expect("a disagreement is not fatal");
         assert_eq!(
@@ -8541,10 +8571,10 @@ mod tests {
             std::fs::create_dir_all(&sdir).unwrap();
             // Shard 2 does not name it: a create that has not reached
             // everywhere is not a disagreement.
-            let entries: &[(&str, usize, u8, super::IndexGeneration)] = if shard == 2 {
+            let entries: &[crate::shard::registry::RegistryRecord<'_>] = if shard == 2 {
                 &[]
             } else {
-                &[("docs", 128, 1, super::IndexGeneration::LEGACY)]
+                &[("docs", 128, 1, super::IndexGeneration::LEGACY, None)]
             };
             write_registry(&sdir, entries).unwrap();
         }
@@ -8615,7 +8645,13 @@ mod tests {
             std::fs::create_dir_all(&sdir).unwrap();
             write_registry(
                 &sdir,
-                &[("docs", 128, 1, super::IndexGeneration::new(generation))],
+                &[(
+                    "docs",
+                    128,
+                    1,
+                    super::IndexGeneration::new(generation),
+                    None,
+                )],
             )
             .unwrap();
         }
@@ -8758,7 +8794,7 @@ mod tests {
         // Shard 1 now says something else about it, and no sidecar exists.
         write_registry(
             &dir.path().join("shard-1"),
-            &[("docs", 16, 1, super::IndexGeneration::new(2))],
+            &[("docs", 16, 1, super::IndexGeneration::new(2), None)],
         )
         .unwrap();
         let shards = ShardSet::open(dir.path(), 2)
@@ -13326,9 +13362,9 @@ mod tests {
                 .map(|i| format!("{i:02}{}", "n".repeat(MAX_VINDEX_NAME - 2)))
                 .collect();
             assert!(names.iter().all(|n| n.len() == MAX_VINDEX_NAME));
-            let entries: Vec<(&str, usize, u8, IndexGeneration)> = names
+            let entries: Vec<crate::shard::registry::RegistryRecord<'_>> = names
                 .iter()
-                .map(|n| (n.as_str(), 1024usize, 2u8, IndexGeneration::LEGACY))
+                .map(|n| (n.as_str(), 1024usize, 2u8, IndexGeneration::LEGACY, None))
                 .collect();
 
             write_registry(dir.path(), &entries).unwrap();
@@ -13351,9 +13387,9 @@ mod tests {
             let names: Vec<String> = (0..=MAX_VINDEXES_PER_SHARD)
                 .map(|i| format!("n{i}"))
                 .collect();
-            let entries: Vec<(&str, usize, u8, IndexGeneration)> = names
+            let entries: Vec<crate::shard::registry::RegistryRecord<'_>> = names
                 .iter()
-                .map(|n| (n.as_str(), 8usize, 2u8, IndexGeneration::LEGACY))
+                .map(|n| (n.as_str(), 8usize, 2u8, IndexGeneration::LEGACY, None))
                 .collect();
             let err = write_registry(dir.path(), &entries).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
@@ -13370,9 +13406,9 @@ mod tests {
             let names: Vec<String> = (0..MAX_VINDEXES_PER_SHARD)
                 .map(|i| format!("{i:04}{}", "x".repeat(MAX_VINDEX_NAME - 4)))
                 .collect();
-            let entries: Vec<(&str, usize, u8, IndexGeneration)> = names
+            let entries: Vec<crate::shard::registry::RegistryRecord<'_>> = names
                 .iter()
-                .map(|n| (n.as_str(), 1024usize, 2u8, IndexGeneration::LEGACY))
+                .map(|n| (n.as_str(), 1024usize, 2u8, IndexGeneration::LEGACY, None))
                 .collect();
             write_registry(dir.path(), &entries).expect("the largest legal catalogue must write");
             assert_eq!(
@@ -13388,7 +13424,7 @@ mod tests {
         fn registry_v2_reads_as_the_legacy_generation() {
             let dir = TempDir::new().unwrap();
             let g = IndexGeneration::new(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
-            write_registry(dir.path(), &[("alpha", 64usize, 2u8, g)]).unwrap();
+            write_registry(dir.path(), &[("alpha", 64usize, 2u8, g, None)]).unwrap();
             let back = read_registry(dir.path()).unwrap();
             assert_eq!(back.len(), 1);
             assert_eq!(
@@ -13421,18 +13457,356 @@ mod tests {
             let dir = TempDir::new().unwrap();
             let g = IndexGeneration::LEGACY;
             let entries = [
-                ("alpha", 64usize, 1u8, g),
-                ("beta", 1024, 2, g),
-                ("gamma", 8, 4, g),
+                ("alpha", 64usize, 1u8, g, None),
+                ("beta", 1024, 2, g, None),
+                ("gamma", 8, 4, g, None),
             ];
             write_registry(dir.path(), &entries).unwrap();
             let back = read_registry(dir.path()).unwrap();
             assert_eq!(back.len(), 3);
-            for (i, (name, dim, kind, _)) in entries.iter().enumerate() {
+            for (i, (name, dim, kind, _, _)) in entries.iter().enumerate() {
                 assert_eq!(&back[i].name, name);
                 assert_eq!(back[i].dim, *dim);
                 assert_eq!(back[i].kind, Some(*kind));
             }
+        }
+
+        fn tq2(l: u32) -> skeg_vector::contract::IndexContract {
+            skeg_vector::contract::IndexContract::legacy_cosine(
+                QuantKind::TurboQuant { bits: 2 },
+                l,
+            )
+        }
+
+        fn wire(code: QuantKind) -> u8 {
+            code.to_wire().unwrap()
+        }
+
+        const TQ2: QuantKind = QuantKind::TurboQuant { bits: 2 };
+        const TQ4: QuantKind = QuantKind::TurboQuant { bits: 4 };
+
+        /// One `SVI4` record for `name`, with the contract bytes given.
+        fn svi4_with(name: &str, kind: u8, contract: &[u8]) -> Vec<u8> {
+            let mut b = b"SVI4".to_vec();
+            b.extend_from_slice(&1u32.to_le_bytes());
+            b.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            b.extend_from_slice(name.as_bytes());
+            b.extend_from_slice(&64u32.to_le_bytes());
+            b.push(kind);
+            b.extend_from_slice(&7u128.to_le_bytes());
+            b.extend_from_slice(contract);
+            b
+        }
+
+        #[test]
+        fn the_registry_carries_each_contract_and_each_unwritten_one() {
+            let dir = TempDir::new().unwrap();
+            let c = tq2(120);
+            let g = IndexGeneration::new(7);
+            write_registry(
+                dir.path(),
+                &[
+                    ("alpha", 64usize, wire(TQ2), g, Some(&c)),
+                    ("beta", 8, wire(TQ4), g, None),
+                ],
+            )
+            .unwrap();
+            let bytes = fs::read(dir.path().join(VINDEX_REGISTRY)).unwrap();
+            assert_eq!(&bytes[..4], b"SVI4");
+            let back = read_registry(dir.path()).unwrap();
+            assert_eq!(back[0].contract, Some(c));
+            assert_eq!(back[0].kind, Some(wire(TQ2)));
+            assert_eq!(
+                back[1].contract, None,
+                "an entry without a contract stays without one, not a guessed one"
+            );
+            assert_eq!(back[1].kind, Some(wire(TQ4)));
+        }
+
+        /// A 0.8.0/0.8.1 registry, byte for byte: every entry reads with no
+        /// contract, to be resolved from its record and its graph header.
+        #[test]
+        fn an_svi3_registry_reads_with_no_contract() {
+            let dir = TempDir::new().unwrap();
+            let mut b = b"SVI3".to_vec();
+            b.extend_from_slice(&1u32.to_le_bytes());
+            b.extend_from_slice(&5u16.to_le_bytes());
+            b.extend_from_slice(b"alpha");
+            b.extend_from_slice(&64u32.to_le_bytes());
+            b.push(2);
+            b.extend_from_slice(&9u128.to_le_bytes());
+            fs::write(dir.path().join(VINDEX_REGISTRY), &b).unwrap();
+            let back = read_registry(dir.path()).unwrap();
+            assert_eq!(back.len(), 1);
+            assert_eq!(back[0].kind, Some(2));
+            assert_eq!(back[0].generation, IndexGeneration::new(9));
+            assert_eq!(back[0].contract, None);
+        }
+
+        #[test]
+        fn a_contract_with_a_wrong_crc_refuses_and_names_the_entry() {
+            let dir = TempDir::new().unwrap();
+            let mut c = tq2(120).encode().unwrap();
+            let last = c.len() - 1;
+            c[last] ^= 1;
+            fs::write(
+                dir.path().join(VINDEX_REGISTRY),
+                svi4_with("alpha", wire(TQ2), &c),
+            )
+            .unwrap();
+            let err = read_registry(dir.path()).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(
+                err.to_string().contains("alpha"),
+                "must name the entry: {err}"
+            );
+        }
+
+        #[test]
+        fn a_tier_byte_that_disagrees_with_the_contract_refuses() {
+            let dir = TempDir::new().unwrap();
+            let c = tq2(120).encode().unwrap();
+            fs::write(
+                dir.path().join(VINDEX_REGISTRY),
+                svi4_with("alpha", wire(TQ4), &c),
+            )
+            .unwrap();
+            let err = read_registry(dir.path()).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(
+                err.to_string().contains("alpha"),
+                "must name the entry: {err}"
+            );
+        }
+
+        #[test]
+        fn a_contract_cut_short_refuses() {
+            let dir = TempDir::new().unwrap();
+            let c = tq2(120).encode().unwrap();
+            for cut in [1, c.len() / 2, c.len() - 1] {
+                fs::write(
+                    dir.path().join(VINDEX_REGISTRY),
+                    svi4_with("alpha", wire(TQ2), &c[..cut]),
+                )
+                .unwrap();
+                assert_eq!(
+                    read_registry(dir.path()).unwrap_err().kind(),
+                    std::io::ErrorKind::InvalidData,
+                    "cut at {cut}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_writer_refuses_a_tier_that_disagrees_with_the_contract() {
+            let dir = TempDir::new().unwrap();
+            let c = tq2(120);
+            let err = write_registry(
+                dir.path(),
+                &[(
+                    "alpha",
+                    64usize,
+                    wire(TQ4),
+                    IndexGeneration::LEGACY,
+                    Some(&c),
+                )],
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!dir.path().join(VINDEX_REGISTRY).exists());
+        }
+
+        /// A rewrite from the file alone, as recovery does when it removes an
+        /// entry, keeps the others' contracts and invents none.
+        #[test]
+        fn a_rewrite_without_a_catalogue_keeps_every_contract_as_it_was() {
+            let dir = TempDir::new().unwrap();
+            let c = tq2(120);
+            let g = IndexGeneration::new(3);
+            for name in ["alpha", "beta", "gone"] {
+                fs::create_dir_all(dir.path().join(format!("vindex-{name}"))).unwrap();
+            }
+            write_registry(
+                dir.path(),
+                &[
+                    ("alpha", 64usize, wire(TQ2), g, Some(&c)),
+                    ("beta", 8, wire(TQ4), g, None),
+                    ("gone", 8, wire(TQ4), g, None),
+                ],
+            )
+            .unwrap();
+            persist_registry_removing(
+                dir.path(),
+                &RwLock::new(IdentityCatalogue::new()),
+                Some("gone"),
+            )
+            .unwrap();
+            let back = read_registry(dir.path()).unwrap();
+            assert_eq!(back.len(), 2);
+            assert_eq!(back[0].contract, Some(c));
+            assert_eq!(back[1].contract, None);
+        }
+
+        /// A two-shard store holding one tq2 index, `docs`, closed.
+        async fn store_with_docs() -> TempDir {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            shards.vindex_create("docs", 8, wire(TQ2), 1).await.unwrap();
+            shards.shutdown().await.unwrap();
+            dir
+        }
+
+        /// Rewrite every shard's registry with `edit` applied to each entry's
+        /// contract.
+        fn rewrite_contracts(
+            root: &std::path::Path,
+            edit: impl Fn(
+                Option<skeg_vector::contract::IndexContract>,
+            ) -> Option<skeg_vector::contract::IndexContract>,
+        ) {
+            for shard in 0..2 {
+                let sdir = root.join(format!("shard-{shard}"));
+                let entries = read_registry(&sdir).unwrap();
+                let contracts: Vec<_> = entries.iter().map(|e| edit(e.contract)).collect();
+                let rows: Vec<crate::shard::registry::RegistryRecord<'_>> = entries
+                    .iter()
+                    .zip(&contracts)
+                    .map(|(e, c)| {
+                        (
+                            e.name.as_str(),
+                            e.dim,
+                            e.kind.unwrap(),
+                            e.generation,
+                            c.as_ref(),
+                        )
+                    })
+                    .collect();
+                write_registry(&sdir, &rows).unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn a_created_index_records_its_contract() {
+            let dir = store_with_docs().await;
+            for shard in 0..2 {
+                let entry = read_registry(&dir.path().join(format!("shard-{shard}")))
+                    .unwrap()
+                    .remove(0);
+                let c = entry
+                    .contract
+                    .expect("a created index records its contract");
+                assert_eq!(c, tq2(c.search.l));
+            }
+            ShardSet::open(dir.path(), 2)
+                .unwrap()
+                .shutdown()
+                .await
+                .unwrap();
+        }
+
+        /// A 0.8.1 store, whose records carry no contract, opens; the next
+        /// rewrite records the contract it opened under.
+        #[tokio::test]
+        async fn a_store_without_contracts_opens_and_records_them_on_the_next_rewrite() {
+            let dir = store_with_docs().await;
+            let recorded = read_registry(&dir.path().join("shard-0"))
+                .unwrap()
+                .remove(0)
+                .contract
+                .unwrap();
+            rewrite_contracts(dir.path(), |_| None);
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            shards.vindex_create("more", 8, wire(TQ2), 1).await.unwrap();
+            shards.shutdown().await.unwrap();
+            for shard in 0..2 {
+                let back = read_registry(&dir.path().join(format!("shard-{shard}"))).unwrap();
+                let docs = back.iter().find(|e| e.name == "docs").unwrap();
+                assert_eq!(docs.contract, Some(recorded));
+            }
+        }
+
+        #[tokio::test]
+        async fn a_contract_whose_l_is_not_the_graph_header_refuses_the_open() {
+            let dir = store_with_docs().await;
+            rewrite_contracts(dir.path(), |c| {
+                let mut c = c.unwrap();
+                c.search.l += 1;
+                Some(c)
+            });
+            let Err(e) = ShardSet::open(dir.path(), 2) else {
+                panic!("an index whose contract and header disagree opened");
+            };
+            let msg = e.to_string();
+            assert!(msg.contains("docs") && msg.contains("header"), "{msg}");
+        }
+
+        /// A contract this build serves but did not create by default is
+        /// what the index runs under after either reopen: at the open, and
+        /// lazily after an eviction.
+        #[tokio::test]
+        async fn a_recorded_contract_is_kept_through_both_reopens() {
+            let dir = store_with_docs().await;
+            rewrite_contracts(dir.path(), |c| {
+                let mut c = c.unwrap();
+                c.rerank.mult += 1;
+                Some(c)
+            });
+            let want = read_registry(&dir.path().join("shard-0"))
+                .unwrap()
+                .remove(0)
+                .contract;
+
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            shards.vindex_create("more", 8, wire(TQ2), 1).await.unwrap();
+            let docs = read_registry(&dir.path().join("shard-0"))
+                .unwrap()
+                .into_iter()
+                .find(|e| e.name == "docs")
+                .unwrap();
+            assert_eq!(docs.contract, want, "the open took another contract");
+
+            assert!(shards.control_handle().evict(0, "docs").await.unwrap());
+            let resp = shards
+                .call(
+                    0,
+                    ShardReq::Vsearch {
+                        name: scope_key(0, "docs"),
+                        query: vec![1.0; 8],
+                        k: 1,
+                        l_search: 0,
+                        tenant: 0,
+                        want_payload: false,
+                        filter: None,
+                        explain: false,
+                        authority: None,
+                        #[cfg(feature = "diag-timing")]
+                        diag: Default::default(),
+                    },
+                )
+                .await
+                .unwrap();
+            let ShardResp::Vsearch(_, _, identity, _) = resp else {
+                panic!("the search did not answer");
+            };
+            assert_eq!(
+                identity.contract, want,
+                "the lazy reopen took another contract"
+            );
+            shards.shutdown().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_contract_this_build_does_not_serve_refuses_the_open() {
+            let dir = store_with_docs().await;
+            rewrite_contracts(dir.path(), |c| {
+                let mut c = c.unwrap();
+                c.graph.degree /= 2;
+                Some(c)
+            });
+            let Err(e) = ShardSet::open(dir.path(), 2) else {
+                panic!("an index under a contract this build does not serve opened");
+            };
+            assert!(e.to_string().contains("docs"), "{e}");
         }
     }
 
@@ -14778,8 +15152,28 @@ mod tests {
             disk: true,
             persistence: Persistence::Durable,
             l_search: 100,
+            contract: None,
             incarnation: Incarnation::of(IndexGeneration::new(generation), LegacyForm::Of07),
         }
+    }
+
+    #[test]
+    fn copies_whose_contracts_differ_are_not_one_index() {
+        let code = QuantKind::TurboQuant { bits: 2 };
+        let a = IndexIdentity {
+            contract: Some(skeg_vector::contract::IndexContract::legacy_cosine(
+                code, 100,
+            )),
+            ..identity(7, 8)
+        };
+        let mut c = a.contract.unwrap();
+        c.rerank.mult += 1;
+        let b = IndexIdentity {
+            contract: Some(c),
+            ..a
+        };
+        assert_eq!(a.agreement(&a), Agreement::Same);
+        assert_eq!(a.agreement(&b), Agreement::Different);
     }
 
     /// A disk index with `rows` rows in its delta, in `vdir`, wrapped as an

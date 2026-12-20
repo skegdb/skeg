@@ -60,7 +60,7 @@ pub(super) fn without_generations(dir: &Path, shards: usize, name: &str) {
     for shard in 0..shards {
         let sdir = dir.join(format!("shard-{shard}"));
         let entries = read_registry(&sdir).unwrap();
-        let rows: Vec<(&str, usize, u8, super::IndexGeneration)> = entries
+        let rows: Vec<crate::shard::registry::RegistryRecord<'_>> = entries
             .iter()
             .map(|e| {
                 let generation = if e.name == name {
@@ -68,7 +68,13 @@ pub(super) fn without_generations(dir: &Path, shards: usize, name: &str) {
                 } else {
                     e.generation
                 };
-                (e.name.as_str(), e.dim, e.kind.unwrap_or(0), generation)
+                (
+                    e.name.as_str(),
+                    e.dim,
+                    e.kind.unwrap_or(0),
+                    generation,
+                    e.contract.as_ref(),
+                )
             })
             .collect();
         write_registry(&sdir, &rows).unwrap();
@@ -840,7 +846,7 @@ async fn a_linked_shard_is_locked_and_judged_like_the_others() {
     std::fs::remove_file(d.path().join("LAYOUT")).unwrap();
     // Only shard-1's registry is legacy: shard-0's is put back.
     let entries = read_registry(&d.path().join("shard-0")).unwrap();
-    let rows: Vec<(&str, usize, u8, super::IndexGeneration)> = entries
+    let rows: Vec<crate::shard::registry::RegistryRecord<'_>> = entries
         .iter()
         .map(|e| {
             (
@@ -848,6 +854,7 @@ async fn a_linked_shard_is_locked_and_judged_like_the_others() {
                 e.dim,
                 e.kind.unwrap_or(0),
                 super::IndexGeneration::new(7),
+                e.contract.as_ref(),
             )
         })
         .collect();

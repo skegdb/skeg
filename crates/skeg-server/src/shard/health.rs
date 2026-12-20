@@ -802,6 +802,7 @@ mod tests {
             disk: true,
             persistence: Persistence::Durable,
             l_search: 100,
+            contract: None,
             incarnation: Incarnation::Known(IndexGeneration::new(generation)),
         };
         let reports = [
@@ -836,6 +837,7 @@ mod tests {
             disk: true,
             persistence: Persistence::Durable,
             l_search: 100,
+            contract: None,
             incarnation: Incarnation::Known(IndexGeneration::new(u128::from(dim))),
         };
         // Shard 1's receipt first, as a scheduler may well deliver it.
