@@ -37,6 +37,8 @@ use skeg_resp3::{
     parse_command,
 };
 use skeg_vector::QuantKind;
+use skeg_vector::Space;
+use skeg_vector::contract::{GraphKind, IndexContract};
 
 use crate::failpoint::IngressFailpoint;
 use crate::ingress::{ConnectionBudget, HeldForWork};
@@ -1986,6 +1988,12 @@ struct VindexCreateSpec {
     persistence: Persistence,
     /// `L`, the search list length; `None` takes the default.
     l_search: Option<u32>,
+    /// The space results are scored in; cosine unless `METRIC` said
+    /// otherwise.
+    space: Space,
+    /// The graph and the space it is built in, resolved; `None` for a flat
+    /// index, which walks no graph.
+    graph: Option<(GraphKind, Space)>,
     if_not_exists: bool,
 }
 
@@ -2054,11 +2062,14 @@ fn parse_vindex_create(args: &[Bytes]) -> Result<VindexCreateSpec, Frame> {
             backend,
             persistence: Persistence::Durable,
             l_search: None,
+            space: Space::default(),
+            graph: Some((GraphKind::Vamana, Space::default())),
             if_not_exists: false,
         });
     }
     let (mut kind, mut backend, mut persistence, mut l_search, mut if_not_exists) =
         (None, None, None, None, false);
+    let (mut space, mut graph, mut graph_space) = (None, None, None);
     let mut i = 2;
     while i < args.len() {
         let word = String::from_utf8_lossy(&args[i]).to_ascii_uppercase();
@@ -2108,6 +2119,51 @@ fn parse_vindex_create(args: &[Bytes]) -> Result<VindexCreateSpec, Frame> {
                 l_search = Some(l);
                 i += 2;
             }
+            "METRIC" | "GRAPHSPACE" => {
+                let slot = if word == "METRIC" {
+                    &mut space
+                } else {
+                    &mut graph_space
+                };
+                if slot.is_some() {
+                    return Err(Frame::Error(format!(
+                        "ERR SKEG.VINDEX.CREATE {word} given twice"
+                    )));
+                }
+                let name = String::from_utf8_lossy(value(&word)?).into_owned();
+                *slot = Some(Space::from_name(&name).ok_or_else(|| {
+                    Frame::Error(format!(
+                        "ERR SKEG.VINDEX.CREATE {word} '{name}' is not served by this build; \
+                         served: {}",
+                        Space::ALL
+                            .iter()
+                            .map(|s| s.name())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                })?);
+                i += 2;
+            }
+            "GRAPH" => {
+                if graph.is_some() {
+                    return Err(Frame::Error(
+                        "ERR SKEG.VINDEX.CREATE GRAPH given twice".into(),
+                    ));
+                }
+                let name = String::from_utf8_lossy(value("GRAPH")?).into_owned();
+                graph = Some(GraphKind::from_name(&name).ok_or_else(|| {
+                    Frame::Error(format!(
+                        "ERR SKEG.VINDEX.CREATE GRAPH '{name}' is not served by this build; \
+                         served: {}",
+                        GraphKind::ALL
+                            .iter()
+                            .map(|k| k.name())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                })?);
+                i += 2;
+            }
             "IFNOTEXISTS" => {
                 if if_not_exists {
                     return Err(Frame::Error(
@@ -2119,7 +2175,7 @@ fn parse_vindex_create(args: &[Bytes]) -> Result<VindexCreateSpec, Frame> {
             }
             other => {
                 return Err(Frame::Error(format!(
-                    "ERR SKEG.VINDEX.CREATE unknown keyword '{other}'; expected KIND, BACKEND, PERSISTENCE, L or IFNOTEXISTS"
+                    "ERR SKEG.VINDEX.CREATE unknown keyword '{other}'; expected KIND, BACKEND, PERSISTENCE, L, METRIC, GRAPH, GRAPHSPACE or IFNOTEXISTS"
                 )));
             }
         }
@@ -2135,6 +2191,27 @@ fn parse_vindex_create(args: &[Bytes]) -> Result<VindexCreateSpec, Frame> {
             "ERR SKEG.VINDEX.CREATE L applies to BACKEND disk: a flat index walks no graph".into(),
         ));
     }
+    if backend == 0
+        && let Some(word) = [
+            (graph.is_some(), "GRAPH"),
+            (graph_space.is_some(), "GRAPHSPACE"),
+        ]
+        .iter()
+        .find_map(|(given, word)| given.then_some(*word))
+    {
+        return Err(Frame::Error(format!(
+            "ERR SKEG.VINDEX.CREATE {word} applies to BACKEND disk: a flat index walks no graph"
+        )));
+    }
+    // The graph is built in the index's own space unless the request named
+    // another one.
+    let space = space.unwrap_or_default();
+    let graph = (backend == 1).then(|| {
+        (
+            graph.unwrap_or(GraphKind::Vamana),
+            graph_space.unwrap_or(space),
+        )
+    });
     Ok(VindexCreateSpec {
         raw_name,
         dim,
@@ -2142,6 +2219,8 @@ fn parse_vindex_create(args: &[Bytes]) -> Result<VindexCreateSpec, Frame> {
         backend,
         persistence,
         l_search,
+        space,
+        graph,
         if_not_exists,
     })
 }
@@ -2159,6 +2238,9 @@ async fn skeg_vindex_create(args: &[Bytes], shards: &ShardSet, tenant: TenantId)
     // index, whereas an unsupported CREATE must have no such side effect.
     if let Err(e) = crate::shard::code_policy::validate_wire_create(spec.kind, spec.backend) {
         return shard_error(&e, tenant);
+    }
+    if let Err(e) = spec.contract().map_or(Ok(()), |c| c.supported()) {
+        return Frame::Error(format!("ERR SKEG.VINDEX.CREATE {e}"));
     }
     // IFNOTEXISTS: the idempotence is decided here, on the server, against
     // the index's effective configuration, because on a client it would be
@@ -2197,6 +2279,25 @@ async fn skeg_vindex_create(args: &[Bytes], shards: &ShardSet, tenant: TenantId)
             }
         }
         Err(e) => shard_error(&e, tenant),
+    }
+}
+
+impl VindexCreateSpec {
+    /// The contract a disk index gets from this request; `None` for a flat
+    /// index or a code with no contract.
+    fn contract(&self) -> Option<IndexContract> {
+        let (graph, graph_space) = self.graph?;
+        let code = QuantKind::from_wire(self.kind)?;
+        let l = self
+            .l_search
+            .unwrap_or(crate::shard::VAMANA_L_SEARCH as u32);
+        Some(IndexContract::with_defaults(
+            self.space,
+            graph,
+            graph_space,
+            code,
+            l,
+        ))
     }
 }
 
@@ -2258,6 +2359,30 @@ fn same_or_divergent(spec: &VindexCreateSpec, existing: &crate::shard::VindexInf
                 spec.raw_name,
                 render(wanted),
                 render(found)
+            ));
+        }
+    }
+    let name = |g: Option<(GraphKind, Space)>, part: fn((GraphKind, Space)) -> &'static str| {
+        g.map_or("none", part)
+    };
+    let named: [(&str, &str, &str); 3] = [
+        ("metric", spec.space.name(), existing.metric().name()),
+        (
+            "graph",
+            name(spec.graph, |g| g.0.name()),
+            name(existing.graph(), |g| g.0.name()),
+        ),
+        (
+            "graph space",
+            name(spec.graph, |g| g.1.name()),
+            name(existing.graph(), |g| g.1.name()),
+        ),
+    ];
+    for (field, wanted, found) in named {
+        if wanted != found {
+            return Frame::Error(format!(
+                "ERR vindex '{}' exists with a different {field}: expected {wanted}, found {found}",
+                spec.raw_name
             ));
         }
     }
@@ -3807,6 +3932,15 @@ async fn skeg_vindex_info(name: &[u8], shards: &ShardSet, tenant: TenantId) -> F
         (key("kind"), key(kind)),
         (key("backend"), key(backend)),
         (key("persistence"), key(row.persistence.wire_name())),
+        (key("metric"), key(row.metric().name())),
+        (
+            key("graph"),
+            row.graph().map_or(Frame::Null, |g| key(g.0.name())),
+        ),
+        (
+            key("graph_space"),
+            row.graph().map_or(Frame::Null, |g| key(g.1.name())),
+        ),
         (key("r"), int(u64::from(row.r))),
         (key("l"), int(u64::from(row.l))),
         (key("count"), int(row.count)),
@@ -6319,6 +6453,8 @@ mod tests {
             backend: 0,
             persistence: crate::shard::Persistence::Durable,
             l_search: None,
+            space: Space::default(),
+            graph: None,
             if_not_exists: true,
         };
         let existing = crate::shard::VindexInfoRow {
@@ -6329,6 +6465,7 @@ mod tests {
             r: 0,
             l: 0,
             generation: 1,
+            contract: None,
             count: 0,
             delta: 0,
             runs: 0,
@@ -6362,6 +6499,70 @@ mod tests {
     }
 
     #[test]
+    fn if_not_exists_refuses_an_index_whose_graph_differs() {
+        let tq2 = QuantKind::TurboQuant { bits: 2 };
+        let spec = VindexCreateSpec {
+            raw_name: "docs".into(),
+            dim: 8,
+            kind: tq2.to_wire().unwrap(),
+            backend: 1,
+            persistence: crate::shard::Persistence::Durable,
+            l_search: None,
+            space: Space::default(),
+            graph: None,
+            if_not_exists: true,
+        };
+        let mut existing = crate::shard::VindexInfoRow {
+            persistence: crate::shard::Persistence::Durable,
+            dim: 8,
+            kind: tq2.to_wire().unwrap(),
+            backend: 1,
+            r: 64,
+            l: crate::shard::VAMANA_L_SEARCH as u32,
+            generation: 1,
+            contract: Some(IndexContract::legacy_cosine(
+                tq2,
+                crate::shard::VAMANA_L_SEARCH as u32,
+            )),
+            count: 0,
+            delta: 0,
+            runs: 0,
+            tombs: 0,
+            base: 0,
+            dirty: false,
+            bytes_disk: None,
+            bytes_ram: 0,
+            bytes_mapped: 0,
+            graph_heap: 0,
+            graph_mapped: 0,
+            codes_heap: 0,
+            codes_mapped: 0,
+            query_cache_heap: 0,
+            query_cache_budget: 0,
+            created_ms: 0,
+            base_written_ms: 0,
+            rows_considered: 0,
+            payload_rows: 0,
+            sample_incomplete: false,
+            fields: Vec::new(),
+            fields_truncated: false,
+        };
+        let Frame::Error(message) = same_or_divergent(&spec, &existing) else {
+            panic!("a graph that differs must be refused");
+        };
+        assert!(message.contains("different graph"), "{message}");
+        existing.contract = None;
+        let spec = VindexCreateSpec {
+            graph: Some((GraphKind::Vamana, Space::default())),
+            ..spec
+        };
+        assert!(matches!(
+            same_or_divergent(&spec, &existing),
+            Frame::Error(_)
+        ));
+    }
+
+    #[test]
     fn vindex_info_merge_refuses_a_divergent_configuration() {
         let row = |dim: u32, generation: u128| crate::shard::VindexInfoRow {
             persistence: crate::shard::Persistence::Durable,
@@ -6371,6 +6572,10 @@ mod tests {
             r: 64,
             l: 100,
             generation,
+            contract: Some(IndexContract::legacy_cosine(
+                QuantKind::TurboQuant { bits: 2 },
+                100,
+            )),
             count: 1,
             delta: 0,
             runs: 0,
@@ -6398,6 +6603,12 @@ mod tests {
         assert!(err.to_string().contains("differs between shards"), "{err}");
         let err = ShardSet::merge_info(vec![(0, row(4, 7)), (1, row(4, 9))]).unwrap_err();
         assert!(err.to_string().contains("generation"), "{err}");
+        let mut other_contract = row(4, 7);
+        if let Some(c) = other_contract.contract.as_mut() {
+            c.rerank.mult += 1;
+        }
+        let err = ShardSet::merge_info(vec![(0, row(4, 7)), (1, other_contract)]).unwrap_err();
+        assert!(err.to_string().contains("contract"), "{err}");
         // Same configuration: sums, and a value seen on both shards once.
         let mut b = row(4, 7);
         b.fields = vec![("lang".into(), vec!["en".into(), "it".into()], false)];
@@ -6829,6 +7040,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vindex_create_takes_metric_graph_and_graph_space_and_info_reports_them() {
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        let tenant = TenantId::ZERO;
+        let ok = |f: &Frame| matches!(f, Frame::Simple(s) if s == "OK");
+        let created = skeg_vindex_create(
+            &args(&[
+                "d",
+                "4",
+                "metric",
+                "Cosine",
+                "BACKEND",
+                "disk",
+                "graph",
+                "VAMANA",
+                "GraphSpace",
+                "cosine",
+            ]),
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(ok(&created), "{created:?}");
+        let info = info_map(&skeg_vindex_info(b"d", &shards, tenant).await);
+        assert_eq!(text(&info["metric"]), "cosine");
+        assert_eq!(text(&info["graph"]), "vamana");
+        assert_eq!(text(&info["graph_space"]), "cosine");
+
+        // Without the keywords the index is what it always was, and asking
+        // for it again with them names the same index.
+        let plain =
+            skeg_vindex_create(&args(&["p", "4", "BACKEND", "disk"]), &shards, tenant).await;
+        assert!(ok(&plain), "{plain:?}");
+        let info = info_map(&skeg_vindex_info(b"p", &shards, tenant).await);
+        assert_eq!(text(&info["metric"]), "cosine");
+        assert_eq!(text(&info["graph_space"]), "cosine");
+        let again = skeg_vindex_create(
+            &args(&[
+                "p",
+                "4",
+                "BACKEND",
+                "disk",
+                "METRIC",
+                "cosine",
+                "IFNOTEXISTS",
+            ]),
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(ok(&again), "{again:?}");
+
+        // A flat index has a metric and no graph.
+        let flat = skeg_vindex_create(
+            &args(&[
+                "f",
+                "4",
+                "BACKEND",
+                "flat",
+                "PERSISTENCE",
+                "ephemeral",
+                "METRIC",
+                "cosine",
+            ]),
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(ok(&flat), "{flat:?}");
+        let info = info_map(&skeg_vindex_info(b"f", &shards, tenant).await);
+        assert_eq!(text(&info["metric"]), "cosine");
+        assert_eq!(info["graph"], Frame::Null);
+        assert_eq!(info["graph_space"], Frame::Null);
+    }
+
+    #[tokio::test]
     async fn vindex_create_refuses_a_bad_keyword_form_before_touching_disk_or_registry() {
         let dir = TempDir::new().unwrap();
         let shards = ShardSet::open(dir.path(), 2).unwrap();
@@ -6879,6 +7166,61 @@ mod tests {
                 "KIND twice",
                 vec!["docs", "4", "KIND", "tq2", "KIND", "tq4", "BACKEND", "disk"],
                 "twice",
+            ),
+            (
+                "a metric this build does not serve",
+                vec!["docs", "4", "BACKEND", "disk", "METRIC", "manhattan"],
+                "manhattan",
+            ),
+            (
+                "METRIC twice",
+                vec![
+                    "docs", "4", "BACKEND", "disk", "METRIC", "cosine", "METRIC", "cosine",
+                ],
+                "twice",
+            ),
+            (
+                "a graph this build does not serve",
+                vec!["docs", "4", "BACKEND", "disk", "GRAPH", "hnsw"],
+                "hnsw",
+            ),
+            (
+                "a graph space this build does not serve",
+                vec!["docs", "4", "BACKEND", "disk", "GRAPHSPACE", "manhattan"],
+                "manhattan",
+            ),
+            (
+                "GRAPHSPACE without value",
+                vec!["docs", "4", "BACKEND", "disk", "GRAPHSPACE"],
+                "GRAPHSPACE",
+            ),
+            (
+                "GRAPH on a flat index",
+                vec![
+                    "docs",
+                    "4",
+                    "BACKEND",
+                    "flat",
+                    "PERSISTENCE",
+                    "ephemeral",
+                    "GRAPH",
+                    "vamana",
+                ],
+                "GRAPH",
+            ),
+            (
+                "GRAPHSPACE on a flat index",
+                vec![
+                    "docs",
+                    "4",
+                    "BACKEND",
+                    "flat",
+                    "PERSISTENCE",
+                    "ephemeral",
+                    "GRAPHSPACE",
+                    "cosine",
+                ],
+                "GRAPHSPACE",
             ),
         ];
         for (case, form, names) in refused {

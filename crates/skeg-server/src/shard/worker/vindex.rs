@@ -124,6 +124,7 @@ pub(in crate::shard) async fn on_vindex_info(
             r,
             l,
             generation: idx.generation.get(),
+            contract: idx.contract,
             count: backend.len() as u64,
             delta: backend.delta_len() as u64,
             runs: backend.run_count() as u64,

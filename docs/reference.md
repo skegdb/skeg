@@ -413,7 +413,9 @@ Use the keyword form to set the storage tier, backend and persistence.
 
 ```text
 SKEG.VINDEX.CREATE <name> <dim> [KIND <kind>] BACKEND flat|disk
-                   [PERSISTENCE ephemeral|durable] [L <n>] [IFNOTEXISTS]
+                   [PERSISTENCE ephemeral|durable] [L <n>]
+                   [METRIC <space>] [GRAPH <graph>] [GRAPHSPACE <space>]
+                   [IFNOTEXISTS]
 ```
 
 The positional form `SKEG.VINDEX.CREATE <name> <dim> [<kind>] <backend>`
@@ -421,6 +423,12 @@ creates a durable disk index. The default kind is `tq2`. See
 [architecture](architecture.md) for the available tiers. `L` applies to disk
 indexes. It sets the search list length used when `SKEG.VSEARCH` passes
 `0` for `l_search`. The default is 100 and the maximum is 8192.
+
+`METRIC` is the space results are scored in. `GRAPH` is the kind of graph a
+disk index walks, and `GRAPHSPACE` the space that graph is built in; without
+it the graph uses the index's `METRIC`. `GRAPH` and `GRAPHSPACE` apply to disk
+indexes. This build serves `METRIC cosine`, `GRAPH vamana` and `GRAPHSPACE
+cosine`, which are also the defaults.
 
 `SKEG.VINDEX.INFO <name>` describes an index. For vector write and search
 syntax, see [filtered search](filtered-search.md).
@@ -452,7 +460,8 @@ version 1 create means disk and durable and nothing else.
 ### Reading it back
 
 `SKEG.VINDEX.INFO` reports `backend` and `persistence` separately, so a
-client never infers durability from the backend.
+client never infers durability from the backend. It reports `metric`, and for
+a disk index `graph` and `graph_space`; both are null for a flat index.
 
 It also reports `incarnation`, 32 lowercase hex digits. Compare it; do not
 parse it. It tells "the index I cached against" from "a new index with the
@@ -461,7 +470,7 @@ same name". It is null only for a store written before identities existed.
 ### Create, drop and reuse
 
 `IFNOTEXISTS` makes a create idempotent. An identical existing index answers
-`OK`; the comparison includes persistence. A different one names the field
+`OK`; the comparison includes persistence, metric, graph and graph space. A different one names the field
 that differs. A refused create leaves the existing index untouched.
 
 A drop frees the name. A new index with that name starts empty: it inherits

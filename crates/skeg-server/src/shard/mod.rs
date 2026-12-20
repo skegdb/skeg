@@ -3084,6 +3084,22 @@ enum DropCredit {
     Coordinator,
 }
 
+impl VindexInfoRow {
+    /// The space results are scored in. A flat index has no contract and
+    /// scans in the default space.
+    #[must_use]
+    pub fn metric(&self) -> skeg_vector::Space {
+        self.contract
+            .map_or_else(skeg_vector::Space::default, |c| c.space)
+    }
+
+    /// The graph and the space it is built in; `None` for a flat index.
+    #[must_use]
+    pub fn graph(&self) -> Option<(skeg_vector::contract::GraphKind, skeg_vector::Space)> {
+        self.contract.map(|c| (c.graph.kind, c.graph.space))
+    }
+}
+
 /// One shard's reading of `SKEG.VINDEX.INFO`; the coordinator sums the
 /// counts and sizes across shards, checks that the configuration agrees,
 /// and unions the payload samples.
@@ -3102,6 +3118,8 @@ pub struct VindexInfoRow {
     /// The generation this shard holds the index under; every shard must
     /// hold the same one.
     pub generation: u128,
+    /// The index's contract; `None` for a flat index.
+    pub contract: Option<skeg_vector::contract::IndexContract>,
     pub count: u64,
     pub delta: u64,
     pub runs: u64,

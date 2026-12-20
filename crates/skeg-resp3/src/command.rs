@@ -260,8 +260,16 @@ pub struct HelloArgs {
 /// The keywords of `SKEG.VINDEX.CREATE`'s pair form, case-insensitive. One
 /// list, here, so the arity check and the dispatcher agree on what tells
 /// the two forms apart.
-pub const VINDEX_CREATE_KEYWORDS: [&str; 5] =
-    ["KIND", "BACKEND", "PERSISTENCE", "L", "IFNOTEXISTS"];
+pub const VINDEX_CREATE_KEYWORDS: [&str; 8] = [
+    "KIND",
+    "BACKEND",
+    "PERSISTENCE",
+    "L",
+    "METRIC",
+    "GRAPH",
+    "GRAPHSPACE",
+    "IFNOTEXISTS",
+];
 
 fn is_vindex_create_keyword(arg: &[u8]) -> bool {
     VINDEX_CREATE_KEYWORDS

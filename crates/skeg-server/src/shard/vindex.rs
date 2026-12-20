@@ -641,11 +641,12 @@ impl ShardSet {
             .map(|(f, vs, t)| (f, (vs.into_iter().collect(), t)))
             .collect();
         for (shard, row) in rows {
-            let config = |r: &VindexInfoRow| (r.dim, r.kind, r.backend, r.r, r.l, r.generation);
+            let config =
+                |r: &VindexInfoRow| (r.dim, r.kind, r.backend, r.r, r.l, r.generation, r.contract);
             if config(&row) != config(&acc) {
                 return Err(ShardError::Storage(format!(
                     "vindex configuration differs between shards: shard {first_shard} reads \
-                     (dim, kind, backend, r, l, generation) = {:?}, shard {shard} reads {:?}",
+                     (dim, kind, backend, r, l, generation, contract) = {:?}, shard {shard} reads {:?}",
                     config(&acc),
                     config(&row)
                 )));
