@@ -47,6 +47,27 @@ pub enum GraphKind {
     Vamana,
 }
 
+impl GraphKind {
+    pub const ALL: &'static [GraphKind] = &[GraphKind::Vamana];
+
+    /// The name a request and a reply use for this kind of graph.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            GraphKind::Vamana => "vamana",
+        }
+    }
+
+    /// The kind named `name`, case ignored.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|k| k.name().eq_ignore_ascii_case(name))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GraphSpec {
     pub kind: GraphKind,
@@ -190,11 +211,24 @@ impl IndexContract {
     /// carries, every other parameter at the default those builds used.
     #[must_use]
     pub fn legacy_cosine(code: QuantKind, l: u32) -> Self {
+        Self::with_defaults(Space::Cosine, GraphKind::Vamana, Space::Cosine, code, l)
+    }
+
+    /// A contract with the given spaces, graph, code and `l`, every other
+    /// parameter at this build's default. Not checked: see [`Self::supported`].
+    #[must_use]
+    pub fn with_defaults(
+        space: Space,
+        graph: GraphKind,
+        graph_space: Space,
+        code: QuantKind,
+        l: u32,
+    ) -> Self {
         Self {
-            space: Space::Cosine,
+            space,
             graph: GraphSpec {
-                kind: GraphKind::Vamana,
-                space: Space::Cosine,
+                kind: graph,
+                space: graph_space,
                 degree: 64,
                 l_build: 48,
             },
