@@ -29,6 +29,26 @@ pub enum Space {
 }
 
 impl Space {
+    /// Every space this build knows, in the order its names are listed.
+    pub const ALL: &'static [Space] = &[Space::Cosine];
+
+    /// The name a request and a reply use for this space.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Space::Cosine => "cosine",
+        }
+    }
+
+    /// The space named `name`, case ignored.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|s| s.name().eq_ignore_ascii_case(name))
+    }
+
     /// The public score of `a` against `b`: higher is closer.
     #[inline]
     #[must_use]
