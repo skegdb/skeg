@@ -1951,7 +1951,7 @@ pub(crate) async fn write(
                 // A current index is carried as the same incarnation:
                 // generation, each row and tombstone at its version, so no
                 // later write goes below what the source held.
-                s.vindex_create_converted(&ix.name, ix.dim, kind, ix.generation, None)
+                s.vindex_create_converted(&ix.name, ix.dim, kind, ix.generation, None, ix.contract)
                     .await
                     .map_err(|e| {
                         storage(&format!("creating index {}", ix.name), e, budget.cap())

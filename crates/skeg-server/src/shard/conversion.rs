@@ -447,6 +447,7 @@ impl ShardSet {
         kind: u8,
         generation: u128,
         l_search: Option<u32>,
+        contract: Option<skeg_vector::contract::IndexContract>,
     ) -> Result<(), ShardError> {
         if !self.inner.converting {
             return Err(not_converting());
@@ -462,9 +463,9 @@ impl ShardSet {
             kind,
             1,
             Persistence::Durable,
-            l_search,
+            l_search.or(contract.map(|c| c.search.l)),
             Some(IndexGeneration::new(generation)),
-            None,
+            contract,
         )
         .await
     }

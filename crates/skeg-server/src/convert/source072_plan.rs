@@ -134,6 +134,9 @@ pub(crate) struct IndexPlan {
     pub generation: u128,
     pub dim: u32,
     pub kind: Option<u8>,
+    /// The contract its registry entry records, decoded; `None` where the
+    /// source wrote none, and the destination derives one as it always did.
+    pub contract: Option<skeg_vector::contract::IndexContract>,
     /// The index's directory, its log in it.
     pub dir: PathBuf,
     /// The live base: the directory, or a current index's slot.
@@ -534,12 +537,36 @@ fn plan_index(
         }
         held.shrink(listed);
     }
+    let contract = match entry
+        .contract
+        .as_deref()
+        .map(skeg_vector::contract::IndexContract::decode)
+    {
+        None => None,
+        Some(Ok((c, _))) => Some(c),
+        Some(Err(e)) => {
+            held.defect(
+                defects,
+                defect(
+                    dir,
+                    None,
+                    DefectKind::RegistryBadContract,
+                    format!(
+                        "index {}: a contract this build cannot read: {e}",
+                        entry.name
+                    ),
+                ),
+            )?;
+            return Ok(None);
+        }
+    };
     Ok(Some(IndexPlan {
         shard,
         name: entry.name.clone(),
         generation: entry.generation,
         dim: entry.dim,
         kind: entry.kind,
+        contract,
         dir: dir.to_path_buf(),
         base,
         runs,
