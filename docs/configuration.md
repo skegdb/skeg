@@ -174,12 +174,17 @@ but this server refuses a file that sets them, naming the key.
 ## Index defaults and templates
 
 `index_defaults` sets what a `SKEG.VINDEX.CREATE` starts from: `space`,
-`code`, `graph` (`degree`, `l_build`), `search` (`l`) and `rerank` (`mult`,
+`code`, `graph` (`degree`, `l_build`, `space`), `search` (`l`) and `rerank` (`mult`,
 `floor`). Each entry of `templates` starts from `index_defaults` and changes
 what it names; a create picks one with `TEMPLATE <name>`. Keywords of the
 create replace both. An index keeps what it was created with: changing the
 file later does not change indexes that already exist. This build refuses a
 `cache` setting.
+
+`space` is `cosine` or `dot`. `graph.space` is the space the graph is built
+in; without it the graph follows the index's metric. It goes with the `space`
+it was written for: a template that sets `space`, or a create that names
+`METRIC`, does not inherit it.
 
 ```yaml
 version: 1
