@@ -317,7 +317,7 @@ impl DiskVamanaIndex {
         } else {
             n_cells
         };
-        let router = IvfRouter::build(&all, n, dim, n_cells, iters, self.space);
+        let router = IvfRouter::build(&all, n, dim, n_cells, iters, self.graph_space);
         Ok(self.persist_and_install(router))
     }
 
@@ -397,7 +397,7 @@ impl DiskVamanaIndex {
             dim: self.dim,
             n_cells,
             iters,
-            space: self.space,
+            space: self.graph_space,
         }))
     }
 
@@ -529,7 +529,7 @@ impl DiskVamanaIndex {
             id,
             n: self.base.main_n as usize,
             dim: self.dim,
-            space: self.space,
+            space: self.graph_space,
         };
         check_sidecar(&bytes, base).map(Some)
     }
@@ -948,6 +948,35 @@ mod tests {
             V::Adopted,
             "the open refused what training wrote"
         );
+    }
+
+    /// The router narrows what the walk would have found, so it is trained,
+    /// probed and read back in the graph's space, not in the one the index
+    /// scores in.
+    #[test]
+    fn a_router_works_in_the_graphs_space() {
+        use crate::contract::{GraphKind, IndexContract};
+        use crate::{Placement, Space};
+        let tmp = tempfile::TempDir::new().unwrap();
+        drop(index_of(tmp.path(), &ids(64), wave));
+        let tier = super::super::read_tier(tmp.path()).unwrap();
+        let l = DiskVamanaIndex::open(tmp.path()).unwrap().l_search() as u32;
+        let mixed =
+            IndexContract::with_defaults(Space::Dot, GraphKind::Vamana, Space::Cosine, tier, l);
+        let open = || {
+            DiskVamanaIndex::open_with_contract(tmp.path(), &mixed, Placement::default(), false)
+                .unwrap()
+        };
+        let space = |idx: &DiskVamanaIndex| idx.ivf.as_ref().expect("a router").space();
+
+        let mut idx = open();
+        assert_eq!(space(&idx), Space::Cosine, "read back");
+        idx.build_ivf(4, 2).unwrap().expect_clean();
+        assert_eq!(space(&idx), Space::Cosine, "built in place");
+        let job = idx.ivf_begin(4, 2).unwrap().expect("rows to route");
+        let built = job.build().unwrap();
+        idx.ivf_finish(built).unwrap().expect_clean();
+        assert_eq!(space(&idx), Space::Cosine, "built off-thread");
     }
 
     /// `iters = 0` publishes the seeds as they are bounded, and training leaves
