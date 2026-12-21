@@ -899,6 +899,7 @@ mod tests {
                     persistence: Persistence::Durable,
                     l_search: 100,
                     generation: IndexGeneration::new(u128::MAX),
+                    contract: None,
                 },
             )
             .await

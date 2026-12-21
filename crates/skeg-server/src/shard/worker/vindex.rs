@@ -282,6 +282,7 @@ pub(in crate::shard) async fn on_vindex_create(
     persistence: Persistence,
     l_search: usize,
     generation: IndexGeneration,
+    contract: Option<skeg_vector::contract::IndexContract>,
 ) -> ShardResp {
     #[cfg(test)]
     crate::shard::create_crash_tests::probe("S", cx.dir);
@@ -396,19 +397,32 @@ pub(in crate::shard) async fn on_vindex_create(
                             #[cfg(test)]
                             crate::shard::create_crash_tests::probe("D", dir);
                             idx.set_auto_flush(false); // flushed off-thread by the loop
-                            e.insert(Arc::new(crate::shard::index_lock::IndexLock::new(
-                                &created_name,
-                                Vindex::new_at(
-                                    VectorBackend::Disk(Box::new(idx)),
-                                    kind,
-                                    generation,
-                                    Arc::clone(memory),
-                                )
-                                .with_persistence(persistence)
-                                .with_memory(fixed)
-                                .with_catalog_memory(entry),
-                            )));
-                            Ok(true)
+                            let vindex = Vindex::new_at(
+                                VectorBackend::Disk(Box::new(idx)),
+                                kind,
+                                generation,
+                                Arc::clone(memory),
+                            )
+                            .with_persistence(persistence)
+                            .with_memory(fixed)
+                            .with_catalog_memory(entry);
+                            // The coordinator checked the contract against
+                            // this code and L before the fan-out, so the
+                            // engine's refusal is not expected here.
+                            let made = match contract {
+                                Some(c) => vindex.with_contract(c),
+                                None => Ok(vindex),
+                            };
+                            match made {
+                                Ok(vindex) => {
+                                    e.insert(Arc::new(crate::shard::index_lock::IndexLock::new(
+                                        &created_name,
+                                        vindex,
+                                    )));
+                                    Ok(true)
+                                }
+                                Err(why) => Err(format!("vindex '{created_name}': {why}")),
+                            }
                         }
                         Ok((_, Err(err))) => Err(format!("vindex disk create failed: {err}")),
                     }

@@ -902,11 +902,21 @@ impl Vindex {
         self
     }
 
-    /// Take the contract the registry records, instead of the one `new_at`
-    /// derives.
-    fn with_contract(mut self, contract: skeg_vector::contract::IndexContract) -> Self {
+    /// Take `contract` instead of the one `new_at` derives: the engine
+    /// builds and reranks with its parameters from here on.
+    ///
+    /// # Errors
+    ///
+    /// The engine's refusal, when `contract` does not describe the index.
+    fn with_contract(
+        mut self,
+        contract: skeg_vector::contract::IndexContract,
+    ) -> Result<Self, String> {
+        if let VectorBackend::Disk(d) = &mut self.backend {
+            d.apply_contract(&contract).map_err(|e| e.to_string())?;
+        }
         self.contract = Some(contract);
-        self
+        Ok(self)
     }
 
     /// A vindex reopened from disk: its payload index is empty and must be
@@ -2774,6 +2784,9 @@ enum ShardReq {
         /// per-shard mint would give the same logical index a different
         /// blob namespace on each shard.
         generation: IndexGeneration,
+        /// The disk index's contract, when the create named one; `None`
+        /// derives it from `kind` and `l_search`.
+        contract: Option<skeg_vector::contract::IndexContract>,
     },
     VindexDrop {
         name: String,
@@ -13809,6 +13822,86 @@ mod tests {
             assert_eq!(
                 identity.contract, want,
                 "the lazy reopen took another contract"
+            );
+            shards.shutdown().await.unwrap();
+        }
+
+        /// The rerank budget a `k = 4` search of `docs` ran with, on every
+        /// shard that walked.
+        async fn rerank_budgets(shards: &ShardSet) -> Vec<u64> {
+            let (_, explain) = shards
+                .vsearch_explain("docs", vec![0.5; 8], 4, 0, 0, false, None)
+                .await
+                .unwrap();
+            explain
+                .shards
+                .iter()
+                .filter_map(|(_, s)| s.engine.as_ref())
+                .map(|e| e.rerank_budget)
+                .collect()
+        }
+
+        /// An index created under a contract builds and reranks with it,
+        /// records it, and runs under it again after either reopen.
+        #[tokio::test]
+        async fn a_created_index_runs_under_its_contract_through_both_reopens() {
+            let dir = TempDir::new().unwrap();
+            let mut c = skeg_vector::contract::IndexContract::legacy_cosine(TQ2, 100);
+            c.rerank.mult = 3;
+            c.rerank.floor = 1;
+            c.graph.l_build = 20;
+            let shards = ShardSet::open(dir.path(), 1).unwrap();
+            shards
+                .vindex_create_scoped_with_contract("docs", 8, c)
+                .await
+                .unwrap();
+            for id in 0..300u64 {
+                let v: Vec<f32> = (0..8).map(|d| ((id * 31 + d) % 17) as f32 - 8.0).collect();
+                shards.vset("docs", id, v, 0, None, None).await.unwrap();
+            }
+            shards.vindex_consolidate("docs").await.unwrap();
+            assert_eq!(rerank_budgets(&shards).await, vec![12], "at the create");
+            assert_eq!(
+                read_registry(&dir.path().join("shard-0")).unwrap()[0].contract,
+                Some(c)
+            );
+            shards.shutdown().await.unwrap();
+
+            let shards = ShardSet::open(dir.path(), 1).unwrap();
+            assert_eq!(rerank_budgets(&shards).await, vec![12], "after the open");
+            assert!(shards.control_handle().evict(0, "docs").await.unwrap());
+            assert_eq!(
+                rerank_budgets(&shards).await,
+                vec![12],
+                "after the lazy reopen"
+            );
+            shards.shutdown().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_create_under_a_contract_that_does_not_match_is_refused() {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 1).unwrap();
+            let mut c = skeg_vector::contract::IndexContract::legacy_cosine(TQ2, 100);
+            c.graph.degree = 32;
+            let err = shards
+                .vindex_create_scoped_with_contract("docs", 8, c)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("degree"), "{err}");
+            assert!(
+                read_registry(&dir.path().join("shard-0"))
+                    .unwrap()
+                    .is_empty()
+            );
+            let made: Vec<_> = std::fs::read_dir(dir.path().join("shard-0"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .filter(|n| n.to_string_lossy().starts_with("vindex-"))
+                .collect();
+            assert!(
+                made.is_empty(),
+                "refused before any shard made it: {made:?}"
             );
             shards.shutdown().await.unwrap();
         }

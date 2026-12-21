@@ -2257,17 +2257,26 @@ async fn skeg_vindex_create(args: &[Bytes], shards: &ShardSet, tenant: TenantId)
     // `scoped` came out of `scope_vindex_or_reject`, which refused the
     // separator in the raw name and then wrote the prefix itself, so this is
     // the pre-scoped door rather than the raw one.
-    match shards
-        .vindex_create_scoped_with_l(
-            &scoped,
-            spec.dim,
-            spec.kind,
-            spec.backend,
-            spec.persistence,
-            spec.l_search,
-        )
-        .await
-    {
+    let created = match spec.contract() {
+        Some(contract) => {
+            shards
+                .vindex_create_scoped_with_contract(&scoped, spec.dim, contract)
+                .await
+        }
+        None => {
+            shards
+                .vindex_create_scoped_with_l(
+                    &scoped,
+                    spec.dim,
+                    spec.kind,
+                    spec.backend,
+                    spec.persistence,
+                    spec.l_search,
+                )
+                .await
+        }
+    };
+    match created {
         Ok(()) => Frame::ok(),
         // Two IFNOTEXISTS creates racing: the loser sees the typed refusal
         // and asks the same question the winner would have answered.

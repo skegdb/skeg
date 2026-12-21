@@ -428,6 +428,7 @@ impl ShardSet {
             persistence: Persistence::Durable,
             l_search: super::VAMANA_L_SEARCH,
             generation: IndexGeneration::new(generation),
+            contract: None,
         };
         done(self.call(shard, req).await?)
     }
@@ -463,6 +464,7 @@ impl ShardSet {
             Persistence::Durable,
             l_search,
             Some(IndexGeneration::new(generation)),
+            None,
         )
         .await
     }
