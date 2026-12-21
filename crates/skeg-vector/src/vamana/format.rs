@@ -46,7 +46,7 @@ pub(super) fn read_tier_cache(
     path: &Path,
     n: u32,
     dim: usize,
-    tier_tag: u8,
+    tier_tag: u32,
     src_len: u64,
     src_mtime: u64,
 ) -> Option<Vec<u8>> {
@@ -60,7 +60,7 @@ pub(super) fn read_tier_cache(
     if read_u32(&buf, 8) != n || read_u32(&buf, 12) as usize != dim {
         return None;
     }
-    if read_u32(&buf, 16) != u32::from(tier_tag) {
+    if read_u32(&buf, 16) != tier_tag {
         return None;
     }
     let len = u64::from_le_bytes(buf.get(20..28)?.try_into().ok()?);
@@ -79,7 +79,7 @@ pub(super) fn write_tier_cache(
     path: &Path,
     n: u32,
     dim: usize,
-    tier_tag: u8,
+    tier_tag: u32,
     src_len: u64,
     src_mtime: u64,
     body: &[u8],
@@ -93,7 +93,7 @@ pub(super) fn write_tier_cache(
     out.extend_from_slice(&TIER_CACHE_VERSION.to_le_bytes());
     out.extend_from_slice(&n.to_le_bytes());
     out.extend_from_slice(&(dim as u32).to_le_bytes());
-    out.extend_from_slice(&u32::from(tier_tag).to_le_bytes());
+    out.extend_from_slice(&tier_tag.to_le_bytes());
     out.extend_from_slice(&src_len.to_le_bytes());
     out.extend_from_slice(&src_mtime.to_le_bytes());
     out.extend_from_slice(body);
