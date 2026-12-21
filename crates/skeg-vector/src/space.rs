@@ -67,6 +67,18 @@ impl Space {
         }
     }
 
+    /// How well `v` belongs to the cell around `centroid`: higher is better.
+    /// For dot it orders cells by L2 distance, `|v|^2` dropped: by inner
+    /// product the longest centroid would take almost every row.
+    #[inline]
+    #[must_use]
+    pub(crate) fn cell_affinity(self, v: &[f32], centroid: &[f32]) -> f32 {
+        match self {
+            Self::Cosine => cosine_f32(v, centroid),
+            Self::Dot => dot_f32(v, centroid) - 0.5 * dot_f32(centroid, centroid),
+        }
+    }
+
     /// What [`similarity_normed`](Self::similarity_normed) needs to know
     /// about `a`, computed once for many comparisons.
     #[inline]
