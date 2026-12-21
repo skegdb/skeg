@@ -4573,7 +4573,7 @@ impl DiskVamanaIndex {
         }
         if contract.search.l as usize != self.l_search {
             return refuse(format!(
-                "the contract names L {}, the index walks with {}",
+                "the contract names L {}, the index's graph header carries {}",
                 contract.search.l, self.l_search
             ));
         }
