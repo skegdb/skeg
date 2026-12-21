@@ -2282,6 +2282,13 @@ async fn skeg_vindex_create(args: &[Bytes], shards: &ShardSet, tenant: TenantId)
     if let Err(e) = spec.contract().map_or(Ok(()), |c| c.supported()) {
         return Frame::Error(format!("ERR SKEG.VINDEX.CREATE {e}"));
     }
+    // A flat index scans in cosine; another metric needs a graph index.
+    if spec.graph.is_none() && spec.space != Space::Cosine {
+        return Frame::Error(format!(
+            "ERR SKEG.VINDEX.CREATE METRIC {} needs BACKEND disk",
+            spec.space.name()
+        ));
+    }
     // IFNOTEXISTS: the idempotence is decided here, on the server, against
     // the index's effective configuration, because on a client it would be
     // a race between an INFO and a CREATE. Identical is a no-op; divergent
@@ -7360,6 +7367,18 @@ mod tests {
         .await;
         assert!(ok(&again), "{again:?}");
 
+        // METRIC dot builds its graph in dot.
+        let dot = skeg_vindex_create(
+            &args(&["dotted", "8", "BACKEND", "disk", "METRIC", "dot"]),
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(ok(&dot), "{dot:?}");
+        let info = info_map(&skeg_vindex_info(b"dotted", &shards, tenant).await);
+        assert_eq!(text(&info["metric"]), "dot");
+        assert_eq!(text(&info["graph_space"]), "dot");
+
         // A flat index has a metric and no graph.
         let flat = skeg_vindex_create(
             &args(&[
@@ -7434,6 +7453,27 @@ mod tests {
                 "KIND twice",
                 vec!["docs", "4", "KIND", "tq2", "KIND", "tq4", "BACKEND", "disk"],
                 "twice",
+            ),
+            (
+                "METRIC dot on a flat index",
+                vec![
+                    "docs",
+                    "4",
+                    "BACKEND",
+                    "flat",
+                    "PERSISTENCE",
+                    "ephemeral",
+                    "METRIC",
+                    "dot",
+                ],
+                "BACKEND disk",
+            ),
+            (
+                "METRIC dot with a code dot is not served on",
+                vec![
+                    "docs", "8", "KIND", "int8", "BACKEND", "disk", "METRIC", "dot",
+                ],
+                "under dot",
             ),
             (
                 "a metric this build does not serve",

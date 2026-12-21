@@ -427,8 +427,13 @@ indexes. It sets the search list length used when `SKEG.VSEARCH` passes
 `METRIC` is the space results are scored in. `GRAPH` is the kind of graph a
 disk index walks, and `GRAPHSPACE` the space that graph is built in; without
 it the graph uses the index's `METRIC`. `GRAPH` and `GRAPHSPACE` apply to disk
-indexes. This build serves `METRIC cosine`, `GRAPH vamana` and `GRAPHSPACE
-cosine`, which are also the defaults.
+indexes. This build serves `GRAPH vamana` and two metrics:
+
+- `cosine`, the default: scores lie in `[-1, 1]` and a vector's norm does
+  not change its rank;
+- `dot`: the score is the raw inner product, higher is closer and unbounded.
+  It needs `BACKEND disk` and `KIND tq2` or `tq4`, and its graph is built in
+  `dot`.
 
 What a create does not name comes from the template it names with
 `TEMPLATE`, else from the server's `index_defaults`; see

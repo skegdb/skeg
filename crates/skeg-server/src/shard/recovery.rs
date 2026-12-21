@@ -350,12 +350,15 @@ pub(super) fn recover_vindexes(
             }
             None => None,
         };
-        let open_index = if read_only {
-            DiskVamanaIndex::open_with_tier_full_read_only
-        } else {
-            DiskVamanaIndex::open_with_tier_full
-        };
-        let mut idx = open_index(&vdir, open_tier, mmap_tier, mmap_graph).map_err(|e| {
+        let mut idx = open_disk(
+            &vdir,
+            entry.contract.as_ref(),
+            open_tier,
+            mmap_tier,
+            mmap_graph,
+            read_only,
+        )
+        .map_err(|e| {
             std::io::Error::new(
                 e.kind(),
                 format!(
@@ -496,12 +499,16 @@ pub(super) async fn get_or_reopen(
     // Serve mode reopens read-only: the writable open would create the
     // tier cache and remove incomplete runs under a server that promised
     // to write nothing.
+    let recorded = registry.contract;
     let opened = tokio::task::spawn_blocking(move || {
-        if read_only {
-            DiskVamanaIndex::open_with_tier_full_read_only(&vdir, open_tier, mmap_tier, mmap_graph)
-        } else {
-            DiskVamanaIndex::open_with_tier_full(&vdir, open_tier, mmap_tier, mmap_graph)
-        }
+        open_disk(
+            &vdir,
+            recorded.as_ref(),
+            open_tier,
+            mmap_tier,
+            mmap_graph,
+            read_only,
+        )
     })
     .await;
     let mut idx = match opened {
@@ -561,5 +568,34 @@ pub(super) fn warn_code_fallbacks(idx: &DiskVamanaIndex, name: &str) {
         tracing::warn!(
             "vindex '{name}': the tier cache of {segments} segment(s) could not be written or mapped; their TurboQuant codes are on the heap"
         );
+    }
+}
+
+/// Open the disk index at `vdir`: under its recorded contract when the
+/// registry holds one, so its codes are built in the contract's space; as
+/// cosine with `tier` otherwise, the way stores without contracts were
+/// written.
+pub(super) fn open_disk(
+    vdir: &Path,
+    recorded: Option<&skeg_vector::contract::IndexContract>,
+    tier: QuantKind,
+    mmap_tier: bool,
+    mmap_graph: bool,
+    read_only: bool,
+) -> std::io::Result<DiskVamanaIndex> {
+    match recorded {
+        Some(c) => DiskVamanaIndex::open_with_contract(
+            vdir,
+            c,
+            skeg_vector::Placement {
+                mmap_tier,
+                mmap_graph,
+            },
+            read_only,
+        ),
+        None if read_only => {
+            DiskVamanaIndex::open_with_tier_full_read_only(vdir, tier, mmap_tier, mmap_graph)
+        }
+        None => DiskVamanaIndex::open_with_tier_full(vdir, tier, mmap_tier, mmap_graph),
     }
 }

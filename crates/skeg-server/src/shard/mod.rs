@@ -13896,6 +13896,83 @@ mod tests {
             shards.shutdown().await.unwrap();
         }
 
+        /// A dot index answers with raw inner products, and keeps doing so
+        /// once the shard reopens it from its registry and after an evict.
+        #[tokio::test]
+        async fn a_dot_index_stays_dot_through_both_reopens() {
+            let dir = TempDir::new().unwrap();
+            let c = skeg_vector::contract::IndexContract::with_defaults(
+                skeg_vector::Space::Dot,
+                skeg_vector::contract::GraphKind::Vamana,
+                skeg_vector::Space::Dot,
+                TQ2,
+                100,
+            );
+            let row = |id: u64| -> Vec<f32> {
+                let scale = 1.0 + (id % 13) as f32;
+                (0..16)
+                    .map(|d| (((id * 31 + d) % 17) as f32 / 17.0 + 0.5) * scale)
+                    .collect()
+            };
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            shards
+                .vindex_create_scoped_with_contract("docs", 16, c)
+                .await
+                .unwrap();
+            for id in 0..400u64 {
+                shards
+                    .vset("docs", id, row(id), 0, None, None)
+                    .await
+                    .unwrap();
+            }
+            shards.vindex_consolidate("docs").await.unwrap();
+            let q = row(7);
+            let mut exact: Vec<(f32, u64)> = (0..400u64)
+                .map(|id| (skeg_vector::Space::Dot.similarity(&q, &row(id)), id))
+                .collect();
+            exact.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            let check = |answer: PayloadAnswer, when: &str| {
+                let hits: Vec<(u64, f32)> = answer.iter().map(|h| (h.0, h.1)).collect();
+                assert_eq!(hits.len(), 5, "{when}");
+                for (id, score) in &hits {
+                    assert_eq!(
+                        *score,
+                        skeg_vector::Space::Dot.similarity(&q, &row(*id)),
+                        "{when}"
+                    );
+                }
+                assert_eq!(hits[0].1, exact[0].0, "{when}: the best row first");
+            };
+            check(
+                shards
+                    .vsearch("docs", q.clone(), 5, 0, 0, false, None)
+                    .await
+                    .unwrap(),
+                "at the create",
+            );
+            shards.shutdown().await.unwrap();
+
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            check(
+                shards
+                    .vsearch("docs", q.clone(), 5, 0, 0, false, None)
+                    .await
+                    .unwrap(),
+                "after the open",
+            );
+            for shard in 0..2 {
+                shards.control_handle().evict(shard, "docs").await.unwrap();
+            }
+            check(
+                shards
+                    .vsearch("docs", q.clone(), 5, 0, 0, false, None)
+                    .await
+                    .unwrap(),
+                "after the lazy reopen",
+            );
+            shards.shutdown().await.unwrap();
+        }
+
         #[tokio::test]
         async fn a_create_under_a_contract_that_does_not_match_is_refused() {
             let dir = TempDir::new().unwrap();
