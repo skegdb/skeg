@@ -2039,9 +2039,14 @@ fn open_segment(
     };
     let (src_len, src_mtime) = fingerprint(src_meta.as_ref());
     let tier_tag = u32::from(tier.to_wire().unwrap_or(0)) | space.code_cache_tag();
+    // Under dot a 2- or 4-bit code holds each row minus the segment's mean
+    // (see `build_turboquant_residual_streaming`); the cache, bound to the
+    // space by its tag, keeps the mean and is read back the same way.
+    let residual = space == Space::Dot && matches!(tier, QuantKind::TurboQuant { bits: 2 | 4 });
     let cached = if let QuantKind::TurboQuant { bits } = tier {
         read_tier_cache(&cache_path, n, dim, tier_tag, src_len, src_mtime)
             .and_then(|body| QuantizedVectors::from_tier_payload(&body, dim, bits, n_usize))
+            .map(|q| if residual { q.residual_of_mean() } else { q })
     } else {
         None
     };
@@ -2053,6 +2058,11 @@ fn open_segment(
             QuantKind::Int8 => QuantizedVectors::build_int8_streaming(n_usize, dim, read_rows)?,
             QuantKind::Pq { m, k } => {
                 QuantizedVectors::build_pq_streaming(n_usize, dim, m, k, read_rows)?
+            }
+            QuantKind::TurboQuant { bits } if residual => {
+                QuantizedVectors::build_turboquant_residual_streaming(
+                    n_usize, dim, bits, read_rows,
+                )?
             }
             QuantKind::TurboQuant { bits } => {
                 QuantizedVectors::build_turboquant_streaming(n_usize, dim, bits, read_rows)?

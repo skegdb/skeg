@@ -82,6 +82,14 @@ const TQ_PROXY_SCALE: f32 = 1e7;
 /// index, whose estimate is the row's norm times a cosine; `214 * 1e7`
 /// still fits an i32.
 const TQ_PROXY_CLAMP: f32 = 214.0;
+/// An i32 that sorts as `x` does, over the whole f32 range: the proxy of a
+/// residual code, whose estimate is as large as the rows are.
+#[inline]
+fn order_key(x: f32) -> i32 {
+    let bits = x.to_bits().cast_signed();
+    bits ^ ((bits >> 31).cast_unsigned() >> 1).cast_signed()
+}
+
 /// Default rotation seed for production `TurboQuant` tier. Fixed: an algorithm
 /// change would require a version bump. The rotation is deterministic from `(dim, bits, TQ_ROTATION_SEED)`.
 const TQ_ROTATION_SEED: u64 = 0xC0DE_BEEF;
@@ -368,6 +376,9 @@ pub enum QueryCode {
         /// `SKEG_TQ_QI8=0` restores the f32 widening path). Gated on real
         /// mxbai embeddings: recall@10 0.9968 -> 0.9970.
         q_i8: Option<(Vec<i8>, f32)>,
+        /// Added to every estimate after the per-vector scale: the unit
+        /// query times the segment's center for a residual code, else zero.
+        offset: f32,
     },
     /// `TurboQuant` 1-bit symmetric query: the rotated unit query reduced to its
     /// sign bits (`dim.div_ceil(8)` bytes, same LSB-first packing as the stored
@@ -770,6 +781,11 @@ pub struct Tq1Aniso {
     /// centering on the RAW distribution, where the mean is meaningful - unlike
     /// the post-rotation shift). Decoupled from `shift/inv_scale`.
     center: Vec<f32>,
+    /// With a center, the inner-product reading of it: the codes hold the
+    /// row minus the center, the query is not centered, and its product with
+    /// the center is added back, so the proxy estimates the unit query times
+    /// the whole row. Set by the dot space; never cached, the space restores it.
+    residual: bool,
 }
 
 impl Tq1Aniso {
@@ -789,6 +805,7 @@ impl Tq1Aniso {
             shift,
             inv_scale,
             center,
+            residual: false,
         }
     }
 
@@ -865,6 +882,7 @@ fn calibrate_tq1(sample: &[f32], n_rows: usize, dim: usize) -> Tq1Aniso {
         shift,
         inv_scale,
         center: Vec::new(),
+        residual: false,
     }
 }
 
@@ -1349,6 +1367,68 @@ impl QuantizedVectors {
         n: usize,
         dim: usize,
         bits: u8,
+        for_each_row: impl FnMut(&mut dyn FnMut(&[f32])) -> std::io::Result<()>,
+    ) -> std::io::Result<Self> {
+        Self::build_turboquant_streaming_from(n, dim, bits, Tq1Aniso::default(), for_each_row)
+    }
+
+    /// A 2- or 4-bit `TurboQuant` tier of residuals, for the dot space: the
+    /// rows are read twice, first for their exact mean, then to encode each
+    /// row minus that mean. The proxy then estimates the unit query times the
+    /// whole row (see [`Tq1Aniso`]'s residual reading), with the bits spent on
+    /// what tells the rows apart rather than on the direction they share.
+    ///
+    /// # Errors
+    /// The row source's error.
+    ///
+    /// # Panics
+    /// As [`build_turboquant_streaming`](Self::build_turboquant_streaming), and
+    /// for `bits == 1`, whose codes carry no residual reading.
+    pub fn build_turboquant_residual_streaming(
+        n: usize,
+        dim: usize,
+        bits: u8,
+        mut for_each_row: impl FnMut(&mut dyn FnMut(&[f32])) -> std::io::Result<()>,
+    ) -> std::io::Result<Self> {
+        assert!(matches!(bits, 2 | 4), "a residual code is 2- or 4-bit");
+        let mut sum = vec![0.0f64; dim];
+        let mut rows = 0usize;
+        for_each_row(&mut |row| {
+            for (s, &x) in sum.iter_mut().zip(row) {
+                *s += f64::from(x);
+            }
+            rows += 1;
+        })?;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        let center = sum
+            .iter()
+            .map(|&s| (s / rows.max(1) as f64) as f32)
+            .collect();
+        let aniso = Tq1Aniso {
+            center,
+            residual: true,
+            ..Tq1Aniso::default()
+        };
+        Self::build_turboquant_streaming_from(n, dim, bits, aniso, for_each_row)
+    }
+
+    /// Mark a restored residual tier as such: the cache holds its center, the
+    /// space says how it is read.
+    #[must_use]
+    pub fn residual_of_mean(mut self) -> Self {
+        if let QuantRepr::TurboQuant { aniso, .. } = &mut self.repr
+            && aniso.has_center()
+        {
+            aniso.residual = true;
+        }
+        self
+    }
+
+    fn build_turboquant_streaming_from(
+        n: usize,
+        dim: usize,
+        bits: u8,
+        seed: Tq1Aniso,
         mut for_each_row: impl FnMut(&mut dyn FnMut(&[f32])) -> std::io::Result<()>,
     ) -> std::io::Result<Self> {
         assert!(dim > 0, "dim must be positive");
@@ -1384,7 +1464,7 @@ impl QuantizedVectors {
                     i8_scale,
                     bits,
                     code_bytes,
-                    aniso: Tq1Aniso::default(),
+                    aniso: seed,
                 },
             });
         }
@@ -1458,7 +1538,7 @@ impl QuantizedVectors {
             // all cores; output stays in row order. Bounded extra RAM = one chunk
             // of f32 rows. This is the serve-open hot path at 500k+.
             const TQ_PAR_CHUNK_ROWS: usize = 8192;
-            let identity = Tq1Aniso::default();
+            let identity = seed;
             let mut buf: Vec<f32> = Vec::with_capacity(TQ_PAR_CHUNK_ROWS * dim);
             let flush = |buf: &[f32], codes_buf: &mut Vec<u8>, scales: &mut Vec<f32>| {
                 let rows = buf.len() / dim;
@@ -1959,7 +2039,13 @@ impl QuantizedVectors {
                 ..
             } => {
                 let mut unit = vec![0.0f32; self.dim];
-                if aniso.has_center() {
+                let mut offset = 0.0f32;
+                if aniso.residual {
+                    // Residual reading: the unit query as it is, and its
+                    // product with the center, added back per estimate.
+                    normalize_into(query, &mut unit);
+                    offset = unit.iter().zip(&aniso.center).map(|(u, m)| u * m).sum();
+                } else if aniso.has_center() {
                     // Raw-space centering: subtract mu from the raw query, THEN
                     // normalize (mirrors encode).
                     for ((u, &x), &m) in unit.iter_mut().zip(query.iter()).zip(aniso.center.iter())
@@ -2032,6 +2118,7 @@ impl QuantizedVectors {
                             q_sum,
                             qm,
                             q_i8,
+                            offset,
                         }
                     }
                     Tq1ProxyMode::BitPlane => {
@@ -2113,6 +2200,7 @@ impl QuantizedVectors {
                     i8_scale,
                     bits,
                     code_bytes,
+                    aniso,
                     ..
                 },
                 QueryCode::TurboQuant {
@@ -2120,6 +2208,7 @@ impl QuantizedVectors {
                     q_sum,
                     qm,
                     q_i8,
+                    offset,
                 },
             ) => {
                 // Asymmetric inner product: for each coord, multiply the
@@ -2168,7 +2257,10 @@ impl QuantizedVectors {
                 };
                 // `qm` is the anisotropy shift correction (0 without it, so the
                 // legacy path is unchanged); E_hat = acc - qm.
-                let ip = scales[row] * (acc - qm);
+                let ip = scales[row] * (acc - qm) + offset;
+                if aniso.residual {
+                    return order_key(ip);
+                }
                 // Greater inner product = closer, clamped to the range the
                 // i32 contract holds: see `TQ_PROXY_CLAMP`.
                 (ip.clamp(-TQ_PROXY_CLAMP, TQ_PROXY_CLAMP) * TQ_PROXY_SCALE) as i32
@@ -2471,6 +2563,131 @@ mod tests {
         let lo = unit_rows(4, 384);
         let q2 = QuantizedVectors::build(&lo, 384, QuantKind::TurboQuant { bits: 2 });
         assert_eq!(q2.tq1_proxy_mode(), None);
+    }
+
+    /// Rows in a narrow cone, as a dot-trained model writes them: one shared
+    /// direction, a small residual, and a norm that varies. A code of the
+    /// whole row spends its bits on the shared direction; a code of the row
+    /// minus the mean spends them on the residual that ranks the rows.
+    fn cone(n: usize, dim: usize, seed: u64) -> Vec<f32> {
+        let mut st = seed | 1;
+        let mut next = || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            (st >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let shared: Vec<f32> = (0..dim).map(|_| next()).collect();
+        let mut out = Vec::with_capacity(n * dim);
+        for _ in 0..n {
+            let scale = 1.0 + 4.0 * (next() + 0.5);
+            out.extend(shared.iter().map(|&m| (m * 8.0 + next() * 0.6) * scale));
+        }
+        out
+    }
+
+    /// Recall@10 of ranking by the proxy against the exact inner product.
+    fn proxy_recall(q: &QuantizedVectors, data: &[f32], queries: &[f32], dim: usize) -> f32 {
+        let n = data.len() / dim;
+        let nq = queries.len() / dim;
+        let mut hit = 0usize;
+        for qi in queries.chunks_exact(dim) {
+            let dot = |r: usize| -> f32 {
+                qi.iter()
+                    .zip(&data[r * dim..(r + 1) * dim])
+                    .map(|(a, b)| a * b)
+                    .sum()
+            };
+            let mut exact: Vec<usize> = (0..n).collect();
+            exact.sort_by(|&a, &b| dot(b).total_cmp(&dot(a)));
+            let code = q.quantize_query(qi);
+            let mut by_proxy: Vec<usize> = (0..n).collect();
+            by_proxy.sort_by_key(|&r| std::cmp::Reverse(q.proxy(r, &code)));
+            hit += by_proxy[..10]
+                .iter()
+                .filter(|r| exact[..10].contains(r))
+                .count();
+        }
+        hit as f32 / (nq * 10) as f32
+    }
+
+    #[test]
+    fn a_residual_code_ranks_a_narrow_cone_by_its_inner_product() {
+        let (n, dim) = (2000, 128);
+        let data = cone(n, dim, 7);
+        let queries = cone(30, dim, 7);
+        let rows = |emit: &mut dyn FnMut(&[f32])| -> std::io::Result<()> {
+            data.chunks_exact(dim).for_each(&mut *emit);
+            Ok(())
+        };
+        for bits in [2u8, 4] {
+            let whole = QuantizedVectors::build_turboquant_streaming(n, dim, bits, rows).unwrap();
+            let residual =
+                QuantizedVectors::build_turboquant_residual_streaming(n, dim, bits, rows).unwrap();
+            let (w, r) = (
+                proxy_recall(&whole, &data, &queries, dim),
+                proxy_recall(&residual, &data, &queries, dim),
+            );
+            assert!(r >= 0.85, "tq{bits}: residual {r}, whole {w}");
+            // Two bits are where the shared direction eats the code; four
+            // have room for both, so there the residual only must not lose.
+            let gain = if bits == 2 { 0.1 } else { -0.01 };
+            assert!(r > w + gain, "tq{bits}: residual {r}, whole {w}");
+            // The cache carries the mean, and the residual reading with it.
+            let back = QuantizedVectors::from_tier_payload(
+                &residual.tier_payload().unwrap(),
+                dim,
+                bits,
+                n,
+            )
+            .unwrap()
+            .residual_of_mean();
+            let code = residual.quantize_query(&queries[..dim]);
+            let code_back = back.quantize_query(&queries[..dim]);
+            for row in 0..n {
+                assert_eq!(residual.proxy(row, &code), back.proxy(row, &code_back));
+            }
+        }
+    }
+
+    /// A dot index keeps rows as they come, so the estimate must follow the
+    /// unit query times the row at any norm, the center's share included.
+    #[test]
+    fn a_residual_estimate_is_the_inner_product_at_any_norm() {
+        let (n, dim) = (500, 128);
+        for scale in [1e-3f32, 1.0, 1e3] {
+            let data: Vec<f32> = cone(n, dim, 7).iter().map(|x| x * scale).collect();
+            let q = QuantizedVectors::build_turboquant_residual_streaming(n, dim, 4, |emit| {
+                data.chunks_exact(dim).for_each(&mut *emit);
+                Ok(())
+            })
+            .unwrap();
+            for sign in [1.0f32, -1.0] {
+                let query: Vec<f32> = data[..dim].iter().map(|x| x * sign).collect();
+                let norm = query.iter().map(|x| x * x).sum::<f32>().sqrt();
+                let code = q.quantize_query(&query);
+                for (row, v) in data.chunks_exact(dim).enumerate() {
+                    let exact = query.iter().zip(v).map(|(a, b)| a * b).sum::<f32>() / norm;
+                    let got = from_order_key(q.proxy(row, &code));
+                    assert!(
+                        (got - exact).abs() <= 0.02 * exact.abs(),
+                        "scale {scale} sign {sign} row {row}: {got}, exact {exact}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn order_keys_sort_as_their_floats() {
+        let xs = [f32::MIN, -1e3, -1.0, -1e-9, 0.0, 1e-9, 1.0, 1e3, f32::MAX];
+        assert!(xs.windows(2).all(|w| order_key(w[0]) < order_key(w[1])));
+        assert!(xs.iter().all(|&x| from_order_key(order_key(x)) == x));
+    }
+
+    /// The float an [`order_key`] was made from: the mapping undoes itself.
+    fn from_order_key(key: i32) -> f32 {
+        f32::from_bits(order_key(f32::from_bits(key as u32)) as u32)
     }
 
     #[test]

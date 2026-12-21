@@ -194,14 +194,44 @@ mod dot {
         )
     }
 
+    /// A row in a cone as narrow as some dot-trained models': one direction
+    /// all rows share, and a residual a tenth of it that ranks them.
+    fn narrow(seed: u64) -> Vec<f32> {
+        wide(0xC0FFEE)
+            .iter()
+            .zip(wide(seed))
+            .map(|(shared, own)| shared + 0.1 * own)
+            .collect()
+    }
+
+    /// No direction shared: a query of a model that encodes queries apart
+    /// from rows, so the rows' residuals alone decide its ranking.
+    fn wide(seed: u64) -> Vec<f32> {
+        (0..4)
+            .flat_map(|part| super::row(seed * 4 + part))
+            .collect()
+    }
+
+    /// The contract with a rerank too short to repair a code's ranking.
+    fn short_rerank() -> IndexContract {
+        let mut c = contract();
+        c.rerank.mult = 2;
+        c.rerank.floor = 1;
+        c
+    }
+
     fn folded(dir: &std::path::Path) -> DiskVamanaIndex {
-        let mut idx = DiskVamanaIndex::create_empty_with_contract(
-            dir,
-            DIM,
-            &contract(),
-            Placement::default(),
-        )
-        .unwrap();
+        folded_with(dir, &contract(), row)
+    }
+
+    fn folded_with(
+        dir: &std::path::Path,
+        contract: &IndexContract,
+        row: fn(u64) -> Vec<f32>,
+    ) -> DiskVamanaIndex {
+        let mut idx =
+            DiskVamanaIndex::create_empty_with_contract(dir, DIM, contract, Placement::default())
+                .unwrap();
         idx.set_auto_flush(false);
         for id in 0..N {
             idx.insert(id, &row(id)).unwrap();
@@ -215,11 +245,21 @@ mod dot {
     /// Recall@10 against the exact inner-product top-10, and every score the
     /// raw inner product of the stored row.
     fn recall(idx: &DiskVamanaIndex) -> f32 {
-        let queries: Vec<Vec<f32>> = (0..40).map(|q| row(1_000_000 + q)).collect();
+        recall_with(idx, row, row)
+    }
+
+    fn recall_with(
+        idx: &DiskVamanaIndex,
+        row: fn(u64) -> Vec<f32>,
+        query: fn(u64) -> Vec<f32>,
+    ) -> f32 {
+        let queries: Vec<Vec<f32>> = (0..40).map(|q| query(1_000_000 + q)).collect();
+        let rows: Vec<Vec<f32>> = (0..N).map(row).collect();
         let mut hit = 0usize;
         for q in &queries {
             let mut exact: Vec<(f32, u64)> = (0..N)
-                .map(|id| (Space::Dot.similarity(q, &row(id)), id))
+                .zip(&rows)
+                .map(|(id, v)| (Space::Dot.similarity(q, v), id))
                 .collect();
             exact.sort_by(|a, b| b.0.total_cmp(&a.0));
             let got = idx.search(q, 10).unwrap();
@@ -249,6 +289,28 @@ mod dot {
         )
         .unwrap();
         assert_eq!(recall(&idx), before);
+    }
+
+    /// In a narrow cone a code of the whole row spends its two bits on the
+    /// direction every row shares; the dot space codes each row minus the
+    /// segment's mean, at the build and when the cache is read back.
+    #[test]
+    fn a_narrow_cone_is_ranked_by_its_residual() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let idx = folded_with(tmp.path(), &short_rerank(), narrow);
+        let built = recall_with(&idx, narrow, wide);
+        assert!(built >= 0.6, "narrow cone recall@10 {built}");
+        drop(idx);
+        for open in ["first", "from the cache"] {
+            let idx = DiskVamanaIndex::open_with_contract(
+                tmp.path(),
+                &short_rerank(),
+                Placement::default(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(recall_with(&idx, narrow, wide), built, "{open} reopen");
+        }
     }
 
     /// The codes a dot index caches are not the codes a cosine open would
