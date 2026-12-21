@@ -22,6 +22,9 @@ use skeg_vector::{QuantKind, Space};
 pub struct IndexBase {
     pub space: Space,
     pub graph: GraphKind,
+    /// The space the graph is built in, where the file names one for this
+    /// `space`; without it the graph follows the index's.
+    pub graph_space: Option<Space>,
     pub code: QuantKind,
     pub degree: u32,
     pub l_build: u32,
@@ -123,9 +126,17 @@ fn base(path: &str, t: &Value) -> Result<IndexBase, String> {
         .map(|(_, k)| *k)
         .find(|k| k.wire_name() == Some(code_name))
         .ok_or_else(|| format!("{path}.code: not served by this build"))?;
+    let graph_space = match t["graph"]["space"].as_str() {
+        None => None,
+        Some(name) => Some(
+            Space::from_name(name)
+                .ok_or_else(|| format!("{path}.graph.space: not served by this build"))?,
+        ),
+    };
     Ok(IndexBase {
         space,
         graph,
+        graph_space,
         code,
         degree: uint(&format!("{path}.graph.degree"), &t["graph"]["degree"])?,
         l_build: uint(&format!("{path}.graph.l_build"), &t["graph"]["l_build"])?,
@@ -185,6 +196,31 @@ mod tests {
         assert_eq!((t.code, t.l, t.rerank.mult), (QuantKind::Int8, 33, 3));
         let err = s.base(Some("large")).unwrap_err();
         assert!(err.contains("large") && err.contains("small"), "{err}");
+    }
+
+    /// A graph space is chosen for a metric: it holds for the table that sets
+    /// both and for those over it, until one sets the metric again.
+    #[test]
+    fn a_graph_space_holds_until_the_metric_is_set_again() {
+        let s = checked(
+            r#"{"space":{"type":"dot"},"graph":{"space":"cosine"}}"#,
+            r#"{"same":{"search":{"l":33}},
+                "again":{"space":{"type":"dot"}},
+                "both":{"space":{"type":"dot"},"graph":{"space":"dot"}},
+                "graph":{"graph":{"space":"dot"}}}"#,
+        )
+        .unwrap();
+        let of = |t: Option<&str>| {
+            let b = s.base(t).unwrap();
+            (b.space, b.graph_space)
+        };
+        assert_eq!(of(None), (Space::Dot, Some(Space::Cosine)));
+        assert_eq!(of(Some("same")), (Space::Dot, Some(Space::Cosine)));
+        assert_eq!(of(Some("again")), (Space::Dot, None));
+        assert_eq!(of(Some("both")), (Space::Dot, Some(Space::Dot)));
+        assert_eq!(of(Some("graph")), (Space::Dot, Some(Space::Dot)));
+        let err = checked(r#"{"graph":{"space":"l3"}}"#, "{}").unwrap_err();
+        assert!(err.contains("index_defaults.graph.space"), "{err}");
     }
 
     #[test]

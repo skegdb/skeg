@@ -13900,11 +13900,21 @@ mod tests {
         /// once the shard reopens it from its registry and after an evict.
         #[tokio::test]
         async fn a_dot_index_stays_dot_through_both_reopens() {
+            stays_dot_through_both_reopens(skeg_vector::Space::Dot).await;
+        }
+
+        /// The same over a cosine graph, whose files say nothing of dot.
+        #[tokio::test]
+        async fn a_dot_index_over_a_cosine_graph_stays_dot_through_both_reopens() {
+            stays_dot_through_both_reopens(skeg_vector::Space::Cosine).await;
+        }
+
+        async fn stays_dot_through_both_reopens(graph_space: skeg_vector::Space) {
             let dir = TempDir::new().unwrap();
             let c = skeg_vector::contract::IndexContract::with_defaults(
                 skeg_vector::Space::Dot,
                 skeg_vector::contract::GraphKind::Vamana,
-                skeg_vector::Space::Dot,
+                graph_space,
                 TQ2,
                 100,
             );
@@ -13941,7 +13951,15 @@ mod tests {
                         "{when}"
                     );
                 }
-                assert_eq!(hits[0].1, exact[0].0, "{when}: the best row first");
+                assert!(
+                    hits.windows(2).all(|w| w[0].1 >= w[1].1),
+                    "{when}: {hits:?}"
+                );
+                // A cosine graph finds rows by direction, so only a dot one
+                // promises the largest inner product.
+                if graph_space == skeg_vector::Space::Dot {
+                    assert_eq!(hits[0].1, exact[0].0, "{when}: the best row first");
+                }
             };
             check(
                 shards

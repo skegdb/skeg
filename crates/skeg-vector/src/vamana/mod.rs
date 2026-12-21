@@ -3447,7 +3447,12 @@ pub struct Placement {
 pub struct DiskVamanaIndex {
     dim: usize,
     l_search: usize,
+    /// The space results are reranked, scored and merged in, from its
+    /// contract. Nothing in the index's files depends on it.
     space: Space,
+    /// The space the graph and the codes on disk are built in, and the walk
+    /// selects candidates in: `space`, unless the contract names another.
+    graph_space: Space,
     /// The width the graph builds of this index use, from its contract.
     l_build: usize,
     /// The f32 rerank budget of a search, from its contract.
@@ -4075,7 +4080,7 @@ impl DiskVamanaIndex {
             placement.mmap_tier,
             placement.mmap_graph,
             read_only,
-            contract.space,
+            contract.graph.space,
         )?;
         idx.apply_contract(contract)?;
         Ok(idx)
@@ -4108,7 +4113,7 @@ impl DiskVamanaIndex {
         mmap_tier: bool,
         mmap_graph: bool,
         read_only: bool,
-        space: Space,
+        graph_space: Space,
     ) -> io::Result<Self> {
         let opened_from_slot = current_slot(dir)?.is_some();
         // A `CURRENT` renamed by a process that died before certifying it may
@@ -4121,7 +4126,7 @@ impl DiskVamanaIndex {
             fsx::sync_dir(dir)?;
         }
         let (base, dim, l_search) =
-            open_segment(dir, tier, mmap_tier, mmap_graph, !read_only, space)?;
+            open_segment(dir, tier, mmap_tier, mmap_graph, !read_only, graph_space)?;
 
         // Reopen the durable runs. A run directory with a `run.ok` marker was
         // fully written and fsynced before the WAL was compacted past it: it
@@ -4143,7 +4148,7 @@ impl DiskVamanaIndex {
                 mmap_tier,
                 mmap_graph,
                 !read_only,
-                space,
+                graph_space,
             )?;
             if rdim != dim {
                 return Err(io::Error::new(
@@ -4215,7 +4220,8 @@ impl DiskVamanaIndex {
         let mut index = Self {
             dim,
             l_search,
-            space,
+            space: graph_space,
+            graph_space,
             l_build: DEFAULT_L_BUILD,
             rerank: DEFAULT_RERANK,
             base,
@@ -4446,7 +4452,7 @@ impl DiskVamanaIndex {
             contract.search.l as usize,
             contract.code,
             placement,
-            contract.space,
+            contract.graph.space,
         )?;
         idx.apply_contract(contract)?;
         Ok(idx)
@@ -4550,14 +4556,21 @@ impl DiskVamanaIndex {
         self.l_search
     }
 
-    /// The configuration every graph build of this index runs with.
-    pub(crate) fn build_config(&self) -> VamanaConfig {
-        disk_build_config(self.l_search, self.space, self.l_build)
+    /// Walk every query from the medoid alone, not from where earlier ones
+    /// landed, so a search depends on nothing but the index.
+    #[cfg(test)]
+    pub(crate) fn forget_entries(&mut self) {
+        self.entry_cache = None;
     }
 
-    /// Takes the build width and the rerank budget of `contract`, which
-    /// must describe this index: its space, its code and its `L`, in a
-    /// combination this build serves. The parameters are not persisted
+    /// The configuration every graph build of this index runs with.
+    pub(crate) fn build_config(&self) -> VamanaConfig {
+        disk_build_config(self.l_search, self.graph_space, self.l_build)
+    }
+
+    /// Takes the scoring space, the build width and the rerank budget of
+    /// `contract`, which must describe this index's files: its graph's
+    /// space, its code and its `L`, in a combination this build serves. The parameters are not persisted
     /// here; whoever opens the index applies its contract again.
     ///
     /// # Errors
@@ -4569,10 +4582,10 @@ impl DiskVamanaIndex {
         contract
             .supported()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        if contract.space != self.space || contract.graph.space != self.space {
+        if contract.graph.space != self.graph_space {
             return refuse(format!(
-                "the contract names space {:?} and graph space {:?}, the index is {:?}",
-                contract.space, contract.graph.space, self.space
+                "the contract names graph space {:?}, the index's graph is in {:?}",
+                contract.graph.space, self.graph_space
             ));
         }
         if contract.code != self.tier {
@@ -4587,6 +4600,7 @@ impl DiskVamanaIndex {
                 contract.search.l, self.l_search
             ));
         }
+        self.space = contract.space;
         self.l_build = contract.graph.l_build as usize;
         self.rerank = contract.rerank;
         Ok(())

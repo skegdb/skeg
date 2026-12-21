@@ -432,10 +432,14 @@ indexes. This build serves `GRAPH vamana` and two metrics:
 - `cosine`, the default: scores lie in `[-1, 1]` and a vector's norm does
   not change its rank;
 - `dot`: the score is the raw inner product, higher is closer and unbounded.
-  It needs `BACKEND disk` and `KIND tq2` or `tq4`, and its graph is built in
-  `dot`. Some models put every vector in a narrow cone, nearly the same
+  It needs `BACKEND disk`, and `KIND tq2` or `tq4` unless `GRAPHSPACE` is
+  `cosine`. Some models put every vector in a narrow cone, nearly the same
   direction for all of them (ANCE is one). For these, `tq2` loses part of
   the top results under `dot`; use `KIND tq4`.
+
+`METRIC dot GRAPHSPACE cosine` finds candidates by direction, on a cosine
+graph and its codes, and scores them by inner product. A long row that is not
+close in direction can be missed; `METRIC dot` alone looks for it.
 
 What a create does not name comes from the template it names with
 `TEMPLATE`, else from the server's `index_defaults`; see

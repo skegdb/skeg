@@ -418,6 +418,8 @@ pub fn validate_process(value: &Value) -> Result<Map<String, Value>, String> {
     Ok(effective)
 }
 
+const SPACES: &[&str] = &["cosine", "dot"];
+
 const COMPONENTS: &[(&str, &str, &str)] = &[
     ("space", "cosine", r#"{"type":"cosine@1"}"#),
     ("code", "", r#"{"type":"tq2@1"}"#),
@@ -455,10 +457,10 @@ fn component(path: &str, kind: &str, input: &Value, lower: &Value) -> Result<Val
         None => implied,
     };
     let (name, version) = requested.split_once('@').unwrap_or((requested, "1"));
-    let allowed = if kind == "code" {
-        ["tq1", "tq2", "tq4", "int8"].contains(&name)
-    } else {
-        name == *implied
+    let allowed = match kind {
+        "code" => ["tq1", "tq2", "tq4", "int8"].contains(&name),
+        "space" => SPACES.contains(&name),
+        _ => name == *implied,
     };
     if !allowed || version != "1" {
         return Err(format!(
@@ -477,6 +479,7 @@ fn component(path: &str, kind: &str, input: &Value, lower: &Value) -> Result<Val
             continue;
         }
         let rule = match (kind, param.as_str()) {
+            ("graph", "space") => Choice(SPACES),
             ("graph", "degree") => Uint(64, 64),
             ("graph", "l_build") | ("search", "l") => Uint(1, 8192),
             ("rerank", "mult" | "floor") => Uint(1, u64::from(u32::MAX)),
@@ -489,6 +492,10 @@ fn component(path: &str, kind: &str, input: &Value, lower: &Value) -> Result<Val
     Ok(output)
 }
 
+/// The component tables of `input` over those of `lower`, or over the
+/// built-in defaults. `graph.space` is present only where it was given: a
+/// table that sets `space` drops the graph space it would inherit, which was
+/// chosen for another metric.
 pub fn index_settings(
     input: Option<&Value>,
     lower: Option<&Value>,
@@ -508,10 +515,15 @@ pub fn index_settings(
         )
     });
     if let Some(input) = input {
-        for (kind, value) in input
+        let input = input
             .as_object()
-            .ok_or_else(|| format!("{path}: expected component table"))?
+            .ok_or_else(|| format!("{path}: expected component table"))?;
+        if input.contains_key("space")
+            && let Some(graph) = out["graph"].as_object_mut()
         {
+            graph.remove("space");
+        }
+        for (kind, value) in input {
             out[kind] = component(&format!("{path}.{kind}"), kind, value, &out[kind])?;
         }
     }

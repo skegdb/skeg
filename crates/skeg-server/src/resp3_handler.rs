@@ -2079,7 +2079,7 @@ fn parse_vindex_create(
             persistence: Persistence::Durable,
             l_search: Some(base.l),
             space: base.space,
-            graph: Some((base.graph, base.space)),
+            graph: Some((base.graph, base.graph_space.unwrap_or(base.space))),
             base,
             if_not_exists: false,
         });
@@ -2232,8 +2232,13 @@ fn parse_vindex_create(
     let base = settings
         .base(template.as_deref())
         .map_err(|e| Frame::Error(format!("ERR SKEG.VINDEX.CREATE {e}")))?;
-    // The graph is built in the index's own space unless the request named
-    // another one.
+    // The graph is built in the index's own space unless another is named: by
+    // the request, or by the table the metric too comes from.
+    let graph_space = graph_space.or(if space.is_none() {
+        base.graph_space
+    } else {
+        None
+    });
     let space = space.unwrap_or(base.space);
     let graph = (backend == 1).then(|| (graph.unwrap_or(base.graph), graph_space.unwrap_or(space)));
     let l_search = (backend == 1).then(|| l_search.unwrap_or(base.l));
@@ -7123,9 +7128,11 @@ mod tests {
             r#"{"code":{"type":"tq4"},"search":{"l":77},"graph":{"l_build":20},"rerank":{"mult":3,"floor":1}}"#,
         )
         .unwrap();
-        let templates: serde_json::Value =
-            serde_json::from_str(r#"{"small":{"code":{"type":"int8"},"search":{"l":33}}}"#)
-                .unwrap();
+        let templates: serde_json::Value = serde_json::from_str(
+            r#"{"small":{"code":{"type":"int8"},"search":{"l":33}},
+                    "mixed":{"space":{"type":"dot"},"graph":{"space":"cosine"}}}"#,
+        )
+        .unwrap();
         let d =
             skeg_config::schema::index_settings(Some(&defaults), None, "index_defaults").unwrap();
         let t = skeg_config::schema::templates(Some(&templates), &d).unwrap();
@@ -7194,6 +7201,29 @@ mod tests {
         assert!(ok(&created), "{created:?}");
         let info = info_map(&skeg_vindex_info(b"c", &shards, tenant).await);
         assert_eq!(kind_and_l(&info), ("tq2".into(), 50));
+
+        // The template's graph space goes with the template's metric: a
+        // request that names the metric builds the graph in it.
+        for (name, more, graph_space) in [
+            ("m", &[][..], "cosine"),
+            ("d", &["METRIC", "dot"][..], "dot"),
+            (
+                "g",
+                &["METRIC", "dot", "GRAPHSPACE", "cosine"][..],
+                "cosine",
+            ),
+        ] {
+            let mut form = vec![name, "8", "BACKEND", "disk", "TEMPLATE", "mixed"];
+            form.extend(more);
+            let created = skeg_vindex_create(&args(&form), &shards, tenant).await;
+            assert!(ok(&created), "{form:?}: {created:?}");
+            let info = info_map(&skeg_vindex_info(name.as_bytes(), &shards, tenant).await);
+            assert_eq!(
+                (text(&info["metric"]), text(&info["graph_space"])),
+                ("dot".into(), graph_space.into()),
+                "{form:?}"
+            );
+        }
 
         // An index asked for again under the same table is the same index;
         // under another, it differs.
@@ -7379,6 +7409,30 @@ mod tests {
         assert_eq!(text(&info["metric"]), "dot");
         assert_eq!(text(&info["graph_space"]), "dot");
 
+        // GRAPHSPACE cosine keeps the graph and the codes cosine, so every
+        // code is served.
+        let mixed = skeg_vindex_create(
+            &args(&[
+                "mixed",
+                "8",
+                "KIND",
+                "int8",
+                "BACKEND",
+                "disk",
+                "METRIC",
+                "dot",
+                "GRAPHSPACE",
+                "cosine",
+            ]),
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(ok(&mixed), "{mixed:?}");
+        let info = info_map(&skeg_vindex_info(b"mixed", &shards, tenant).await);
+        assert_eq!(text(&info["metric"]), "dot");
+        assert_eq!(text(&info["graph_space"]), "cosine");
+
         // A flat index has a metric and no graph.
         let flat = skeg_vindex_create(
             &args(&[
@@ -7473,7 +7527,7 @@ mod tests {
                 vec![
                     "docs", "8", "KIND", "int8", "BACKEND", "disk", "METRIC", "dot",
                 ],
-                "under dot",
+                "under a dot graph",
             ),
             (
                 "a metric this build does not serve",

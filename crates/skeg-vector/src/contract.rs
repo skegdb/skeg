@@ -206,6 +206,7 @@ const fn space_from_code(code: u8) -> Option<Space> {
 const SERVED_GRAPHS: &[(Space, GraphKind, Space)] = &[
     (Space::Cosine, GraphKind::Vamana, Space::Cosine),
     (Space::Dot, GraphKind::Vamana, Space::Dot),
+    (Space::Dot, GraphKind::Vamana, Space::Cosine),
 ];
 const SERVED_DEGREE: u32 = 64;
 
@@ -427,11 +428,17 @@ impl IndexContract {
             QuantKind::Int8 | QuantKind::TurboQuant { bits: 1 | 2 | 4 } => {}
             other => return refuse(format!("code {other:?}; served: int8, tq1, tq2, tq4")),
         }
-        // A dot index walks codes that estimate the inner product: tq2 and
+        // A dot graph walks codes that estimate the inner product: tq2 and
         // tq4 keep the norm in their per-row scale; int8 and tq1 are not
-        // measured under dot.
-        if self.space == Space::Dot && !matches!(self.code, QuantKind::TurboQuant { bits: 2 | 4 }) {
-            return refuse(format!("code {:?} under dot; served: tq2, tq4", self.code));
+        // measured there. A cosine graph walks its cosine codes whatever
+        // space the index scores in.
+        if self.graph.space == Space::Dot
+            && !matches!(self.code, QuantKind::TurboQuant { bits: 2 | 4 })
+        {
+            return refuse(format!(
+                "code {:?} under a dot graph; served: tq2, tq4",
+                self.code
+            ));
         }
         if self.graph.degree != SERVED_DEGREE {
             return refuse(format!(

@@ -313,22 +313,96 @@ mod dot {
         }
     }
 
+    /// Dot over a cosine graph: the files are a cosine index's, codes and
+    /// graph alike, and only the exact scores are inner products. So an index
+    /// written as cosine serves dot under the mixed contract as it stands,
+    /// and folds that follow keep its graph and its codes cosine.
+    #[test]
+    fn a_cosine_index_serves_the_inner_product_over_its_own_graph() {
+        let code = QuantKind::TurboQuant { bits: 2 };
+        let mut cosine = IndexContract::legacy_cosine(code, L);
+        let mut mixed =
+            IndexContract::with_defaults(Space::Dot, GraphKind::Vamana, Space::Cosine, code, L);
+        // Both rerank the same `L` candidates: the cosine search asks for all
+        // of them, the mixed one for ten.
+        for c in [&mut cosine, &mut mixed] {
+            c.rerank.mult = 1;
+            c.rerank.floor = L;
+        }
+        let open = |dir: &std::path::Path| {
+            DiskVamanaIndex::open_with_contract(dir, &mixed, Placement::default(), false).unwrap()
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let queries: Vec<Vec<f32>> = (0..40).map(|q| row(1_000_000 + q)).collect();
+        // What the walk of the cosine index finds, ranked by inner product.
+        // Neither index seeds a walk from the queries before it: the two
+        // return different rows, so their seeds would differ.
+        let expected: Vec<Vec<(u64, f32)>> = {
+            let mut idx = folded_with(tmp.path(), &cosine, row);
+            idx.forget_entries();
+            queries
+                .iter()
+                .map(|q| {
+                    let mut found: Vec<(u64, f32)> = idx
+                        .search(q, L as usize)
+                        .unwrap()
+                        .iter()
+                        .map(|&(id, _)| (id, Space::Dot.similarity(q, &row(id))))
+                        .collect();
+                    assert_eq!(found.len(), L as usize);
+                    found.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    found.truncate(10);
+                    found
+                })
+                .collect()
+        };
+        let before = tier_cache_tags(tmp.path());
+        let mut idx = open(tmp.path());
+        idx.forget_entries();
+        for (q, want) in queries.iter().zip(&expected) {
+            assert_eq!(&idx.search(q, 10).unwrap(), want);
+        }
+
+        idx.set_auto_flush(false);
+        idx.insert(0, &row(0)).unwrap();
+        let job = idx.consolidate_begin().unwrap().expect("a row to fold");
+        let built = job.build(tmp.path()).unwrap();
+        idx.consolidate_finish(built).unwrap().expect_clean();
+        recall(&idx);
+        drop(idx);
+        recall(&open(tmp.path()));
+        let after = tier_cache_tags(tmp.path());
+        assert!(!before.is_empty() && !after.is_empty());
+        assert!(
+            after.iter().all(|t| before.contains(t)),
+            "{before:?} {after:?}"
+        );
+    }
+
+    /// The files say nothing of the space results are scored in, but they are
+    /// a cosine graph or a dot one: a contract naming the other is refused.
+    #[test]
+    fn a_contract_naming_another_graph_space_is_refused() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut idx = DiskVamanaIndex::create_empty_with_contract(
+            tmp.path(),
+            DIM,
+            &contract(),
+            Placement::default(),
+        )
+        .unwrap();
+        let mut c = contract();
+        c.graph.space = Space::Cosine;
+        let err = idx.apply_contract(&c).unwrap_err();
+        assert!(err.to_string().contains("graph space"), "{err}");
+    }
+
     /// The codes a dot index caches are not the codes a cosine open would
     /// build from the same rows, so the cache names the space it was built in.
     #[test]
     fn the_code_cache_is_bound_to_the_space() {
         let tmp = tempfile::TempDir::new().unwrap();
         drop(folded(tmp.path()));
-        let tag = |dir: &std::path::Path| -> Vec<u32> {
-            walkdir(dir)
-                .into_iter()
-                .filter(|p| p.file_name().is_some_and(|n| n == "tier.cache.bin"))
-                .map(|p| {
-                    let b = std::fs::read(p).unwrap();
-                    u32::from_le_bytes(b[16..20].try_into().unwrap())
-                })
-                .collect()
-        };
         let wire = u32::from(QuantKind::TurboQuant { bits: 2 }.to_wire().unwrap());
         drop(
             DiskVamanaIndex::open_with_contract(
@@ -339,7 +413,7 @@ mod dot {
             )
             .unwrap(),
         );
-        let dot = tag(tmp.path());
+        let dot = tier_cache_tags(tmp.path());
         assert!(!dot.is_empty());
         assert!(dot.iter().all(|&t| t != wire), "{dot:?}");
         let cosine = IndexContract::legacy_cosine(QuantKind::TurboQuant { bits: 2 }, L);
@@ -347,7 +421,19 @@ mod dot {
             DiskVamanaIndex::open_with_contract(tmp.path(), &cosine, Placement::default(), false)
                 .unwrap(),
         );
-        assert!(tag(tmp.path()).iter().all(|&t| t == wire));
+        assert!(tier_cache_tags(tmp.path()).iter().all(|&t| t == wire));
+    }
+
+    /// The code and space every code cache under `dir` was written for.
+    fn tier_cache_tags(dir: &std::path::Path) -> Vec<u32> {
+        walkdir(dir)
+            .into_iter()
+            .filter(|p| p.file_name().is_some_and(|n| n == "tier.cache.bin"))
+            .map(|p| {
+                let b = std::fs::read(p).unwrap();
+                u32::from_le_bytes(b[16..20].try_into().unwrap())
+            })
+            .collect()
     }
 
     fn walkdir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -364,11 +450,13 @@ mod dot {
     }
 
     #[test]
-    fn a_dot_contract_refuses_the_codes_it_cannot_serve_yet() {
+    fn a_dot_graph_refuses_the_codes_it_cannot_serve_yet() {
         for code in [QuantKind::Int8, QuantKind::TurboQuant { bits: 1 }] {
             let mut c = contract();
             c.code = code;
             assert!(c.supported().is_err(), "{code:?}");
+            c.graph.space = Space::Cosine;
+            assert!(c.supported().is_ok(), "{code:?} over a cosine graph");
         }
         assert!(contract().supported().is_ok());
         let mut c = contract();

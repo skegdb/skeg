@@ -394,7 +394,7 @@ impl DiskVamanaIndex {
         let mut all_cand: Vec<(f32, usize, VecId)> = Vec::new();
         // One normalize per search, not one per segment plus one for the IVF
         // seeds (dim-sized alloc + sqrt each).
-        let qn = self.space.prepare(query);
+        let qn = self.graph_space.prepare(query);
         for (seg_idx, seg) in segs.iter().enumerate() {
             if seg.main_n == 0 {
                 continue;
@@ -889,7 +889,7 @@ impl DiskVamanaIndex {
             s.len(),
             "reference: match set outside the base"
         );
-        let q = self.space.prepare(query);
+        let q = self.graph_space.prepare(query);
         let short_rows = router.probe(&q, &s_rows, shortlist().max(rerank));
         self.score_routed_shortlist(query, &short_rows, k, rerank)
             .map(|(h, _)| h)
@@ -1019,7 +1019,7 @@ impl DiskVamanaIndex {
                 // are still scored against their newest vector by
                 // score_ids_quantized). Self-heals at the next consolidate, which
                 // folds runs/delta and rebuilds the router.
-                let q = self.space.prepare(query);
+                let q = self.graph_space.prepare(query);
                 let t_route = Instant::now();
                 let short_rows = match (marking && sorted_unique)
                     .then(|| router.probe_marked(&q, &marked, budget))
@@ -1121,7 +1121,7 @@ impl DiskVamanaIndex {
         };
         if router.estimate_range_count(lo, hi) >= RANGE_MIN {
             // Wide: zone-map path, no id set built.
-            let q = self.space.prepare(query);
+            let q = self.graph_space.prepare(query);
             let short_rows = router.probe_range(&q, lo, hi, attr, shortlist.max(rerank));
             let ids: Vec<u64> = short_rows
                 .iter()
