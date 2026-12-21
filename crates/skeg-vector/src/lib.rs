@@ -64,6 +64,8 @@ mod vamana;
 mod visited;
 
 #[cfg(test)]
+mod contract_engine_tests;
+#[cfg(test)]
 mod exclude_tests;
 
 /// Which physical copy of a vector id is the live one.

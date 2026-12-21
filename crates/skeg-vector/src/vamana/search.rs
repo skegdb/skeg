@@ -366,7 +366,8 @@ impl DiskVamanaIndex {
                     .saturating_mul(2)
                     .clamp(64, 1024)
             } else {
-                k.saturating_mul(rerank_mult()).max(rerank_floor())
+                k.saturating_mul(rerank_mult(self.rerank.mult))
+                    .max(rerank_floor(self.rerank.floor))
             }
         } else {
             // Default disk-rerank budget. k*8 (not k*4): the rerank budget, not
@@ -383,7 +384,8 @@ impl DiskVamanaIndex {
             // tail under concurrency. SKEG_RERANK_MULT exists to re-run the
             // gate with the fan-out in the picture; the default stays 8 until
             // a measurement moves it.
-            k.saturating_mul(rerank_mult()).max(rerank_floor())
+            k.saturating_mul(rerank_mult(self.rerank.mult))
+                .max(rerank_floor(self.rerank.floor))
         }
         .min(self.live_count);
         stats.rerank_budget = rerank as u64;

@@ -16,7 +16,7 @@ use ahash::{AHashMap, AHashSet};
 
 use crate::VectorVersion;
 
-use super::build::{build_disk_graph, disk_build_config};
+use super::build::build_disk_graph;
 use super::reclaim::{Pending, TombstoneKeep, may_drop_folded_wal, tombstone_keep};
 use super::sized_table::SizedTable;
 
@@ -72,12 +72,7 @@ impl DiskVamanaIndex {
         let staging = BuildDirGuard::create(&self.dir, "flushing")?;
         let seq = self.run_seq;
         self.run_seq += 1;
-        let rebuilt = build_disk_graph(
-            vectors,
-            ids,
-            self.dim,
-            &disk_build_config(self.l_search, self.space),
-        );
+        let rebuilt = build_disk_graph(vectors, ids, self.dim, &self.build_config());
         // Opened in the staging, as every rebuild opens what it built; the
         // segment's files follow the publish's rename.
         let run = super::save_and_open(
@@ -449,6 +444,7 @@ impl DiskVamanaIndex {
             seg_files,
             dim: self.dim,
             l_search: self.l_search,
+            l_build: self.l_build,
             space: self.space,
             tier: self.tier,
             placement: self.placement,
@@ -1168,6 +1164,7 @@ impl DiskVamanaIndex {
                 seg_files: Vec::new(),
                 dim: self.dim,
                 l_search: self.l_search,
+                l_build: self.l_build,
                 space: self.space,
                 tier: self.tier,
                 placement: self.placement,
@@ -1235,6 +1232,7 @@ impl DiskVamanaIndex {
             seg_files,
             dim: self.dim,
             l_search: self.l_search,
+            l_build: self.l_build,
             space: self.space,
             tier: self.tier,
             placement: self.placement,
@@ -1398,6 +1396,7 @@ impl DiskVamanaIndex {
             versions,
             dim: self.dim,
             l_search: self.l_search,
+            l_build: self.l_build,
             space: self.space,
             tier: self.tier,
             placement: self.placement,
@@ -1956,6 +1955,7 @@ impl DiskVamanaIndex {
             medoid: self.base.medoid,
             dim: self.dim,
             l_search: self.l_search,
+            l_build: self.l_build,
             space: self.space,
             tier: self.tier,
             placement: self.placement,
