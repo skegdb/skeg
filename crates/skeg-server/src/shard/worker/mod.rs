@@ -1351,6 +1351,7 @@ async fn process(
             persistence,
             l_search,
             generation,
+            contract,
         } => {
             crate::shard::worker::vindex::on_vindex_create(
                 cx,
@@ -1361,6 +1362,7 @@ async fn process(
                 persistence,
                 l_search,
                 generation,
+                contract,
             )
             .await
         }

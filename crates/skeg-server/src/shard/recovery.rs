@@ -404,7 +404,13 @@ pub(super) fn recover_vindexes(
                 Arc::clone(memory),
             ),
         }
-        .with_contract(contract);
+        .with_contract(contract)
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("shard {shard_id}: vindex '{}': {e}", entry.name),
+            )
+        })?;
         let lock = crate::shard::index_lock::IndexLock::new(&entry.name, vindex);
         set.insert(entry.name, Arc::new(lock));
     }
@@ -529,17 +535,16 @@ pub(super) async fn get_or_reopen(
     let contract = super::registry::open_contract(&registry, open_tier, idx.l_search() as u32)
         .map_err(|e| ReopenFailure::unreadable(name, e))?;
     idx.set_auto_flush(false); // flushed off-thread by the maintenance loop
-    let entry: VectorEntry = Arc::new(crate::shard::index_lock::IndexLock::new(
+    let vindex = Vindex::recovered(
         name,
-        Vindex::recovered(
-            name,
-            VectorBackend::Disk(Box::new(idx)),
-            kind,
-            registry.generation,
-            Arc::clone(memory),
-        )
-        .with_contract(contract),
-    ));
+        VectorBackend::Disk(Box::new(idx)),
+        kind,
+        registry.generation,
+        Arc::clone(memory),
+    )
+    .with_contract(contract)
+    .map_err(|e| ReopenFailure::unreadable(name, e))?;
+    let entry: VectorEntry = Arc::new(crate::shard::index_lock::IndexLock::new(name, vindex));
     entry.touch();
     w.insert(name.to_owned(), entry.clone());
     Ok(Some(entry))

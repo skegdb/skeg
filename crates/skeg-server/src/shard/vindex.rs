@@ -146,8 +146,39 @@ impl ShardSet {
         persistence: Persistence,
         l_search: Option<u32>,
     ) -> Result<(), ShardError> {
-        self.vindex_create_of(name, dim, kind, backend, persistence, l_search, None)
+        self.vindex_create_of(name, dim, kind, backend, persistence, l_search, None, None)
             .await
+    }
+
+    /// Create a durable disk index under `contract`, its code and its `L`
+    /// taken from it, for a name the caller has already tenant-scoped (see
+    /// [`vindex_create_scoped`](Self::vindex_create_scoped)). Its engine
+    /// builds and reranks with the contract's parameters and the registry
+    /// records it.
+    ///
+    /// # Errors
+    ///
+    /// As `vindex_create_scoped`, and if `contract` is not served.
+    pub async fn vindex_create_scoped_with_contract(
+        &self,
+        name: &str,
+        dim: u32,
+        contract: skeg_vector::contract::IndexContract,
+    ) -> Result<(), ShardError> {
+        let kind = contract.code.to_wire().ok_or_else(|| {
+            ShardError::InvalidRequest(format!("code {:?} has no wire kind", contract.code))
+        })?;
+        self.vindex_create_of(
+            name,
+            dim,
+            kind,
+            1,
+            Persistence::Durable,
+            Some(contract.search.l),
+            None,
+            Some(contract),
+        )
+        .await
     }
 
     /// The create, minting the index's generation or - for a conversion
@@ -162,9 +193,19 @@ impl ShardSet {
         persistence: Persistence,
         l_search: Option<u32>,
         given: Option<IndexGeneration>,
+        contract: Option<skeg_vector::contract::IndexContract>,
     ) -> Result<(), ShardError> {
         let writable = self.writable()?;
         validate_vindex_name(name)?;
+        if let Some(c) = &contract {
+            c.supported()
+                .map_err(|e| ShardError::InvalidRequest(e.to_string()))?;
+            if backend != 1 || c.code.to_wire() != Some(kind) || Some(c.search.l) != l_search {
+                return Err(ShardError::InvalidRequest(
+                    "a contract describes a disk index of its own code and L".to_owned(),
+                ));
+            }
+        }
         if l_search.is_some() && backend == 0 {
             return Err(ShardError::Storage(
                 "L applies to a disk index: a flat index walks no graph".to_owned(),
@@ -276,6 +317,7 @@ impl ShardSet {
                 persistence,
                 l_search,
                 generation,
+                contract,
             })
             .await
         {
@@ -824,6 +866,7 @@ mod tests {
                         persistence: Persistence::Durable,
                         l_search: 32,
                         generation: mint_generation(),
+                        contract: None,
                     },
                 )
                 .await
