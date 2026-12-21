@@ -24,7 +24,7 @@ use rayon::prelude::*;
 pub struct IvfRouter {
     centroids: Vec<f32>, // n_cells * dim, row-major
     dim: usize,
-    /// The space cells are ranked and rows assigned in.
+    /// The space cells are ranked and rows grouped in.
     space: Space,
     n_cells: usize,
     /// Cell id for each vector row (index = vector row).
@@ -179,6 +179,12 @@ fn bound_centroid(centroid: &mut [f32]) {
 const KMEANS_PARTS: usize = 16;
 
 impl IvfRouter {
+    /// The space cells are ranked in.
+    #[cfg(test)]
+    pub(crate) fn space(&self) -> Space {
+        self.space
+    }
+
     /// A sensible cell count for `n` vectors: ~√n, clamped to [64, 65536].
     #[must_use]
     pub fn cells_for(n: usize) -> usize {
@@ -656,7 +662,7 @@ fn nearest(space: Space, cent: &[f32], n_cells: usize, dim: usize, v: &[f32]) ->
     let mut best = 0;
     let mut bd = f32::NEG_INFINITY;
     for c in 0..n_cells {
-        let d = space.similarity(v, &cent[c * dim..c * dim + dim]);
+        let d = space.cell_affinity(v, &cent[c * dim..c * dim + dim]);
         if d > bd {
             bd = d;
             best = c;
@@ -682,6 +688,50 @@ mod tests {
 
     fn bits(c: &[f32]) -> Vec<u32> {
         c.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// Rows whose norms vary widely, as a dot index stores them. Assigned by
+    /// inner product they would all fall to the longest centroid, and one
+    /// cell routes nothing: rows are grouped by distance, cells ranked by
+    /// inner product.
+    #[test]
+    fn a_dot_router_spreads_rows_of_uneven_norms_over_its_cells() {
+        let (n, dim, n_cells) = (2000u32, 16, 32);
+        let mut st = 0x1234_5678_9ABC_DEF1u64;
+        let mut next = || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            (st >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let data: Vec<f32> = (0..n)
+            .flat_map(|r| {
+                let scale = 1.0 + (r % 20) as f32;
+                (0..dim).map(|_| (next() + 0.5) * scale).collect::<Vec<_>>()
+            })
+            .collect();
+        let ivf = IvfRouter::build(&data, n, dim, n_cells, 4, Space::Dot);
+        let mut sizes = vec![0usize; n_cells];
+        ivf.cell_of.iter().for_each(|&c| sizes[c as usize] += 1);
+        let biggest = *sizes.iter().max().unwrap();
+        assert!(biggest <= n as usize / 4, "one cell holds {biggest} of {n}");
+
+        let s: Vec<u64> = (0..u64::from(n)).collect();
+        let row = |r: usize| &data[r * dim..(r + 1) * dim];
+        let mut hit = 0;
+        for q in (0..40).map(|i| row(i * 37)) {
+            let mut exact: Vec<usize> = (0..n as usize).collect();
+            exact.sort_by(|&a, &b| {
+                let ip = |r| Space::Dot.similarity(q, row(r));
+                ip(b).total_cmp(&ip(a))
+            });
+            let short = ivf.probe(q, &s, n as usize / 5);
+            hit += exact[..10]
+                .iter()
+                .filter(|&&r| short.contains(&(r as u64)))
+                .count();
+        }
+        assert!(hit >= 360, "{hit} of 400 best rows in a fifth of the index");
     }
 
     /// The same vectors give the same router, byte for byte, whatever the
