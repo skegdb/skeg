@@ -190,12 +190,14 @@ const fn param_ids(role: u8) -> &'static [u8] {
 const fn space_code(space: Space) -> u8 {
     match space {
         Space::Cosine => 1,
+        Space::Dot => 2,
     }
 }
 
 const fn space_from_code(code: u8) -> Option<Space> {
     match code {
         1 => Some(Space::Cosine),
+        2 => Some(Space::Dot),
         _ => None,
     }
 }
