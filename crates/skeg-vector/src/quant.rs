@@ -77,6 +77,11 @@ const PQ_PROXY_SCALE: f32 = 1e7;
 /// vectors) to the i32 "greater is closer" proxy contract. Resolution
 /// ~1e-7, well inside `i32` even with adversarial scales.
 const TQ_PROXY_SCALE: f32 = 1e7;
+/// The largest `|inner product|` a `TurboQuant` proxy keeps apart: wide
+/// enough for compensated cosine queries and for the raw rows of a dot
+/// index, whose estimate is the row's norm times a cosine; `214 * 1e7`
+/// still fits an i32.
+const TQ_PROXY_CLAMP: f32 = 214.0;
 /// Default rotation seed for production `TurboQuant` tier. Fixed: an algorithm
 /// change would require a version bump. The rotation is deterministic from `(dim, bits, TQ_ROTATION_SEED)`.
 const TQ_ROTATION_SEED: u64 = 0xC0DE_BEEF;
@@ -2164,10 +2169,9 @@ impl QuantizedVectors {
                 // `qm` is the anisotropy shift correction (0 without it, so the
                 // legacy path is unchanged); E_hat = acc - qm.
                 let ip = scales[row] * (acc - qm);
-                // Greater inner product = closer. Clamp wide enough for
-                // compensated queries (inv_scale up to 8 lifts |ip| past 1);
-                // 32*1e7 << i32::MAX so no overflow.
-                (ip.clamp(-32.0, 32.0) * TQ_PROXY_SCALE) as i32
+                // Greater inner product = closer, clamped to the range the
+                // i32 contract holds: see `TQ_PROXY_CLAMP`.
+                (ip.clamp(-TQ_PROXY_CLAMP, TQ_PROXY_CLAMP) * TQ_PROXY_SCALE) as i32
             }
             (
                 QuantRepr::TurboQuant {
@@ -2214,7 +2218,7 @@ impl QuantizedVectors {
                 let dot = m * (2.0 * code_pc as f32 - (code_bytes * 8) as f32)
                     + sq * (2.0 * weighted as f32 - sum_q);
                 let ip = scales[row] * (centroids[1] * dot - qm);
-                (ip.clamp(-32.0, 32.0) * TQ_PROXY_SCALE) as i32
+                (ip.clamp(-TQ_PROXY_CLAMP, TQ_PROXY_CLAMP) * TQ_PROXY_SCALE) as i32
             }
             (
                 QuantRepr::TurboQuant {
@@ -2274,7 +2278,7 @@ impl QuantizedVectors {
                     None => tq1_adc_swar(code, centroids, q_rot, q_rot.len(), *q_sum),
                 };
                 let ip = scales[row] * (acc - qm);
-                (ip.clamp(-32.0, 32.0) * TQ_PROXY_SCALE) as i32
+                (ip.clamp(-TQ_PROXY_CLAMP, TQ_PROXY_CLAMP) * TQ_PROXY_SCALE) as i32
             }
             // Every non-hybrid mode ranks by the same proxy it walked with.
             _ => self.proxy(row, code),
