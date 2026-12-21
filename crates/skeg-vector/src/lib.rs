@@ -147,7 +147,7 @@ pub use query_cache::{
     install_query_cache_budget, process_query_cache,
 };
 pub use source::{InMemoryVectorSource, MmapVectorSource, VectorSource};
-pub use space::Space;
+pub use space::{BuildMetric, Space};
 pub use tq1_control::{SHADOW_EVERY, Tq1ProxyController};
 pub use turboquant::{FastRotation, Rotation, TurboQuant1, TurboQuant2, TurboQuant4};
 pub use vamana::{

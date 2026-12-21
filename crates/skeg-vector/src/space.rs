@@ -16,8 +16,12 @@
 //!
 //! [`Space::score_of`] turns one into the other, so a walk that ranked by
 //! distance returns the score a rerank would, up to f32 rounding.
+//!
+//! A graph build compares stored rows with each other, and its prune needs a
+//! distance that is never negative. [`BuildMetric`] gives it one for every
+//! space.
 
-use skeg_simd::{cosine_f32, cosine_f32_normed, norm_f32};
+use skeg_simd::{cosine_f32, cosine_f32_normed, dot_f32, norm_f32};
 
 /// The metric of an index.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -26,17 +30,21 @@ pub enum Space {
     /// vector never changes its rank.
     #[default]
     Cosine,
+    /// Inner product: the score is unbounded, and a longer vector scores
+    /// higher in its direction.
+    Dot,
 }
 
 impl Space {
     /// Every space this build knows, in the order its names are listed.
-    pub const ALL: &'static [Space] = &[Space::Cosine];
+    pub const ALL: &'static [Space] = &[Space::Cosine, Space::Dot];
 
     /// The name a request and a reply use for this space.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Space::Cosine => "cosine",
+            Space::Dot => "dot",
         }
     }
 
@@ -55,6 +63,7 @@ impl Space {
     pub fn similarity(self, a: &[f32], b: &[f32]) -> f32 {
         match self {
             Self::Cosine => cosine_f32(a, b),
+            Self::Dot => dot_f32(a, b),
         }
     }
 
@@ -65,6 +74,7 @@ impl Space {
     pub fn query_norm(self, a: &[f32]) -> f32 {
         match self {
             Self::Cosine => norm_f32(a),
+            Self::Dot => 0.0,
         }
     }
 
@@ -75,6 +85,7 @@ impl Space {
     pub fn similarity_normed(self, a: &[f32], a_norm: f32, b: &[f32]) -> f32 {
         match self {
             Self::Cosine => cosine_f32_normed(a, a_norm, b),
+            Self::Dot => dot_f32(a, b),
         }
     }
 
@@ -86,20 +97,21 @@ impl Space {
     }
 
     /// The score a [`distance`](Self::distance) stands for, and the distance
-    /// a score stands for: for cosine the map `x -> 1 - x` is its own inverse,
-    /// up to f32 rounding.
+    /// a score stands for: the map is its own inverse, `x -> 1 - x` for cosine
+    /// (up to f32 rounding) and `x -> -x` for dot (exact).
     #[inline]
     #[must_use]
     pub fn score_of(self, distance: f32) -> f32 {
         match self {
             Self::Cosine => 1.0 - distance,
+            Self::Dot => -distance,
         }
     }
 
     /// `v` as the compact proxies (int8 walk, quantised codes, IVF probe)
     /// compare it. Their scores are dot products, which follow the cosine
     /// order only between unit vectors, so cosine scales `v` to unit length.
-    /// A zero vector stays as it is.
+    /// Dot keeps `v` as it is, and so does cosine for a zero vector.
     #[must_use]
     pub fn prepare(self, v: &[f32]) -> Vec<f32> {
         let mut out = v.to_vec();
@@ -117,11 +129,12 @@ impl Space {
 
     /// What [`prepare`](Self::prepare) divides `v` by, for a proxy that folds
     /// the division into a per-row factor instead of rewriting the row: the
-    /// norm for cosine. Zero means `v` is left as it is.
+    /// norm for cosine, zero for dot. Zero means `v` is left as it is.
     #[must_use]
     pub fn proxy_divisor(self, v: &[f32]) -> f32 {
         match self {
             Self::Cosine => v.iter().map(|x| x * x).sum::<f32>().sqrt(),
+            Self::Dot => 0.0,
         }
     }
 
@@ -132,6 +145,64 @@ impl Space {
     pub fn score_bounds(self) -> Option<(f32, f32)> {
         match self {
             Self::Cosine => Some((-1.0, 1.0)),
+            Self::Dot => None,
+        }
+    }
+
+    /// The distance a build over `n` rows of `source` prunes with.
+    #[must_use]
+    pub fn build_metric(self, source: &dyn crate::VectorSource, n: u32) -> BuildMetric {
+        let max_norm2 = match self {
+            Self::Cosine => 0.0,
+            Self::Dot => (0..n)
+                .map(|v| {
+                    let r = source.row(v);
+                    dot_f32(r, r)
+                })
+                .fold(0.0, f32::max),
+        };
+        BuildMetric {
+            space: self,
+            max_norm2,
+        }
+    }
+}
+
+/// The distance a graph build compares rows with: never negative, so the
+/// prune's `alpha * d(p*, v) <= d(p, v)` keeps its meaning.
+///
+/// Cosine uses [`Space::distance`], which already lies in `[0, 2]`. Dot maps
+/// every row `x` to `[x, sqrt(M^2 - |x|^2)]`, with `M` the largest norm of the
+/// build, and measures the squared L2 distance between the mapped rows. A
+/// query mapped to `[q, 0]` lies at `|q|^2 + M^2 - 2 q.x` from every row, an
+/// order that is exactly the inner product's, so a walk by
+/// [`Space::distance`] on the finished graph follows the graph the build made.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BuildMetric {
+    space: Space,
+    max_norm2: f32,
+}
+
+impl BuildMetric {
+    /// The space the build serves.
+    #[must_use]
+    pub fn space(self) -> Space {
+        self.space
+    }
+
+    /// The build distance between two rows: smaller is closer, never negative.
+    #[inline]
+    #[must_use]
+    pub fn distance(self, a: &[f32], b: &[f32]) -> f32 {
+        match self.space {
+            Space::Cosine => self.space.distance(a, b),
+            Space::Dot => {
+                // shortcut: both norms are recomputed per call, three dot
+                // products instead of one; cache them per row if a dot build
+                // turns out slow.
+                let lift = |v: &[f32]| (self.max_norm2 - dot_f32(v, v)).max(0.0).sqrt();
+                (2.0 * (self.max_norm2 - dot_f32(a, b) - lift(a) * lift(b))).max(0.0)
+            }
         }
     }
 }
@@ -205,6 +276,91 @@ mod tests {
         let mut w = [3.0f32, 4.0];
         Space::Cosine.prepare_in_place(&mut w);
         assert_eq!(w, [0.6, 0.8]);
+    }
+
+    #[test]
+    fn dot_scores_the_raw_inner_product() {
+        let q = [1.0f32, 0.0];
+        let (a, b, c) = ([0.9f32, 0.0], [2.0f32, 0.0], [0.5f32, 0.5]);
+        let s = Space::Dot;
+        assert_eq!(s.similarity(&q, &a), 0.9);
+        assert_eq!(s.similarity(&q, &b), 2.0);
+        assert_eq!(s.similarity(&q, &c), 0.5);
+        assert_eq!(s.similarity_normed(&q, s.query_norm(&q), &b), 2.0);
+        // Cosine ties A and B; dot ranks B, then A, then C.
+        assert_eq!(
+            Space::Cosine.similarity(&q, &a),
+            Space::Cosine.similarity(&q, &b)
+        );
+        assert!(s.distance(&q, &b) < s.distance(&q, &a));
+        assert!(s.distance(&q, &a) < s.distance(&q, &c));
+        for v in [a, b, c] {
+            let d = s.distance(&q, &v);
+            assert_eq!(d, -s.similarity(&q, &v));
+            assert_eq!(s.score_of(d), s.similarity(&q, &v));
+        }
+    }
+
+    #[test]
+    fn dot_leaves_vectors_as_they_are_and_has_no_score_bounds() {
+        let v = [3.0f32, 4.0];
+        assert_eq!(Space::Dot.prepare(&v), v.to_vec());
+        assert_eq!(Space::Dot.proxy_divisor(&v), 0.0);
+        assert_eq!(Space::Dot.score_bounds(), None);
+    }
+
+    #[test]
+    fn every_space_is_found_by_its_name() {
+        for &s in Space::ALL {
+            assert_eq!(Space::from_name(s.name()), Some(s));
+            assert_eq!(Space::from_name(&s.name().to_uppercase()), Some(s));
+        }
+        assert_eq!(Space::from_name("dot"), Some(Space::Dot));
+        assert_eq!(Space::from_name("l2"), None);
+    }
+
+    #[test]
+    fn the_cosine_build_metric_is_the_cosine_distance() {
+        let r = rows(11, 12, 24);
+        let src = crate::source::InMemoryVectorSource::new(r.concat(), 24);
+        let m = Space::Cosine.build_metric(&src, 12);
+        for a in &r {
+            for b in &r {
+                assert_eq!(
+                    m.distance(a, b).to_bits(),
+                    Space::Cosine.distance(a, b).to_bits()
+                );
+            }
+        }
+    }
+
+    /// The dot build distance is the squared L2 distance between the rows
+    /// lifted by one coordinate, so it is never negative and a row is at zero
+    /// from itself, whatever the inner products are.
+    #[test]
+    fn the_dot_build_metric_is_the_lifted_l2_distance() {
+        let r = rows(12, 16, 24);
+        let src = crate::source::InMemoryVectorSource::new(r.concat(), 24);
+        let m = Space::Dot.build_metric(&src, 16);
+        let m2 = r
+            .iter()
+            .map(|v| v.iter().map(|x| x * x).sum::<f32>())
+            .fold(0.0, f32::max);
+        let lift = |v: &[f32]| {
+            let mut w = v.to_vec();
+            w.push((m2 - v.iter().map(|x| x * x).sum::<f32>()).max(0.0).sqrt());
+            w
+        };
+        for a in &r {
+            assert!(m.distance(a, a).abs() <= 1e-2 * m2, "{}", m.distance(a, a));
+            for b in &r {
+                let d = m.distance(a, b);
+                assert!(d >= 0.0);
+                let (la, lb) = (lift(a), lift(b));
+                let want: f32 = la.iter().zip(&lb).map(|(x, y)| (x - y) * (x - y)).sum();
+                assert!((d - want).abs() <= 1e-3 * m2, "{d} vs {want}");
+            }
+        }
     }
 
     #[test]
