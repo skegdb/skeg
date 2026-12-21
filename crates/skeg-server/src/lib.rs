@@ -28,6 +28,7 @@ pub mod diag_timing;
 mod diag_timing_tests;
 pub mod failpoint;
 pub mod handler;
+pub mod index_settings;
 pub mod ingress;
 pub mod layout_manifest;
 pub mod memory;
