@@ -433,7 +433,9 @@ indexes. This build serves `GRAPH vamana` and two metrics:
   not change its rank;
 - `dot`: the score is the raw inner product, higher is closer and unbounded.
   It needs `BACKEND disk` and `KIND tq2` or `tq4`, and its graph is built in
-  `dot`.
+  `dot`. Some models put every vector in a narrow cone, nearly the same
+  direction for all of them (ANCE is one). For these, `tq2` loses part of
+  the top results under `dot`; use `KIND tq4`.
 
 What a create does not name comes from the template it names with
 `TEMPLATE`, else from the server's `index_defaults`; see
