@@ -229,12 +229,12 @@ impl IndexContract {
             graph: GraphSpec {
                 kind: graph,
                 space: graph_space,
-                degree: 64,
-                l_build: 48,
+                degree: SERVED_DEGREE,
+                l_build: to_u32(crate::vamana::DEFAULT_L_BUILD),
             },
             code,
             search: SearchSpec { l },
-            rerank: RerankSpec { mult: 8, floor: 64 },
+            rerank: crate::vamana::DEFAULT_RERANK,
         }
     }
 
