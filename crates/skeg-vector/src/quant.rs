@@ -2741,6 +2741,18 @@ mod tests {
         assert!(restore(&plain).into_split().is_none());
         let split = QuantizedVectors::build_turboquant_split_streaming(n, dim, 2, rows).unwrap();
         assert!(restore(&split).into_split().is_some());
+        for cut in [
+            |s: &mut AxisSplit| s.along.truncate(1),
+            |s: &mut AxisSplit| s.axis.truncate(1),
+        ] {
+            let mut short =
+                QuantizedVectors::build_turboquant_split_streaming(n, dim, 2, rows).unwrap();
+            let QuantRepr::TurboQuant { aniso, .. } = &mut short.repr else {
+                unreachable!()
+            };
+            cut(aniso.split.as_mut().unwrap());
+            assert!(restore(&short).into_split().is_none());
+        }
     }
 
     /// Rows with no mean direction leave nothing to split off, and are coded
