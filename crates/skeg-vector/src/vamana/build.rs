@@ -26,7 +26,7 @@ use super::{
     EarlyTerm, Int8WalkProxy, MAX_R, Node, PatchBase, VamanaConfig, VamanaIndex, VecId,
     top_k_signature,
 };
-use crate::Space;
+use crate::{BuildMetric, Space};
 
 /// Bounded sorted candidate list for `GreedySearch`: keeps the `capacity`
 /// entries closest to the target, ascending by distance, with a cursor over
@@ -178,7 +178,7 @@ fn robust_prune(
     alpha: f32,
     r: usize,
     source: &dyn VectorSource,
-    space: Space,
+    metric: BuildMetric,
 ) -> SmallVec<[VecId; MAX_R]> {
     candidates.retain(|&(_, id)| id != p);
     candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
@@ -197,7 +197,7 @@ fn robust_prune(
             if v == p_star {
                 continue;
             }
-            let d_star = space.distance(p_star_vec, source.row(v));
+            let d_star = metric.distance(p_star_vec, source.row(v));
             if alpha * d_star > d_pv {
                 candidates[write] = (d_pv, v);
                 write += 1;
@@ -265,6 +265,7 @@ pub(super) fn build_patched_graph(
 ) -> VamanaIndex {
     let n_new = ids.len() as u32;
     let src = InMemoryVectorSource::new(vectors, dim);
+    let metric = cfg.space.build_metric(&src, n_new);
 
     // Old base row -> new row (u32::MAX = did not survive).
     let mut remap = vec![u32::MAX; patch.adj.len()];
@@ -277,7 +278,7 @@ pub(super) fn build_patched_graph(
         if (patch.medoid as usize) < remap.len() && remap[patch.medoid as usize] != u32::MAX {
             remap[patch.medoid as usize]
         } else {
-            approximate_medoid(&src, n_new, cfg.medoid_sample, cfg.seed, cfg.space)
+            approximate_medoid(&src, n_new, cfg.medoid_sample, cfg.seed, metric)
         };
 
     // Surviving base rows first: verbatim remap, or bridge+re-prune where a
@@ -314,16 +315,9 @@ pub(super) fn build_patched_graph(
             let pv = src.row(new_row as u32);
             let mut scored: Vec<(f32, VecId)> = cand
                 .iter()
-                .map(|&c| (cfg.space.distance(pv, src.row(c)), c))
+                .map(|&c| (metric.distance(pv, src.row(c)), c))
                 .collect();
-            let picked = robust_prune(
-                new_row as u32,
-                &mut scored,
-                cfg.alpha2,
-                cfg.r,
-                &src,
-                cfg.space,
-            );
+            let picked = robust_prune(new_row as u32, &mut scored, cfg.alpha2, cfg.r, &src, metric);
             node.set(&picked);
             (node, true)
         })
@@ -356,13 +350,13 @@ pub(super) fn build_patched_graph(
                 cfg.l_build,
                 scratch,
                 None,
-                cfg.space,
+                metric,
             );
         },
     );
 
     let mut nodes: Vec<Node> = graph.into_iter().map(Mutex::into_inner).collect();
-    patch_connectivity(&mut nodes, &src, n_new, medoid, cfg.r, cfg.space);
+    patch_connectivity(&mut nodes, &src, n_new, medoid, cfg.r, metric);
     tracing::info!(
         "patched fold: {} rows kept verbatim, {bridged} bridged, {inserted} inserted",
         n_new as usize - bridged - inserted,
@@ -425,7 +419,7 @@ pub(super) fn approximate_medoid(
     n: u32,
     sample_size: usize,
     seed: u64,
-    space: Space,
+    metric: BuildMetric,
 ) -> VecId {
     let mut rng = StdRng::seed_from_u64(seed ^ 0x9E37_79B9);
     let mut all: Vec<VecId> = (0..n).collect();
@@ -439,7 +433,7 @@ pub(super) fn approximate_medoid(
         let mut sum = 0.0f32;
         for &other in sample {
             if other != cand {
-                sum += space.distance(cv, source.row(other));
+                sum += metric.distance(cv, source.row(other));
             }
         }
         if sum < best_sum {
@@ -536,7 +530,7 @@ fn insert_point_concurrent(
     l_build: usize,
     scratch: &mut BuildScratch,
     proxy: Option<&Int8WalkProxy>,
-    space: Space,
+    metric: BuildMetric,
 ) {
     let p_vec = source.row(p);
     let t_walk = Instant::now();
@@ -559,7 +553,7 @@ fn insert_point_concurrent(
             entry,
             l_build,
             None, // build: never early-terminate (full candidate pool for prune)
-            |id| space.distance(p_vec, source.row(id)),
+            |id| metric.distance(p_vec, source.row(id)),
             |id| locked_neighbors(graph, id),
             None, // build: no filter admission
             &mut scratch.visited,
@@ -576,17 +570,17 @@ fn insert_point_concurrent(
             .visited
             .iter()
             .filter(|&id| id != p)
-            .map(|id| (space.distance(p_vec, source.row(id)), id)),
+            .map(|id| (metric.distance(p_vec, source.row(id)), id)),
     );
     for nbr in locked_neighbors(graph, p) {
         if nbr != p && !scratch.candidates.iter().any(|&(_, id)| id == nbr) {
             scratch
                 .candidates
-                .push((space.distance(p_vec, source.row(nbr)), nbr));
+                .push((metric.distance(p_vec, source.row(nbr)), nbr));
         }
     }
 
-    let new_neighbors = robust_prune(p, &mut scratch.candidates, alpha, r, source, space);
+    let new_neighbors = robust_prune(p, &mut scratch.candidates, alpha, r, source, metric);
     graph[p as usize].lock().set(&new_neighbors);
     scratch.prune_ns += t_prune.elapsed().as_nanos() as u64;
 
@@ -604,9 +598,9 @@ fn insert_point_concurrent(
                 .iter()
                 .copied()
                 .chain(std::iter::once(p))
-                .map(|id| (space.distance(j_vec, source.row(id)), id)),
+                .map(|id| (metric.distance(j_vec, source.row(id)), id)),
         );
-        let new_j = robust_prune(j, &mut scratch.back, alpha, r, source, space);
+        let new_j = robust_prune(j, &mut scratch.back, alpha, r, source, metric);
         graph[j as usize].lock().set(&new_j);
     }
     scratch.backedge_ns += t_back.elapsed().as_nanos() as u64;
@@ -623,7 +617,7 @@ pub(super) fn run_pass_parallel(
     l_build: usize,
     seed: u64,
     proxy: Option<&Int8WalkProxy>,
-    space: Space,
+    metric: BuildMetric,
     stop: &std::sync::atomic::AtomicBool,
 ) {
     let mut order: Vec<VecId> = (0..n).collect();
@@ -651,7 +645,7 @@ pub(super) fn run_pass_parallel(
                 l_build,
                 scratch,
                 proxy,
-                space,
+                metric,
             );
         },
     );
@@ -684,7 +678,7 @@ pub(super) fn patch_connectivity(
     n: u32,
     medoid: VecId,
     r: usize,
-    space: Space,
+    metric: BuildMetric,
 ) {
     let (_, count) = reachable_from_medoid(nodes, n, medoid);
     if count == n {
@@ -729,7 +723,7 @@ pub(super) fn patch_connectivity(
             &[medoid],
             r.max(64),
             None,
-            |v| space.distance(u_vec, source.row(v)),
+            |v| metric.distance(u_vec, source.row(v)),
             |v| SmallVec::from_slice(nodes[v as usize].slice()),
             None,
             &mut visited,
@@ -747,7 +741,7 @@ pub(super) fn patch_connectivity(
             donor = candidates
                 .iter()
                 .copied()
-                .find(|&v| swap_off_tree(nodes, source, &parent, v, u, space));
+                .find(|&v| swap_off_tree(nodes, source, &parent, v, u, metric));
         }
         // The nearest candidates are a bounded search: past them, any reachable
         // node with room, then any with an edge off the tree. Full lists hold
@@ -761,7 +755,7 @@ pub(super) fn patch_connectivity(
         if donor.is_none() {
             donor = (0..n)
                 .filter(|&v| v != u && parent[v as usize] != NONE)
-                .find(|&v| swap_off_tree(nodes, source, &parent, v, u, space));
+                .find(|&v| swap_off_tree(nodes, source, &parent, v, u, metric));
         }
         match donor {
             Some(v) => {
@@ -790,7 +784,7 @@ fn swap_off_tree(
     parent: &[VecId],
     v: VecId,
     u: VecId,
-    space: Space,
+    metric: BuildMetric,
 ) -> bool {
     let v_vec = source.row(v);
     let spare = nodes[v as usize]
@@ -799,9 +793,9 @@ fn swap_off_tree(
         .copied()
         .filter(|&w| parent[w as usize] != v)
         .max_by(|&a, &b| {
-            space
+            metric
                 .distance(v_vec, source.row(a))
-                .total_cmp(&space.distance(v_vec, source.row(b)))
+                .total_cmp(&metric.distance(v_vec, source.row(b)))
         });
     let Some(w) = spare else { return false };
     let mut kept: SmallVec<[VecId; MAX_R]> = SmallVec::from_slice(nodes[v as usize].slice());
@@ -849,6 +843,7 @@ pub(super) fn patch_graph(
     // Distances during pruning are measured over the OLD row space (candidates
     // are old rows), so prune against a source indexed by old row.
     let old_src = InMemoryVectorSource::new(vectors, dim);
+    let old_metric = cfg.space.build_metric(&old_src, n_old as u32);
     let mut new_nodes: Vec<Node> = survivors
         .par_iter()
         .map(|&p| {
@@ -878,9 +873,9 @@ pub(super) fn patch_graph(
             let pv = old_src.row(p);
             let mut scored: Vec<(f32, VecId)> = cand
                 .iter()
-                .map(|&c| (cfg.space.distance(pv, old_src.row(c)), c))
+                .map(|&c| (old_metric.distance(pv, old_src.row(c)), c))
                 .collect();
-            let picked = robust_prune(p, &mut scored, cfg.alpha2, cfg.r, &old_src, cfg.space);
+            let picked = robust_prune(p, &mut scored, cfg.alpha2, cfg.r, &old_src, old_metric);
             let remapped: SmallVec<[VecId; MAX_R]> =
                 picked.iter().map(|&w| remap[w as usize]).collect();
             node.set(&remapped);
@@ -890,16 +885,11 @@ pub(super) fn patch_graph(
     drop(old_src);
 
     let new_src = InMemoryVectorSource::new(new_vectors, dim);
+    let metric = cfg.space.build_metric(&new_src, n_new as u32);
     let medoid = if old_medoid != u32::MAX && !dead[old_medoid as usize] {
         remap[old_medoid as usize]
     } else {
-        approximate_medoid(
-            &new_src,
-            n_new as u32,
-            cfg.medoid_sample,
-            cfg.seed,
-            cfg.space,
-        )
+        approximate_medoid(&new_src, n_new as u32, cfg.medoid_sample, cfg.seed, metric)
     };
     // The re-prune keeps each node's best edges, not every path: a survivor
     // only a deleted row reached may be left behind. The same pass a build
@@ -911,7 +901,7 @@ pub(super) fn patch_graph(
             n_new as u32,
             medoid,
             cfg.r,
-            cfg.space,
+            metric,
         );
     }
     VamanaIndex {
@@ -931,6 +921,56 @@ pub(super) fn patch_graph(
 mod tests {
     use super::*;
     use crate::vamana::tests::{random_vectors, row};
+
+    /// Rows in a cone around one shared direction, as embeddings are, with a
+    /// norm spread over [0.25, 4], so the inner-product top-10 differs from
+    /// the cosine one.
+    fn cone_rows(n: usize, dim: usize, seed: u64) -> Vec<f32> {
+        let mut v = random_vectors(n, dim, seed);
+        for (i, r) in v.chunks_mut(dim).enumerate() {
+            let scale = 0.25 + 3.75 * ((i * 7919) % 101) as f32 / 100.0;
+            r.iter_mut().for_each(|x| *x = (*x + 2.0) * scale);
+        }
+        v
+    }
+
+    /// A graph built in dot finds the exact inner-product top-10. A prune fed
+    /// the raw `-ip`, which is negative, keeps the wrong edges and loses most
+    /// of it.
+    #[test]
+    fn a_dot_graph_finds_the_inner_product_top_ten() {
+        let (n, dim, k) = (3000usize, 24usize, 10usize);
+        let vectors = cone_rows(n, dim, 41);
+        let queries = random_vectors(50, dim, 42);
+        let cfg = VamanaConfig {
+            space: Space::Dot,
+            ..Default::default()
+        };
+        let index = VamanaIndex::build(vectors.clone(), (0..n as u64).collect(), dim, &cfg);
+        let mut hit = 0usize;
+        for q in queries.chunks(dim) {
+            let mut exact: Vec<(f32, u64)> = (0..n as u32)
+                .map(|i| {
+                    (
+                        Space::Dot.similarity(q, row(&vectors, i, dim)),
+                        u64::from(i),
+                    )
+                })
+                .collect();
+            exact.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let want: AHashSet<u64> = exact[..k].iter().map(|&(_, id)| id).collect();
+            let got = index.search(q, k);
+            for (id, score) in &got {
+                assert_eq!(
+                    *score,
+                    Space::Dot.similarity(q, row(&vectors, *id as u32, dim))
+                );
+            }
+            hit += got.iter().filter(|(id, _)| want.contains(id)).count();
+        }
+        let recall = hit as f32 / (50 * k) as f32;
+        assert!(recall >= 0.95, "dot recall@10 {recall}");
+    }
 
     /// Unit points at `degrees` on a circle: the graph's distance is the
     /// cosine one, so nearness is the angle between them.
@@ -975,7 +1015,7 @@ mod tests {
             32,
             7,
             None,
-            Space::Cosine,
+            Space::Cosine.build_metric(&src, n),
             &stop,
         );
         let after: Vec<Vec<VecId>> = graph
@@ -989,7 +1029,19 @@ mod tests {
         init_random_graph(&mut plain, n, 16, 7);
         let graph: Vec<Mutex<Node>> = plain.into_iter().map(Mutex::new).collect();
         let go = std::sync::atomic::AtomicBool::new(false);
-        run_pass_parallel(&graph, &src, n, 0, 1.2, 16, 32, 7, None, Space::Cosine, &go);
+        run_pass_parallel(
+            &graph,
+            &src,
+            n,
+            0,
+            1.2,
+            16,
+            32,
+            7,
+            None,
+            Space::Cosine.build_metric(&src, n),
+            &go,
+        );
         let ran: Vec<Vec<VecId>> = graph
             .into_iter()
             .map(|m| m.into_inner().slice().to_vec())
@@ -1003,7 +1055,14 @@ mod tests {
     fn a_stranded_node_whose_nearest_is_full_is_attached() {
         let src = on_circle(&[0.0, 60.0, 120.0, 5.0]);
         let mut nodes = graph(&[&[1, 2], &[0, 2], &[0, 1], &[]]);
-        patch_connectivity(&mut nodes, &src, 4, 0, 2, Space::Cosine);
+        patch_connectivity(
+            &mut nodes,
+            &src,
+            4,
+            0,
+            2,
+            Space::Cosine.build_metric(&src, 4),
+        );
         assert_eq!(reachable_from_medoid(&nodes, 4, 0).1, 4, "{nodes:?}");
     }
 
@@ -1030,7 +1089,14 @@ mod tests {
     fn a_swap_keeps_every_path_from_the_medoid() {
         let src = on_circle(&[0.0, 120.0, 130.0, 140.0, 40.0, 60.0, 5.0]);
         let mut nodes = graph(&[&[1, 4], &[2, 3], &[1, 3], &[1, 2], &[0, 5], &[0, 4], &[]]);
-        patch_connectivity(&mut nodes, &src, 7, 0, 2, Space::Cosine);
+        patch_connectivity(
+            &mut nodes,
+            &src,
+            7,
+            0,
+            2,
+            Space::Cosine.build_metric(&src, 7),
+        );
         assert_eq!(sound(&nodes, 7, 2), 7, "{nodes:?}");
     }
 
@@ -1039,7 +1105,14 @@ mod tests {
     fn a_swap_keeps_every_path_from_the_medoid_at_degree_one() {
         let src = on_circle(&[0.0, 120.0, 130.0, 5.0]);
         let mut nodes = graph(&[&[1], &[2], &[1], &[]]);
-        patch_connectivity(&mut nodes, &src, 4, 0, 1, Space::Cosine);
+        patch_connectivity(
+            &mut nodes,
+            &src,
+            4,
+            0,
+            1,
+            Space::Cosine.build_metric(&src, 4),
+        );
         assert_eq!(sound(&nodes, 4, 1), 4, "{nodes:?}");
     }
 
@@ -1055,7 +1128,14 @@ mod tests {
         edges.push(vec![]);
         let lists: Vec<&[VecId]> = edges.iter().map(Vec::as_slice).collect();
         let mut nodes = graph(&lists);
-        patch_connectivity(&mut nodes, &src, 67, 0, 1, Space::Cosine);
+        patch_connectivity(
+            &mut nodes,
+            &src,
+            67,
+            0,
+            1,
+            Space::Cosine.build_metric(&src, 67),
+        );
         assert_eq!(sound(&nodes, 67, 1), 67);
     }
 
@@ -1152,7 +1232,14 @@ mod tests {
         // has no other in-edge.
         let src = on_circle(&[0.0, 10.0, 20.0, 9.0, 170.0]);
         let mut nodes = graph(&[&[1, 2], &[2, 4], &[0, 1], &[], &[0, 1]]);
-        patch_connectivity(&mut nodes, &src, 5, 0, 2, Space::Cosine);
+        patch_connectivity(
+            &mut nodes,
+            &src,
+            5,
+            0,
+            2,
+            Space::Cosine.build_metric(&src, 5),
+        );
         assert_eq!(reachable_from_medoid(&nodes, 5, 0).1, 5, "{nodes:?}");
     }
 
@@ -1186,7 +1273,14 @@ mod tests {
             })
             .collect();
         let src = InMemoryVectorSource::new(vectors, dim);
-        let result = robust_prune(5, &mut cand, 1.2, 8, &src, Space::Cosine);
+        let result = robust_prune(
+            5,
+            &mut cand,
+            1.2,
+            8,
+            &src,
+            Space::Cosine.build_metric(&src, 0),
+        );
         assert!(
             !result.contains(&5),
             "a node must never be its own neighbour"
@@ -1214,7 +1308,14 @@ mod tests {
             .collect();
         let original: Vec<(f32, VecId)> = cand.clone();
         let src = InMemoryVectorSource::new(vectors.clone(), dim);
-        let result = robust_prune(p, &mut cand, alpha, MAX_R, &src, Space::Cosine);
+        let result = robust_prune(
+            p,
+            &mut cand,
+            alpha,
+            MAX_R,
+            &src,
+            Space::Cosine.build_metric(&src, 0),
+        );
 
         for &(d_pv, v) in &original {
             if result.contains(&v) {

@@ -704,12 +704,20 @@ impl VamanaIndex {
         let mut plain = vec![Node::new(); n as usize];
         init_random_graph(&mut plain, n, config.r, config.seed);
         let space = config.space;
-        let medoid = approximate_medoid(metric_src, n, config.medoid_sample, config.seed, space);
+        let build_metric = space.build_metric(metric_src, n);
+        let medoid = approximate_medoid(
+            metric_src,
+            n,
+            config.medoid_sample,
+            config.seed,
+            build_metric,
+        );
 
         // Both passes run in parallel across the rayon pool; the graph is a
         // Vec<Mutex<Node>> for the duration of the build, then unwrapped.
         let graph: Vec<Mutex<Node>> = plain.into_iter().map(Mutex::new).collect();
-        let proxy = build_int8_walk_enabled()
+        // The int8 walk ranks by the cosine order; a dot build walks in f32.
+        let proxy = (build_int8_walk_enabled() && space == Space::Cosine)
             .then(|| Int8WalkProxy::build(metric_src, n, metric_src.dim(), space));
         run_pass_parallel(
             &graph,
@@ -721,7 +729,7 @@ impl VamanaIndex {
             config.l_build,
             config.seed,
             proxy.as_ref(),
-            space,
+            build_metric,
             stop,
         );
         run_pass_parallel(
@@ -734,14 +742,14 @@ impl VamanaIndex {
             config.l_build,
             config.seed.wrapping_add(1),
             proxy.as_ref(),
-            space,
+            build_metric,
             stop,
         );
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(None);
         }
         let mut nodes: Vec<Node> = graph.into_iter().map(Mutex::into_inner).collect();
-        patch_connectivity(&mut nodes, metric_src, n, medoid, config.r, space);
+        patch_connectivity(&mut nodes, metric_src, n, medoid, config.r, build_metric);
         drop(metric);
 
         Ok(Some(Self {
