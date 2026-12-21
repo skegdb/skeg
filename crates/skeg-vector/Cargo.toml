@@ -58,6 +58,10 @@ name = "vamana"
 harness = false
 
 [[bench]]
+name = "dot_gates"
+harness = false
+
+[[bench]]
 name = "ram_attribution"
 harness = false
 
