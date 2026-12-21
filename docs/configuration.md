@@ -168,9 +168,28 @@ the restart, not by it.
 ## Settings the file accepts
 
 These are the settings 0.8 applies. The configuration schema designs more
-(`index_defaults`, `templates`, `filters.*`, `search.probe` and others);
-`skeg-config-check` accepts them, but this server refuses a file that sets
-them, naming the key.
+(`filters.*`, `search.probe` and others); `skeg-config-check` accepts them,
+but this server refuses a file that sets them, naming the key.
+
+## Index defaults and templates
+
+`index_defaults` sets what a `SKEG.VINDEX.CREATE` starts from: `space`,
+`code`, `graph` (`degree`, `l_build`), `search` (`l`) and `rerank` (`mult`,
+`floor`). Each entry of `templates` starts from `index_defaults` and changes
+what it names; a create picks one with `TEMPLATE <name>`. Keywords of the
+create replace both. An index keeps what it was created with: changing the
+file later does not change indexes that already exist. This build refuses a
+`cache` setting.
+
+```yaml
+version: 1
+index_defaults:
+  code: { type: tq4 }
+templates:
+  small:
+    code: { type: int8 }
+    search: { l: 64 }
+```
 
 | key | flag | 0.8 environment name | described in, or what it sets, range, default |
 |---|---|---|---|

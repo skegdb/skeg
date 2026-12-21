@@ -260,7 +260,7 @@ pub struct HelloArgs {
 /// The keywords of `SKEG.VINDEX.CREATE`'s pair form, case-insensitive. One
 /// list, here, so the arity check and the dispatcher agree on what tells
 /// the two forms apart.
-pub const VINDEX_CREATE_KEYWORDS: [&str; 8] = [
+pub const VINDEX_CREATE_KEYWORDS: [&str; 9] = [
     "KIND",
     "BACKEND",
     "PERSISTENCE",
@@ -268,6 +268,7 @@ pub const VINDEX_CREATE_KEYWORDS: [&str; 8] = [
     "METRIC",
     "GRAPH",
     "GRAPHSPACE",
+    "TEMPLATE",
     "IFNOTEXISTS",
 ];
 
