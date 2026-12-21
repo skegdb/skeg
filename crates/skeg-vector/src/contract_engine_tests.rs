@@ -292,14 +292,22 @@ mod dot {
     }
 
     /// In a narrow cone a code of the whole row spends its two bits on the
-    /// direction every row shares; the dot space codes each row minus the
-    /// segment's mean, at the build and when the cache is read back.
+    /// direction every row shares; the dot space keeps that component exact
+    /// and codes the rest, at the build and when the cache is read back. It
+    /// holds for queries in the cone, ranked by that component above all, and
+    /// for queries away from it, ranked by the rest.
     #[test]
-    fn a_narrow_cone_is_ranked_by_its_residual() {
+    fn a_narrow_cone_is_ranked_by_its_rows_differences() {
         let tmp = tempfile::TempDir::new().unwrap();
         let idx = folded_with(tmp.path(), &short_rerank(), narrow);
-        let built = recall_with(&idx, narrow, wide);
-        assert!(built >= 0.6, "narrow cone recall@10 {built}");
+        let both = |idx: &DiskVamanaIndex| {
+            [
+                recall_with(idx, narrow, wide),
+                recall_with(idx, narrow, narrow),
+            ]
+        };
+        let built = both(&idx);
+        assert!(built[0] >= 0.6 && built[1] >= 0.9, "{built:?}");
         drop(idx);
         for open in ["first", "from the cache"] {
             let idx = DiskVamanaIndex::open_with_contract(
@@ -309,7 +317,31 @@ mod dot {
                 false,
             )
             .unwrap();
-            assert_eq!(recall_with(&idx, narrow, wide), built, "{open} reopen");
+            assert_eq!(both(&idx), built, "{open} reopen");
+        }
+    }
+
+    /// The early stop compares a cosine estimate with exact cosines. Dot
+    /// scores have no such scale: switched on, it must not reach them.
+    #[test]
+    fn the_rerank_does_not_stop_early_under_dot() {
+        let code = QuantKind::TurboQuant { bits: 2 };
+        let mixed =
+            IndexContract::with_defaults(Space::Dot, GraphKind::Vamana, Space::Cosine, code, L);
+        for (contract, margin) in [
+            (IndexContract::legacy_cosine(code, L), Some(0.05)),
+            (contract(), None),
+            (mixed, None),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let idx = DiskVamanaIndex::create_empty_with_contract(
+                tmp.path(),
+                DIM,
+                &contract,
+                Placement::default(),
+            )
+            .unwrap();
+            assert_eq!(idx.early_stop_margin(None, Some(0.05)), margin);
         }
     }
 
