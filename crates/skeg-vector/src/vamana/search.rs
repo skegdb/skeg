@@ -52,6 +52,23 @@ pub(super) fn shortlist() -> usize {
 }
 
 impl DiskVamanaIndex {
+    /// The margin the rerank may stop early by, out of the settings for tq1
+    /// and for tq2/tq4. The stop compares a cosine estimate from the code
+    /// against the k-th exact score: it needs a space whose scores are bounded
+    /// and a code whose estimate is a cosine.
+    pub(crate) fn early_stop_margin(&self, tq1: Option<f32>, tq24: Option<f32>) -> Option<f32> {
+        if self.space.score_bounds().is_none() {
+            None
+        } else if matches!(self.base.quant.tq1_proxy_mode(), Some(m) if m != Tq1ProxyMode::Popcount)
+        {
+            tq1
+        } else if self.base.quant.turboquant_cos_scaled_bits().is_some() {
+            tq24
+        } else {
+            None
+        }
+    }
+
     /// Approximate top-`k` `(id, cosine)` for `query`. A `k` above the live row
     /// count is clamped before any beam or re-rank budget is sized. A graph walk over the
     /// main index (int8 tier in RAM) plus a flat scan of the delta; survivors
@@ -574,19 +591,8 @@ impl DiskVamanaIndex {
         // wrong-scale estimate to the k-th cosine and skip every candidate.
         // tq1 asym family: per-vector reconstruction-quality bound (opt-in).
         // tq2/tq4: cosine-scaled proxy with a flat conservative margin
-        // (default on). Other tiers report neither and never skip.
-        // The early stop compares a cosine estimate from the code against the
-        // k-th exact score: it needs a space whose scores are bounded.
-        let adaptive = if self.space.score_bounds().is_none() {
-            None
-        } else if matches!(self.base.quant.tq1_proxy_mode(), Some(m) if m != Tq1ProxyMode::Popcount)
-        {
-            adaptive_rr()
-        } else if self.base.quant.turboquant_cos_scaled_bits().is_some() {
-            adaptive_rr_tq24()
-        } else {
-            None
-        };
+        // (opt-in). Other tiers report neither and never skip.
+        let adaptive = self.early_stop_margin(adaptive_rr(), adaptive_rr_tq24());
         let mut topk: std::collections::BinaryHeap<std::cmp::Reverse<OrderedFloat<f32>>> =
             std::collections::BinaryHeap::new();
         for (pscore, seg_idx, row) in all_cand {
