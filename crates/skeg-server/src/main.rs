@@ -736,6 +736,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     server
         .shards()
         .set_memory_profile(cfg.memory_profile.name());
+    if let Some(settings) = cfg.index_settings.clone() {
+        server.shards().set_index_settings(settings);
+    }
     #[cfg(feature = "tenant-auth")]
     let server = match cfg.tenant_auth.as_ref() {
         Some(path) => {
@@ -1173,6 +1176,8 @@ struct Config {
     /// operator set; the placement asked of indexes is either of those or
     /// the profile's.
     memory_profile: MemoryProfile,
+    /// The file's `index_defaults` and templates; `None` without a file.
+    index_settings: Option<skeg_server::index_settings::IndexSettings>,
     /// `memory.limit_bytes` and `memory.reserve_bytes`: `None` is no opinion.
     memory_limit: Option<u64>,
     memory_reserve: Option<u64>,
@@ -2149,6 +2154,7 @@ impl Config {
             limits: Limits::resolve(&cli.limits, &file)?,
             query_cache_bytes: query_cache_bytes(cli.query_cache_bytes, &file, profile)?,
             memory_profile: profile,
+            index_settings: file.index.clone(),
             memory_limit: uint_setting(
                 "memory.limit_bytes",
                 "SKEG_MEMORY_LIMIT_BYTES",
@@ -2297,6 +2303,8 @@ impl Config {
 #[derive(Default, Clone)]
 struct FileLayer {
     settings: serde_json::Map<String, serde_json::Value>,
+    /// Its `index_defaults` and templates, read whether it gave them or not.
+    index: Option<skeg_server::index_settings::IndexSettings>,
     /// The file it was read from.
     path: Option<String>,
 }
@@ -2351,19 +2359,11 @@ impl FileLayer {
     fn load(path: &str, whence: &str) -> Result<Self, String> {
         let checked = skeg_config::checker::check_file(std::path::Path::new(path))
             .map_err(|e| format!("{whence} {path}: {e}"))?;
-        for section in checked["given"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(serde_json::Value::as_str)
-        {
-            if section == "index_defaults" || section == "templates" {
-                return Err(format!(
-                    "{whence} {path}: {section} is not applied by this build: an index's settings \
-                     are chosen at its CREATE"
-                ));
-            }
-        }
+        let index = skeg_server::index_settings::IndexSettings::from_checked(
+            &checked["index_defaults"],
+            &checked["templates"],
+        )
+        .map_err(|e| format!("{whence} {path}: {e}"))?;
         // The checker's process map holds every setting, defaults included;
         // its sources say which the file gave.
         let given = |key: &String| checked["sources"][key.as_str()] == "file";
@@ -2384,6 +2384,7 @@ impl FileLayer {
         }
         Ok(Self {
             settings,
+            index: Some(index),
             path: Some(path.to_owned()),
         })
     }

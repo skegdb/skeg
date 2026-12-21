@@ -60,7 +60,13 @@ fn refused(mut command: Command) -> String {
 }
 
 /// Started, answered PING where it says it listens, then stopped.
-fn serves(mut command: Command, dir: &Path) {
+fn serves(command: Command, dir: &Path) {
+    serving(command, dir, |_| {});
+}
+
+/// Started, answered PING where it says it listens, was handed to `talk`,
+/// then stopped.
+fn serving(mut command: Command, dir: &Path, talk: impl FnOnce(&mut std::net::TcpStream)) {
     let listen = dir.join("listen");
     let mut child = command.env("SKEG_LISTEN_FILE", &listen).spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -89,8 +95,32 @@ fn serves(mut command: Command, dir: &Path) {
     let mut reply = [0u8; 7];
     stream.read_exact(&mut reply).unwrap();
     assert_eq!(&reply, b"+PONG\r\n");
+    talk(&mut stream);
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Send `args` as one command and read its reply, whole, as text.
+fn ask(stream: &mut std::net::TcpStream, args: &[&str]) -> String {
+    let mut frame = format!("*{}\r\n", args.len());
+    for a in args {
+        frame.push_str(&format!("${}\r\n{a}\r\n", a.len()));
+    }
+    stream.write_all(frame.as_bytes()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut reply = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => reply.extend_from_slice(&buf[..n]),
+            Err(e) if reply.is_empty() => panic!("no reply: {e}"),
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&reply).into_owned()
 }
 
 fn has_store(dir: &Path) -> bool {
@@ -195,12 +225,12 @@ fn a_setting_this_build_does_not_apply_is_refused_before_anything_opens() {
     let data = d.path().join("data");
     for (text, key) in [
         (
-            "version: 1\nindex_defaults:\n  code:\n    type: tq1\n",
-            "index_defaults is not applied by this build",
+            "version: 1\nindex_defaults:\n  cache:\n    size_mib: 64\n",
+            "index_defaults.cache is not applied by this build",
         ),
         (
-            "version: 1\ntemplates:\n  small:\n    code:\n      type: tq1\n",
-            "templates is not applied by this build",
+            "version: 1\ntemplates:\n  small:\n    cache:\n      size_mib: 64\n",
+            "templates.small.cache is not applied by this build",
         ),
         (
             "version: 1\nserver:\n  shards:\n    on_core_mismatch: refuse\n",
@@ -218,6 +248,34 @@ fn a_setting_this_build_does_not_apply_is_refused_before_anything_opens() {
         assert!(err.contains(key), "{key}: {err}");
         assert!(!data.exists(), "{key}: a store was made");
     }
+}
+
+#[test]
+fn the_files_index_defaults_and_templates_reach_a_create() {
+    let d = tempfile::TempDir::new().unwrap();
+    let config = file(
+        d.path(),
+        "version: 1\nserver:\n  addr: \"127.0.0.1:0\"\nindex_defaults:\n  code:\n    type: tq4\n\
+         templates:\n  small:\n    code:\n      type: int8\n",
+    );
+    let mut command = skeg();
+    command
+        .arg("--config")
+        .arg(&config)
+        .arg("--data-dir")
+        .arg(d.path().join("data"));
+    serving(command, d.path(), |s| {
+        for (name, extra, kind) in [("a", None, "tq4"), ("b", Some("small"), "int8")] {
+            let mut create = vec!["SKEG.VINDEX.CREATE", name, "4", "BACKEND", "disk"];
+            if let Some(t) = extra {
+                create.extend(["TEMPLATE", t]);
+            }
+            let created = ask(s, &create);
+            assert!(created.starts_with("+OK"), "{name}: {created}");
+            let info = ask(s, &["SKEG.VINDEX.INFO", name]);
+            assert!(info.contains(&format!("{kind}\r\n")), "{name}: {info}");
+        }
+    });
 }
 
 #[test]

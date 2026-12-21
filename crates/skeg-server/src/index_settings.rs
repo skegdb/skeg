@@ -1,0 +1,197 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a `SKEG.VINDEX.CREATE` starts from before its keywords: the built-in
+//! defaults, the configuration file's `index_defaults` over them, and a named
+//! template over those.
+//!
+//! The file is checked by `skeg-config`, which resolves every template over
+//! `index_defaults` and those over the built-in defaults; this module reads
+//! the resolved tables into the values a contract is made of. A setting this
+//! build does not apply is refused here, at the start, never ignored.
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+use skeg_vector::contract::{GraphKind, RerankSpec};
+use skeg_vector::{QuantKind, Space};
+
+/// One resolved table: everything a disk index's contract needs but its
+/// keywords.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexBase {
+    pub space: Space,
+    pub graph: GraphKind,
+    pub code: QuantKind,
+    pub degree: u32,
+    pub l_build: u32,
+    pub l: u32,
+    pub rerank: RerankSpec,
+}
+
+/// The `index_defaults` and the templates a server creates indexes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexSettings {
+    defaults: IndexBase,
+    templates: BTreeMap<String, IndexBase>,
+}
+
+impl IndexSettings {
+    /// The built-in defaults and no template: a server started without a
+    /// configuration file.
+    #[must_use]
+    pub fn builtin() -> Self {
+        let defaults = skeg_config::schema::index_settings(None, None, "index_defaults")
+            .expect("the built-in index settings are valid");
+        Self::from_checked(&defaults, &Value::Object(serde_json::Map::new()))
+            .expect("this build applies its own defaults")
+    }
+
+    /// Read the `index_defaults` and `templates` tables the configuration
+    /// checker resolved.
+    ///
+    /// # Errors
+    ///
+    /// A table this build cannot read or a setting it does not apply, named
+    /// by its path.
+    pub fn from_checked(defaults: &Value, templates: &Value) -> Result<Self, String> {
+        let defaults = base("index_defaults", defaults)?;
+        let templates = templates
+            .as_object()
+            .ok_or("templates: expected table")?
+            .iter()
+            .map(|(name, t)| Ok((name.clone(), base(&format!("templates.{name}"), t)?)))
+            .collect::<Result<_, String>>()?;
+        Ok(Self {
+            defaults,
+            templates,
+        })
+    }
+
+    /// The table a create starts from: the template it names, else the
+    /// defaults.
+    ///
+    /// # Errors
+    ///
+    /// An unknown template, with the names that exist.
+    pub fn base(&self, template: Option<&str>) -> Result<IndexBase, String> {
+        match template {
+            None => Ok(self.defaults),
+            Some(name) => self.templates.get(name).copied().ok_or_else(|| {
+                let known: Vec<&str> = self.templates.keys().map(String::as_str).collect();
+                format!(
+                    "unknown TEMPLATE '{name}'; this server knows: {}",
+                    if known.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        known.join(", ")
+                    }
+                )
+            }),
+        }
+    }
+}
+
+/// The name of a component's `type`, its version dropped: the checker
+/// accepts version 1 only.
+fn type_name<'a>(path: &str, table: &'a Value) -> Result<&'a str, String> {
+    let ty = table["type"]
+        .as_str()
+        .ok_or_else(|| format!("{path}.type: expected string"))?;
+    Ok(ty.split_once('@').map_or(ty, |(name, _)| name))
+}
+
+fn uint(path: &str, value: &Value) -> Result<u32, String> {
+    value
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| format!("{path}: expected an integer that fits 32 bits"))
+}
+
+fn base(path: &str, t: &Value) -> Result<IndexBase, String> {
+    let builtin = skeg_config::schema::index_settings(None, None, path)?;
+    if t["cache"] != builtin["cache"] {
+        return Err(format!("{path}.cache is not applied by this build"));
+    }
+    let space = Space::from_name(type_name(&format!("{path}.space"), &t["space"])?)
+        .ok_or_else(|| format!("{path}.space: not served by this build"))?;
+    let graph = GraphKind::from_name(type_name(&format!("{path}.graph"), &t["graph"])?)
+        .ok_or_else(|| format!("{path}.graph: not served by this build"))?;
+    let code_name = type_name(&format!("{path}.code"), &t["code"])?;
+    let code = QuantKind::wire_kinds()
+        .iter()
+        .map(|(_, k)| *k)
+        .find(|k| k.wire_name() == Some(code_name))
+        .ok_or_else(|| format!("{path}.code: not served by this build"))?;
+    Ok(IndexBase {
+        space,
+        graph,
+        code,
+        degree: uint(&format!("{path}.graph.degree"), &t["graph"]["degree"])?,
+        l_build: uint(&format!("{path}.graph.l_build"), &t["graph"]["l_build"])?,
+        l: uint(&format!("{path}.search.l"), &t["search"]["l"])?,
+        rerank: RerankSpec {
+            mult: uint(&format!("{path}.rerank.mult"), &t["rerank"]["mult"])?,
+            floor: uint(&format!("{path}.rerank.floor"), &t["rerank"]["floor"])?,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skeg_vector::contract::IndexContract;
+
+    fn checked(defaults: &str, templates: &str) -> Result<IndexSettings, String> {
+        let defaults: Value = serde_json::from_str(defaults).unwrap();
+        let templates: Value = serde_json::from_str(templates).unwrap();
+        let d = skeg_config::schema::index_settings(Some(&defaults), None, "index_defaults")?;
+        let t = skeg_config::schema::templates(Some(&templates), &d)?;
+        IndexSettings::from_checked(&d, &t)
+    }
+
+    /// The built-in table is the contract an index created before contracts
+    /// existed carries: changing one default changes both or neither.
+    #[test]
+    fn the_builtin_base_is_the_legacy_contract() {
+        let b = IndexSettings::builtin().base(None).unwrap();
+        let legacy = IndexContract::legacy_cosine(b.code, b.l);
+        assert_eq!(
+            (b.space, b.graph, b.degree, b.l_build, b.rerank),
+            (
+                legacy.space,
+                legacy.graph.kind,
+                legacy.graph.degree,
+                legacy.graph.l_build,
+                legacy.rerank
+            )
+        );
+        assert_eq!(b.code, QuantKind::TurboQuant { bits: 2 });
+    }
+
+    #[test]
+    fn a_template_starts_from_the_defaults_and_overrides_them() {
+        let s = checked(
+            r#"{"code":{"type":"tq4"},"rerank":{"mult":3}}"#,
+            r#"{"small":{"code":{"type":"int8"},"search":{"l":33}}}"#,
+        )
+        .unwrap();
+        let d = s.base(None).unwrap();
+        assert_eq!(
+            (d.code, d.rerank.mult),
+            (QuantKind::TurboQuant { bits: 4 }, 3)
+        );
+        let t = s.base(Some("small")).unwrap();
+        assert_eq!((t.code, t.l, t.rerank.mult), (QuantKind::Int8, 33, 3));
+        let err = s.base(Some("large")).unwrap_err();
+        assert!(err.contains("large") && err.contains("small"), "{err}");
+    }
+
+    #[test]
+    fn a_cache_setting_is_refused_where_it_is_given() {
+        let err = checked(r#"{}"#, r#"{"big":{"cache":{"size_mib":64}}}"#).unwrap_err();
+        assert!(err.contains("templates.big.cache"), "{err}");
+        let err = checked(r#"{"cache":{"size_mib":64}}"#, r#"{}"#).unwrap_err();
+        assert!(err.contains("index_defaults.cache"), "{err}");
+    }
+}

@@ -6379,6 +6379,9 @@ struct ShardSetInner {
     /// The memory profile that target came from, set once by the server
     /// that resolved it; `latency` when nobody did.
     memory_profile: std::sync::OnceLock<&'static str>,
+    /// The `index_defaults` and templates a wire create starts from, set
+    /// once by the server that read them; the built-in ones when nobody did.
+    index_settings: std::sync::OnceLock<crate::index_settings::IndexSettings>,
     /// The store's keys are owner-prefixed (its `LAYOUT` says so). A store
     /// without it opens only read-only, and its KV keys are not read at all.
     owner_prefixed_keys: bool,
@@ -7433,6 +7436,7 @@ impl ShardSet {
                     mmap_graph,
                 },
                 memory_profile: std::sync::OnceLock::new(),
+                index_settings: std::sync::OnceLock::new(),
                 owner_prefixed_keys,
                 senders: Mutex::new(senders),
                 handles: Mutex::new(handles),
@@ -7548,6 +7552,20 @@ impl ShardSet {
     /// Name the memory profile [`placement`](Self::placement) came from, once.
     pub fn set_memory_profile(&self, profile: &'static str) {
         let _ = self.inner.memory_profile.set(profile);
+    }
+
+    /// Give the wire creates their `index_defaults` and templates, once.
+    pub fn set_index_settings(&self, settings: crate::index_settings::IndexSettings) {
+        let _ = self.inner.index_settings.set(settings);
+    }
+
+    /// The `index_defaults` and templates in force: the built-in ones unless
+    /// some were given.
+    #[must_use]
+    pub fn index_settings(&self) -> &crate::index_settings::IndexSettings {
+        self.inner
+            .index_settings
+            .get_or_init(crate::index_settings::IndexSettings::builtin)
     }
 
     /// The memory profile in force: `latency` unless one was named.

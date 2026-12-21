@@ -415,20 +415,24 @@ Use the keyword form to set the storage tier, backend and persistence.
 SKEG.VINDEX.CREATE <name> <dim> [KIND <kind>] BACKEND flat|disk
                    [PERSISTENCE ephemeral|durable] [L <n>]
                    [METRIC <space>] [GRAPH <graph>] [GRAPHSPACE <space>]
-                   [IFNOTEXISTS]
+                   [TEMPLATE <name>] [IFNOTEXISTS]
 ```
 
 The positional form `SKEG.VINDEX.CREATE <name> <dim> [<kind>] <backend>`
-creates a durable disk index. The default kind is `tq2`. See
+creates a durable disk index. The built-in default kind is `tq2`. See
 [architecture](architecture.md) for the available tiers. `L` applies to disk
 indexes. It sets the search list length used when `SKEG.VSEARCH` passes
-`0` for `l_search`. The default is 100 and the maximum is 8192.
+`0` for `l_search`. The built-in default is 100 and the maximum is 8192.
 
 `METRIC` is the space results are scored in. `GRAPH` is the kind of graph a
 disk index walks, and `GRAPHSPACE` the space that graph is built in; without
 it the graph uses the index's `METRIC`. `GRAPH` and `GRAPHSPACE` apply to disk
 indexes. This build serves `METRIC cosine`, `GRAPH vamana` and `GRAPHSPACE
 cosine`, which are also the defaults.
+
+What a create does not name comes from the template it names with
+`TEMPLATE`, else from the server's `index_defaults`; see
+[configuration](configuration.md#index-defaults-and-templates).
 
 `SKEG.VINDEX.INFO <name>` describes an index. For vector write and search
 syntax, see [filtered search](filtered-search.md).

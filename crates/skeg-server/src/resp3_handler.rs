@@ -40,6 +40,8 @@ use skeg_vector::QuantKind;
 use skeg_vector::Space;
 use skeg_vector::contract::{GraphKind, IndexContract};
 
+use crate::index_settings::{IndexBase, IndexSettings};
+
 use crate::failpoint::IngressFailpoint;
 use crate::ingress::{ConnectionBudget, HeldForWork};
 use crate::payload::parse_filter;
@@ -320,7 +322,12 @@ fn server_capabilities(
 ) -> Frame {
     crate::capabilities::capabilities(crate::capabilities::ServerProfile {
         version: SKEG_VERSION,
-        create_default_kind: DEFAULT_KIND_TQ2,
+        create_default_kind: shards
+            .index_settings()
+            .base(None)
+            .ok()
+            .and_then(|b| b.code.to_wire())
+            .unwrap_or(DEFAULT_KIND_TQ2),
         max_dim: skeg_vector::MAX_VECTOR_DIM,
         max_k: crate::shard::MAX_VSEARCH_K,
         max_l: skeg_vector::MAX_L_SEARCH,
@@ -1994,6 +2001,9 @@ struct VindexCreateSpec {
     /// The graph and the space it is built in, resolved; `None` for a flat
     /// index, which walks no graph.
     graph: Option<(GraphKind, Space)>,
+    /// The table the request started from: the template it named, else the
+    /// server's `index_defaults`. What no keyword set comes from here.
+    base: IndexBase,
     if_not_exists: bool,
 }
 
@@ -2009,7 +2019,10 @@ struct VindexCreateSpec {
 /// Every refusal names what was wrong and happens before any shard is
 /// touched: an unknown keyword, a keyword given twice or without its value,
 /// a value that does not parse, `L` on a flat index, `L` of zero.
-fn parse_vindex_create(args: &[Bytes]) -> Result<VindexCreateSpec, Frame> {
+fn parse_vindex_create(
+    args: &[Bytes],
+    settings: &IndexSettings,
+) -> Result<VindexCreateSpec, Frame> {
     let keyword_at = |i: usize| {
         args.get(i).is_some_and(|a| {
             skeg_resp3::VINDEX_CREATE_KEYWORDS
@@ -2037,9 +2050,12 @@ fn parse_vindex_create(args: &[Bytes]) -> Result<VindexCreateSpec, Frame> {
                 ));
             }
         };
+        let base = settings
+            .base(None)
+            .map_err(|e| Frame::Error(format!("ERR SKEG.VINDEX.CREATE {e}")))?;
         let kind = match kind_arg {
             Some(b) => parse_kind_arg(b)?,
-            None => DEFAULT_KIND_TQ2,
+            None => default_kind(&base)?,
         };
         let backend = parse_backend_arg(backend_arg)?;
         // The positional form has no room for a third property, so it can
@@ -2061,15 +2077,16 @@ fn parse_vindex_create(args: &[Bytes]) -> Result<VindexCreateSpec, Frame> {
             kind,
             backend,
             persistence: Persistence::Durable,
-            l_search: None,
-            space: Space::default(),
-            graph: Some((GraphKind::Vamana, Space::default())),
+            l_search: Some(base.l),
+            space: base.space,
+            graph: Some((base.graph, base.space)),
+            base,
             if_not_exists: false,
         });
     }
     let (mut kind, mut backend, mut persistence, mut l_search, mut if_not_exists) =
         (None, None, None, None, false);
-    let (mut space, mut graph, mut graph_space) = (None, None, None);
+    let (mut space, mut graph, mut graph_space, mut template) = (None, None, None, None);
     let mut i = 2;
     while i < args.len() {
         let word = String::from_utf8_lossy(&args[i]).to_ascii_uppercase();
@@ -2164,6 +2181,15 @@ fn parse_vindex_create(args: &[Bytes]) -> Result<VindexCreateSpec, Frame> {
                 })?);
                 i += 2;
             }
+            "TEMPLATE" => {
+                if template.is_some() {
+                    return Err(Frame::Error(
+                        "ERR SKEG.VINDEX.CREATE TEMPLATE given twice".into(),
+                    ));
+                }
+                template = Some(String::from_utf8_lossy(value("TEMPLATE")?).into_owned());
+                i += 2;
+            }
             "IFNOTEXISTS" => {
                 if if_not_exists {
                     return Err(Frame::Error(
@@ -2175,7 +2201,7 @@ fn parse_vindex_create(args: &[Bytes]) -> Result<VindexCreateSpec, Frame> {
             }
             other => {
                 return Err(Frame::Error(format!(
-                    "ERR SKEG.VINDEX.CREATE unknown keyword '{other}'; expected KIND, BACKEND, PERSISTENCE, L, METRIC, GRAPH, GRAPHSPACE or IFNOTEXISTS"
+                    "ERR SKEG.VINDEX.CREATE unknown keyword '{other}'; expected KIND, BACKEND, PERSISTENCE, L, METRIC, GRAPH, GRAPHSPACE, TEMPLATE or IFNOTEXISTS"
                 )));
             }
         }
@@ -2203,30 +2229,44 @@ fn parse_vindex_create(args: &[Bytes]) -> Result<VindexCreateSpec, Frame> {
             "ERR SKEG.VINDEX.CREATE {word} applies to BACKEND disk: a flat index walks no graph"
         )));
     }
+    let base = settings
+        .base(template.as_deref())
+        .map_err(|e| Frame::Error(format!("ERR SKEG.VINDEX.CREATE {e}")))?;
     // The graph is built in the index's own space unless the request named
     // another one.
-    let space = space.unwrap_or_default();
-    let graph = (backend == 1).then(|| {
-        (
-            graph.unwrap_or(GraphKind::Vamana),
-            graph_space.unwrap_or(space),
-        )
-    });
+    let space = space.unwrap_or(base.space);
+    let graph = (backend == 1).then(|| (graph.unwrap_or(base.graph), graph_space.unwrap_or(space)));
+    let l_search = (backend == 1).then(|| l_search.unwrap_or(base.l));
+    let kind = match kind {
+        Some(k) => k,
+        None => default_kind(&base)?,
+    };
     Ok(VindexCreateSpec {
         raw_name,
         dim,
-        kind: kind.unwrap_or(DEFAULT_KIND_TQ2),
+        kind,
         backend,
         persistence,
         l_search,
         space,
         graph,
+        base,
         if_not_exists,
     })
 }
 
+/// The wire kind of the table's code.
+fn default_kind(base: &IndexBase) -> Result<u8, Frame> {
+    base.code.to_wire().ok_or_else(|| {
+        Frame::Error(format!(
+            "ERR SKEG.VINDEX.CREATE the configured code {:?} has no wire kind",
+            base.code
+        ))
+    })
+}
+
 async fn skeg_vindex_create(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Frame {
-    let spec = match parse_vindex_create(args) {
+    let spec = match parse_vindex_create(args, shards.index_settings()) {
         Ok(spec) => spec,
         Err(e) => return e,
     };
@@ -2297,16 +2337,12 @@ impl VindexCreateSpec {
     fn contract(&self) -> Option<IndexContract> {
         let (graph, graph_space) = self.graph?;
         let code = QuantKind::from_wire(self.kind)?;
-        let l = self
-            .l_search
-            .unwrap_or(crate::shard::VAMANA_L_SEARCH as u32);
-        Some(IndexContract::with_defaults(
-            self.space,
-            graph,
-            graph_space,
-            code,
-            l,
-        ))
+        let l = self.l_search.unwrap_or(self.base.l);
+        let mut c = IndexContract::with_defaults(self.space, graph, graph_space, code, l);
+        c.graph.degree = self.base.degree;
+        c.graph.l_build = self.base.l_build;
+        c.rerank = self.base.rerank;
+        Some(c)
     }
 }
 
@@ -2395,7 +2431,29 @@ fn same_or_divergent(spec: &VindexCreateSpec, existing: &crate::shard::VindexInf
             ));
         }
     }
+    if let (Some(mine), Some(theirs)) = (spec.contract(), existing.contract)
+        && let Some(differs) = differing_tuning(&mine, &theirs)
+    {
+        return Frame::Error(format!(
+            "ERR vindex '{}' exists with a different {differs}",
+            spec.raw_name
+        ));
+    }
     Frame::ok()
+}
+
+/// The first build or rerank parameter `theirs` sets otherwise than `mine`,
+/// named with both values.
+fn differing_tuning(mine: &IndexContract, theirs: &IndexContract) -> Option<String> {
+    [
+        ("graph degree", mine.graph.degree, theirs.graph.degree),
+        ("graph l_build", mine.graph.l_build, theirs.graph.l_build),
+        ("rerank mult", mine.rerank.mult, theirs.rerank.mult),
+        ("rerank floor", mine.rerank.floor, theirs.rerank.floor),
+    ]
+    .into_iter()
+    .find(|(_, wanted, found)| wanted != found)
+    .map(|(field, wanted, found)| format!("{field}: expected {wanted}, found {found}"))
 }
 
 /// `SKEG.VINDEX.DROP name`. Name is scoped per tenant.
@@ -6464,6 +6522,7 @@ mod tests {
             l_search: None,
             space: Space::default(),
             graph: None,
+            base: IndexSettings::builtin().base(None).unwrap(),
             if_not_exists: true,
         };
         let existing = crate::shard::VindexInfoRow {
@@ -6519,6 +6578,7 @@ mod tests {
             l_search: None,
             space: Space::default(),
             graph: None,
+            base: IndexSettings::builtin().base(None).unwrap(),
             if_not_exists: true,
         };
         let mut existing = crate::shard::VindexInfoRow {
@@ -7046,6 +7106,205 @@ mod tests {
             text(&info_map(&skeg_vindex_info(b"c", &shards, tenant).await)["kind"]),
             "tq2"
         );
+    }
+
+    #[tokio::test]
+    async fn vindex_create_starts_from_the_index_defaults_or_the_template_it_names() {
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 1).unwrap();
+        let defaults: serde_json::Value = serde_json::from_str(
+            r#"{"code":{"type":"tq4"},"search":{"l":77},"graph":{"l_build":20},"rerank":{"mult":3,"floor":1}}"#,
+        )
+        .unwrap();
+        let templates: serde_json::Value =
+            serde_json::from_str(r#"{"small":{"code":{"type":"int8"},"search":{"l":33}}}"#)
+                .unwrap();
+        let d =
+            skeg_config::schema::index_settings(Some(&defaults), None, "index_defaults").unwrap();
+        let t = skeg_config::schema::templates(Some(&templates), &d).unwrap();
+        shards.set_index_settings(
+            crate::index_settings::IndexSettings::from_checked(&d, &t).unwrap(),
+        );
+        let tenant = TenantId::ZERO;
+        let ok = |f: &Frame| matches!(f, Frame::Simple(s) if s == "OK");
+        let kind_and_l = |info: &std::collections::BTreeMap<String, Frame>| {
+            (text(&info["kind"]), int(&info["l"]))
+        };
+        let contract = |name: &'static str| {
+            let shards = &shards;
+            async move {
+                let scoped = scope_vindex_or_reject(tenant, name).unwrap();
+                shards
+                    .vindex_info_scoped(&scoped)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .contract
+                    .unwrap()
+            }
+        };
+
+        let caps = caps_map(&capabilities_of(&shards, None).await);
+        assert_eq!(text(&caps["create_default_kind"]), "tq4");
+        for form in [vec!["a", "4", "BACKEND", "disk"], vec!["p", "4", "disk"]] {
+            let created = skeg_vindex_create(&args(&form), &shards, tenant).await;
+            assert!(ok(&created), "{form:?}: {created:?}");
+            let name = form[0];
+            let info = info_map(&skeg_vindex_info(name.as_bytes(), &shards, tenant).await);
+            assert_eq!(kind_and_l(&info), ("tq4".into(), 77), "{form:?}");
+            let c = contract(name).await;
+            assert_eq!(
+                (c.graph.l_build, c.rerank.mult, c.rerank.floor),
+                (20, 3, 1),
+                "{form:?}"
+            );
+        }
+
+        let created = skeg_vindex_create(
+            &args(&["b", "4", "BACKEND", "disk", "TEMPLATE", "small"]),
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(ok(&created), "{created:?}");
+        let info = info_map(&skeg_vindex_info(b"b", &shards, tenant).await);
+        assert_eq!(kind_and_l(&info), ("int8".into(), 33));
+        assert_eq!(
+            contract("b").await.rerank.mult,
+            3,
+            "the template keeps the defaults it does not name"
+        );
+
+        // The keywords win over the template.
+        let created = skeg_vindex_create(
+            &args(&[
+                "c", "4", "TEMPLATE", "small", "KIND", "tq2", "L", "50", "BACKEND", "disk",
+            ]),
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(ok(&created), "{created:?}");
+        let info = info_map(&skeg_vindex_info(b"c", &shards, tenant).await);
+        assert_eq!(kind_and_l(&info), ("tq2".into(), 50));
+
+        // An index asked for again under the same table is the same index;
+        // under another, it differs.
+        let again = skeg_vindex_create(
+            &args(&[
+                "b",
+                "4",
+                "BACKEND",
+                "disk",
+                "TEMPLATE",
+                "small",
+                "IFNOTEXISTS",
+            ]),
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(ok(&again), "{again:?}");
+        let other = skeg_vindex_create(
+            &args(&[
+                "b",
+                "4",
+                "BACKEND",
+                "disk",
+                "KIND",
+                "int8",
+                "L",
+                "33",
+                "IFNOTEXISTS",
+            ]),
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(ok(&other), "the same table reached by keywords: {other:?}");
+
+        let refused = skeg_vindex_create(
+            &args(&["n", "4", "BACKEND", "disk", "TEMPLATE", "large"]),
+            &shards,
+            tenant,
+        )
+        .await;
+        let Frame::Error(message) = refused else {
+            panic!("an unknown template must be refused, got {refused:?}");
+        };
+        assert!(
+            message.contains("large") && message.contains("small"),
+            "{message}"
+        );
+        assert!(matches!(
+            skeg_vindex_info(b"n", &shards, tenant).await,
+            Frame::Error(_) | Frame::Null
+        ));
+    }
+
+    #[test]
+    fn if_not_exists_refuses_an_index_whose_rerank_differs() {
+        let mut theirs = IndexContract::legacy_cosine(QuantKind::TurboQuant { bits: 2 }, 100);
+        theirs.rerank.mult += 1;
+        let mine = IndexContract::legacy_cosine(QuantKind::TurboQuant { bits: 2 }, 100);
+        let Some(field) = differing_tuning(&mine, &theirs) else {
+            panic!("a rerank that differs must be named");
+        };
+        assert!(field.contains("rerank"), "{field}");
+        assert_eq!(differing_tuning(&mine, &mine), None);
+
+        let spec = VindexCreateSpec {
+            raw_name: "docs".into(),
+            dim: 8,
+            kind: mine.code.to_wire().unwrap(),
+            backend: 1,
+            persistence: crate::shard::Persistence::Durable,
+            l_search: Some(mine.search.l),
+            space: mine.space,
+            graph: Some((mine.graph.kind, mine.graph.space)),
+            base: IndexSettings::builtin().base(None).unwrap(),
+            if_not_exists: true,
+        };
+        let row = |contract: IndexContract| crate::shard::VindexInfoRow {
+            persistence: crate::shard::Persistence::Durable,
+            dim: 8,
+            kind: contract.code.to_wire().unwrap(),
+            backend: 1,
+            r: contract.graph.degree,
+            l: contract.search.l,
+            generation: 1,
+            contract: Some(contract),
+            count: 0,
+            delta: 0,
+            runs: 0,
+            tombs: 0,
+            base: 0,
+            dirty: false,
+            bytes_disk: None,
+            bytes_ram: 0,
+            bytes_mapped: 0,
+            graph_heap: 0,
+            graph_mapped: 0,
+            codes_heap: 0,
+            codes_mapped: 0,
+            query_cache_heap: 0,
+            query_cache_budget: 0,
+            created_ms: 0,
+            base_written_ms: 0,
+            rows_considered: 0,
+            payload_rows: 0,
+            sample_incomplete: false,
+            fields: Vec::new(),
+            fields_truncated: false,
+        };
+        assert!(matches!(
+            same_or_divergent(&spec, &row(mine)),
+            Frame::Simple(_)
+        ));
+        let Frame::Error(message) = same_or_divergent(&spec, &row(theirs)) else {
+            panic!("an index whose rerank differs is not the one asked for");
+        };
+        assert!(message.contains("rerank mult"), "{message}");
     }
 
     #[tokio::test]
