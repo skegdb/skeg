@@ -433,6 +433,7 @@ struct OpenIndex {
     generation: crate::shard::IndexGeneration,
     kind: u8,
     tier: QuantKind,
+    contract: Option<skeg_vector::contract::IndexContract>,
     vdir: PathBuf,
     idx: DiskVamanaIndex,
 }
@@ -454,12 +455,19 @@ async fn served_matches(
     };
     for (name, opened) in by_name {
         for o in opened {
-            let idx = DiskVamanaIndex::open_with_tier_full_read_only(&o.vdir, o.tier, false, false)
-                .map_err(|e| InspectError::Engine {
-                    shard: o.shard,
-                    index: name.clone(),
-                    error: e.to_string(),
-                })?;
+            let idx = super::recovery::open_disk(
+                &o.vdir,
+                o.contract.as_ref(),
+                o.tier,
+                false,
+                false,
+                true,
+            )
+            .map_err(|e| InspectError::Engine {
+                shard: o.shard,
+                index: name.clone(),
+                error: e.to_string(),
+            })?;
             let entry = std::sync::Arc::new(super::index_lock::IndexLock::new(
                 name,
                 Vindex::recovered(
@@ -578,12 +586,19 @@ pub(crate) async fn inspect_copy(
                 )));
             };
             let vdir = dir.join(format!("vindex-{}", entry.name));
-            let idx = DiskVamanaIndex::open_with_tier_full_read_only(&vdir, tier, false, false)
-                .map_err(|e| InspectError::Engine {
-                    shard,
-                    index: entry.name.clone(),
-                    error: e.to_string(),
-                })?;
+            let idx = super::recovery::open_disk(
+                &vdir,
+                entry.contract.as_ref(),
+                tier,
+                false,
+                false,
+                true,
+            )
+            .map_err(|e| InspectError::Engine {
+                shard,
+                index: entry.name.clone(),
+                error: e.to_string(),
+            })?;
             if idx.dim() != entry.dim {
                 return Err(InspectError::Catalog(format!(
                     "shard {shard}: '{}' is catalogued at dimension {} and stored at {}",
@@ -612,6 +627,7 @@ pub(crate) async fn inspect_copy(
                     generation: entry.generation,
                     kind: entry.kind.expect("a readable tier was required above"),
                     tier,
+                    contract: entry.contract,
                     vdir: vdir.clone(),
                     idx,
                 });
