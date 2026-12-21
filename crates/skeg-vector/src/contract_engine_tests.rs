@@ -162,3 +162,155 @@ fn the_build_config_is_the_contracts() {
         (7, L, c.graph.space)
     );
 }
+
+mod dot {
+    use crate::contract::GraphKind;
+    use crate::contract::IndexContract;
+    use crate::{DiskVamanaIndex, Placement, QuantKind, Space};
+
+    const DIM: usize = 64;
+    const L: u32 = 64;
+    const N: u64 = 1500;
+
+    /// A row in a cone around one shared direction, with a norm that
+    /// varies from row to row, as the rows of a dot-trained model do.
+    fn row(seed: u64) -> Vec<f32> {
+        let mut v = super::row(seed);
+        v.extend(super::row(seed ^ 0x5555));
+        v.extend(super::row(seed ^ 0xAAAA));
+        v.extend(super::row(seed ^ 0xFFFF));
+        let scale = 1.0 + 9.0 * ((seed * 7919) % 101) as f32 / 100.0;
+        v.iter_mut().for_each(|x| *x = (*x + 1.0) * scale);
+        v
+    }
+
+    fn contract() -> IndexContract {
+        IndexContract::with_defaults(
+            Space::Dot,
+            GraphKind::Vamana,
+            Space::Dot,
+            QuantKind::TurboQuant { bits: 2 },
+            L,
+        )
+    }
+
+    fn folded(dir: &std::path::Path) -> DiskVamanaIndex {
+        let mut idx = DiskVamanaIndex::create_empty_with_contract(
+            dir,
+            DIM,
+            &contract(),
+            Placement::default(),
+        )
+        .unwrap();
+        idx.set_auto_flush(false);
+        for id in 0..N {
+            idx.insert(id, &row(id)).unwrap();
+        }
+        let job = idx.consolidate_begin().unwrap().expect("rows to fold");
+        let built = job.build(dir).unwrap();
+        idx.consolidate_finish(built).unwrap().expect_clean();
+        idx
+    }
+
+    /// Recall@10 against the exact inner-product top-10, and every score the
+    /// raw inner product of the stored row.
+    fn recall(idx: &DiskVamanaIndex) -> f32 {
+        let queries: Vec<Vec<f32>> = (0..40).map(|q| row(1_000_000 + q)).collect();
+        let mut hit = 0usize;
+        for q in &queries {
+            let mut exact: Vec<(f32, u64)> = (0..N)
+                .map(|id| (Space::Dot.similarity(q, &row(id)), id))
+                .collect();
+            exact.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let got = idx.search(q, 10).unwrap();
+            for &(id, score) in &got {
+                assert_eq!(score, Space::Dot.similarity(q, &row(id)), "row {id}");
+            }
+            hit += got
+                .iter()
+                .filter(|(id, _)| exact[..10].iter().any(|e| e.1 == *id))
+                .count();
+        }
+        hit as f32 / (queries.len() * 10) as f32
+    }
+
+    #[test]
+    fn a_dot_index_serves_the_inner_product_top_ten_across_a_reopen() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let idx = folded(tmp.path());
+        let before = recall(&idx);
+        assert!(before >= 0.9, "dot recall@10 {before}");
+        drop(idx);
+        let idx = DiskVamanaIndex::open_with_contract(
+            tmp.path(),
+            &contract(),
+            Placement::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(recall(&idx), before);
+    }
+
+    /// The codes a dot index caches are not the codes a cosine open would
+    /// build from the same rows, so the cache names the space it was built in.
+    #[test]
+    fn the_code_cache_is_bound_to_the_space() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        drop(folded(tmp.path()));
+        let tag = |dir: &std::path::Path| -> Vec<u32> {
+            walkdir(dir)
+                .into_iter()
+                .filter(|p| p.file_name().is_some_and(|n| n == "tier.cache.bin"))
+                .map(|p| {
+                    let b = std::fs::read(p).unwrap();
+                    u32::from_le_bytes(b[16..20].try_into().unwrap())
+                })
+                .collect()
+        };
+        let wire = u32::from(QuantKind::TurboQuant { bits: 2 }.to_wire().unwrap());
+        drop(
+            DiskVamanaIndex::open_with_contract(
+                tmp.path(),
+                &contract(),
+                Placement::default(),
+                false,
+            )
+            .unwrap(),
+        );
+        let dot = tag(tmp.path());
+        assert!(!dot.is_empty());
+        assert!(dot.iter().all(|&t| t != wire), "{dot:?}");
+        let cosine = IndexContract::legacy_cosine(QuantKind::TurboQuant { bits: 2 }, L);
+        drop(
+            DiskVamanaIndex::open_with_contract(tmp.path(), &cosine, Placement::default(), false)
+                .unwrap(),
+        );
+        assert!(tag(tmp.path()).iter().all(|&t| t == wire));
+    }
+
+    fn walkdir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walkdir(&p));
+            } else {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_dot_contract_refuses_the_codes_it_cannot_serve_yet() {
+        for code in [QuantKind::Int8, QuantKind::TurboQuant { bits: 1 }] {
+            let mut c = contract();
+            c.code = code;
+            assert!(c.supported().is_err(), "{code:?}");
+        }
+        assert!(contract().supported().is_ok());
+        let mut c = contract();
+        c.code = QuantKind::TurboQuant { bits: 4 };
+        assert!(c.supported().is_ok());
+    }
+}

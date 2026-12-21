@@ -149,6 +149,17 @@ impl Space {
         }
     }
 
+    /// What a persisted code cache records of the space its codes were built
+    /// in, beside the code's own tag: zero for cosine, so a cache written
+    /// before spaces existed still matches.
+    #[must_use]
+    pub(crate) const fn code_cache_tag(self) -> u32 {
+        match self {
+            Self::Cosine => 0,
+            Self::Dot => 1 << 8,
+        }
+    }
+
     /// The distance a build over `n` rows of `source` prunes with.
     #[must_use]
     pub fn build_metric(self, source: &dyn crate::VectorSource, n: u32) -> BuildMetric {

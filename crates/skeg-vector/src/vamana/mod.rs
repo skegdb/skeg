@@ -2038,7 +2038,7 @@ fn open_segment(
         }
     };
     let (src_len, src_mtime) = fingerprint(src_meta.as_ref());
-    let tier_tag = tier.to_wire().unwrap_or(0);
+    let tier_tag = u32::from(tier.to_wire().unwrap_or(0)) | space.code_cache_tag();
     let cached = if let QuantKind::TurboQuant { bits } = tier {
         read_tier_cache(&cache_path, n, dim, tier_tag, src_len, src_mtime)
             .and_then(|body| QuantizedVectors::from_tier_payload(&body, dim, bits, n_usize))
@@ -4010,7 +4010,7 @@ impl DiskVamanaIndex {
         mmap_tier: bool,
         mmap_graph: bool,
     ) -> io::Result<Self> {
-        Self::open_with_tier_full_mode(dir, tier, mmap_tier, mmap_graph, false)
+        Self::open_with_tier_full_mode(dir, tier, mmap_tier, mmap_graph, false, Space::Cosine)
     }
 
     /// Open a disk index without creating or refreshing persistent tier
@@ -4021,7 +4021,7 @@ impl DiskVamanaIndex {
         mmap_tier: bool,
         mmap_graph: bool,
     ) -> io::Result<Self> {
-        Self::open_with_tier_full_mode(dir, tier, mmap_tier, mmap_graph, true)
+        Self::open_with_tier_full_mode(dir, tier, mmap_tier, mmap_graph, true, Space::Cosine)
     }
 
     /// A writable open under `placement`: what every rebuild and reopen of
@@ -4030,8 +4030,45 @@ impl DiskVamanaIndex {
         dir: &Path,
         tier: QuantKind,
         placement: Placement,
+        space: Space,
     ) -> io::Result<Self> {
-        Self::open_with_tier_full_mode(dir, tier, placement.mmap_tier, placement.mmap_graph, false)
+        Self::open_with_tier_full_mode(
+            dir,
+            tier,
+            placement.mmap_tier,
+            placement.mmap_graph,
+            false,
+            space,
+        )
+    }
+
+    /// Open the index at `dir` under `contract`: its codes are built in the
+    /// contract's space, and its builds and searches take the contract's
+    /// parameters. `read_only` opens as
+    /// [`open_with_tier_full_read_only`](Self::open_with_tier_full_read_only)
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// As [`open_with_tier_full`](Self::open_with_tier_full), and as
+    /// [`apply_contract`](Self::apply_contract) when `contract` does not
+    /// describe the index.
+    pub fn open_with_contract(
+        dir: &Path,
+        contract: &IndexContract,
+        placement: Placement,
+        read_only: bool,
+    ) -> io::Result<Self> {
+        let mut idx = Self::open_with_tier_full_mode(
+            dir,
+            contract.code,
+            placement.mmap_tier,
+            placement.mmap_graph,
+            read_only,
+            contract.space,
+        )?;
+        idx.apply_contract(contract)?;
+        Ok(idx)
     }
 
     /// How many of this index's segments, asked to map their `TurboQuant`
@@ -4061,6 +4098,7 @@ impl DiskVamanaIndex {
         mmap_tier: bool,
         mmap_graph: bool,
         read_only: bool,
+        space: Space,
     ) -> io::Result<Self> {
         let opened_from_slot = current_slot(dir)?.is_some();
         // A `CURRENT` renamed by a process that died before certifying it may
@@ -4072,7 +4110,6 @@ impl DiskVamanaIndex {
         if !read_only {
             fsx::sync_dir(dir)?;
         }
-        let space = Space::Cosine;
         let (base, dim, l_search) =
             open_segment(dir, tier, mmap_tier, mmap_graph, !read_only, space)?;
 
@@ -4373,6 +4410,46 @@ impl DiskVamanaIndex {
         tier: QuantKind,
         placement: Placement,
     ) -> io::Result<Self> {
+        Self::create_empty_in_space(dir, dim, l_search, tier, placement, Space::Cosine)
+    }
+
+    /// An empty index under `contract`, kept under `placement`: its code,
+    /// its `L` and its space are the contract's, and so are the parameters
+    /// its builds and searches take.
+    ///
+    /// # Errors
+    ///
+    /// As [`create_empty_placed`](Self::create_empty_placed), and
+    /// `InvalidInput` when this build does not serve `contract`.
+    pub fn create_empty_with_contract(
+        dir: &Path,
+        dim: usize,
+        contract: &IndexContract,
+        placement: Placement,
+    ) -> io::Result<Self> {
+        contract
+            .supported()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        let mut idx = Self::create_empty_in_space(
+            dir,
+            dim,
+            contract.search.l as usize,
+            contract.code,
+            placement,
+            contract.space,
+        )?;
+        idx.apply_contract(contract)?;
+        Ok(idx)
+    }
+
+    fn create_empty_in_space(
+        dir: &Path,
+        dim: usize,
+        l_search: usize,
+        tier: QuantKind,
+        placement: Placement,
+        space: Space,
+    ) -> io::Result<Self> {
         check_l_search(l_search, false)?;
         if dim == 0 {
             return Err(io::Error::new(
@@ -4447,7 +4524,7 @@ impl DiskVamanaIndex {
         if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
             fsx::sync_dir(parent)?;
         }
-        Self::open_placed(dir, read_tier(dir)?, placement)
+        Self::open_placed(dir, read_tier(dir)?, placement, space)
     }
 
     /// Vector dimension.
