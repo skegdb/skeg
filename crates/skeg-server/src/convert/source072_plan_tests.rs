@@ -677,3 +677,45 @@ fn a_plan_s_first_defect_is_charged_as_the_vector_allocates_it() {
         budget.reserved() - PLAN_WORK
     );
 }
+
+/// An `SVI4` entry whose contract passes its CRC but names a value this
+/// build does not know is a defect of that index, and the index is not
+/// planned: it is never carried under a contract derived from its tier byte.
+#[test]
+fn a_contract_this_build_cannot_read_is_a_defect_of_its_index() {
+    let d = tempfile::TempDir::new().unwrap();
+    let sd = d.path().join("shard-0");
+    std::fs::create_dir_all(&sd).unwrap();
+    std::fs::write(sd.join(skeg_platform::LOCK_FILE), b"").unwrap();
+    let mut c = skeg_vector::contract::IndexContract::legacy_cosine(
+        skeg_vector::QuantKind::TurboQuant { bits: 2 },
+        64,
+    )
+    .encode()
+    .unwrap();
+    // The first entry's space byte, then a CRC that covers it.
+    c[2 + 3] = 0xEE;
+    let n = c.len();
+    let crc = crc32c::crc32c(&c[..n - 4]);
+    c[n - 4..].copy_from_slice(&crc.to_le_bytes());
+    let mut reg = b"SVI4".to_vec();
+    reg.extend_from_slice(&1u32.to_le_bytes());
+    reg.extend(svi3_entry("current", 4, 7));
+    reg.extend_from_slice(&c);
+    std::fs::write(sd.join("vindexes.registry"), reg).unwrap();
+    let cd = sd.join("vindex-current");
+    std::fs::create_dir_all(cd.join("g1")).unwrap();
+    std::fs::write(cd.join("CURRENT"), b"1\n").unwrap();
+    std::fs::write(cd.join("delta.log"), b"SKWL\x03").unwrap();
+    let locks = crate::convert::lock_source(d.path()).unwrap();
+    let budget = Budget::new(64 << 20).unwrap();
+    let p = plan::plan_vectors(&locks, &budget).unwrap();
+    assert!(p.indexes.is_empty(), "{:?}", p.indexes);
+    assert!(
+        p.defects
+            .iter()
+            .any(|x| x.kind == DefectKind::RegistryBadContract),
+        "{:?}",
+        p.defects
+    );
+}
