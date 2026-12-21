@@ -35,7 +35,7 @@ async fn a_store_not_being_converted_takes_no_generation_and_no_version() {
     let s = ShardSet::open(d.path(), N).unwrap();
     s.vindex_create("docs", 2, 1, 1).await.unwrap();
     assert!(
-        s.vindex_create_converted("other", 2, 1, G, None)
+        s.vindex_create_converted("other", 2, 1, G, None, None)
             .await
             .is_err()
     );
@@ -59,7 +59,7 @@ async fn a_conversion_writes_the_generation_versions_and_tombstones_it_is_given(
             crate::memory::MemoryGovernor::unlimited_for_tests(),
         )
         .unwrap();
-        s.vindex_create_converted("docs", 2, 1, G, Some(48))
+        s.vindex_create_converted("docs", 2, 1, G, Some(48), None)
             .await
             .unwrap();
         s.vset_converted(
@@ -131,7 +131,7 @@ async fn the_engine_opened_for_a_conversion_promises_on_the_run_budget() {
     let d = converting_store();
     let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
     let s = ShardSet::open_for_conversion(d.path(), N, false, budget.governor()).unwrap();
-    s.vindex_create_converted("docs", 64, 1, G, None)
+    s.vindex_create_converted("docs", 64, 1, G, None, None)
         .await
         .unwrap();
     for id in 0..64 {
@@ -205,7 +205,7 @@ async fn a_write_past_the_last_version_is_refused_and_changes_nothing() {
         crate::memory::MemoryGovernor::unlimited_for_tests(),
     )
     .unwrap();
-    s.vindex_create_converted("docs", 2, 1, G, None)
+    s.vindex_create_converted("docs", 2, 1, G, None, None)
         .await
         .unwrap();
     s.vset_converted(
@@ -378,7 +378,7 @@ async fn a_converted_write_holds_its_credit_until_the_shard_is_done_with_it() {
     let d = converting_store();
     let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
     let s = ShardSet::open_for_conversion(d.path(), N, false, budget.governor()).unwrap();
-    s.vindex_create_converted("held", 2, 1, G, None)
+    s.vindex_create_converted("held", 2, 1, G, None, None)
         .await
         .unwrap();
     // That write's credit back once its task is reaped, before anything is
@@ -439,7 +439,7 @@ async fn a_converted_write_that_fails_releases_its_credit_once_reaped() {
     let d = converting_store();
     let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
     let s = ShardSet::open_for_conversion(d.path(), N, false, budget.governor()).unwrap();
-    s.vindex_create_converted("failing", 2, 1, G, None)
+    s.vindex_create_converted("failing", 2, 1, G, None, None)
         .await
         .unwrap();
     let before = budget.reserved();
@@ -480,7 +480,7 @@ async fn a_converted_write_whose_credit_falls_short_is_refused_and_writes_nothin
     let d = converting_store();
     let g = crate::memory::MemoryGovernor::unlimited_for_tests();
     let s = ShardSet::open_for_conversion(d.path(), N, false, Arc::clone(&g)).unwrap();
-    s.vindex_create_converted("short", 3, 1, G, None)
+    s.vindex_create_converted("short", 3, 1, G, None, None)
         .await
         .unwrap();
     let row = crate::shard::row_write_bytes("short", 3, Some(2)).unwrap();
@@ -549,7 +549,7 @@ async fn a_converted_write_on_another_authoritys_credit_is_refused_and_writes_no
     let a = crate::memory::MemoryGovernor::unlimited_for_tests();
     let b = crate::memory::MemoryGovernor::unlimited_for_tests();
     let s = ShardSet::open_for_conversion(d.path(), N, false, Arc::clone(&a)).unwrap();
-    s.vindex_create_converted("foreign", 2, 1, G, None)
+    s.vindex_create_converted("foreign", 2, 1, G, None, None)
         .await
         .unwrap();
     s.vset_converted(
@@ -742,7 +742,7 @@ fn watched_writes(
     let budget = crate::convert::budget::Budget::new(1 << 30).unwrap();
     let governor = budget.governor();
     let s = ShardSet::open_for_conversion(d.path(), N, false, Arc::clone(&governor)).unwrap();
-    rt.block_on(s.vindex_create_converted("watched", DIM as u32, 1, G, None))
+    rt.block_on(s.vindex_create_converted("watched", DIM as u32, 1, G, None, None))
         .unwrap();
     // Every buffer a write carries is allocated after its credit, inside
     // the watch: one made before it would be credit with nothing to cover.

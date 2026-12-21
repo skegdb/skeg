@@ -1621,3 +1621,58 @@ fn a_verifying_reopen_past_the_budget_is_refused_by_name() {
         "no cap on the way down to {high} B was refused for the table of tenants"
     );
 }
+
+/// An index created under a dot contract is carried under it: the
+/// destination scores by the raw inner product, not by the cosine a
+/// destination derives from the tier byte alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dot_index_is_carried_under_its_contract() {
+    let src = tempfile::TempDir::new().unwrap();
+    let data = src.path().join("data");
+    let c = skeg_vector::contract::IndexContract::with_defaults(
+        skeg_vector::Space::Dot,
+        skeg_vector::contract::GraphKind::Vamana,
+        skeg_vector::Space::Dot,
+        skeg_vector::QuantKind::TurboQuant { bits: 2 },
+        100,
+    );
+    let row = |id: u64| -> Vec<f32> {
+        let scale = 1.0 + (id % 13) as f32;
+        (0..16)
+            .map(|d| (((id * 31 + d) % 17) as f32 / 17.0 + 0.5) * scale)
+            .collect()
+    };
+    {
+        let s = ShardSet::open(&data, 2).unwrap();
+        s.vindex_create_scoped_with_contract("docs", 16, c)
+            .await
+            .unwrap();
+        for id in 0..300u64 {
+            s.vset("docs", id, row(id), 0, None, None).await.unwrap();
+        }
+        s.shutdown().await.unwrap();
+    }
+    test_store::ensure_logs(&data, 2).await;
+    for id in 0..2 {
+        drop(crate::convert::tests::acquire_eventually(
+            &data.join(format!("shard-{id}")),
+        ));
+    }
+    let out = tempfile::TempDir::new().unwrap();
+    let to = out.path().join("converted");
+    let Converted::Verified(_) = converted(&data, &to).await else {
+        panic!("the conversion did not verify");
+    };
+    let served = Served::open(&to, 2);
+    let q = row(7);
+    let hits = served
+        .s
+        .vsearch("docs", q.clone(), 5, 0, 0, false, None)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 5);
+    for h in hits.iter() {
+        assert_eq!(h.1, skeg_vector::Space::Dot.similarity(&q, &row(h.0)));
+    }
+    served.s.shutdown().await.unwrap();
+}

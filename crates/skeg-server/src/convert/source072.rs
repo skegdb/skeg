@@ -160,6 +160,9 @@ pub struct RegistryEntry {
     /// Zero for an index registered before generations (and in every
     /// registry older than `SVI3`).
     pub generation: u128,
+    /// An `SVI4` entry's contract as the file holds it, length and CRC
+    /// checked, not decoded; `None` where none was written.
+    pub contract: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -350,11 +353,10 @@ pub fn decode_registry(file: &Path, bytes: &[u8]) -> (Registry, Vec<Defect>) {
         } else {
             0
         };
-        // shortcut: the contract is checked and skipped, not kept; a source
-        // whose indexes are not cosine needs it carried before it converts.
         // Checked here on its own terms, not by the engine's decoder: its
         // length (`[u16 len][entries][u32 crc32c]`, at most 512 bytes) and the
         // CRC over the length and the entries. A zero length is no contract.
+        let mut contract = None;
         if format == RegistryFormat::V4 {
             let clen = usize::from(u16_at(bytes, pos));
             let total = if clen == 0 { 2 } else { 2 + clen + 4 };
@@ -373,6 +375,9 @@ pub fn decode_registry(file: &Path, bytes: &[u8]) -> (Registry, Vec<Defect>) {
                     format!("entry {n}: a contract of {clen} bytes that is cut, too long or fails its CRC"),
                 ));
                 return (reg, defects);
+            }
+            if clen > 0 {
+                contract = whole.map(<[u8]>::to_vec);
             }
             pos += total;
         }
@@ -408,6 +413,7 @@ pub fn decode_registry(file: &Path, bytes: &[u8]) -> (Registry, Vec<Defect>) {
             dim,
             kind,
             generation,
+            contract,
         });
     }
     if pos < bytes.len() {
