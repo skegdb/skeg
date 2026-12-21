@@ -3871,6 +3871,7 @@ pub(in crate::shard) mod tests {
                     persistence: crate::shard::Persistence::Durable,
                     l_search: 100,
                     generation,
+                    contract: None,
                 },
             )
             .await
