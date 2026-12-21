@@ -380,17 +380,14 @@ pub(super) fn build_patched_graph(
     }
 }
 
-/// The build configuration for one index's graphs: the disk build width,
-/// the index's space, and the index's own `L` for the header, so a rewrite of the base keeps
-/// the `L` the index was created with instead of the default. Measured
-/// before this argument existed: the first consolidate put every index
-/// back to 100.
-pub(super) fn disk_build_config(l_search: usize, space: Space) -> VamanaConfig {
-    // 48, not the in-RAM 64: the `l_build` sweep (`benches/l_build_sweep.rs`,
-    // mxbai 100k tq2) held recall@10 (0.994 vs 0.9955) for a build ~24%
-    // shorter, and the build is ~90% of a consolidate.
+/// The build configuration for one index's graphs: its build width, its
+/// space, and its own `L` for the header, so a rewrite of the base keeps the
+/// `L` the index was created with instead of the default. Measured before
+/// this argument existed: the first consolidate put every index back to 100.
+/// `SKEG_L_BUILD` overrides the width, for benchmarks.
+pub(super) fn disk_build_config(l_search: usize, space: Space, l_build: usize) -> VamanaConfig {
     let mut cfg = VamanaConfig {
-        l_build: 48,
+        l_build,
         l_search,
         space,
         ..Default::default()

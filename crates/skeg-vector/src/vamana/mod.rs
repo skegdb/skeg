@@ -82,6 +82,7 @@ use format::{
     save_segment, write_tier, write_tier_cache,
 };
 
+use crate::contract::{IndexContract, RerankSpec};
 use sized_table::SizedTable;
 pub use stats::{EntryCache, SearchPlan, SearchStats};
 use std::fs::File;
@@ -1109,21 +1110,36 @@ fn query_sketch(q: &[f32]) -> u16 {
     key
 }
 
-/// `SKEG_RERANK_FLOOR=<rows>`: the per-shard f32 re-rank budget never drops
-/// below this. Guards small `k`, where `k * mult` alone would be tiny.
-fn rerank_floor() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("SKEG_RERANK_FLOOR")
+/// The build width of a disk index whose contract names no other. 48, not
+/// the in-RAM 64: the `l_build` sweep (`benches/l_build_sweep.rs`, mxbai 100k
+/// tq2) held recall@10 (0.994 vs 0.9955) for a build ~24% shorter, and the
+/// build is ~90% of a consolidate.
+pub(crate) const DEFAULT_L_BUILD: usize = 48;
+
+/// The rerank budget of a disk index whose contract names no other: `k * 8`
+/// f32 reads, never fewer than 64.
+pub(crate) const DEFAULT_RERANK: RerankSpec = RerankSpec { mult: 8, floor: 64 };
+
+/// A positive integer from the environment variable `name`, read once.
+fn env_override(cell: &'static std::sync::OnceLock<Option<usize>>, name: &str) -> Option<usize> {
+    *cell.get_or_init(|| {
+        std::env::var(name)
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|&n: &usize| n > 0)
-            .unwrap_or(64)
     })
 }
 
-/// `SKEG_RERANK_MULT=<n>`: the per-shard f32 re-rank budget as a multiple of
-/// `k` (default 8).
+/// The per-shard f32 re-rank budget never drops below `floor`, the index's
+/// own unless `SKEG_RERANK_FLOOR` overrides it for a benchmark. Guards small
+/// `k`, where `k * mult` alone would be tiny.
+fn rerank_floor(floor: u32) -> usize {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    env_override(&V, "SKEG_RERANK_FLOOR").unwrap_or(floor as usize)
+}
+
+/// The per-shard f32 re-rank budget as a multiple of `k`: `mult`, the
+/// index's own, unless `SKEG_RERANK_MULT` overrides it for a benchmark.
 ///
 /// Kept as a knob, NOT as a tuning suggestion: measured on the real
 /// semantically-resharded corpus, dropping it to 2 costs 3.1 points of
@@ -1131,15 +1147,9 @@ fn rerank_floor() -> usize {
 /// shards and a per-shard budget then starves the shard holding the answers.
 /// On a uniformly-placed synthetic corpus the same change measured -0.0002,
 /// which is exactly why the knob exists: to re-gate on the shape at hand.
-fn rerank_mult() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("SKEG_RERANK_MULT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|&n: &usize| n > 0)
-            .unwrap_or(8)
-    })
+fn rerank_mult(mult: u32) -> usize {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    env_override(&V, "SKEG_RERANK_MULT").unwrap_or(mult as usize)
 }
 
 static ENTRY_CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2430,6 +2440,8 @@ pub struct ConsolidateJob {
     /// The index's own `L`, written into the header of what this builds.
     l_search: usize,
     space: Space,
+    /// The index's build width, from its contract.
+    pub(crate) l_build: usize,
     tier: QuantKind,
     placement: Placement,
     run_seq_high: u64,
@@ -2531,6 +2543,7 @@ impl ConsolidateJob {
             dim,
             l_search,
             space,
+            l_build,
             tier,
             placement,
             run_seq_high,
@@ -2550,7 +2563,7 @@ impl ConsolidateJob {
         )?;
         drop((delta_ids, delta_versions));
         let t_read = phase_start.elapsed();
-        let cfg = disk_build_config(l_search, space);
+        let cfg = disk_build_config(l_search, space, l_build);
         // Cap the build's rayon parallelism. The consolidate runs off the request
         // path on a background thread, but `build_disk_graph` fans out over the
         // GLOBAL rayon pool (all cores), so while it runs it starves the
@@ -2944,6 +2957,8 @@ pub struct RunMergeJob {
     /// The index's own `L`, written into the header of what this builds.
     l_search: usize,
     space: Space,
+    /// The index's build width, from its contract.
+    pub(crate) l_build: usize,
     tier: QuantKind,
     placement: Placement,
     merged_seq: u64,
@@ -2991,6 +3006,7 @@ impl RunMergeJob {
             dim,
             l_search,
             space,
+            l_build,
             tier,
             placement,
             merged_seq,
@@ -3023,7 +3039,7 @@ impl RunMergeJob {
             );
             base_origin.push(if seg == donor_seg { row } else { u32::MAX });
         }
-        let cfg = disk_build_config(l_search, space);
+        let cfg = disk_build_config(l_search, space, l_build);
         // Always cautious: these two are O(runs) and short, and the window
         // they would open by taking the machine is not worth the seconds saved.
         let build = move || match patch {
@@ -3138,6 +3154,8 @@ pub struct FlushJob {
     /// The index's own `L`, written into the header of what this builds.
     l_search: usize,
     space: Space,
+    /// The index's build width, from its contract.
+    pub(crate) l_build: usize,
     tier: QuantKind,
     placement: Placement,
     seq: u64,
@@ -3230,12 +3248,13 @@ impl FlushJob {
             dim,
             l_search,
             space,
+            l_build,
             tier,
             placement,
             seq,
         } = self;
         let dir = staging.start(index_dir)?.to_path_buf();
-        let cfg = disk_build_config(l_search, space);
+        let cfg = disk_build_config(l_search, space, l_build);
         // Always cautious: these two are O(runs) and short, and the window
         // they would open by taking the machine is not worth the seconds saved.
         let stop = &lease.superseded;
@@ -3288,6 +3307,8 @@ pub struct DeletePatchJob {
     dim: usize,
     l_search: usize,
     space: Space,
+    /// The index's build width, from its contract.
+    pub(crate) l_build: usize,
     tier: QuantKind,
     placement: Placement,
 }
@@ -3324,6 +3345,7 @@ impl DeletePatchJob {
             dim,
             l_search,
             space,
+            l_build,
             tier,
             placement,
         } = self;
@@ -3331,7 +3353,7 @@ impl DeletePatchJob {
         let base_file = seg_file.try_clone()?;
         // O(live) vector read, OFF-THREAD (was on the shard thread in begin).
         let vectors = read_f32_rows_sequential(&seg_file, 0, n_rows, dim)?;
-        let cfg = disk_build_config(l_search, space);
+        let cfg = disk_build_config(l_search, space, l_build);
         // Same rayon cap as the consolidate: keep a background patch from
         // starving the foreground of every core while it runs.
         let pool = rebuild_pool(consolidate_thread_cap(ConsolidatePace::Serving));
@@ -3408,6 +3430,10 @@ pub struct DiskVamanaIndex {
     dim: usize,
     l_search: usize,
     space: Space,
+    /// The width the graph builds of this index use, from its contract.
+    l_build: usize,
+    /// The f32 rerank budget of a search, from its contract.
+    rerank: RerankSpec,
     /// The immutable base segment. Future LSM runs join it as more segments.
     base: Segment,
     /// Semantic entry cache of the base: query sketch -> the base rows where
@@ -4135,6 +4161,8 @@ impl DiskVamanaIndex {
             dim,
             l_search,
             space,
+            l_build: DEFAULT_L_BUILD,
+            rerank: DEFAULT_RERANK,
             base,
             entry_cache: new_entry_cache(),
             base_epoch: 0,
@@ -4425,6 +4453,48 @@ impl DiskVamanaIndex {
     #[must_use]
     pub fn l_search(&self) -> usize {
         self.l_search
+    }
+
+    /// The configuration every graph build of this index runs with.
+    pub(crate) fn build_config(&self) -> VamanaConfig {
+        disk_build_config(self.l_search, self.space, self.l_build)
+    }
+
+    /// Takes the build width and the rerank budget of `contract`, which
+    /// must describe this index: its space, its code and its `L`, in a
+    /// combination this build serves. The parameters are not persisted
+    /// here; whoever opens the index applies its contract again.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput`, naming the field, if `contract` does not describe
+    /// this index or is not served.
+    pub fn apply_contract(&mut self, contract: &IndexContract) -> io::Result<()> {
+        let refuse = |why: String| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+        contract
+            .supported()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        if contract.space != self.space || contract.graph.space != self.space {
+            return refuse(format!(
+                "the contract names space {:?} and graph space {:?}, the index is {:?}",
+                contract.space, contract.graph.space, self.space
+            ));
+        }
+        if contract.code != self.tier {
+            return refuse(format!(
+                "the contract names code {:?}, the index is {:?}",
+                contract.code, self.tier
+            ));
+        }
+        if contract.search.l as usize != self.l_search {
+            return refuse(format!(
+                "the contract names L {}, the index walks with {}",
+                contract.search.l, self.l_search
+            ));
+        }
+        self.l_build = contract.graph.l_build as usize;
+        self.rerank = contract.rerank;
+        Ok(())
     }
 
     /// The list length a search walks the base segment with: the request's
