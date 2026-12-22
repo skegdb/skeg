@@ -112,14 +112,7 @@ fn a_contract_that_does_not_describe_the_index_is_refused() {
     let tmp = tempfile::TempDir::new().unwrap();
     let mut idx = DiskVamanaIndex::create_empty(tmp.path(), DIM, L).unwrap();
     let own = contract();
-    let refused: [(&str, IndexContract); 3] = [
-        (
-            "another L",
-            IndexContract {
-                search: crate::contract::SearchSpec { l: L as u32 + 1 },
-                ..own
-            },
-        ),
+    let refused: [(&str, IndexContract); 2] = [
         (
             "another code",
             IndexContract {
@@ -147,6 +140,36 @@ fn a_contract_that_does_not_describe_the_index_is_refused() {
         );
     }
     idx.apply_contract(&own).unwrap();
+}
+
+/// The `L` in the graph header is the one its last build ran with: the
+/// contract's is what a search takes, before a fold, after it, and across a
+/// reopen of files that carry another.
+#[test]
+fn the_contracts_l_wins_over_the_graph_header() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut idx = folded(tmp.path(), 300, |_| {});
+    let mut c = contract();
+    c.search.l = L as u32 + 9;
+    idx.apply_contract(&c).unwrap();
+    assert_eq!(idx.effective_l_search(0), L + 9);
+    drop(idx);
+
+    let open = || {
+        DiskVamanaIndex::open_with_contract(tmp.path(), &c, crate::Placement::default(), false)
+            .unwrap()
+    };
+    let mut idx = open();
+    assert_eq!(idx.effective_l_search(0), L + 9);
+    idx.set_auto_flush(false);
+    idx.insert(1_000, &row(1_000)).unwrap();
+    // A fold that began under one `L` does not bring it back.
+    let job = idx.consolidate_begin().unwrap().expect("a row to fold");
+    c.search.l = L as u32 + 20;
+    idx.apply_contract(&c).unwrap();
+    let built = job.build(tmp.path()).unwrap();
+    idx.consolidate_finish(built).unwrap().expect_clean();
+    assert_eq!(idx.effective_l_search(0), L + 20);
 }
 
 #[test]

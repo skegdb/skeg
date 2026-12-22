@@ -13775,18 +13775,22 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_contract_whose_l_is_not_the_graph_header_refuses_the_open() {
+        async fn the_recorded_l_wins_over_the_graph_header() {
             let dir = store_with_docs().await;
             rewrite_contracts(dir.path(), |c| {
                 let mut c = c.unwrap();
                 c.search.l += 1;
                 Some(c)
             });
-            let Err(e) = ShardSet::open(dir.path(), 2) else {
-                panic!("an index whose contract and header disagree opened");
-            };
-            let msg = e.to_string();
-            assert!(msg.contains("docs") && msg.contains("header"), "{msg}");
+            let want = read_registry(&dir.path().join("shard-0"))
+                .unwrap()
+                .remove(0)
+                .contract
+                .unwrap();
+            let shards = ShardSet::open(dir.path(), 2).unwrap();
+            let info = shards.vindex_info_scoped("docs").await.unwrap().unwrap();
+            assert_eq!((info.l, info.contract), (want.search.l, Some(want)));
+            shards.shutdown().await.unwrap();
         }
 
         /// A contract this build serves but did not create by default is
