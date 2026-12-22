@@ -65,10 +65,11 @@ fn reference(r: Row) -> (bool, bool, bool) {
     let removed = match r.intent {
         Some(Op::Create) => true,
         Some(Op::Drop) => listed < SHARDS,
-        None => false,
+        Some(Op::Alter(_)) | None => false,
     };
     let blocked = removed && listed > 0;
-    let orphan = !r.registry1 && r.dir1 != Dir::Missing && r.intent.is_none();
+    let orphan =
+        !r.registry1 && r.dir1 != Dir::Missing && !matches!(r.intent, Some(Op::Create | Op::Drop));
     let judged = !removed && r.listed[1] && r.dir1 != Dir::Healthy;
     let in_place = removed && r.dir1 == Dir::File;
     (removed, blocked, orphan || judged || in_place)
@@ -252,6 +253,19 @@ table! {
     drop_listed_on_shard_0: Some(Op::Drop), [true, false];
     drop_listed_on_shard_1: Some(Op::Drop), [false, true];
     drop_listed_nowhere: Some(Op::Drop), [false, false];
+    alter_listed_on_both: Some(alter()), [true, true];
+    alter_listed_on_shard_0: Some(alter()), [true, false];
+    alter_listed_on_shard_1: Some(alter()), [false, true];
+    alter_listed_nowhere: Some(alter()), [false, false];
+}
+
+/// An alter of the fixture's index: what it is undone to is judged where the
+/// contracts are, not here.
+fn alter() -> Op {
+    Op::Alter(skeg_vector::contract::IndexContract::legacy_cosine(
+        skeg_vector::QuantKind::Int8,
+        100,
+    ))
 }
 
 async fn table(intent: Option<Op>, listed: [bool; 2]) {

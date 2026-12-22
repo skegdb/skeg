@@ -365,6 +365,139 @@ impl ShardSet {
         }
     }
 
+    /// Change the contract of an index over the files it has: the space its
+    /// results are scored in over the same graph, its `L`. Every shard serves
+    /// the new contract when this returns `Ok`; when it does not, the old one
+    /// is put back. Naming what the index already is changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// The index is missing or flat, the change is not served by this build
+    /// or needs another graph or other codes, or a shard could not record it.
+    pub async fn vindex_alter_scoped(
+        &self,
+        name: &str,
+        change: skeg_vector::contract::ContractChange,
+    ) -> Result<(), ShardError> {
+        use skeg_vector::contract::{AlterPlan, plan_alter};
+        let writable = self.writable()?;
+        validate_vindex_name(name)?;
+        let _catalog = self.inner.catalog.lock().await;
+        self.undo_alter(&writable, name).await?;
+        let mut fan_out = super::FanOut::new(name);
+        let mut held = None;
+        for shard in 0..self.inner.n {
+            let req = ShardReq::VindexIdentity {
+                name: name.to_owned(),
+            };
+            match self.call(shard, req).await? {
+                ShardResp::VindexIdentity(super::IdentityAnswer::Present(identity)) => {
+                    held = identity.contract;
+                    fan_out.serviceable(identity);
+                }
+                ShardResp::VindexIdentity(super::IdentityAnswer::Absent) => {
+                    fan_out.failed(ShardError::NotFound {
+                        index: name.to_owned(),
+                    });
+                }
+                ShardResp::Err(e) => fan_out.failed(ShardError::Storage(e)),
+                ShardResp::Refused(e) => fan_out.failed(e),
+                _ => return Err(ShardError::Unavailable),
+            }
+        }
+        fan_out.verdict_index_op()?;
+        let Some(old) = held else {
+            return Err(ShardError::InvalidRequest(
+                "ALTER applies to a disk index".to_owned(),
+            ));
+        };
+        let new = change.apply(&old);
+        new.supported()
+            .map_err(|e| ShardError::InvalidRequest(e.to_string()))?;
+        match plan_alter(&old, &new) {
+            AlterPlan::NoOp => return Ok(()),
+            AlterPlan::Rebuild => {
+                return Err(ShardError::InvalidRequest(
+                    "this change needs another graph or other codes, which ALTER does not build \
+                     yet; create a new index, or keep the graph with GRAPHSPACE"
+                        .to_owned(),
+                ));
+            }
+            AlterPlan::ContractOnly => {}
+        }
+        let intent = |e: std::io::Error| ShardError::Storage(format!("catalogue intent: {e}"));
+        let root = &self.inner.root;
+        if crate::catalog_intent::pending(root)
+            .map_err(intent)?
+            .iter()
+            .any(|(_, n)| n == name)
+        {
+            return Err(ShardError::Storage(format!(
+                "vindex '{name}' has an unfinished catalogue operation; reopen the store to \
+                 resolve it"
+            )));
+        }
+        let _recording = self
+            .inner
+            .memory
+            .try_reserve(
+                crate::catalog_intent::path_bytes(root)
+                    + crate::catalog_intent::record_bytes(root, name).map_err(intent)?,
+            )
+            .map_err(|e| {
+                ShardError::Admission(crate::admission::AdmissionError::MemoryAtWrite(e))
+            })?;
+        writable
+            .record_intent(crate::catalog_intent::Op::Alter(old), name)
+            .map_err(intent)?;
+        let altered = self
+            .broadcast(name, || ShardReq::VindexAlter {
+                name: name.to_owned(),
+                contract: new,
+            })
+            .await
+            // Cleared before the success is returned, as for a create: while
+            // the record stands the next open puts the old contract back.
+            .and_then(|()| writable.clear_intent(name).map_err(intent));
+        if let Err(e) = altered {
+            // The record stays when the undo fails too: the next search,
+            // alter or drop that meets it tries again, and so does the next
+            // open. The caller hears the failure it can act on.
+            if let Err(undo) = self.undo_alter(&writable, name).await {
+                error!("a failed alter of '{name}' was not undone: {undo}");
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Put back the contract an unfinished alter of `name` replaced, on every
+    /// shard, and forget the alter. Nothing to do when none is recorded. The
+    /// caller holds the catalogue lock.
+    pub(super) async fn undo_alter(
+        &self,
+        writable: &super::writable::WritableRoot<'_>,
+        name: &str,
+    ) -> Result<(), ShardError> {
+        let intent = |e: std::io::Error| ShardError::Storage(format!("catalogue intent: {e}"));
+        let old = crate::catalog_intent::pending(writable.path())
+            .map_err(intent)?
+            .into_iter()
+            .find_map(|(op, n)| match op {
+                crate::catalog_intent::Op::Alter(old) if n == name => Some(old),
+                _ => None,
+            });
+        let Some(old) = old else {
+            return Ok(());
+        };
+        self.broadcast(name, || ShardReq::VindexAlter {
+            name: name.to_owned(),
+            contract: old,
+        })
+        .await?;
+        writable.clear_intent(name).map_err(intent)
+    }
+
     /// Drop a vector index across all shards.
     ///
     /// # Errors
@@ -376,6 +509,9 @@ impl ShardSet {
         let name = name.to_owned();
         let _catalog = self.inner.catalog.lock().await;
         let intent = |e: std::io::Error| ShardError::Storage(format!("catalogue intent: {e}"));
+        // The drop's record would replace an unfinished alter's, and a drop
+        // every shard refuses keeps the index: with two contracts, for good.
+        self.undo_alter(&writable, &name).await?;
 
         // How many LOGICAL rows this index holds, read before anything is
         // removed - afterwards there is nothing left to count.
@@ -553,7 +689,7 @@ impl ShardSet {
         let name = name.to_owned();
         let once = || self.broadcast(&name, || ShardReq::VindexConsolidate { name: name.clone() });
         let done = once().await;
-        match self.wait_if_partial(&done).await {
+        match self.wait_if_partial(&name, &done).await {
             Some(_catalog) => once().await,
             None => done,
         }
@@ -586,7 +722,7 @@ impl ShardSet {
         scoped: &str,
     ) -> Result<Option<VindexInfoRow>, ShardError> {
         let info = self.vindex_info_once(scoped).await;
-        match self.wait_if_partial(&info).await {
+        match self.wait_if_partial(scoped, &info).await {
             Some(_catalog) => self.vindex_info_once(scoped).await,
             None => info,
         }
@@ -632,7 +768,7 @@ impl ShardSet {
                 of: self.inner.n,
             });
         }
-        let merged = Self::merge_info(rows)?;
+        let merged = Self::merge_info(scoped, rows)?;
         // The router is process-wide per name, not per shard: adding it once
         // here, after the per-shard sum, is what keeps it from being counted
         // `n_shards` times.
@@ -668,6 +804,7 @@ impl ShardSet {
     /// the field and value caps applied to the union so they hold for the
     /// whole INFO and not per shard.
     pub(crate) fn merge_info(
+        name: &str,
         rows: Vec<(usize, VindexInfoRow)>,
     ) -> Result<Option<VindexInfoRow>, ShardError> {
         let mut rows = rows.into_iter();
@@ -686,12 +823,15 @@ impl ShardSet {
             let config =
                 |r: &VindexInfoRow| (r.dim, r.kind, r.backend, r.r, r.l, r.generation, r.contract);
             if config(&row) != config(&acc) {
-                return Err(ShardError::Storage(format!(
+                error!(
                     "vindex configuration differs between shards: shard {first_shard} reads \
                      (dim, kind, backend, r, l, generation, contract) = {:?}, shard {shard} reads {:?}",
                     config(&acc),
                     config(&row)
-                )));
+                );
+                return Err(ShardError::IndexInconsistent {
+                    index: name.to_owned(),
+                });
             }
             acc.count = acc.count.saturating_add(row.count);
             acc.delta = acc.delta.saturating_add(row.delta);
