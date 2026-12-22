@@ -78,9 +78,7 @@ const PQ_PROXY_SCALE: f32 = 1e7;
 /// ~1e-7, well inside `i32` even with adversarial scales.
 const TQ_PROXY_SCALE: f32 = 1e7;
 /// The largest `|inner product|` a `TurboQuant` proxy keeps apart: wide
-/// enough for compensated cosine queries and for the raw rows of a dot
-/// index, whose estimate is the row's norm times a cosine; `214 * 1e7`
-/// still fits an i32.
+/// enough for compensated cosine queries; `214 * 1e7` still fits an i32.
 const TQ_PROXY_CLAMP: f32 = 214.0;
 /// An i32 that sorts as `x` does, over the whole f32 range: the proxy of a
 /// split tier, whose estimate is as large as the rows are.
