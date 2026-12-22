@@ -4566,10 +4566,12 @@ impl DiskVamanaIndex {
         disk_build_config(self.l_search, self.graph_space, self.l_build)
     }
 
-    /// Takes the scoring space, the build width and the rerank budget of
-    /// `contract`, which must describe this index's files: its graph's
-    /// space, its code and its `L`, in a combination this build serves. The parameters are not persisted
-    /// here; whoever opens the index applies its contract again.
+    /// Takes the scoring space, the `L`, the build width and the rerank
+    /// budget of `contract`, which must describe this index's files: its
+    /// graph's space and its code, in a combination this build serves. The
+    /// parameters are not persisted here; whoever opens the index applies its
+    /// contract again. The `L` in the graph header is the one its last build
+    /// ran with, and gives way to the contract's.
     ///
     /// # Errors
     ///
@@ -4592,13 +4594,8 @@ impl DiskVamanaIndex {
                 contract.code, self.tier
             ));
         }
-        if contract.search.l as usize != self.l_search {
-            return refuse(format!(
-                "the contract names L {}, the index's graph header carries {}",
-                contract.search.l, self.l_search
-            ));
-        }
         self.space = contract.space;
+        self.l_search = contract.search.l as usize;
         self.l_build = contract.graph.l_build as usize;
         self.rerank = contract.rerank;
         Ok(())
