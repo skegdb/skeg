@@ -154,10 +154,10 @@ pub use vamana::{
     ConsolidateBuilt, ConsolidateJob, ConsolidatePace, DeletePatchBuilt, DeletePatchJob,
     DiskVamanaIndex, EntryCache, FinishOutcome, FinishResult, FlushBuilt, FlushJob, IndexMemory,
     IvfBuilt, IvfJob, LiveSample, LiveWindow, MAX_L_BUILD, MAX_L_SEARCH, MaintenanceKind,
-    MergeBlocked, PayloadRef, PhysicalRows, Placement, RunMergeBuilt, RunMergeJob, RunsMergePlan,
-    SearchPlan, SearchStats, SpeedAlreadySet, VamanaConfig, VamanaIndex, build_phase_times_ns,
-    delta_log_records_versions, insert_record_bytes, reset_build_phase_times, run_vacuum_debt,
-    set_speed_enabled,
+    MergeBlocked, PayloadRef, PhysicalRows, Placement, RecodeJob, Recoded, RunMergeBuilt,
+    RunMergeJob, RunsMergePlan, SearchPlan, SearchStats, SpeedAlreadySet, VamanaConfig,
+    VamanaIndex, build_phase_times_ns, delta_log_records_versions, insert_record_bytes,
+    reset_build_phase_times, run_vacuum_debt, set_speed_enabled,
 };
 pub use vamana::{
     DEFAULT_SPEED_WINDOW, DEFAULT_VACUUM_GARBAGE, configured_thread_cap, consolidate_threads,
