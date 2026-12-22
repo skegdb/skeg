@@ -424,14 +424,14 @@ pub(super) fn read_registry(dir: &Path) -> std::io::Result<Vec<RegistryEntry>> {
 /// The contract an index reopened from `entry` runs under, given the code it
 /// opened at and the `L` its graph header carries.
 ///
-/// A recorded contract is the source, and the files are held to it: a header
-/// `L` that differs, or a contract this build does not serve, refuses the
-/// open. Its code needs no check here: the reader holds it to the tier byte
-/// the open takes its code from. A record without one gets the contract the
-/// builds that wrote it used: cosine, that code, that `L`.
+/// A recorded contract is the source: one this build does not serve refuses
+/// the open, and its `L` wins over the header's, which is the one the last
+/// graph build ran with. Its code needs no check here: the reader holds it to
+/// the tier byte the open takes its code from. A record without one gets the
+/// contract the builds that wrote it used: cosine, that code, that `L`.
 ///
 /// # Errors
-/// What disagrees, or what this build does not serve.
+/// What this build does not serve.
 pub(super) fn open_contract(
     entry: &RegistryEntry,
     code: QuantKind,
@@ -440,12 +440,6 @@ pub(super) fn open_contract(
     let Some(contract) = entry.contract else {
         return Ok(IndexContract::legacy_cosine(code, header_l));
     };
-    if contract.search.l != header_l {
-        return Err(format!(
-            "its contract names L {} but its graph header carries {header_l}",
-            contract.search.l
-        ));
-    }
     contract.supported().map_err(|e| e.to_string())?;
     Ok(contract)
 }
