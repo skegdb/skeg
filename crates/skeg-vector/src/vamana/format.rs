@@ -13,7 +13,7 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-use crate::QuantKind;
+use crate::{QuantKind, Space};
 
 use super::{VamanaIndex, advise_sequential_file, base_dir, read_u32};
 
@@ -115,6 +115,25 @@ pub(super) const IVF_FILE: &str = "ivf.bin";
 /// and is adopted only by the base that has it. ABSENT is a base written
 /// before ids existed: it owns no sidecar until one is minted for it.
 pub(super) const BASE_ID_FILE: &str = "base.id";
+
+/// The space a segment's edges were built in, by name. ABSENT is cosine: only
+/// a graph of another space writes it.
+pub(super) const EDGE_SPACE_FILE: &str = "edges.space";
+
+/// The space the edges of the segment in `dir` were built in.
+pub(super) fn read_edge_space(dir: &Path) -> io::Result<Space> {
+    let path = dir.join(EDGE_SPACE_FILE);
+    match skeg_platform::read_small_file(&path) {
+        Ok(name) => Space::from_name(name.trim()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} names no space this build knows", path.display()),
+            )
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Space::Cosine),
+        Err(e) => Err(e),
+    }
+}
 
 /// Per-row [`VectorVersion`] column of a segment: `n` u64s, little-endian, in
 /// graph row order. Written by whatever BUILT the segment and published by the
@@ -246,6 +265,13 @@ fn tier_str(t: QuantKind) -> &'static str {
 
 pub(super) fn write_tier(dir: &Path, t: QuantKind) -> io::Result<()> {
     super::fsx::write(&dir.join(TIER_FILE), tier_str(t).as_bytes())
+}
+
+/// [`write_tier`] over the one there, which stays whole if this stops.
+pub(super) fn replace_tier(dir: &Path, t: QuantKind) -> io::Result<()> {
+    let tmp = dir.join(format!("{TIER_FILE}.tmp"));
+    super::fsx::write(&tmp, tier_str(t).as_bytes())?;
+    super::fsx::rename(&tmp, &dir.join(TIER_FILE))
 }
 
 pub(super) const GRAPH_MAGIC: u32 = 0x4E_4D_56_47; // "GVMN"

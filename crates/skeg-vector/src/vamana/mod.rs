@@ -57,12 +57,14 @@ mod open_bound;
 mod sized_table;
 mod walk;
 pub use open_bound::{open_heap_bound, open_heap_bound_for};
+pub use recode::{RecodeJob, Recoded};
 #[cfg(test)]
 mod base_protocol_trace;
 #[cfg(test)]
 mod ivf_protocol_tests;
 mod precedence;
 mod reclaim;
+mod recode;
 mod search;
 pub mod stats;
 mod wal;
@@ -888,6 +890,12 @@ impl VamanaIndex {
         )?;
         write_vectors_bin(&dir.join(VECTORS_FILE), &*self.vectors)?;
         fsx::write(&dir.join(BASE_ID_FILE), &rand::random::<[u8; 16]>())?;
+        if self.space != Space::Cosine {
+            fsx::write(
+                &dir.join(format::EDGE_SPACE_FILE),
+                self.space.name().as_bytes(),
+            )?;
+        }
         Ok(())
     }
 }
@@ -1027,6 +1035,9 @@ struct Segment {
     versions: Vec<u64>,
     id_to_main_row: AHashMap<u64, VecId>,
     medoid: VecId,
+    /// The space the edges were built in. The codes are the index's, whatever
+    /// this is.
+    edges: Space,
     quant: QuantizedVectors,
     vectors_file: File,
     /// Re-rank row cache: the p99 at rest is dominated by cold positioned
@@ -1507,6 +1518,7 @@ fn install_base_generation(dir: &Path, built_tmp: &Path) -> io::Result<Installed
         VECTORS_FILE,
         TIER_CACHE_FILE,
         BASE_ID_FILE,
+        format::EDGE_SPACE_FILE,
         format::ATTR_FILE,
         format::ATTR_TMP_FILE,
     ] {
@@ -2144,6 +2156,7 @@ fn open_segment(
             ids,
             id_to_main_row,
             medoid,
+            edges: format::read_edge_space(&bdir)?,
             quant,
             vectors_file,
             row_cache,
@@ -2607,7 +2620,15 @@ impl ConsolidateJob {
         // now, not on the shard thread in finish. The vectors.bin fd survives
         // the finish rename (inode), so the segment stays valid after the file
         // moves into place.
-        let base = save_and_open(pool.as_ref(), &rebuilt, &tmp, &versions, tier, placement)?;
+        let base = save_and_open(
+            pool.as_ref(),
+            &rebuilt,
+            &tmp,
+            &versions,
+            space,
+            tier,
+            placement,
+        )?;
         // Where a fold's seconds actually go. Without this the only lever anyone
         // can reason about is the graph build, which may not be the biggest part.
         tracing::info!(
@@ -2713,6 +2734,7 @@ fn save_and_open(
     graph: &VamanaIndex,
     dir: &Path,
     versions: &[u64],
+    space: Space,
     tier: QuantKind,
     placement: Placement,
 ) -> io::Result<Segment> {
@@ -2724,7 +2746,7 @@ fn save_and_open(
             placement.mmap_tier,
             placement.mmap_graph,
             true,
-            graph.space,
+            space,
         )
     })
     .map(|(segment, _, _)| segment)
@@ -3068,7 +3090,15 @@ impl RunMergeJob {
         let rebuilt = on_pool(pool.as_ref(), build);
         // Opened HERE, off-thread: the quant-tier build for the merged run
         // happens now, not on the shard thread in finish.
-        let merged = save_and_open(pool.as_ref(), &rebuilt, &dir, &versions, tier, placement)?;
+        let merged = save_and_open(
+            pool.as_ref(),
+            &rebuilt,
+            &dir,
+            &versions,
+            space,
+            tier,
+            placement,
+        )?;
         Ok(RunMergeBuilt {
             lease,
             vacuum_of,
@@ -3182,6 +3212,9 @@ pub struct FlushJob {
 pub struct FlushBuilt {
     lease: Arc<JobLease>,
     run: Segment,
+    /// What the run's codes are: see [`DiskVamanaIndex::recode_finish`].
+    space: Space,
+    tier: QuantKind,
     seq: u64,
     /// Where the run was built; `finish` renames it to `run-{seq}`.
     staging: BuildDirGuard,
@@ -3286,10 +3319,20 @@ impl FlushJob {
                 "flush stopped: a fold published its rows",
             ));
         };
-        let run = save_and_open(pool.as_ref(), &rebuilt, &dir, &versions, tier, placement)?;
+        let run = save_and_open(
+            pool.as_ref(),
+            &rebuilt,
+            &dir,
+            &versions,
+            space,
+            tier,
+            placement,
+        )?;
         Ok(FlushBuilt {
             lease,
             run,
+            space,
+            tier,
             seq,
             staging,
         })
@@ -3322,7 +3365,10 @@ pub struct DeletePatchJob {
     medoid: VecId,
     dim: usize,
     l_search: usize,
+    /// The space of the codes.
     space: Space,
+    /// The space of the edges, which the patch prunes them in.
+    edges: Space,
     /// The index's build width, from its contract.
     pub(crate) l_build: usize,
     tier: QuantKind,
@@ -3361,6 +3407,7 @@ impl DeletePatchJob {
             dim,
             l_search,
             space,
+            edges,
             l_build,
             tier,
             placement,
@@ -3369,7 +3416,7 @@ impl DeletePatchJob {
         let base_file = seg_file.try_clone()?;
         // O(live) vector read, OFF-THREAD (was on the shard thread in begin).
         let vectors = read_f32_rows_sequential(&seg_file, 0, n_rows, dim)?;
-        let cfg = disk_build_config(l_search, space, l_build);
+        let cfg = disk_build_config(l_search, edges, l_build);
         // Same rayon cap as the consolidate: keep a background patch from
         // starving the foreground of every core while it runs.
         let pool = rebuild_pool(consolidate_thread_cap(ConsolidatePace::Serving));
@@ -3386,7 +3433,7 @@ impl DeletePatchJob {
             .collect();
         // Opened HERE, off-thread: the O(live) tier rebuild happens off the
         // shard thread, not in finish.
-        let base = save_and_open(pool.as_ref(), &patched, &tmp, &kept, tier, placement)?;
+        let base = save_and_open(pool.as_ref(), &patched, &tmp, &kept, space, tier, placement)?;
         Ok(DeletePatchBuilt {
             lease,
             base,
@@ -5683,8 +5730,9 @@ impl DiskVamanaIndex {
 
     /// Whether the ladder still owes this index work: rows in the delta, a
     /// flush in flight (`flushing`, which holds the delta between
-    /// `flush_begin` and `flush_finish`), runs not merged into the base, or
-    /// rows deleted from the base and not yet patched out. One definition,
+    /// `flush_begin` and `flush_finish`), runs not merged into the base, rows
+    /// deleted from the base and not yet patched out, or edges of another
+    /// space than the graph's. One definition,
     /// here, so no caller has to restate it and miss a layer: the server's
     /// `dirty` read delta, runs and tombstones and was false for the whole
     /// of an off-thread flush build.
@@ -5694,6 +5742,7 @@ impl DiskVamanaIndex {
             || !self.flushing.is_empty()
             || !self.runs.is_empty()
             || !self.tombstones.is_empty()
+            || self.edges_outdated()
     }
 
     /// Up to `limit` live ids with their versions, and how many ids the walk

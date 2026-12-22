@@ -80,6 +80,7 @@ impl DiskVamanaIndex {
             &rebuilt,
             &staging.path,
             &versions,
+            self.graph_space,
             self.tier,
             self.placement,
         )?;
@@ -414,7 +415,9 @@ impl DiskVamanaIndex {
         // taken only when the patched route will actually run.
         let base_live = survivors.iter().filter(|s| s.1 == 0).count();
         let new_rows = delta_ids.len() + (survivors.len() - base_live);
-        let patch = if patch_fold_route(new_rows, base_live, self.base.main_n as usize) {
+        let patch = if self.base.edges == self.graph_space
+            && patch_fold_route(new_rows, base_live, self.base.main_n as usize)
+        {
             let n = self.base.main_n as usize;
             Some(PatchBase {
                 adj: (0..n).map(|r| self.base.nodes[r]).collect(),
@@ -1206,7 +1209,10 @@ impl DiskVamanaIndex {
                 donor_seg = pos;
             }
         }
-        let patch = if donor_seg != usize::MAX && donor_live * 2 >= survivors.len() {
+        let patch = if donor_seg != usize::MAX
+            && donor_live * 2 >= survivors.len()
+            && self.runs[taken[donor_seg]].edges == self.graph_space
+        {
             let donor = &self.runs[taken[donor_seg]];
             Some(PatchBase {
                 adj: (0..donor.main_n as usize).map(|r| donor.nodes[r]).collect(),
@@ -1425,6 +1431,14 @@ impl DiskVamanaIndex {
                 "flush result does not hold this index's flush reservation",
             ));
         }
+        // The index moved to other codes while the run was built with the
+        // ones it had. The rows go back to the delta for the next flush.
+        if (built.space, built.tier) != (self.graph_space, self.tier) {
+            return self.flush_failed(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "flush built with codes the index no longer uses",
+            ));
+        }
         let seq = built.seq;
         // The WAL compaction below keeps only the tombstones and the delta:
         // everything else must be durable in a base or a run. A base whose
@@ -1591,7 +1605,7 @@ impl DiskVamanaIndex {
     /// consolidate or delete patch, its snapshot misses what that one folded.
     /// Writes and flushes after `begin` do not change the base, and stay
     /// recoverable through the WAL suffix.
-    fn check_job_base(&self, job_base: &File) -> io::Result<()> {
+    pub(super) fn check_job_base(&self, job_base: &File) -> io::Result<()> {
         if super::ivf::base_file_id(job_base)? != super::ivf::base_file_id(&self.base.vectors_file)?
         {
             return Err(io::Error::new(
@@ -1604,7 +1618,7 @@ impl DiskVamanaIndex {
 
     /// `Err(ResourceBusy)` while a heavy job holds the slot. A slot whose job
     /// was dropped is free again: these jobs reserve no rows to give back.
-    fn heavy_slot_free(&mut self) -> io::Result<()> {
+    pub(super) fn heavy_slot_free(&mut self) -> io::Result<()> {
         if let Some((_, lease)) = &self.heavy_slot {
             if lease.strong_count() > 0 {
                 return Err(io::Error::new(
@@ -1617,7 +1631,7 @@ impl DiskVamanaIndex {
         Ok(())
     }
 
-    fn claim_heavy_slot(&mut self) -> std::sync::Arc<super::JobLease> {
+    pub(super) fn claim_heavy_slot(&mut self) -> std::sync::Arc<super::JobLease> {
         let lease = super::JobLease::new();
         self.heavy_slot = Some((lease.id, std::sync::Arc::downgrade(&lease)));
         lease
@@ -1626,7 +1640,7 @@ impl DiskVamanaIndex {
     /// The finish of a heavy job: refused unless the job holds the slot,
     /// which it then gives up - whatever the finish does next, the job is over
     /// and nothing else can begin until this `&mut self` is released.
-    fn release_heavy_slot(&mut self, lease: &super::JobLease) -> io::Result<()> {
+    pub(super) fn release_heavy_slot(&mut self, lease: &super::JobLease) -> io::Result<()> {
         if !matches!(&self.heavy_slot, Some((id, _)) if *id == lease.id) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1957,6 +1971,7 @@ impl DiskVamanaIndex {
             l_search: self.l_search,
             l_build: self.l_build,
             space: self.graph_space,
+            edges: self.base.edges,
             tier: self.tier,
             placement: self.placement,
         }))
