@@ -2,13 +2,15 @@
 
 Cargo-fuzz targets for skeg (M10 hardening, PLAN.md §M10).
 
-Three parser entry points, three fuzz binaries:
+Five parser entry points, five fuzz binaries:
 
 | target | entry point | what it exercises |
 | --- | --- | --- |
 | `fuzz_proto_frame` | `skeg_proto::FrameParser::feed` | binary protocol frame state machine on adversarial byte streams (malformed magic, oversized payload_len, partial headers, payloads spanning calls) |
 | `fuzz_vlog_record` | `skeg_core::record::decode_record` | vLog record decoder (CRC mismatches with valid-looking lengths, key/value sizes overflowing the slice, kind byte outside the set, lying padding) |
 | `fuzz_index_snapshot` | `skeg_core::snapshot::decode` | index snapshot decoder (bad magic/version, hwm/max_ts mismatches, entries lying about key length, truncated CRC, oversized counts driving runaway allocation) |
+| `fuzz_index_contract` | `skeg_vector::contract::IndexContract::decode` | index contract decoder behind a valid length and checksum (unknown or repeated roles and parameters, lengths off the grid); an accepted contract must encode back to itself |
+| `fuzz_code_cache` | `skeg_vector::QuantizedVectors::from_tier_payload`, `into_split` | segment code cache reader (lying lengths, missing per-row values); an accepted cache must score every row |
 
 The contract being verified: **no panic, no OOB read** on any byte sequence.
 Successful parses return `Ok(_)`, malformed inputs return `Err(_)` or `None`.

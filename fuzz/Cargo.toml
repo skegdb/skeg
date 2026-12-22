@@ -13,6 +13,8 @@ libfuzzer-sys = "0.4"
 bytes = "1"
 skeg-proto = { path = "../crates/skeg-proto" }
 skeg-core = { path = "../crates/skeg-core" }
+skeg-vector = { path = "../crates/skeg-vector" }
+crc32c = "0.6"
 
 # Fuzz targets must each compile as a separate binary. Each `[[bin]]` entry
 # below maps to a file in `fuzz_targets/`. `test = false` and `doc = false`
@@ -35,6 +37,20 @@ bench = false
 [[bin]]
 name = "fuzz_index_snapshot"
 path = "fuzz_targets/fuzz_index_snapshot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_index_contract"
+path = "fuzz_targets/fuzz_index_contract.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_code_cache"
+path = "fuzz_targets/fuzz_code_cache.rs"
 test = false
 doc = false
 bench = false
