@@ -34,7 +34,9 @@ pub mod version;
 #[cfg(any(test, feature = "work-count"))]
 pub mod work;
 
-pub use command::{Command, CommandError, HelloArgs, VINDEX_CREATE_KEYWORDS, parse_command};
+pub use command::{
+    Command, CommandError, HelloArgs, VINDEX_CREATE_KEYWORDS, parse_command, vmset_layout,
+};
 pub use connection::ConnectionState;
 pub use decoder::FrameDecoder;
 pub use encoder::encode_frame;
