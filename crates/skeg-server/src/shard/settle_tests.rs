@@ -287,6 +287,7 @@ mod plan {
     fn st(delta: usize, wal: usize, base: usize, quiet: bool) -> LsmState {
         LsmState {
             wants_ivf: false,
+            edges_outdated: false,
             delta,
             wal_records: wal,
             runs: 0,

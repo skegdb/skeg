@@ -79,6 +79,9 @@ pub(super) struct LsmState {
     pub(super) quiet: bool,
     /// The base is large enough for a router and has none.
     pub(super) wants_ivf: bool,
+    /// Edges built in another space than the one the index now has: only a
+    /// full fold builds them again.
+    pub(super) edges_outdated: bool,
 }
 
 /// One rung of the maintenance ladder.
@@ -112,6 +115,7 @@ impl LsmState {
             flush_streak,
             quiet,
             wants_ivf: backend.wants_ivf(),
+            edges_outdated: backend.edges_outdated(),
         }
     }
 
@@ -133,7 +137,9 @@ impl LsmState {
     }
 
     fn consolidate_due(&self) -> bool {
-        self.run_rows >= self.base.max(IDLE_CONSOLIDATE_MIN) || self.heavy_dead()
+        self.run_rows >= self.base.max(IDLE_CONSOLIDATE_MIN)
+            || self.heavy_dead()
+            || self.edges_outdated
     }
 
     fn delete_patch_due(&self) -> bool {

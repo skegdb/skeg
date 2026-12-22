@@ -1,8 +1,8 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! An alter of an index's contract over the files it has: every shard serves
-//! the new one or every shard serves the old one, wherever the alter stops.
+//! An alter of an index's contract: every shard serves the new one or every
+//! shard serves the old one, wherever the alter stops.
 //!
 //! The states a crash can leave are built on closed stores from the two facts
 //! that make them: whether the alter is still recorded, and which shards'
@@ -19,7 +19,9 @@ use tempfile::TempDir;
 use super::registry::{VINDEX_REGISTRY, read_registry, restore_contract, write_registry};
 use super::{IdentityAnswer, ShardError, ShardReq, ShardResp, ShardSet};
 use crate::catalog_intent::{self, Op};
-use crate::failpoint::PlacementFailpoint::{ReopenBeforePublish, VindexAlterHeld, VindexDropHeld};
+use crate::failpoint::PlacementFailpoint::{
+    RecodeBuild, ReopenBeforePublish, VindexAlterHeld, VindexDropHeld,
+};
 use crate::failpoint::{arm_gate_at, release_gate_at, wait_reached};
 
 const NAME: &str = "docs";
@@ -77,6 +79,27 @@ fn to_dot() -> ContractChange {
         graph_space: Some(Space::Cosine),
         ..ContractChange::default()
     }
+}
+
+const TQ4: QuantKind = QuantKind::TurboQuant { bits: 4 };
+
+fn contract_of(space: Space, code: QuantKind) -> IndexContract {
+    IndexContract::with_defaults(space, GraphKind::Vamana, space, code, 100)
+}
+
+/// `METRIC space KIND code`: other codes, and other edges when the space
+/// changes.
+fn to(space: Space, code: QuantKind) -> ContractChange {
+    ContractChange {
+        space: Some(space),
+        code: Some(code),
+        ..ContractChange::default()
+    }
+}
+
+async fn dirty(s: &ShardSet) -> bool {
+    let info = s.vindex_info_scoped(NAME).await.unwrap().unwrap();
+    info.dirty
 }
 
 async fn filled(root: &Path, shards: usize) -> Arc<ShardSet> {
@@ -301,16 +324,17 @@ async fn what_an_alter_cannot_do_changes_nothing() {
     let none = ContractChange::default();
     for (case, change) in [
         (
-            "a dot graph",
+            "a code a dot graph has no form of",
             ContractChange {
                 space: Some(Space::Dot),
+                code: Some(QuantKind::TurboQuant { bits: 1 }),
                 ..none
             },
         ),
         (
-            "other codes",
+            "a code of no disk index",
             ContractChange {
-                code: Some(QuantKind::TurboQuant { bits: 4 }),
+                code: Some(QuantKind::F32),
                 ..none
             },
         ),
@@ -554,6 +578,16 @@ fn copy_tree(from: &Path, to: &Path) {
 /// read-only open writes nothing and refuses only shards that disagree.
 #[tokio::test]
 async fn an_open_undoes_a_recorded_alter_wherever_it_stopped() {
+    for new in [
+        mixed(),
+        contract_of(Space::Dot, TQ2),
+        contract_of(Space::Cosine, TQ4),
+    ] {
+        an_open_undoes_a_recorded_alter_to(new).await;
+    }
+}
+
+async fn an_open_undoes_a_recorded_alter_to(new: IndexContract) {
     const SHARDS: usize = 3;
     let fixture = TempDir::new().unwrap();
     filled(fixture.path(), SHARDS)
@@ -568,7 +602,7 @@ async fn an_open_undoes_a_recorded_alter_wherever_it_stopped() {
             let root = work.path().join(format!("{done}-{tag}"));
             copy_tree(fixture.path(), &root);
             for shard in (0..SHARDS).filter(|s| on(*s)) {
-                restore_contract(&shard_dir(&root, shard), NAME, &mixed()).unwrap();
+                restore_contract(&shard_dir(&root, shard), NAME, &new).unwrap();
             }
             if intent {
                 catalog_intent::record(&root, Op::Alter(cosine()), NAME).unwrap();
@@ -591,7 +625,7 @@ async fn an_open_undoes_a_recorded_alter_wherever_it_stopped() {
         let opened = ShardSet::open_mode(&root, SHARDS, true, TQ2);
         assert_eq!(opened.is_ok(), agree, "read-only, done {done:03b}");
         if let Ok(s) = opened {
-            let space = if done == 0 { Space::Cosine } else { Space::Dot };
+            let space = if done == 0 { Space::Cosine } else { new.space };
             scores_in(&s, space, "read-only").await;
             s.shutdown().await.unwrap();
         }
@@ -603,9 +637,199 @@ async fn an_open_undoes_a_recorded_alter_wherever_it_stopped() {
     let root = work.path().join("acknowledged");
     copy_tree(fixture.path(), &root);
     for shard in 0..SHARDS {
-        restore_contract(&shard_dir(&root, shard), NAME, &mixed()).unwrap();
+        restore_contract(&shard_dir(&root, shard), NAME, &new).unwrap();
     }
     let s = ShardSet::open(&root, SHARDS).unwrap();
-    all_are(&s, &root, mixed(), "acknowledged").await;
+    all_are(&s, &root, new, "acknowledged").await;
+    scores_in(&s, new.space, "acknowledged").await;
     s.shutdown().await.unwrap();
+}
+
+/// The results are of the new space as soon as the alter returns. The edges
+/// are owed only when their space changed, and a fold settles them.
+#[tokio::test]
+async fn an_alter_that_needs_codes_serves_at_once_and_a_fold_builds_the_edges() {
+    for shards in 1..=3 {
+        let dir = TempDir::new().unwrap();
+        let mut s = filled(dir.path(), shards).await;
+        for (space, code, edges_owed) in [
+            (Space::Dot, TQ2, true),
+            (Space::Dot, TQ4, false),
+            (Space::Cosine, TQ4, true),
+            (Space::Cosine, QuantKind::Int8, false),
+            (Space::Dot, TQ2, true),
+        ] {
+            let when = format!("{shards} shards, {space:?} {code:?}");
+            let want = contract_of(space, code);
+            s.vindex_alter_scoped(NAME, to(space, code)).await.unwrap();
+            all_are(&s, dir.path(), want, &when).await;
+            scores_in(&s, space, &when).await;
+            assert_eq!(dirty(&s).await, edges_owed, "{when}");
+
+            s.shutdown().await.unwrap();
+            s = Arc::new(ShardSet::open(dir.path(), shards).unwrap());
+            all_are(&s, dir.path(), want, &when).await;
+            scores_in(&s, space, &when).await;
+            assert_eq!(dirty(&s).await, edges_owed, "{when}, reopened");
+
+            s.vindex_consolidate(NAME).await.unwrap();
+            scores_in(&s, space, &when).await;
+            assert!(!dirty(&s).await, "{when}, folded");
+            let info = s.vindex_info_scoped(NAME).await.unwrap().unwrap();
+            assert_eq!((info.kind, info.count), (code.to_wire().unwrap(), ROWS));
+        }
+        s.shutdown().await.unwrap();
+    }
+}
+
+/// An alter of `s` to a dot graph, parked on `shard` before it builds a code.
+async fn building(
+    s: &Arc<ShardSet>,
+    root: &Path,
+    shard: usize,
+) -> tokio::task::JoinHandle<Result<(), ShardError>> {
+    arm_gate_at(RecodeBuild, &key(root, shard));
+    let op = tokio::spawn({
+        let s = s.clone();
+        async move { s.vindex_alter_scoped(NAME, to(Space::Dot, TQ2)).await }
+    });
+    wait_reached(RecodeBuild, &key(root, shard)).await;
+    op
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_index_is_in_service_while_its_codes_are_built() {
+    let dir = TempDir::new().unwrap();
+    let s = filled(dir.path(), 2).await;
+    let op = building(&s, dir.path(), 1).await;
+    scores_in(&s, Space::Cosine, "while the codes are built").await;
+    all_are(&s, dir.path(), cosine(), "while the codes are built").await;
+    for id in ROWS..ROWS + 20 {
+        s.vset(NAME, id, row(id), 0, None, None).await.unwrap();
+    }
+    s.vdel(NAME, 0, 0).await.unwrap();
+    release_gate_at(RecodeBuild, &key(dir.path(), 1));
+    op.await.unwrap().unwrap();
+    scores_in(&s, Space::Dot, "after").await;
+    let info = s.vindex_info_scoped(NAME).await.unwrap().unwrap();
+    assert_eq!(info.count, ROWS + 19);
+    s.shutdown().await.unwrap();
+}
+
+/// The index is as it was, and its heavy work is free to run again.
+async fn untouched(s: &ShardSet, root: &Path, when: &str) {
+    all_are(s, root, cosine(), when).await;
+    scores_in(s, Space::Cosine, when).await;
+    s.vset(NAME, 1, row(1), 0, None, None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), s.vindex_consolidate(NAME))
+        .await
+        .unwrap_or_else(|_| panic!("{when}: the codes were never let go"))
+        .unwrap();
+    assert!(!dirty(s).await, "{when}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_gone_while_the_codes_are_built_leaves_nothing() {
+    let dir = TempDir::new().unwrap();
+    let s = filled(dir.path(), 2).await;
+    let op = building(&s, dir.path(), 1).await;
+    op.abort();
+    assert!(op.await.unwrap_err().is_cancelled());
+    release_gate_at(RecodeBuild, &key(dir.path(), 1));
+    untouched(&s, dir.path(), "the caller went away").await;
+    s.shutdown().await.unwrap();
+}
+
+/// Each shard in turn cannot record the contract it already has codes for.
+#[tokio::test]
+async fn codes_one_shard_refuses_to_record_are_taken_back_everywhere() {
+    for refusing in 0..3 {
+        let dir = TempDir::new().unwrap();
+        let s = filled(dir.path(), 3).await;
+        refuse_next(dir.path(), refusing, 1);
+        let when = format!("shard {refusing} refused");
+        let change = to(Space::Dot, TQ4);
+        assert!(s.vindex_alter_scoped(NAME, change).await.is_err(), "{when}");
+        untouched(&s, dir.path(), &when).await;
+        s.shutdown().await.unwrap();
+    }
+}
+
+/// The caller left between one shard's change and the other's. Whoever puts
+/// the old contract back has no codes for it, and the shard builds them.
+#[tokio::test(flavor = "multi_thread")]
+async fn codes_half_given_when_the_caller_went_away_are_undone() {
+    let dir = TempDir::new().unwrap();
+    let s = filled(dir.path(), 2).await;
+    let key = key(dir.path(), 1);
+    refuse_next(dir.path(), 1, 1);
+    arm_gate_at(VindexAlterHeld, &key);
+    let op = tokio::spawn({
+        let s = s.clone();
+        async move { s.vindex_alter_scoped(NAME, to(Space::Dot, TQ4)).await }
+    });
+    wait_reached(VindexAlterHeld, &key).await;
+    until_shard_0(&s, contract_of(Space::Dot, TQ4)).await;
+    op.abort();
+    assert!(op.await.unwrap_err().is_cancelled());
+    release_gate_at(VindexAlterHeld, &key);
+    scores_in(&s, Space::Cosine, "the search that undoes it").await;
+    untouched(&s, dir.path(), "the caller went away").await;
+    s.shutdown().await.unwrap();
+}
+
+/// The codes were built for an index that is no longer the one there.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_changed_while_its_codes_are_built_is_left_alone() {
+    let dir = TempDir::new().unwrap();
+    let s = filled(dir.path(), 2).await;
+    let op = building(&s, dir.path(), 1).await;
+    s.vindex_alter_scoped(NAME, to_dot()).await.unwrap();
+    release_gate_at(RecodeBuild, &key(dir.path(), 1));
+    let err = op.await.unwrap().unwrap_err();
+    assert!(matches!(err, ShardError::InvalidRequest(_)), "{err}");
+    all_are(&s, dir.path(), mixed(), "altered meanwhile").await;
+    s.shutdown().await.unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let s = filled(dir.path(), 2).await;
+    let op = building(&s, dir.path(), 1).await;
+    s.vindex_drop(NAME, 0).await.unwrap();
+    s.vindex_create_scoped_with_contract(NAME, DIM as u32, cosine())
+        .await
+        .unwrap();
+    release_gate_at(RecodeBuild, &key(dir.path(), 1));
+    assert!(op.await.unwrap().is_err());
+    for id in 0..ROWS {
+        s.vset(NAME, id, row(id), 0, None, None).await.unwrap();
+    }
+    untouched(&s, dir.path(), "dropped and created meanwhile").await;
+    s.shutdown().await.unwrap();
+}
+
+/// Nothing written since, yet the ladder owes the fold that builds the edges.
+#[tokio::test]
+async fn maintenance_folds_an_index_whose_edges_are_outdated() {
+    use skeg_vector::{DiskVamanaIndex, Placement};
+    let dir = TempDir::new().unwrap();
+    let place = Placement::default();
+    let mut idx =
+        DiskVamanaIndex::create_empty_with_contract(dir.path(), DIM, &cosine(), place).unwrap();
+    for id in 0..ROWS {
+        idx.insert(id, &row(id)).unwrap();
+    }
+    idx.consolidate().unwrap().expect_clean();
+    let plan = |idx: DiskVamanaIndex| {
+        let backend = super::VectorBackend::Disk(Box::new(idx));
+        let state = super::maintenance::LsmState::of(&backend, 0, false);
+        super::maintenance::ladder_plan(&state, 4096)
+    };
+    drop(idx);
+    let open = |c| DiskVamanaIndex::open_with_contract(dir.path(), &c, place, false).unwrap();
+    assert!(plan(open(cosine())).is_empty());
+    assert!(plan(open(contract_of(Space::Cosine, TQ4))).is_empty());
+    assert_eq!(
+        plan(open(contract_of(Space::Dot, TQ2))),
+        [super::maintenance::Rung::Consolidate]
+    );
 }
