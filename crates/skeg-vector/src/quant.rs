@@ -1405,8 +1405,8 @@ impl QuantizedVectors {
     /// A 2- or 4-bit `TurboQuant` tier for the dot space. The rows are read
     /// twice: for the direction of their mean, then to keep each row's exact
     /// component along it and encode the rest. The proxy estimates the unit
-    /// query times the whole row, at any norm (see [`AxisSplit`]). Costs four
-    /// bytes a row over a plain tier.
+    /// query times the whole row, at any norm. Costs four bytes a row over a
+    /// plain tier.
     ///
     /// # Errors
     /// The row source's error.
