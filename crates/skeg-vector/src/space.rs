@@ -172,21 +172,26 @@ impl Space {
         }
     }
 
-    /// The distance a build over `n` rows of `source` prunes with.
+    /// The distance a build over `n` rows of `source` prunes with. For dot it
+    /// reads every row once and keeps four bytes for each.
     #[must_use]
     pub fn build_metric(self, source: &dyn crate::VectorSource, n: u32) -> BuildMetric {
-        let max_norm2 = match self {
-            Self::Cosine => 0.0,
-            Self::Dot => (0..n)
-                .map(|v| {
-                    let r = source.row(v);
-                    dot_f32(r, r)
-                })
-                .fold(0.0, f32::max),
-        };
+        let mut max_norm2 = 0.0;
+        let mut lifts = Vec::new();
+        if self == Self::Dot {
+            lifts.extend((0..n).map(|id| {
+                let r = source.row(id);
+                dot_f32(r, r)
+            }));
+            max_norm2 = lifts.iter().copied().fold(0.0, f32::max);
+            for x in &mut lifts {
+                *x = (max_norm2 - *x).max(0.0).sqrt();
+            }
+        }
         BuildMetric {
             space: self,
             max_norm2,
+            lifts,
         }
     }
 }
@@ -200,31 +205,26 @@ impl Space {
 /// query mapped to `[q, 0]` lies at `|q|^2 + M^2 - 2 q.x` from every row, an
 /// order that is exactly the inner product's, so a walk by
 /// [`Space::distance`] on the finished graph follows the graph the build made.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct BuildMetric {
     space: Space,
     max_norm2: f32,
+    /// Each row's added coordinate, for dot; empty for cosine.
+    lifts: Vec<f32>,
 }
 
 impl BuildMetric {
-    /// The space the build serves.
-    #[must_use]
-    pub fn space(self) -> Space {
-        self.space
-    }
-
-    /// The build distance between two rows: smaller is closer, never negative.
+    /// The build distance between rows `a` and `b` of `source`, which must be
+    /// the source the metric was made from: smaller is closer, never negative.
     #[inline]
     #[must_use]
-    pub fn distance(self, a: &[f32], b: &[f32]) -> f32 {
+    pub fn distance(&self, source: &dyn crate::VectorSource, a: u32, b: u32) -> f32 {
+        let (va, vb) = (source.row(a), source.row(b));
         match self.space {
-            Space::Cosine => self.space.distance(a, b),
+            Space::Cosine => self.space.distance(va, vb),
             Space::Dot => {
-                // shortcut: both norms are recomputed per call, three dot
-                // products instead of one; cache them per row if a dot build
-                // turns out slow.
-                let lift = |v: &[f32]| (self.max_norm2 - dot_f32(v, v)).max(0.0).sqrt();
-                (2.0 * (self.max_norm2 - dot_f32(a, b) - lift(a) * lift(b))).max(0.0)
+                let lifts = self.lifts[a as usize] * self.lifts[b as usize];
+                (2.0 * (self.max_norm2 - dot_f32(va, vb) - lifts)).max(0.0)
             }
         }
     }
@@ -347,10 +347,10 @@ mod tests {
         let r = rows(11, 12, 24);
         let src = crate::source::InMemoryVectorSource::new(r.concat(), 24);
         let m = Space::Cosine.build_metric(&src, 12);
-        for a in &r {
-            for b in &r {
+        for (i, a) in (0u32..).zip(&r) {
+            for (j, b) in (0u32..).zip(&r) {
                 assert_eq!(
-                    m.distance(a, b).to_bits(),
+                    m.distance(&src, i, j).to_bits(),
                     Space::Cosine.distance(a, b).to_bits()
                 );
             }
@@ -374,10 +374,10 @@ mod tests {
             w.push((m2 - v.iter().map(|x| x * x).sum::<f32>()).max(0.0).sqrt());
             w
         };
-        for a in &r {
-            assert!(m.distance(a, a).abs() <= 1e-2 * m2, "{}", m.distance(a, a));
-            for b in &r {
-                let d = m.distance(a, b);
+        for (i, a) in (0u32..).zip(&r) {
+            assert!(m.distance(&src, i, i) <= 1e-2 * m2);
+            for (j, b) in (0u32..).zip(&r) {
+                let d = m.distance(&src, i, j);
                 assert!(d >= 0.0);
                 let (la, lb) = (lift(a), lift(b));
                 let want: f32 = la.iter().zip(&lb).map(|(x, y)| (x - y) * (x - y)).sum();
