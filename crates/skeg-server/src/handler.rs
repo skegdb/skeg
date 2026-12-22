@@ -1229,13 +1229,16 @@ mod tests {
     /// polled on this thread is not attributed to the search.
     #[tokio::test]
     async fn a_waiting_native_search_leaves_its_span() {
+        use crate::failpoint::{SearchFailpoint, arm_search_gate_at, release_search_gate_at};
         use std::future::Future;
+        // Gates are keyed by index name, process wide: no other test uses this.
+        const NAME: &str = "span-wait";
         let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry());
         let dir = tempfile::TempDir::new().unwrap();
         let shards = ShardSet::open(dir.path(), 1).unwrap();
         let created = native_roundtrip(
             &shards,
-            skeg_proto::encode_vindex_create_v2(7, "eph", 8, 0, 0, 0),
+            skeg_proto::encode_vindex_create_v2(7, NAME, 8, 0, 0, 0),
         )
         .await;
         assert_eq!(
@@ -1245,39 +1248,29 @@ mod tests {
             err_message(&created)
         );
         let query = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        // The shard can answer before the first poll returns; such a search
-        // never waited, so it says nothing, and another one is sent.
-        const ATTEMPTS: usize = 20;
-        let mut waited = false;
-        for _ in 0..ATTEMPTS {
-            let mut search = std::pin::pin!(native_roundtrip(
-                &shards,
-                skeg_proto::encode_vsearch(8, "eph", 1, &query)
-            ));
-            let first = search
-                .as_mut()
-                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
-            if first.is_ready() {
-                continue;
-            }
-            let current = tracing::Span::current().metadata().map(|m| m.name());
-            assert_ne!(
-                current,
-                Some("vsearch"),
-                "the vsearch span stays entered while its future waits"
-            );
-            let frame = search.await;
-            assert_eq!(
-                frame.header.op,
-                skeg_proto::Op::Ok,
-                "the search answers once polled again"
-            );
-            waited = true;
-            break;
-        }
-        assert!(
-            waited,
-            "the search never waited on its shard in {ATTEMPTS} attempts"
+        // The shard keeps its answer until it is released, so the first poll
+        // always leaves the search waiting.
+        arm_search_gate_at(SearchFailpoint::ShardHoldsTheReply, NAME);
+        let mut search = std::pin::pin!(native_roundtrip(
+            &shards,
+            skeg_proto::encode_vsearch(8, NAME, 1, &query)
+        ));
+        let first = search
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        let current = tracing::Span::current().metadata().map(|m| m.name());
+        release_search_gate_at(SearchFailpoint::ShardHoldsTheReply, NAME);
+        assert!(first.is_pending(), "the shard answered while it was held");
+        assert_ne!(
+            current,
+            Some("vsearch"),
+            "the vsearch span stays entered while its future waits"
+        );
+        let frame = search.await;
+        assert_eq!(
+            frame.header.op,
+            skeg_proto::Op::Ok,
+            "the search answers once polled again"
         );
         shards.shutdown().await.unwrap();
     }
