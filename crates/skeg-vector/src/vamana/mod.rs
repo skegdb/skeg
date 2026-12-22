@@ -704,7 +704,7 @@ impl VamanaIndex {
         let mut plain = vec![Node::new(); n as usize];
         init_random_graph(&mut plain, n, config.r, config.seed);
         let space = config.space;
-        let build_metric = space.build_metric(metric_src, n);
+        let build_metric = &space.build_metric(metric_src, n);
         let medoid = approximate_medoid(
             metric_src,
             n,
