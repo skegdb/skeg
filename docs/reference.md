@@ -355,8 +355,10 @@ verbatim; its whitespace-separated `key=value` tokens are also indexed for
 filtering. A `SKEG.VSET` without `PAYLOAD` on an id that already has a payload
 keeps that payload; `PAYLOAD ""` replaces it with an empty one. Each
 `SKEG.VMSET` item carries a payload field, and an empty field there means no
-payload: on an id that already has one, it keeps it. To clear a payload, send
-`SKEG.VSET` with `PAYLOAD ""`.
+payload: on an id that already has one, it keeps it. When no item has a
+payload, leave the fields out:
+`SKEG.VMSET <name> NOPAYLOAD <id> <vector> [<id> <vector> ...]`. To clear a
+payload, send `SKEG.VSET` with `PAYLOAD ""`.
 
 `SKEG.VSEARCH` reply shapes:
 

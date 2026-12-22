@@ -9,6 +9,10 @@ repository.
 
 ## [Unreleased]
 
+### Added
+
+- `SKEG.VMSET <name> NOPAYLOAD <id> <vector> ...` inserts vectors without a payload field for each. The form with a payload per item is unchanged, and its argument error now says that an empty field means none. ([#57](https://github.com/skegdb/skeg/issues/57), [@lupodevelop](https://github.com/lupodevelop))
+
 ### Changed
 
 - tq1 bit-plane scoring, the default tq1 walk, is faster on NEON, AVX2 and AVX-512, and so are Hamming distances on short codes. ([#89](https://github.com/skegdb/skeg/pull/89), [@lupodevelop](https://github.com/lupodevelop))

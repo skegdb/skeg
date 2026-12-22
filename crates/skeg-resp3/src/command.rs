@@ -151,10 +151,10 @@ pub enum Command {
     SkegVset {
         args: Vec<Bytes>,
     },
-    /// `SKEG.VMSET name (id vector payload)+`. Bulk insert: one `name` then
-    /// `(id, vector, payload)` triples (empty payload = none). The server fans
-    /// the items out concurrently so the durable blob writes batch in the group
-    /// committer - the bulk-ingest fast path. Arity 1 + 3k.
+    /// `SKEG.VMSET name (id vector payload)+`, an empty payload meaning none,
+    /// or `SKEG.VMSET name NOPAYLOAD (id vector)+`. Bulk insert: the server
+    /// fans the items out concurrently so the durable blob writes batch in the
+    /// group committer. [`vmset_layout`] tells the two forms apart.
     SkegVmset {
         args: Vec<Bytes>,
     },
@@ -527,11 +527,11 @@ fn parse_skeg(verb: &str, args: Vec<Bytes>, raw_name: String) -> Result<Command,
             Ok(Command::SkegVset { args })
         }
         "VMSET" => {
-            // `name` then (id, vector, payload) triples: arity 1 + 3k, k >= 1.
-            if args.len() < 4 || (args.len() - 1) % 3 != 0 {
+            if vmset_layout(&args).is_none() {
                 return Err(CommandError::WrongAritySkeg {
                     command: "SKEG.VMSET",
-                    want: "name (id vector payload)+",
+                    want: "name (id vector payload)+, with an empty payload for none, \
+                           or name NOPAYLOAD (id vector)+",
                 });
             }
             Ok(Command::SkegVmset { args })
@@ -839,6 +839,19 @@ fn parse_hello(args: Vec<Bytes>) -> Result<HelloArgs, CommandError> {
     }
 
     Ok(out)
+}
+
+/// Where the items of a `SKEG.VMSET` start in its arguments and how many
+/// arguments each takes; `None` when the arguments are not whole items. An id
+/// is a number, so `NOPAYLOAD` in its place is never one.
+#[must_use]
+pub fn vmset_layout(args: &[Bytes]) -> Option<(usize, usize)> {
+    let bare = args
+        .get(1)
+        .is_some_and(|a| a.eq_ignore_ascii_case(b"NOPAYLOAD"));
+    let (first, width) = if bare { (2, 2) } else { (1, 3) };
+    let fields = args.len().checked_sub(first)?;
+    (fields > 0 && fields.is_multiple_of(width)).then_some((first, width))
 }
 
 #[cfg(test)]
@@ -1733,6 +1746,41 @@ mod tests {
             assert_eq!(
                 err.to_string(),
                 "wrong number of arguments for 'SKEG.VGET'; want name id [WITHPAYLOAD]"
+            );
+        }
+    }
+
+    #[test]
+    fn skeg_vmset_takes_triples_or_pairs_after_nopayload_and_nothing_else() {
+        let v = [0u8; 4];
+        let layout = |rest: &[&[u8]]| {
+            let words = [&[&b"SKEG.VMSET"[..], b"x"], rest].concat();
+            match parse_command(arr(&words)) {
+                Ok(Command::SkegVmset { args }) => Ok(vmset_layout(&args)),
+                Ok(other) => panic!("expected SkegVmset, got {other:?}"),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        assert_eq!(layout(&[b"1", &v, b""]), Ok(Some((1, 3))));
+        assert_eq!(layout(&[b"1", &v, b"", b"2", &v, b"p"]), Ok(Some((1, 3))));
+        for word in [&b"NOPAYLOAD"[..], b"nopayload"] {
+            assert_eq!(layout(&[word, b"1", &v]), Ok(Some((2, 2))));
+            assert_eq!(layout(&[word, b"1", &v, b"2", &v]), Ok(Some((2, 2))));
+        }
+        for bad in [
+            &[][..],
+            &[&b"1"[..], &v],
+            &[&b"1"[..], &v, b"", b"2"],
+            &[b"NOPAYLOAD"],
+            &[&b"NOPAYLOAD"[..], b"1"],
+            &[&b"NOPAYLOAD"[..], b"1", &v, b"2"],
+        ] {
+            assert_eq!(
+                layout(bad),
+                Err("wrong number of arguments for 'SKEG.VMSET'; want \
+                     name (id vector payload)+, with an empty payload for none, \
+                     or name NOPAYLOAD (id vector)+"
+                    .to_owned())
             );
         }
     }

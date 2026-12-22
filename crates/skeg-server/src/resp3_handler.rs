@@ -1195,12 +1195,14 @@ const SMALL_REPLY_BOUND: usize = 4096;
 /// [`MAX_VMSET_ERROR_LEN`] (`skeg_vmset` caps every item's error to that via
 /// `cap_item_error`), plus per-node framing.
 ///
-/// An arity this function does not recognise (not `1 + 3n` args) still gets
-/// a finite answer rather than a panic: `skeg_vmset` itself refuses that
+/// An arity [`skeg_resp3::vmset_layout`] does not recognise still gets a
+/// finite answer rather than a panic: `skeg_vmset` itself refuses that
 /// request with a short error frame, which fits comfortably under any bound
 /// this returns.
 fn vmset_reply_upper_bound(args: &[Bytes]) -> usize {
-    let n_items = (args.len().saturating_sub(1) / 3).min(MAX_VMSET_ITEMS);
+    let n_items = skeg_resp3::vmset_layout(args)
+        .map_or(0, |(first, width)| (args.len() - first) / width)
+        .min(MAX_VMSET_ITEMS);
     n_items
         .saturating_mul(MAX_VMSET_ERROR_LEN.saturating_add(FRAME_NODE_OVERHEAD))
         .saturating_add(FRAME_NODE_OVERHEAD)
@@ -2549,7 +2551,8 @@ async fn skeg_vset(
     }
 }
 
-/// `SKEG.VMSET name (id vector payload)+` - bulk insert. Items fan out
+/// `SKEG.VMSET name (id vector payload)+`, or `name NOPAYLOAD (id vector)+` -
+/// bulk insert. Items fan out
 /// concurrently so the durable payload-blob writes batch in the group committer.
 /// Returns the number of items inserted.
 /// Items one VMSET may carry.
@@ -2607,14 +2610,13 @@ async fn skeg_vmset(
     tenant: TenantId,
     tenant_backend: Option<&Arc<dyn TenantBackend>>,
 ) -> Frame {
-    if args.len() < 4 || (args.len() - 1) % 3 != 0 {
-        return Frame::Error(
-            "ERR wrong number of arguments for 'SKEG.VMSET'; want name (id vector payload)+".into(),
-        );
-    }
-    // Counted BEFORE the triples are walked. Checking after would mean the
+    let Some((first, width)) = skeg_resp3::vmset_layout(args) else {
+        return Frame::Error("ERR wrong number of arguments for 'SKEG.VMSET'".into());
+    };
+    let fields = &args[first..];
+    // Counted BEFORE the items are walked. Checking after would mean the
     // allocation this cap exists to prevent had already happened.
-    let n_items = (args.len() - 1) / 3;
+    let n_items = fields.len() / width;
     if n_items > MAX_VMSET_ITEMS {
         return Frame::Error(
             crate::admission::AdmissionError::RequestTooLarge {
@@ -2627,7 +2629,7 @@ async fn skeg_vmset(
     }
     // Lengths, not contents: no copy has happened yet, and this is what stops
     // one from happening.
-    let vector_bytes: usize = args[1..].iter().skip(1).step_by(3).map(Bytes::len).sum();
+    let vector_bytes: usize = fields.iter().skip(1).step_by(width).map(Bytes::len).sum();
     if vector_bytes > MAX_VMSET_BYTES {
         return Frame::Error(
             crate::admission::AdmissionError::RequestTooLarge {
@@ -2642,7 +2644,8 @@ async fn skeg_vmset(
     // each triple: the largest single payload, not their sum - VSEARCH
     // WITHPAYLOAD's reply bound multiplies by this per-hit ceiling, so it is
     // one blob at a time that has to stay bounded, not the batch's total.
-    if let Some(len) = args[1..].iter().skip(2).step_by(3).map(Bytes::len).max()
+    if width == 3
+        && let Some(len) = fields.iter().skip(2).step_by(3).map(Bytes::len).max()
         && len > MAX_PAYLOAD_BYTES
     {
         return Frame::Error(
@@ -2658,24 +2661,18 @@ async fn skeg_vmset(
         Ok(s) => s,
         Err(e) => return e,
     };
-    let mut items: Vec<(u64, Vec<f32>, Option<Bytes>)> = Vec::with_capacity((args.len() - 1) / 3);
-    let mut i = 1;
-    while i < args.len() {
-        let id = match parse_u64_arg(&args[i], "id") {
+    let mut items: Vec<(u64, Vec<f32>, Option<Bytes>)> = Vec::with_capacity(n_items);
+    for item in fields.chunks_exact(width) {
+        let id = match parse_u64_arg(&item[0], "id") {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let vector = match parse_vector(&args[i + 1]) {
+        let vector = match parse_vector(&item[1]) {
             Ok(v) => v,
             Err(e) => return Frame::Error(format!("ERR {e}")),
         };
-        let payload = if args[i + 2].is_empty() {
-            None
-        } else {
-            Some(args[i + 2].clone())
-        };
+        let payload = item.get(2).filter(|p| !p.is_empty()).cloned();
         items.push((id, vector, payload));
-        i += 3;
     }
     let scoped = match scope_vindex_or_reject(tenant, raw_name) {
         Ok(s) => s,
@@ -9350,6 +9347,56 @@ mod tests {
             matches!(over, Frame::Error(ref e) if e.contains("vector bytes")),
             "{over:?}"
         );
+    }
+
+    /// `NOPAYLOAD` items write their rows and keep a payload already there, as
+    /// an empty field does, and the batch meets the same limits.
+    #[tokio::test]
+    async fn a_nopayload_vmset_writes_rows_like_one_with_empty_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        let t = TenantId::ZERO;
+        skeg_vindex_create(&args(&["docs", "4", "int8", "disk"]), &shards, t).await;
+        let (old, new) = ([1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]);
+        let word = |w: &str| Bytes::copy_from_slice(w.as_bytes());
+        let first = [word("docs"), word("1"), vec_arg(&old), word("k=v")];
+        skeg_vmset(&first, &shards, t, None).await;
+
+        let bare = |items: Vec<Bytes>| [vec![word("docs"), word("NOPAYLOAD")], items].concat();
+        let batch = bare(vec![word("1"), vec_arg(&new), word("2"), vec_arg(&new)]);
+        let Frame::Array(answers) = skeg_vmset(&batch, &shards, t, None).await else {
+            panic!("one answer per item");
+        };
+        assert_eq!(answers.len(), 2);
+        assert!(
+            answers
+                .iter()
+                .all(|a| matches!(a, Frame::Simple(s) if s == "OK")),
+            "{answers:?}"
+        );
+        assert!(vmset_reply_upper_bound(&batch) >= 2 * MAX_VMSET_ERROR_LEN);
+        for id in [1, 2] {
+            assert_eq!(shards.vget("docs", id).await.unwrap().unwrap(), new);
+        }
+        let found = shards
+            .vsearch("docs", new.to_vec(), 2, 0, 0, true, None)
+            .await
+            .unwrap();
+        let payload = |id| found.hits.iter().find(|h| h.0 == id).unwrap().2.clone();
+        assert_eq!(payload(1), Some(word("k=v")));
+        assert_eq!(payload(2), None);
+
+        // Three bytes are no vector: naming the limit instead proves the
+        // batch was refused before its items were read.
+        let many = (0..=MAX_VMSET_ITEMS).flat_map(|id| [word(&id.to_string()), word("abc")]);
+        let half = Bytes::from(vec![0u8; MAX_VMSET_BYTES / 2 + 8]);
+        let wide = vec![word("1"), half.clone(), word("2"), half];
+        for (batch, limit) in [(many.collect(), "items"), (wide, "vector bytes")] {
+            let Frame::Error(e) = skeg_vmset(&bare(batch), &shards, t, None).await else {
+                panic!("a batch over the limit on {limit} is refused");
+            };
+            assert!(e.contains(&format!("SKEG.VMSET {limit}")), "{e}");
+        }
     }
 
     /// One error for a whole `SKEG.VMSET` applies none of its items, and the
