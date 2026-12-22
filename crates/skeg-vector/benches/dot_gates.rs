@@ -13,7 +13,9 @@
 //!   at the index's default `L` and rerank budget;
 //! - G3: the same with every walked candidate reranked, so a gap between the
 //!   two says how much of the loss is in the walk;
-//! - p50 of one search on each index, the dot one over the cosine one.
+//! - p50 of one search on each index, the dot one over the cosine one;
+//! - the cosine index moved to dot: how long its codes take, its recall and
+//!   p50 over the cosine graph, then again once a fold has built the graph.
 //!
 //! `SKEG_KIND` picks the code: `tq2` (default) or `tq4`. `SKEG_SHARDS`
 //! (default 1) spreads the rows over that many indexes, each searched for its
@@ -213,7 +215,7 @@ fn main() {
     }
     let g3 = recall(&idx, &queries, &truth);
     drop(idx);
-    let cos = build(&tmp.path().join("cos"), &corpus, &cosine, shards);
+    let mut cos = build(&tmp.path().join("cos"), &corpus, &cosine, shards);
     let p50_cos = p50_us(&cos, &queries);
     println!(
         "  dot    {prof_dot}\n  cosine {}",
@@ -224,5 +226,26 @@ fn main() {
         corpus.len(),
         g3 - g2,
         p50_dot / p50_cos
+    );
+
+    let t = Instant::now();
+    for idx in &mut cos {
+        let built = idx.recode_begin(&dot).unwrap().build().unwrap();
+        drop(idx.recode_finish(built).unwrap());
+    }
+    let codes_s = t.elapsed().as_secs_f32();
+    let (moved, p50_moved) = (recall(&cos, &queries, &truth), p50_us(&cos, &queries));
+    let t = Instant::now();
+    for (shard, idx) in cos.iter_mut().enumerate() {
+        let dir = tmp.path().join("cos").join(shard.to_string());
+        let built = idx.consolidate_begin().unwrap().expect("rows to fold");
+        let built = built.build(&dir).unwrap();
+        idx.consolidate_finish(built).unwrap().expect_clean();
+    }
+    println!(
+        "  cosine moved to dot: codes={codes_s:.2}s recall@10={moved:.3} p50={p50_moved:.0}us; fold={:.1}s recall@10={:.3} p50={:.0}us",
+        t.elapsed().as_secs_f32(),
+        recall(&cos, &queries, &truth),
+        p50_us(&cos, &queries)
     );
 }
