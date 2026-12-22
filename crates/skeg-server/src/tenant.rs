@@ -89,6 +89,8 @@ pub enum CommandKind {
     VectorWrite,
     /// Create a vector index (VINDEX.CREATE).
     VindexCreate,
+    /// Change an index's metric or `L` (VINDEX.ALTER).
+    VindexAlter,
     /// Drop a vector index (VINDEX.DROP) - destructive.
     VindexDrop,
     /// Consolidate a vector index's delta (VINDEX.CONSOLIDATE).
