@@ -420,6 +420,9 @@ impl ShardSet {
             }
         }
         let _catalog = catalog;
+        // Dropped before the catalogue lock: by the time an undo can run, a
+        // shard still holding this change sees that its caller is gone.
+        let codes = codes;
         let intent = |e: std::io::Error| ShardError::Storage(format!("catalogue intent: {e}"));
         let root = &self.inner.root;
         if crate::catalog_intent::pending(root)

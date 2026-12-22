@@ -530,7 +530,8 @@ pub(in crate::shard) struct Prepared {
 }
 
 /// Where the coordinator of an alter keeps a shard's [`Prepared`] codes. It
-/// owns them, so they go when it does, wherever it stops.
+/// owns them, so they go when it does, wherever it stops, and a shard left
+/// with the only handle knows that nobody waits for its change any more.
 pub(in crate::shard) type CodesSlot = Arc<parking_lot::Mutex<Option<Prepared>>>;
 
 /// Build the codes of `entry` under `contract`, off the shard's thread.
@@ -694,6 +695,11 @@ pub(in crate::shard) async fn on_vindex_alter(
     let mut index = arc.write_async().await;
     if index.dropped {
         return ShardResp::Refused(ShardError::NotFound { index: name });
+    }
+    // The coordinator is gone and its catalogue lock with it: an undo may
+    // already have been here, and this change would land on top of it.
+    if Arc::strong_count(&slot) == 1 {
+        return ShardResp::Refused(ShardError::Unavailable);
     }
     let taken = match prepared {
         Some(p) => index

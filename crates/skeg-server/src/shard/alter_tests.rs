@@ -544,7 +544,6 @@ async fn an_alter_whose_caller_went_away_is_undone() {
     let dir = TempDir::new().unwrap();
     let s = filled(dir.path(), 2).await;
     let key = key(dir.path(), 1);
-    refuse_next(dir.path(), 1, 1);
     arm_gate_at(VindexAlterHeld, &key);
     let op = tokio::spawn({
         let s = s.clone();
@@ -762,7 +761,6 @@ async fn codes_half_given_when_the_caller_went_away_are_undone() {
     let dir = TempDir::new().unwrap();
     let s = filled(dir.path(), 2).await;
     let key = key(dir.path(), 1);
-    refuse_next(dir.path(), 1, 1);
     arm_gate_at(VindexAlterHeld, &key);
     let op = tokio::spawn({
         let s = s.clone();
