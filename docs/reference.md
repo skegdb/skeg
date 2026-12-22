@@ -47,7 +47,7 @@ keys and values on RESP2. `HELLO 3` includes the same map under `skeg`.
 | `create_default_kind` | the kind `SKEG.VINDEX.CREATE` uses when the request names none (`tq2`; `--tier` does not change it) |
 | `backends` | `flat` and `disk`: the search structure |
 | `persistence` | `ephemeral` and `durable`: whether the index survives a restart. Advertised separately from `backends` because the create takes them separately; not every pairing is accepted, and the create's own refusals name which |
-| `features` | names a client checks before using them, the build's surface: `vindex.info`, `vindex.create.keywords`, `vindex.create.persistence`, `vindex.create.l`, `vindex.create.ifnotexists`, `vsearch.withpayload`, `vsearch.filter`, `vsearch.explain`, `vget.withpayload` |
+| `features` | names a client checks before using them, the build's surface: `vindex.info`, `vindex.create.keywords`, `vindex.create.persistence`, `vindex.create.l`, `vindex.create.ifnotexists`, `vindex.alter`, `vsearch.withpayload`, `vsearch.filter`, `vsearch.explain`, `vget.withpayload` |
 | `limits` | `max_dim` (a wider dense vector is refused), `max_k` (a larger `k` is clamped by `SKEG.VSEARCH`) and `max_l` (`SKEG.VINDEX.CREATE L` past it is refused, `SKEG.VSEARCH l_search` past it is clamped) |
 | `access_mode` | `read-write`, or `read-only` for a serve process, which parses every command and refuses every mutation |
 | `auth` | `supported` (a tenant backend is configured) and `required` (it is strict: nothing but a `HELLO` carrying `AUTH` runs before a verified login) |
@@ -442,6 +442,18 @@ close in direction can be missed; `METRIC dot` alone looks for it.
 What a create does not name comes from the template it names with
 `TEMPLATE`, else from the server's `index_defaults`; see
 [configuration](configuration.md#index-defaults-and-templates).
+
+```text
+SKEG.VINDEX.ALTER <name> [METRIC <space>] [GRAPH <graph>]
+                  [GRAPHSPACE <space>] [KIND <kind>] [L <n>]
+```
+
+`SKEG.VINDEX.ALTER` changes a disk index in place, on every shard or on none,
+without rewriting its files. It can change `L`, and the `METRIC` over the graph
+the index already has: `METRIC dot GRAPHSPACE cosine` makes a cosine index
+score by inner product. What is not named stays as it is, except that `METRIC`
+alone also asks for a graph in that space. A change that needs another graph or
+another kind is refused.
 
 `SKEG.VINDEX.INFO <name>` describes an index. For vector write and search
 syntax, see [filtered search](filtered-search.md).

@@ -139,6 +139,11 @@ pub enum Command {
     SkegVindexCreate {
         args: Vec<Bytes>,
     },
+    /// `SKEG.VINDEX.ALTER name keyword value ...`: at least one pair; the
+    /// pairs are parsed in the dispatcher, as the create's are.
+    SkegVindexAlter {
+        args: Vec<Bytes>,
+    },
     /// `SKEG.VINDEX.DROP name`. Arity 1; inner parsing in dispatcher.
     SkegVindexDrop {
         args: Vec<Bytes>,
@@ -508,6 +513,15 @@ fn parse_skeg(verb: &str, args: Vec<Bytes>, raw_name: String) -> Result<Command,
                 });
             }
             Ok(Command::SkegReclaim)
+        }
+        "VINDEX.ALTER" => {
+            if args.len() < 3 {
+                return Err(CommandError::WrongAritySkeg {
+                    command: "SKEG.VINDEX.ALTER",
+                    want: "name and at least one of METRIC, GRAPH, GRAPHSPACE, KIND, L with its value",
+                });
+            }
+            Ok(Command::SkegVindexAlter { args })
         }
         "VINDEX.DROP" => {
             if args.len() != 1 {
@@ -1630,6 +1644,15 @@ mod tests {
 
     #[test]
     fn skeg_vindex_drop_one_arg() {
+        let cmd = parse_command(arr(&[b"SKEG.VINDEX.ALTER", b"x", b"L", b"9"])).unwrap();
+        assert!(matches!(cmd, Command::SkegVindexAlter { args } if args.len() == 3));
+        for short in [
+            &[&b"SKEG.VINDEX.ALTER"[..]][..],
+            &[b"SKEG.VINDEX.ALTER", b"x"],
+            &[b"SKEG.VINDEX.ALTER", b"x", b"L"],
+        ] {
+            assert!(parse_command(arr(short)).is_err());
+        }
         let cmd = parse_command(arr(&[b"SKEG.VINDEX.DROP", b"x"])).unwrap();
         let Command::SkegVindexDrop { args } = cmd else {
             panic!("expected SkegVindexDrop");

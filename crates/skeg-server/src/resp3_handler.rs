@@ -38,7 +38,7 @@ use skeg_resp3::{
 };
 use skeg_vector::QuantKind;
 use skeg_vector::Space;
-use skeg_vector::contract::{GraphKind, IndexContract};
+use skeg_vector::contract::{ContractChange, GraphKind, IndexContract};
 
 use crate::index_settings::{IndexBase, IndexSettings};
 
@@ -1067,6 +1067,7 @@ fn command_kind(cmd: &Command) -> CommandKind {
             CommandKind::VectorWrite
         }
         Command::SkegVindexCreate { .. } => CommandKind::VindexCreate,
+        Command::SkegVindexAlter { .. } => CommandKind::VindexAlter,
         Command::SkegVindexReshard { .. } | Command::SkegVindexOverlap { .. } => {
             CommandKind::VindexPlacement
         }
@@ -1365,6 +1366,7 @@ fn reply_upper_bound(cmd: &Command) -> Option<usize> {
         | Command::IncrBy { .. }
         | Command::DecrBy { .. }
         | Command::SkegVindexCreate { .. }
+        | Command::SkegVindexAlter { .. }
         | Command::SkegVindexDrop { .. }
         | Command::SkegVindexConsolidate { .. }
         | Command::SkegVset { .. }
@@ -1800,6 +1802,7 @@ async fn run_command(
             skeg_vindex_shards(args.as_slice(), shards, *tenant).await
         }
         Command::SkegVindexCreate { args } => skeg_vindex_create(&args, shards, *tenant).await,
+        Command::SkegVindexAlter { args } => skeg_vindex_alter(&args, shards, *tenant).await,
         Command::SkegVindexDrop { args } => skeg_vindex_drop(&args, shards, *tenant).await,
         Command::SkegVindexConsolidate { args } => {
             skeg_vindex_consolidate(&args, shards, *tenant).await
@@ -2126,14 +2129,7 @@ fn parse_vindex_create(
                 if l_search.is_some() {
                     return Err(Frame::Error("ERR SKEG.VINDEX.CREATE L given twice".into()));
                 }
-                let l = parse_u32_arg(value("L")?, "L")?;
-                if l == 0 || l as usize > skeg_vector::MAX_L_SEARCH {
-                    return Err(Frame::Error(format!(
-                        "ERR SKEG.VINDEX.CREATE L must be at least 1 and at most {}, got {l}",
-                        skeg_vector::MAX_L_SEARCH
-                    )));
-                }
-                l_search = Some(l);
+                l_search = Some(parse_l_arg("CREATE", value("L")?)?);
                 i += 2;
             }
             "METRIC" | "GRAPHSPACE" => {
@@ -2147,18 +2143,7 @@ fn parse_vindex_create(
                         "ERR SKEG.VINDEX.CREATE {word} given twice"
                     )));
                 }
-                let name = String::from_utf8_lossy(value(&word)?).into_owned();
-                *slot = Some(Space::from_name(&name).ok_or_else(|| {
-                    Frame::Error(format!(
-                        "ERR SKEG.VINDEX.CREATE {word} '{name}' is not served by this build; \
-                         served: {}",
-                        Space::ALL
-                            .iter()
-                            .map(|s| s.name())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ))
-                })?);
+                *slot = Some(parse_space_arg("CREATE", &word, value(&word)?)?);
                 i += 2;
             }
             "GRAPH" => {
@@ -2167,18 +2152,7 @@ fn parse_vindex_create(
                         "ERR SKEG.VINDEX.CREATE GRAPH given twice".into(),
                     ));
                 }
-                let name = String::from_utf8_lossy(value("GRAPH")?).into_owned();
-                graph = Some(GraphKind::from_name(&name).ok_or_else(|| {
-                    Frame::Error(format!(
-                        "ERR SKEG.VINDEX.CREATE GRAPH '{name}' is not served by this build; \
-                         served: {}",
-                        GraphKind::ALL
-                            .iter()
-                            .map(|k| k.name())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ))
-                })?);
+                graph = Some(parse_graph_arg("CREATE", value("GRAPH")?)?);
                 i += 2;
             }
             "TEMPLATE" => {
@@ -2257,6 +2231,49 @@ fn parse_vindex_create(
         graph,
         base,
         if_not_exists,
+    })
+}
+
+/// The `L` of `SKEG.VINDEX.<command>`.
+fn parse_l_arg(command: &str, value: &Bytes) -> Result<u32, Frame> {
+    let l = parse_u32_arg(value, "L")?;
+    if l == 0 || l as usize > skeg_vector::MAX_L_SEARCH {
+        return Err(Frame::Error(format!(
+            "ERR SKEG.VINDEX.{command} L must be at least 1 and at most {}, got {l}",
+            skeg_vector::MAX_L_SEARCH
+        )));
+    }
+    Ok(l)
+}
+
+/// The space `word` (`METRIC` or `GRAPHSPACE`) of `SKEG.VINDEX.<command>`
+/// names.
+fn parse_space_arg(command: &str, word: &str, value: &Bytes) -> Result<Space, Frame> {
+    let name = String::from_utf8_lossy(value);
+    Space::from_name(&name).ok_or_else(|| {
+        Frame::Error(format!(
+            "ERR SKEG.VINDEX.{command} {word} '{name}' is not served by this build; served: {}",
+            Space::ALL
+                .iter()
+                .map(|s| s.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    })
+}
+
+/// The `GRAPH` of `SKEG.VINDEX.<command>`.
+fn parse_graph_arg(command: &str, value: &Bytes) -> Result<GraphKind, Frame> {
+    let name = String::from_utf8_lossy(value);
+    GraphKind::from_name(&name).ok_or_else(|| {
+        Frame::Error(format!(
+            "ERR SKEG.VINDEX.{command} GRAPH '{name}' is not served by this build; served: {}",
+            GraphKind::ALL
+                .iter()
+                .map(|k| k.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
     })
 }
 
@@ -2473,6 +2490,72 @@ fn differing_tuning(mine: &IndexContract, theirs: &IndexContract) -> Option<Stri
 /// unscoped default).
 fn tenant_u128(tenant: TenantId) -> u128 {
     u128::from_le_bytes(*tenant.as_bytes())
+}
+
+/// The pairs of `SKEG.VINDEX.ALTER name keyword value ...`, in any order,
+/// each keyword at most once.
+fn parse_vindex_alter(pairs: &[Bytes]) -> Result<ContractChange, Frame> {
+    let mut change = ContractChange::default();
+    for pair in pairs.chunks(2) {
+        let word = String::from_utf8_lossy(&pair[0]).to_ascii_uppercase();
+        let given = match word.as_str() {
+            "METRIC" => change.space.is_some(),
+            "GRAPH" => change.graph.is_some(),
+            "GRAPHSPACE" => change.graph_space.is_some(),
+            "KIND" => change.code.is_some(),
+            "L" => change.l.is_some(),
+            other => {
+                return Err(Frame::Error(format!(
+                    "ERR SKEG.VINDEX.ALTER unknown keyword '{other}'; expected METRIC, GRAPH, GRAPHSPACE, KIND or L"
+                )));
+            }
+        };
+        if given {
+            return Err(Frame::Error(format!(
+                "ERR SKEG.VINDEX.ALTER {word} given twice"
+            )));
+        }
+        let Some(value) = pair.get(1) else {
+            return Err(Frame::Error(format!(
+                "ERR SKEG.VINDEX.ALTER {word} needs a value"
+            )));
+        };
+        match word.as_str() {
+            "METRIC" => change.space = Some(parse_space_arg("ALTER", &word, value)?),
+            "GRAPHSPACE" => change.graph_space = Some(parse_space_arg("ALTER", &word, value)?),
+            "GRAPH" => change.graph = Some(parse_graph_arg("ALTER", value)?),
+            "KIND" => {
+                let code = QuantKind::from_wire(parse_kind_arg(value)?);
+                change.code = Some(code.ok_or_else(|| {
+                    Frame::Error("ERR SKEG.VINDEX.ALTER KIND is not served by this build".into())
+                })?);
+            }
+            _ => change.l = Some(parse_l_arg("ALTER", value)?),
+        }
+    }
+    Ok(change)
+}
+
+/// `SKEG.VINDEX.ALTER name keyword value ...`: what is not named stays as it
+/// is, except that `METRIC` takes the graph with it unless `GRAPHSPACE` is
+/// named too, as at a create.
+async fn skeg_vindex_alter(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Frame {
+    let Some((name, pairs)) = args.split_first() else {
+        return Frame::Error("ERR wrong number of arguments for 'SKEG.VINDEX.ALTER'".into());
+    };
+    let scoped = match parse_utf8_arg(name, "name").and_then(|n| scope_vindex_or_reject(tenant, n))
+    {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let change = match parse_vindex_alter(pairs) {
+        Ok(change) => change,
+        Err(e) => return e,
+    };
+    match shards.vindex_alter_scoped(&scoped, change).await {
+        Ok(()) => Frame::ok(),
+        Err(e) => shard_error(&e, tenant),
+    }
 }
 
 async fn skeg_vindex_drop(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Frame {
@@ -5740,6 +5823,12 @@ mod tests {
                 CommandKind::VindexCreate,
             ),
             (
+                Command::SkegVindexAlter {
+                    args: args(&["i", "L", "50"]),
+                },
+                CommandKind::VindexAlter,
+            ),
+            (
                 Command::SkegVindexDrop { args: args(&["i"]) },
                 CommandKind::VindexDrop,
             ),
@@ -7463,6 +7552,67 @@ mod tests {
         assert_eq!(text(&info["metric"]), "cosine");
         assert_eq!(info["graph"], Frame::Null);
         assert_eq!(info["graph_space"], Frame::Null);
+    }
+
+    #[tokio::test]
+    async fn vindex_alter_changes_what_it_names_and_info_reports_it() {
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        let tenant = TenantId::from_bytes([7; 16]);
+        let made = skeg_vindex_create(&args(&["d", "8", "BACKEND", "disk"]), &shards, tenant).await;
+        assert!(matches!(made, Frame::Simple(_)), "{made:?}");
+        let served = async |change: &[&str]| {
+            let answer = skeg_vindex_alter(&args(change), &shards, tenant).await;
+            let info = info_map(&skeg_vindex_info(b"d", &shards, tenant).await);
+            let config = (
+                text(&info["metric"]).to_owned(),
+                text(&info["graph_space"]).to_owned(),
+                info["l"].clone(),
+            );
+            (answer, config)
+        };
+        let config =
+            |metric: &str, graph: &str, l| (metric.to_owned(), graph.to_owned(), Frame::Integer(l));
+        for (change, want) in [
+            (
+                &["d", "graphspace", "cosine", "Metric", "DOT"][..],
+                config("dot", "cosine", 100),
+            ),
+            (&["d", "L", "77"], config("dot", "cosine", 77)),
+            (
+                &["d", "METRIC", "cosine", "L", "50"],
+                config("cosine", "cosine", 50),
+            ),
+        ] {
+            let (answer, now) = served(change).await;
+            assert!(
+                matches!(&answer, Frame::Simple(s) if s == "OK"),
+                "{answer:?}"
+            );
+            assert_eq!(now, want, "{change:?}");
+        }
+
+        for (change, says) in [
+            (&["d", "METRIC", "dot"][..], "GRAPHSPACE"),
+            (&["d", "KIND", "tq4"], "ALTER does not build"),
+            (&["d", "METRIC", "l1"], "METRIC 'l1'"),
+            (&["d", "GRAPH", "hnsw"], "GRAPH 'hnsw'"),
+            (&["d", "L", "0"], "at least 1"),
+            (&["d", "L", "1", "l", "2"], "L given twice"),
+            (&["d", "L", "1", "METRIC"], "METRIC needs a value"),
+            (&["d", "BACKEND", "flat"], "unknown keyword 'BACKEND'"),
+        ] {
+            let (answer, now) = served(change).await;
+            let Frame::Error(e) = &answer else {
+                panic!("{change:?} was not refused: {answer:?}");
+            };
+            assert!(e.contains(says), "{change:?}: {e}");
+            assert_eq!(now, config("cosine", "cosine", 50), "{change:?}");
+        }
+        // Another tenant's index of the same name is not this one.
+        let other = skeg_vindex_alter(&args(&["d", "L", "9"]), &shards, TenantId::ZERO).await;
+        assert!(matches!(other, Frame::Error(_)), "{other:?}");
+        shards.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -9760,6 +9910,7 @@ mod tests {
             "vindex.create.keywords",
             "vindex.create.l",
             "vindex.create.ifnotexists",
+            "vindex.alter",
             "vsearch.withpayload",
             "vsearch.filter",
             "vsearch.explain",

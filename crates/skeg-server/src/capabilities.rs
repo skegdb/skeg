@@ -48,6 +48,7 @@ const FEATURES: &[&str] = &[
     "vindex.create.persistence",
     "vindex.create.l",
     "vindex.create.ifnotexists",
+    "vindex.alter",
     "vsearch.withpayload",
     "vsearch.filter",
     "vsearch.explain",
