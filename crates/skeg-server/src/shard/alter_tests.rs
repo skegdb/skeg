@@ -831,3 +831,44 @@ async fn maintenance_folds_an_index_whose_edges_are_outdated() {
         [super::maintenance::Rung::Consolidate]
     );
 }
+
+/// The semantic router picks shards by angle, and a longer row at a wider
+/// angle can have the higher inner product: once the index scores by it, a
+/// search asks every shard whatever probe it was given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dot_index_is_searched_on_every_shard_whatever_the_probe() {
+    let dir = TempDir::new().unwrap();
+    let s = ShardSet::open(dir.path(), 2).unwrap();
+    s.vindex_create_scoped_with_contract(NAME, DIM as u32, cosine())
+        .await
+        .unwrap();
+    // Even rows short and along the query, odd ones long and away from it.
+    let row = |id: u64| {
+        let mut v = vec![0.01 * (id % 7) as f32; DIM];
+        if id.is_multiple_of(2) {
+            v[0] = 1.0;
+        } else {
+            v[0] = 6.0;
+            v[1] = 20.0;
+        }
+        v
+    };
+    for id in 0..ROWS {
+        s.vset(NAME, id, row(id), 0, None, None).await.unwrap();
+    }
+    s.reshard(NAME, 0.25, 10, 0).await.unwrap();
+    s.vindex_consolidate(NAME).await.unwrap();
+    let mut query = vec![0.0; DIM];
+    query[0] = 1.0;
+    let search =
+        |probe| s.vsearch_explained(NAME, query.clone(), 5, 0, 0, false, None, probe, true);
+
+    let (_, cosine) = search(1).await.unwrap();
+    assert_eq!(cosine.shards.len(), 1, "a cosine index follows its router");
+
+    s.vindex_alter_scoped(NAME, to_dot()).await.unwrap();
+    let (found, dot) = search(1).await.unwrap();
+    assert_eq!(dot.shards.len(), 2);
+    assert_eq!(found.hits.len(), 5);
+    assert!(found.hits.iter().all(|h| !h.0.is_multiple_of(2)));
+}

@@ -879,6 +879,33 @@ impl ShardSet {
         out
     }
 
+    /// Whether `name` is scored by cosine, as shard 0 holds it: read from RAM,
+    /// under the deadline of the search that began at `started`. A shard that
+    /// cannot say answers no, and the full fan-out reports why.
+    async fn scored_by_angle(
+        &self,
+        name: &str,
+        started: std::time::Instant,
+    ) -> Result<bool, ShardError> {
+        let allowed = self.vsearch_deadline();
+        let req = ShardReq::VindexIdentity {
+            name: name.to_owned(),
+        };
+        let deadline = tokio::time::Instant::from_std(started + allowed);
+        let Ok(reply) = tokio::time::timeout_at(deadline, self.call(0, req)).await else {
+            skeg_telemetry::tick_counter(skeg_telemetry::Counter::VsearchDeadlineExpired);
+            return Err(ShardError::Storage(format!(
+                "shard 0 did not name the metric of {name} within {allowed:?}"
+            )));
+        };
+        Ok(match reply? {
+            ShardResp::VindexIdentity(super::IdentityAnswer::Present(identity)) => identity
+                .contract
+                .is_none_or(|c| c.space == skeg_vector::Space::Cosine),
+            _ => false,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)] // vsearch_explained's, plus the trace
     async fn vsearch_traced(
         &self,
@@ -916,8 +943,21 @@ impl ShardSet {
         // The client waits for the scatter, every reply, and the merge: that
         // whole span is the search, and it is what the histogram must observe.
         let started = std::time::Instant::now();
-        let targets: Vec<usize> = match (filter, probe, self.router(name)) {
-            (None, p, Some(router)) if p > 0 && p < self.inner.n => {
+        // A narrowed search trusts the router, which ranks shards by angle.
+        // That says nothing about the inner product, where a longer row at a
+        // wider angle can win, so such an index is asked on every shard.
+        let router = match (filter, self.router(name)) {
+            (None, Some(router))
+                if probe > 0
+                    && probe < self.inner.n
+                    && self.scored_by_angle(name, started).await? =>
+            {
+                Some(router)
+            }
+            _ => None,
+        };
+        let targets: Vec<usize> = match (probe, router) {
+            (p, Some(router)) => {
                 let cn = |v: &[f32]| {
                     let n = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
                     v.iter().map(|x| x / n).collect::<Vec<f32>>()
