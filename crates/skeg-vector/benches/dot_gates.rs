@@ -15,7 +15,10 @@
 //!   two says how much of the loss is in the walk;
 //! - p50 of one search on each index, the dot one over the cosine one.
 //!
-//! `SKEG_KIND` picks the code: `tq2` (default) or `tq4`.
+//! `SKEG_KIND` picks the code: `tq2` (default) or `tq4`. `SKEG_SHARDS`
+//! (default 1) spreads the rows over that many indexes, each searched for its
+//! own top 10 and merged by score, as a server does; the p50 is then their
+//! sum, since they are searched one after another.
 
 use rayon::prelude::*;
 use skeg_vector::contract::{GraphKind, IndexContract};
@@ -68,31 +71,50 @@ fn rows(data: &[f32], dim: usize, from: usize, to: usize) -> Vec<Vec<f32>> {
         .collect()
 }
 
-fn build(dir: &std::path::Path, corpus: &[Vec<f32>], contract: &IndexContract) -> DiskVamanaIndex {
-    let mut idx = DiskVamanaIndex::create_empty_with_contract(
-        dir,
-        corpus[0].len(),
-        contract,
-        Placement::default(),
-    )
-    .unwrap();
-    idx.set_auto_flush(false);
-    for (id, v) in corpus.iter().enumerate() {
-        idx.insert(id as u64, v).unwrap();
-    }
-    let job = idx.consolidate_begin().unwrap().expect("rows to fold");
-    let built = job.build(dir).unwrap();
-    idx.consolidate_finish(built).unwrap().expect_clean();
-    idx
+fn build(
+    dir: &std::path::Path,
+    corpus: &[Vec<f32>],
+    contract: &IndexContract,
+    shards: usize,
+) -> Vec<DiskVamanaIndex> {
+    (0..shards)
+        .map(|shard| {
+            let dir = dir.join(shard.to_string());
+            let mut idx = DiskVamanaIndex::create_empty_with_contract(
+                &dir,
+                corpus[0].len(),
+                contract,
+                Placement::default(),
+            )
+            .unwrap();
+            idx.set_auto_flush(false);
+            for (id, v) in corpus.iter().enumerate().skip(shard).step_by(shards) {
+                idx.insert(id as u64, v).unwrap();
+            }
+            let job = idx.consolidate_begin().unwrap().expect("rows to fold");
+            let built = job.build(&dir).unwrap();
+            idx.consolidate_finish(built).unwrap().expect_clean();
+            idx
+        })
+        .collect()
 }
 
-fn recall(idx: &DiskVamanaIndex, queries: &[Vec<f32>], truth: &[Vec<u64>]) -> f32 {
+fn search(shards: &[DiskVamanaIndex], q: &[f32]) -> Vec<(u64, f32)> {
+    let mut hits: Vec<(u64, f32)> = shards
+        .iter()
+        .flat_map(|idx| idx.search(q, K).unwrap())
+        .collect();
+    hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    hits.truncate(K);
+    hits
+}
+
+fn recall(shards: &[DiskVamanaIndex], queries: &[Vec<f32>], truth: &[Vec<u64>]) -> f32 {
     let hit: usize = queries
         .iter()
         .zip(truth)
         .map(|(q, t)| {
-            idx.search(q, K)
-                .unwrap()
+            search(shards, q)
                 .iter()
                 .filter(|(id, _)| t.contains(id))
                 .count()
@@ -101,7 +123,8 @@ fn recall(idx: &DiskVamanaIndex, queries: &[Vec<f32>], truth: &[Vec<u64>]) -> f3
     hit as f32 / (queries.len() * K) as f32
 }
 
-/// Mean visited nodes, rerank reads, walk and rerank time per search.
+/// Mean visited nodes, rerank reads, walk and rerank time per search of one
+/// shard.
 fn profile(idx: &DiskVamanaIndex, queries: &[Vec<f32>]) -> String {
     let (mut v, mut r, mut w, mut rr) = (0u64, 0u64, 0u64, 0u64);
     for q in queries {
@@ -122,12 +145,12 @@ fn profile(idx: &DiskVamanaIndex, queries: &[Vec<f32>]) -> String {
     )
 }
 
-fn p50_us(idx: &DiskVamanaIndex, queries: &[Vec<f32>]) -> f64 {
+fn p50_us(shards: &[DiskVamanaIndex], queries: &[Vec<f32>]) -> f64 {
     let mut t: Vec<f64> = (0..3)
         .flat_map(|_| {
             queries.iter().map(|q| {
                 let s = Instant::now();
-                std::hint::black_box(idx.search(q, K).unwrap());
+                std::hint::black_box(search(shards, q));
                 s.elapsed().as_secs_f64() * 1e6
             })
         })
@@ -140,6 +163,7 @@ fn main() {
     let corpus_path = std::env::var("SKEG_CORPUS").expect("SKEG_CORPUS");
     let n = env_usize("SKEG_BENCH_N", 50_000);
     let nq = env_usize("SKEG_NQ", 200);
+    let shards = env_usize("SKEG_SHARDS", 1);
     let code = match std::env::var("SKEG_KIND").as_deref() {
         Ok("tq4") => QuantKind::TurboQuant { bits: 4 },
         _ => QuantKind::TurboQuant { bits: 2 },
@@ -179,19 +203,24 @@ fn main() {
 
     let tmp = tempfile::TempDir::new().unwrap();
     let t = Instant::now();
-    let mut idx = build(&tmp.path().join("dot"), &corpus, &dot);
+    let mut idx = build(&tmp.path().join("dot"), &corpus, &dot, shards);
     let build_s = t.elapsed().as_secs_f32();
     let g2 = recall(&idx, &queries, &truth);
     let p50_dot = p50_us(&idx, &queries);
-    let prof_dot = profile(&idx, &queries);
-    idx.apply_contract(&wide).unwrap();
+    let prof_dot = profile(&idx[0], &queries);
+    for shard in &mut idx {
+        shard.apply_contract(&wide).unwrap();
+    }
     let g3 = recall(&idx, &queries, &truth);
     drop(idx);
-    let cos = build(&tmp.path().join("cos"), &corpus, &cosine);
+    let cos = build(&tmp.path().join("cos"), &corpus, &cosine, shards);
     let p50_cos = p50_us(&cos, &queries);
-    println!("  dot    {prof_dot}\n  cosine {}", profile(&cos, &queries));
     println!(
-        "{corpus_path} n={} {code:?} build={build_s:.1}s G2 recall@10={g2:.3} G3 all-candidates={g3:.3} (gap {:.3}) p50 dot={p50_dot:.0}us cosine={p50_cos:.0}us ratio={:.2}",
+        "  dot    {prof_dot}\n  cosine {}",
+        profile(&cos[0], &queries)
+    );
+    println!(
+        "{corpus_path} n={} shards={shards} {code:?} build={build_s:.1}s G2 recall@10={g2:.3} G3 all-candidates={g3:.3} (gap {:.3}) p50 dot={p50_dot:.0}us cosine={p50_cos:.0}us ratio={:.2}",
         corpus.len(),
         g3 - g2,
         p50_dot / p50_cos
