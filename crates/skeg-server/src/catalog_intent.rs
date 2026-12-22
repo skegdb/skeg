@@ -38,23 +38,34 @@
 //! every failure is `k == n`, so the ambiguity is not a corner, it is the
 //! common case.
 //!
+//! `VINDEX ALTER` changes the contract every shard records and leaves the
+//! files alone. It is recorded with the contract the index had, and resolved
+//! by putting that one back on every shard, whatever `k`: an alter that was
+//! not acknowledged did not happen.
+//!
 //! Read-only opens never resolve and never write; they decline to serve an
 //! in-flight name instead, which is the same refusal to publish a half-state.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
+use skeg_vector::contract::{IndexContract, MAX_CONTRACT_BYTES};
+
 use crate::shard::{MAX_VINDEXES_PER_SHARD, validate_vindex_name};
 
 const FILE: &str = "catalog-intents";
 const MAGIC: &str = "SCI1";
+/// What an alter's operation word starts with; the contract follows in hex.
+const ALTER: &str = "alter:";
 /// Same bound the registry uses. A store with more names in flight than it can
 /// hold indexes is not in a state worth parsing further.
 const MAX_NAMES: usize = MAX_VINDEXES_PER_SHARD;
 /// magic line, then one line per entry - the longest operation word, a space, a
 /// name at its cap and a newline - then the crc line. Budgeted for the
 /// operation word too: without it a legitimately full file parsed as oversized.
-const MAX_LINE: usize = "create".len() + 1 + crate::shard::MAX_VINDEX_NAME + 1;
+/// The longest word is an alter's, which carries a contract in hex.
+const MAX_LINE: usize =
+    ALTER.len() + 2 * MAX_CONTRACT_BYTES + 1 + crate::shard::MAX_VINDEX_NAME + 1;
 const MAX_BYTES: u64 = (MAGIC.len() + 1 + MAX_NAMES * MAX_LINE + "crc=".len() + 8 + 1) as u64;
 
 fn path(root: &Path) -> PathBuf {
@@ -71,34 +82,61 @@ fn path(root: &Path) -> PathBuf {
 pub enum Op {
     Create,
     Drop,
+    /// A change of contract, with the one the index had before it.
+    Alter(IndexContract),
 }
 
 impl Op {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Create => "create",
-            Self::Drop => "drop",
-        }
+    fn word(self) -> io::Result<String> {
+        Ok(match self {
+            Self::Create => "create".to_owned(),
+            Self::Drop => "drop".to_owned(),
+            Self::Alter(old) => {
+                use std::fmt::Write;
+                let bytes = old.encode().map_err(io::Error::other)?;
+                let mut word = String::with_capacity(ALTER.len() + 2 * bytes.len());
+                word.push_str(ALTER);
+                for b in bytes {
+                    let _ = write!(word, "{b:02x}");
+                }
+                word
+            }
+        })
     }
 
     fn parse(s: &str) -> Option<Self> {
         match s {
             "create" => Some(Self::Create),
             "drop" => Some(Self::Drop),
-            _ => None,
+            _ => {
+                let hex = s.strip_prefix(ALTER)?.as_bytes();
+                let digit = |b: u8| char::from(b).to_digit(16);
+                let bytes = hex
+                    .chunks(2)
+                    .map(|pair| match pair {
+                        [hi, lo] => u8::try_from(digit(*hi)? * 16 + digit(*lo)?).ok(),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<u8>>>()?;
+                let (old, used) = IndexContract::decode(&bytes).ok()?;
+                (used == bytes.len()).then_some(Self::Alter(old))
+            }
         }
     }
 }
 
-fn encode(entries: &[(Op, String)]) -> String {
-    let body: String = entries
-        .iter()
-        .map(|(op, n)| format!("{} {n}\n", op.as_str()))
-        .collect();
-    format!(
+fn encode(entries: &[(Op, String)]) -> io::Result<String> {
+    let mut body = String::new();
+    for (op, n) in entries {
+        body.push_str(&op.word()?);
+        body.push(' ');
+        body.push_str(n);
+        body.push('\n');
+    }
+    Ok(format!(
         "{MAGIC}\n{body}crc={:08x}\n",
         crc32c::crc32c(body.as_bytes())
-    )
+    ))
 }
 
 /// Names currently in flight. A missing file is an empty list; anything else
@@ -166,11 +204,12 @@ fn write(root: &Path, entries: &[(Op, String)]) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     } else {
+        let text = encode(entries)?;
         let tmp = root.join(format!("{FILE}.tmp"));
         {
             use std::io::Write;
             let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(encode(entries).as_bytes())?;
+            f.write_all(text.as_bytes())?;
             f.sync_all()?;
         }
         std::fs::rename(&tmp, path(root))?;
@@ -291,6 +330,65 @@ mod tests {
         clear(dir.path(), "b").unwrap();
         assert!(pending(dir.path()).unwrap().is_empty());
         assert!(!path(dir.path()).exists(), "an empty list leaves no file");
+    }
+
+    fn contract() -> IndexContract {
+        let mut c =
+            IndexContract::legacy_cosine(skeg_vector::QuantKind::TurboQuant { bits: 2 }, 123);
+        c.rerank.mult = 7;
+        c
+    }
+
+    #[test]
+    fn an_alter_round_trips_with_the_contract_it_replaces() {
+        let dir = TempDir::new().unwrap();
+        record(dir.path(), Op::Drop, "b").unwrap();
+        record(dir.path(), Op::Alter(contract()), "a").unwrap();
+        assert_eq!(
+            pending(dir.path()).unwrap(),
+            vec![
+                (Op::Alter(contract()), "a".to_owned()),
+                (Op::Drop, "b".to_owned())
+            ]
+        );
+        clear(dir.path(), "a").unwrap();
+        assert_eq!(
+            pending(dir.path()).unwrap(),
+            vec![(Op::Drop, "b".to_owned())]
+        );
+    }
+
+    #[test]
+    fn an_alter_whose_contract_does_not_read_is_refused() {
+        // The file's own checksum is recomputed each time, so what refuses is
+        // the contract.
+        let dir = TempDir::new().unwrap();
+        let word = Op::Alter(contract()).word().unwrap();
+        let flipped = {
+            let last = if word.ends_with('0') { "1" } else { "0" };
+            format!("{}{last}", &word[..word.len() - 1])
+        };
+        for (case, bad) in [
+            ("no contract", ALTER.to_owned()),
+            ("cut", word[..word.len() - 2].to_owned()),
+            ("half a byte", word[..word.len() - 1].to_owned()),
+            ("trailing bytes", format!("{word}00")),
+            ("a changed digit", flipped),
+            ("not hex", format!("{ALTER}zz")),
+            ("not ascii", format!("{ALTER}é")),
+        ] {
+            let body = format!("{bad} a\n");
+            let text = format!(
+                "{MAGIC}\n{body}crc={:08x}\n",
+                crc32c::crc32c(body.as_bytes())
+            );
+            std::fs::write(path(dir.path()), text).unwrap();
+            assert_eq!(
+                pending(dir.path()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "{case}"
+            );
+        }
     }
 
     #[test]

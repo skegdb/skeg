@@ -519,6 +519,85 @@ pub(in crate::shard) async fn on_vindex_create(
     }
 }
 
+/// Give the index `contract` over the files it has, recorded before any
+/// search can see it. Nothing changes when the record is refused. One that was published
+/// but not made durable is served and reported as failed, and the coordinator
+/// then puts the old contract back everywhere.
+pub(in crate::shard) async fn on_vindex_alter(
+    cx: WorkerCx<'_>,
+    name: String,
+    contract: skeg_vector::contract::IndexContract,
+) -> ShardResp {
+    crate::gate_at!(
+        crate::failpoint::PlacementFailpoint::VindexAlterHeld,
+        &cx.dir.display().to_string()
+    );
+    let WorkerCx {
+        vindexes,
+        catalogue,
+        dir,
+        memory,
+        tier,
+        mmap_tier,
+        mmap_graph,
+        read_only,
+        ..
+    } = cx;
+    let arc = match super::vector::resolve_vindex(
+        vindexes, dir, tier, mmap_tier, mmap_graph, read_only, &name, memory,
+    )
+    .await
+    {
+        Ok(arc) => arc,
+        Err(e) => return ShardResp::Refused(e),
+    };
+    let _ledgers = match memory.try_reserve(crate::shard::create_ledgers_bytes(
+        dir,
+        &catalogue.read(),
+        &name,
+    )) {
+        Ok(held) => held,
+        Err(e) => {
+            return ShardResp::Refused(ShardError::Admission(
+                crate::admission::AdmissionError::MemoryAtWrite(e),
+            ));
+        }
+    };
+    // Searches read the contract under this lock, so none sees half of the
+    // change; nothing awaits while it is held.
+    let mut index = arc.write_async().await;
+    if index.dropped {
+        return ShardResp::Refused(ShardError::NotFound { index: name });
+    }
+    let Some(old) = index.contract else {
+        return ShardResp::Refused(ShardError::InvalidRequest(
+            "a flat index has no contract to alter".to_owned(),
+        ));
+    };
+    if let Err(why) = index.set_contract(contract) {
+        return ShardResp::Refused(ShardError::InvalidRequest(why));
+    }
+    let list = |identity| {
+        if let Some(entry) = catalogue.write().get_mut(&name) {
+            entry.set_identity(identity);
+        }
+    };
+    list(index.identity());
+    match persist_registry(dir, catalogue) {
+        Ok(()) => ShardResp::Done,
+        Err(e) if e.published => ShardResp::Err(format!("vindex registry not made durable: {e}")),
+        Err(e) => {
+            if let Err(why) = index.set_contract(old) {
+                return ShardResp::Err(format!(
+                    "vindex registry not updated: {e}; the old contract was not put back: {why}"
+                ));
+            }
+            list(index.identity());
+            ShardResp::Err(format!("vindex registry not updated: {e}"))
+        }
+    }
+}
+
 pub(in crate::shard) async fn on_vindex_drop(
     cx: WorkerCx<'_>,
     name: String,

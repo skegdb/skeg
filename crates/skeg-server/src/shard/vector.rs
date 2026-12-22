@@ -859,7 +859,7 @@ impl ShardSet {
                 &mut trace,
             )
             .await;
-        if let Some(_catalog) = self.wait_if_partial(&out).await {
+        if let Some(_catalog) = self.wait_if_partial(name, &out).await {
             out = self
                 .vsearch_traced(
                     name,
@@ -4071,8 +4071,8 @@ pub(in crate::shard) mod tests {
         // hits. Read after the search instead, a drop and a create
         // between the two would leave probes that agree with each other
         // and hits from an index that no longer exists. Here the probes
-        // see the new incarnation; they differ, and the search is a
-        // fault, never the old hits.
+        // see the new incarnation; they differ, and the search is run
+        // again over the new one, never answered with the old hits.
         use crate::failpoint::{
             SearchFailpoint, arm_search_gate_at, release_search_gate_at, wait_search_reached,
         };
@@ -4091,7 +4091,7 @@ pub(in crate::shard) mod tests {
         };
         wait_search_reached(SearchFailpoint::CoordinatorHoldsBeforeProbe, "rs-gate").await;
         // The searched shard has answered from incarnation A. Replace the
-        // index under the name: incarnation B, with rows of its own.
+        // index under the name: incarnation B, with ids of its own.
         shards.vindex_drop("rs-gate", 0).await.expect("drop");
         shards
             .vindex_create("rs-gate", 8, 4, 1)
@@ -4099,21 +4099,17 @@ pub(in crate::shard) mod tests {
             .expect("create");
         for id in 0..40u64 {
             shards
-                .vset("rs-gate", id, cluster_vec(id), 0, None, None)
+                .vset("rs-gate", 1000 + id, cluster_vec(id), 0, None, None)
                 .await
                 .unwrap();
         }
         release_search_gate_at(SearchFailpoint::CoordinatorHoldsBeforeProbe, "rs-gate");
-        let outcome = searching.await.unwrap();
-        match outcome {
-            Err(ShardError::IndexInconsistent { .. }) => {}
-            other => panic!("hits of the dropped incarnation must not be served: got {other:?}"),
-        }
-        // And the new incarnation is served by the next search.
-        shards
-            .vsearch_with_probe("rs-gate", cluster_vec(0), 5, 0, 0, false, None, 1)
-            .await
-            .expect("the new incarnation serves");
+        let hits = searching.await.unwrap().expect("asked again").hits;
+        assert_eq!(hits.len(), 5);
+        assert!(
+            hits.iter().all(|hit| hit.0 >= 1000),
+            "hits of the dropped incarnation: {hits:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

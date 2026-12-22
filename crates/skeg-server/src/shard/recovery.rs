@@ -89,12 +89,17 @@ pub(super) fn refuse_stores_needing_conversion(base_dir: &Path) -> std::io::Resu
     let removed = |name: &str| {
         intents.iter().any(|(op, n)| {
             n == name
-                && (*op == crate::catalog_intent::Op::Create
-                    || registries
-                        .iter()
-                        .filter(|(r, _)| r.iter().any(|e| e.name == name))
-                        .count()
-                        < registries.len())
+                && match op {
+                    crate::catalog_intent::Op::Create => true,
+                    crate::catalog_intent::Op::Drop => {
+                        registries
+                            .iter()
+                            .filter(|(r, _)| r.iter().any(|e| e.name == name))
+                            .count()
+                            < registries.len()
+                    }
+                    crate::catalog_intent::Op::Alter(_) => false,
+                }
         })
     };
     #[cfg(test)]
@@ -199,7 +204,8 @@ pub(crate) static CERTIFIED: parking_lot::Mutex<Vec<(std::path::PathBuf, String,
 /// which of them are indexes, at which generation and tier.
 ///
 /// A directory an intent names is the open's to resolve: a create a crash cut
-/// short before its first registry was written leaves exactly that.
+/// short before its first registry was written leaves exactly that. An alter
+/// does not: the index it changes was already in the registry.
 fn refuse_a_missing_registry(
     sdir: &Path,
     intents: &[(crate::catalog_intent::Op, String)],
@@ -214,7 +220,10 @@ fn refuse_a_missing_registry(
         let Some(index) = name.to_str().and_then(|n| n.strip_prefix("vindex-")) else {
             continue;
         };
-        if !intents.iter().any(|(_, n)| n == index) {
+        if !intents
+            .iter()
+            .any(|(op, n)| n == index && !matches!(op, crate::catalog_intent::Op::Alter(_)))
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
@@ -526,6 +535,35 @@ pub(super) async fn get_or_reopen(
             return Err(ReopenFailure::unreadable(
                 name,
                 format!("reopen task panicked: {e}"),
+            ));
+        }
+    };
+    crate::gate_at!(
+        crate::failpoint::PlacementFailpoint::ReopenBeforePublish,
+        &dir.display().to_string()
+    );
+    // The files are the same whatever the contract, but an alter may have
+    // recorded another one while they were being opened. Nothing awaits from
+    // here to the insert, so what is read now is what the alter left.
+    let opened_generation = registry.generation;
+    let registry = match read_registry(dir) {
+        Ok(entries) => match entries.into_iter().find(|entry| entry.name == name) {
+            Some(entry) if entry.generation == opened_generation => entry,
+            Some(_) => {
+                return Err(ReopenFailure::state_unknown(
+                    name,
+                    "it was dropped and created again while it was being opened".to_owned(),
+                ));
+            }
+            None => return Ok(None),
+        },
+        Err(e) => {
+            return Err(ReopenFailure::state_unknown(
+                name,
+                format!(
+                    "registry {} unreadable: {e}",
+                    dir.join("vindexes.registry").display()
+                ),
             ));
         }
     };

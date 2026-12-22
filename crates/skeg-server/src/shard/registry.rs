@@ -444,6 +444,40 @@ pub(super) fn open_contract(
     Ok(contract)
 }
 
+/// Record `contract` for `name` in the registry of the shard at `dir`, which
+/// no worker has open. A record that already names it is made durable: what
+/// wrote it may have published it and stopped before the sync.
+///
+/// # Errors
+/// The registry does not read, or is not written.
+pub(super) fn restore_contract(
+    dir: &Path,
+    name: &str,
+    contract: &IndexContract,
+) -> std::io::Result<()> {
+    let mut entries = read_registry(dir)?;
+    let Some(entry) = entries.iter_mut().find(|e| e.name == name) else {
+        return Ok(());
+    };
+    if entry.contract.as_ref() == Some(contract) {
+        return certify_registry(dir);
+    }
+    entry.contract = Some(*contract);
+    let records: Vec<RegistryRecord<'_>> = entries
+        .iter()
+        .map(|e| {
+            (
+                e.name.as_str(),
+                e.dim,
+                e.kind.unwrap_or(1),
+                e.generation,
+                e.contract.as_ref(),
+            )
+        })
+        .collect();
+    write_registry(dir, &records).map_err(Into::into)
+}
+
 /// Rewrite the registry (best-effort).
 ///
 /// The registry tracks every on-disk vindex (the `vindex-<name>/` dirs), NOT
@@ -477,6 +511,13 @@ pub(super) fn persist_registry_removing(
     removing: Option<&str>,
 ) -> Result<(), RegistryWriteError> {
     use std::collections::BTreeMap;
+    #[cfg(test)]
+    if super::alter_tests::refuses(dir) {
+        return Err(RegistryWriteError {
+            error: std::io::Error::other("refused by the test"),
+            published: false,
+        });
+    }
     // A registry that will not parse must NOT be rewritten: the file is the
     // only record of what this shard is committed to, and a rewrite that
     // could not read it would be a guess. Leave it for repair and say so;

@@ -6680,21 +6680,30 @@ mod tests {
             fields: vec![("lang".into(), vec!["en".into()], false)],
             fields_truncated: false,
         };
-        let err = ShardSet::merge_info(vec![(0, row(4, 7)), (1, row(8, 7))]).unwrap_err();
-        assert!(err.to_string().contains("differs between shards"), "{err}");
-        let err = ShardSet::merge_info(vec![(0, row(4, 7)), (1, row(4, 9))]).unwrap_err();
-        assert!(err.to_string().contains("generation"), "{err}");
+        let err = ShardSet::merge_info("i", vec![(0, row(4, 7)), (1, row(8, 7))]).unwrap_err();
+        assert!(
+            matches!(err, crate::shard::ShardError::IndexInconsistent { .. }),
+            "{err}"
+        );
+        let err = ShardSet::merge_info("i", vec![(0, row(4, 7)), (1, row(4, 9))]).unwrap_err();
+        assert!(
+            matches!(err, crate::shard::ShardError::IndexInconsistent { .. }),
+            "{err}"
+        );
         let mut other_contract = row(4, 7);
         if let Some(c) = other_contract.contract.as_mut() {
             c.rerank.mult += 1;
         }
-        let err = ShardSet::merge_info(vec![(0, row(4, 7)), (1, other_contract)]).unwrap_err();
-        assert!(err.to_string().contains("contract"), "{err}");
+        let err = ShardSet::merge_info("i", vec![(0, row(4, 7)), (1, other_contract)]).unwrap_err();
+        assert!(
+            matches!(err, crate::shard::ShardError::IndexInconsistent { .. }),
+            "{err}"
+        );
         // Same configuration: sums, and a value seen on both shards once.
         let mut b = row(4, 7);
         b.fields = vec![("lang".into(), vec!["en".into(), "it".into()], false)];
         b.bytes_disk = None;
-        let merged = ShardSet::merge_info(vec![(0, row(4, 7)), (1, b)])
+        let merged = ShardSet::merge_info("i", vec![(0, row(4, 7)), (1, b)])
             .unwrap()
             .unwrap();
         assert_eq!(merged.count, 2);
@@ -6721,7 +6730,7 @@ mod tests {
                 .collect();
             r
         };
-        let merged = ShardSet::merge_info(vec![(0, wide(0)), (1, wide(40))])
+        let merged = ShardSet::merge_info("i", vec![(0, wide(0)), (1, wide(40))])
             .unwrap()
             .unwrap();
         assert_eq!(merged.fields.len(), 64, "80 fields observed, 64 listed");
@@ -6745,7 +6754,7 @@ mod tests {
             )];
             r
         };
-        let merged = ShardSet::merge_info(vec![(0, both(0)), (1, both(1))])
+        let merged = ShardSet::merge_info("i", vec![(0, both(0)), (1, both(1))])
             .unwrap()
             .unwrap();
         let lang = &merged.fields[0];

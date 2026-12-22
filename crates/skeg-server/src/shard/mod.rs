@@ -73,6 +73,8 @@
 //! the handlers, reached from `process`, are `pub(in crate::shard)`; nothing
 //! is widened further than that.
 
+#[cfg(test)]
+mod alter_tests;
 mod blobs;
 #[cfg(test)]
 mod catalogue_race_tests;
@@ -912,11 +914,20 @@ impl Vindex {
         mut self,
         contract: skeg_vector::contract::IndexContract,
     ) -> Result<Self, String> {
+        self.set_contract(contract)?;
+        Ok(self)
+    }
+
+    /// [`with_contract`](Self::with_contract) on an index in service.
+    fn set_contract(
+        &mut self,
+        contract: skeg_vector::contract::IndexContract,
+    ) -> Result<(), String> {
         if let VectorBackend::Disk(d) = &mut self.backend {
             d.apply_contract(&contract).map_err(|e| e.to_string())?;
         }
         self.contract = Some(contract);
-        Ok(self)
+        Ok(())
     }
 
     /// A vindex reopened from disk: its payload index is empty and must be
@@ -965,8 +976,9 @@ impl Vindex {
         .with_catalog_memory(held))
     }
 
-    /// The identity of this copy: fixed for the life of the entry, so a
-    /// reader that holds the guard for anything else reads it for free.
+    /// The identity of this copy: only an alter changes it, under the
+    /// entry's write lock, so a reader that holds the guard for anything else
+    /// reads it for free.
     #[allow(clippy::cast_possible_truncation)] // dim and L are u32 on disk
     fn identity(&self) -> IndexIdentity {
         let (disk, l_search) = match &self.backend {
@@ -1050,6 +1062,11 @@ impl Cataloged {
             identity,
             _held: held,
         }
+    }
+
+    /// The entry's identity after an alter; what it holds stays the same.
+    pub(super) fn set_identity(&mut self, identity: IndexIdentity) {
+        self.identity = identity;
     }
 
     /// An entry recovery found: what it holds is already in the heap.
@@ -2788,6 +2805,11 @@ enum ShardReq {
         /// derives it from `kind` and `l_search`.
         contract: Option<skeg_vector::contract::IndexContract>,
     },
+    /// Give the index another contract over the files it has.
+    VindexAlter {
+        name: String,
+        contract: skeg_vector::contract::IndexContract,
+    },
     VindexDrop {
         name: String,
         /// Owning tenant, so its vector quota is credited for the dropped
@@ -3323,6 +3345,19 @@ fn shards_listing(base_dir: &Path, n_shards: usize, name: &str) -> std::io::Resu
         listed += usize::from(registry.iter().any(|e| e.name == name));
     }
     Ok(listed)
+}
+
+/// Whether every shard that lists `name` records the same contract for it.
+fn contracts_agree(base_dir: &Path, n_shards: usize, name: &str) -> std::io::Result<bool> {
+    let mut first = None;
+    for id in 0..n_shards {
+        for e in read_registry(&base_dir.join(format!("shard-{id}")))? {
+            if e.name == name && *first.get_or_insert(e.contract) != e.contract {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn load_routers(
@@ -7235,6 +7270,24 @@ impl ShardSet {
                 // counted as "does not have it", which would turn a refused
                 // drop into a deletion. The shard open refuses on it too.
                 let listed = shards_listing(base_dir, n_shards, &name)?;
+                // An alter nobody acknowledged did not happen: every shard
+                // gets the contract the index had, before any opens it. A
+                // reader is refused only over shards that disagree.
+                if let crate::catalog_intent::Op::Alter(old) = op {
+                    if !read_only {
+                        tracing::warn!(index = %name, "undoing an unfinished alter");
+                        for id in 0..n_shards {
+                            registry::restore_contract(
+                                &base_dir.join(format!("shard-{id}")),
+                                &name,
+                                &old,
+                            )?;
+                        }
+                    } else if !contracts_agree(base_dir, n_shards, &name)? {
+                        blocked.push(name);
+                    }
+                    continue;
+                }
                 // A drop the store refused on EVERY shard removed nothing and
                 // left its index whole. Everything else needs finishing.
                 let settled = op == crate::catalog_intent::Op::Drop && listed == n_shards;
@@ -7665,17 +7718,28 @@ impl ShardSet {
     }
 
     /// The catalogue lock, when `result` found the index on some shards and
-    /// not the others; the caller asks again while it holds it. CREATE and
-    /// DROP change an index on every shard under this lock, so an index
-    /// caught halfway by one of them is whole or gone once the lock is free,
-    /// and one still partial with the lock held is a real fault. Never
-    /// called with the lock held: the wait would never end.
+    /// not the others, or under different contracts; the caller asks again
+    /// while it holds it. CREATE, DROP and ALTER change an index on every
+    /// shard under this lock, so an index caught halfway by one of them is
+    /// whole or gone once the lock is free, and one still partial with the
+    /// lock held is a real fault. An alter whose caller went away halfway is
+    /// undone here. Never called with the lock held: the wait would never end.
     async fn wait_if_partial<T>(
         &self,
+        name: &str,
         result: &Result<T, ShardError>,
     ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
         match result {
             Err(ShardError::IndexIncomplete { .. }) => Some(self.inner.catalog.lock().await),
+            Err(ShardError::IndexInconsistent { .. }) => {
+                let catalog = self.inner.catalog.lock().await;
+                if let Ok(writable) = self.writable()
+                    && let Err(e) = self.undo_alter(&writable, name).await
+                {
+                    error!("an unfinished alter of '{name}' was not undone: {e}");
+                }
+                Some(catalog)
+            }
             _ => None,
         }
     }

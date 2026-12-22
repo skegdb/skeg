@@ -718,6 +718,12 @@ pub enum PlacementFailpoint {
     /// The shard worker, a vindex drop received, before it removes the
     /// index. Keyed by the shard's directory.
     VindexDropHeld,
+    /// The shard worker, a vindex alter received, before it changes the
+    /// contract. Keyed by the shard's directory.
+    VindexAlterHeld,
+    /// The reopen of an evicted index, its files open and not yet in service:
+    /// an alter can land here. Keyed by the shard's directory.
+    ReopenBeforePublish,
 }
 
 /// Gates on the read path. A gate is not a refusal: the site PARKS there
@@ -859,6 +865,8 @@ impl PlacementFailpoint {
             Self::ConsolidateBuild => 1 << 21,
             Self::VindexCreateHeld => 1 << 22,
             Self::VindexDropHeld => 1 << 23,
+            Self::VindexAlterHeld => 1 << 24,
+            Self::ReopenBeforePublish => 1 << 25,
         }
     }
 }
@@ -892,6 +900,8 @@ const _: () = {
         ConsolidateBuild,
         VindexCreateHeld,
         VindexDropHeld,
+        VindexAlterHeld,
+        ReopenBeforePublish,
     ];
     let mut seen = 0u64;
     let mut i = 0;
