@@ -724,6 +724,10 @@ pub enum PlacementFailpoint {
     /// The reopen of an evicted index, its files open and not yet in service:
     /// an alter can land here. Keyed by the shard's directory.
     ReopenBeforePublish,
+    /// An alter's codes, on their blocking thread, before the first vector is
+    /// read: no lock is held. SYNCHRONOUS: the thread parks. Keyed by the
+    /// shard's directory.
+    RecodeBuild,
 }
 
 /// Gates on the read path. A gate is not a refusal: the site PARKS there
@@ -867,6 +871,7 @@ impl PlacementFailpoint {
             Self::VindexDropHeld => 1 << 23,
             Self::VindexAlterHeld => 1 << 24,
             Self::ReopenBeforePublish => 1 << 25,
+            Self::RecodeBuild => 1 << 26,
         }
     }
 }
@@ -902,6 +907,7 @@ const _: () = {
         VindexDropHeld,
         VindexAlterHeld,
         ReopenBeforePublish,
+        RecodeBuild,
     ];
     let mut seen = 0u64;
     let mut i = 0;

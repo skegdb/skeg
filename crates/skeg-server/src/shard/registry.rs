@@ -463,6 +463,7 @@ pub(super) fn restore_contract(
         return certify_registry(dir);
     }
     entry.contract = Some(*contract);
+    entry.kind = contract.code.to_wire();
     let records: Vec<RegistryRecord<'_>> = entries
         .iter()
         .map(|e| {

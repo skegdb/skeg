@@ -7583,6 +7583,9 @@ mod tests {
                 &["d", "METRIC", "cosine", "L", "50"],
                 config("cosine", "cosine", 50),
             ),
+            (&["d", "METRIC", "dot"], config("dot", "dot", 50)),
+            (&["d", "KIND", "tq4"], config("dot", "dot", 50)),
+            (&["d", "METRIC", "cosine"], config("cosine", "cosine", 50)),
         ] {
             let (answer, now) = served(change).await;
             assert!(
@@ -7593,8 +7596,10 @@ mod tests {
         }
 
         for (change, says) in [
-            (&["d", "METRIC", "dot"][..], "GRAPHSPACE"),
-            (&["d", "KIND", "tq4"], "ALTER does not build"),
+            (
+                &["d", "METRIC", "dot", "KIND", "tq1"][..],
+                "under a dot graph",
+            ),
             (&["d", "METRIC", "l1"], "METRIC 'l1'"),
             (&["d", "GRAPH", "hnsw"], "GRAPH 'hnsw'"),
             (&["d", "L", "0"], "at least 1"),

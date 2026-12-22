@@ -449,11 +449,20 @@ SKEG.VINDEX.ALTER <name> [METRIC <space>] [GRAPH <graph>]
 ```
 
 `SKEG.VINDEX.ALTER` changes a disk index in place, on every shard or on none,
-without rewriting its files. It can change `L`, and the `METRIC` over the graph
-the index already has: `METRIC dot GRAPHSPACE cosine` makes a cosine index
-score by inner product. What is not named stays as it is, except that `METRIC`
-alone also asks for a graph in that space. A change that needs another graph or
-another kind is refused.
+from the vectors it already holds. What is not named stays as it is, except
+that `METRIC` alone also asks for a graph in that space. When it answers `OK`,
+searches use the new settings.
+
+- `L`, and `METRIC dot GRAPHSPACE cosine` on a cosine index, change at once.
+- `KIND`, and a change of the graph's space, first read every vector to encode
+  it again. The index serves its old settings until then.
+- After a change of the graph's space, each shard builds its graph again in the
+  background. Until it has, searches walk the old graph and can miss more;
+  `dirty` in `SKEG.VINDEX.INFO` stays true. `SKEG.VINDEX.CONSOLIDATE` builds it
+  now.
+
+If the index is dropped or altered by someone else while it is encoded, the
+command fails and changes nothing.
 
 `SKEG.VINDEX.INFO <name>` describes an index. For vector write and search
 syntax, see [filtered search](filtered-search.md).

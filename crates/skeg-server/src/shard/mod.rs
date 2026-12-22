@@ -930,6 +930,18 @@ impl Vindex {
         Ok(())
     }
 
+    /// Take the contract `to` holds the codes of, and return the way back.
+    fn recode(&mut self, to: skeg_vector::Recoded) -> std::io::Result<skeg_vector::Recoded> {
+        let VectorBackend::Disk(d) = &mut self.backend else {
+            return Err(std::io::Error::other("a flat index has no codes"));
+        };
+        let contract = *to.contract();
+        let back = d.recode_finish(to)?;
+        self.contract = Some(contract);
+        self.kind = contract.code.to_wire().unwrap_or(self.kind);
+        Ok(back)
+    }
+
     /// A vindex reopened from disk: its payload index is empty and must be
     /// rebuilt from the stored blobs before a filtered search can use it.
     /// What the shard keeps for it while it is open is already in the heap,
@@ -1757,6 +1769,14 @@ impl VectorBackend {
         match self {
             Self::Flat(_) => false,
             Self::Disk(i) => i.wants_ivf(),
+        }
+    }
+
+    /// See [`DiskVamanaIndex::edges_outdated`].
+    fn edges_outdated(&self) -> bool {
+        match self {
+            Self::Flat(_) => false,
+            Self::Disk(i) => i.edges_outdated(),
         }
     }
 
@@ -2805,10 +2825,20 @@ enum ShardReq {
         /// derives it from `kind` and `l_search`.
         contract: Option<skeg_vector::contract::IndexContract>,
     },
-    /// Give the index another contract over the files it has.
+    /// Build the codes `contract` needs into `codes`; the index keeps
+    /// serving the contract it has.
+    VindexRecode {
+        name: String,
+        contract: skeg_vector::contract::IndexContract,
+        codes: worker::vindex::CodesSlot,
+    },
+    /// Give the index another contract over the vectors it has. A contract
+    /// that needs other codes takes those in `codes`, or builds them, and
+    /// leaves there the ones it replaced.
     VindexAlter {
         name: String,
         contract: skeg_vector::contract::IndexContract,
+        codes: worker::vindex::CodesSlot,
     },
     VindexDrop {
         name: String,
@@ -6486,6 +6516,10 @@ struct ShardSetInner {
     /// write that one file underneath each other. It also removes the race
     /// where two CREATEs of the same name both find it absent.
     catalog: tokio::sync::Mutex<()>,
+    /// Held by an ALTER that builds codes, from before it does until it is
+    /// over: it holds the index's heavy gate on every shard, and two would
+    /// wait on each other's. Taken with no catalogue lock held.
+    alter: tokio::sync::Mutex<()>,
     /// Per-id serialisation of point writes, [`OWNER_STRIPES`] of them. A
     /// routed vset/vdel is read-await-write on `owners` with shard calls
     /// between, and a hash-placed vset stages a blob, commits and reclaims
@@ -7509,6 +7543,7 @@ impl ShardSet {
                 versions: parking_lot::RwLock::new(HashMap::new()),
                 memory: memory.clone(),
                 catalog: tokio::sync::Mutex::new(()),
+                alter: tokio::sync::Mutex::new(()),
                 owner_locks: (0..OWNER_STRIPES)
                     .map(|_| tokio::sync::Mutex::new(()))
                     .collect(),
@@ -7734,7 +7769,7 @@ impl ShardSet {
             Err(ShardError::IndexInconsistent { .. }) => {
                 let catalog = self.inner.catalog.lock().await;
                 if let Ok(writable) = self.writable()
-                    && let Err(e) = self.undo_alter(&writable, name).await
+                    && let Err(e) = self.undo_alter(&writable, name, &self.no_codes()).await
                 {
                     error!("an unfinished alter of '{name}' was not undone: {e}");
                 }
@@ -12443,6 +12478,7 @@ mod tests {
     fn st(delta: usize, runs: usize, run_rows: usize, tombs: usize, base: usize) -> LsmState {
         LsmState {
             wants_ivf: false,
+            edges_outdated: false,
             delta,
             wal_records: delta,
             runs,
@@ -15116,6 +15152,7 @@ mod tests {
                 flush_streak: 0,
                 quiet,
                 wants_ivf,
+                edges_outdated: false,
             };
             let plan = |s: &maintenance::LsmState| maintenance::ladder_plan(s, FLUSH_ROWS);
             assert_eq!(

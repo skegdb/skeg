@@ -365,15 +365,20 @@ impl ShardSet {
         }
     }
 
-    /// Change the contract of an index over the files it has: the space its
-    /// results are scored in over the same graph, its `L`. Every shard serves
-    /// the new contract when this returns `Ok`; when it does not, the old one
-    /// is put back. Naming what the index already is changes nothing.
+    /// Change the contract of an index over the vectors it has. Every shard
+    /// serves the new contract when this returns `Ok`; when it does not, the
+    /// old one is put back. Naming what the index already is changes nothing.
+    ///
+    /// A change of the graph's space or of the code needs other codes: every
+    /// shard builds them first, with the index in service, and the contract
+    /// changes once all have. The edges stay as they are, and a change of
+    /// space leaves each shard's maintenance to build them again.
     ///
     /// # Errors
     ///
-    /// The index is missing or flat, the change is not served by this build
-    /// or needs another graph or other codes, or a shard could not record it.
+    /// The index is missing or flat, the change is not served by this build,
+    /// a shard could not build the codes or record the contract, or the index
+    /// was dropped or altered while the codes were built.
     pub async fn vindex_alter_scoped(
         &self,
         name: &str,
@@ -382,49 +387,39 @@ impl ShardSet {
         use skeg_vector::contract::{AlterPlan, plan_alter};
         let writable = self.writable()?;
         validate_vindex_name(name)?;
-        let _catalog = self.inner.catalog.lock().await;
-        self.undo_alter(&writable, name).await?;
-        let mut fan_out = super::FanOut::new(name);
-        let mut held = None;
-        for shard in 0..self.inner.n {
-            let req = ShardReq::VindexIdentity {
-                name: name.to_owned(),
-            };
-            match self.call(shard, req).await? {
-                ShardResp::VindexIdentity(super::IdentityAnswer::Present(identity)) => {
-                    held = identity.contract;
-                    fan_out.serviceable(identity);
-                }
-                ShardResp::VindexIdentity(super::IdentityAnswer::Absent) => {
-                    fan_out.failed(ShardError::NotFound {
-                        index: name.to_owned(),
-                    });
-                }
-                ShardResp::Err(e) => fan_out.failed(ShardError::Storage(e)),
-                ShardResp::Refused(e) => fan_out.failed(e),
-                _ => return Err(ShardError::Unavailable),
-            }
-        }
-        fan_out.verdict_index_op()?;
-        let Some(old) = held else {
-            return Err(ShardError::InvalidRequest(
-                "ALTER applies to a disk index".to_owned(),
-            ));
-        };
+        let mut catalog = self.inner.catalog.lock().await;
+        let was = self.alterable(&writable, name).await?;
+        let old = was.contract.ok_or_else(|| {
+            ShardError::InvalidRequest("ALTER applies to a disk index".to_owned())
+        })?;
         let new = change.apply(&old);
         new.supported()
             .map_err(|e| ShardError::InvalidRequest(e.to_string()))?;
+        let codes = self.no_codes();
+        let _alter;
         match plan_alter(&old, &new) {
             AlterPlan::NoOp => return Ok(()),
-            AlterPlan::Rebuild => {
-                return Err(ShardError::InvalidRequest(
-                    "this change needs another graph or other codes, which ALTER does not build \
-                     yet; create a new index, or keep the graph with GRAPHSPACE"
-                        .to_owned(),
-                ));
-            }
             AlterPlan::ContractOnly => {}
+            AlterPlan::Rebuild => {
+                // Not under the catalogue lock: this reads every vector.
+                drop(catalog);
+                _alter = self.inner.alter.lock().await;
+                let mut slot = codes.iter();
+                self.broadcast(name, || ShardReq::VindexRecode {
+                    name: name.to_owned(),
+                    contract: new,
+                    codes: slot.next().expect("one slot per shard").clone(),
+                })
+                .await?;
+                catalog = self.inner.catalog.lock().await;
+                if self.alterable(&writable, name).await? != was {
+                    return Err(ShardError::InvalidRequest(format!(
+                        "vindex '{name}' was changed while its codes were built; ask again"
+                    )));
+                }
+            }
         }
+        let _catalog = catalog;
         let intent = |e: std::io::Error| ShardError::Storage(format!("catalogue intent: {e}"));
         let root = &self.inner.root;
         if crate::catalog_intent::pending(root)
@@ -451,10 +446,7 @@ impl ShardSet {
             .record_intent(crate::catalog_intent::Op::Alter(old), name)
             .map_err(intent)?;
         let altered = self
-            .broadcast(name, || ShardReq::VindexAlter {
-                name: name.to_owned(),
-                contract: new,
-            })
+            .give_contract(name, new, &codes)
             .await
             // Cleared before the success is returned, as for a create: while
             // the record stands the next open puts the old contract back.
@@ -463,12 +455,69 @@ impl ShardSet {
             // The record stays when the undo fails too: the next search,
             // alter or drop that meets it tries again, and so does the next
             // open. The caller hears the failure it can act on.
-            if let Err(undo) = self.undo_alter(&writable, name).await {
+            if let Err(undo) = self.undo_alter(&writable, name, &codes).await {
                 error!("a failed alter of '{name}' was not undone: {undo}");
             }
             return Err(e);
         }
         Ok(())
+    }
+
+    /// The identity every shard holds `name` under, once no alter of it is
+    /// left unfinished. The caller holds the catalogue lock.
+    async fn alterable(
+        &self,
+        writable: &super::writable::WritableRoot<'_>,
+        name: &str,
+    ) -> Result<super::IndexIdentity, ShardError> {
+        self.undo_alter(writable, name, &self.no_codes()).await?;
+        let mut fan_out = super::FanOut::new(name);
+        let mut held = None;
+        for shard in 0..self.inner.n {
+            let req = ShardReq::VindexIdentity {
+                name: name.to_owned(),
+            };
+            match self.call(shard, req).await? {
+                ShardResp::VindexIdentity(super::IdentityAnswer::Present(identity)) => {
+                    held = Some(identity);
+                    fan_out.serviceable(identity);
+                }
+                ShardResp::VindexIdentity(super::IdentityAnswer::Absent) => {
+                    fan_out.failed(ShardError::NotFound {
+                        index: name.to_owned(),
+                    });
+                }
+                ShardResp::Err(e) => fan_out.failed(ShardError::Storage(e)),
+                ShardResp::Refused(e) => fan_out.failed(e),
+                _ => return Err(ShardError::Unavailable),
+            }
+        }
+        fan_out.verdict_index_op()?;
+        held.ok_or(ShardError::Unavailable)
+    }
+
+    /// A slot per shard with no codes in it: a shard that needs some builds
+    /// them.
+    pub(super) fn no_codes(&self) -> Vec<super::worker::vindex::CodesSlot> {
+        (0..self.inner.n)
+            .map(|_| std::sync::Arc::default())
+            .collect()
+    }
+
+    /// Have every shard serve and record `contract`.
+    async fn give_contract(
+        &self,
+        name: &str,
+        contract: skeg_vector::contract::IndexContract,
+        codes: &[super::worker::vindex::CodesSlot],
+    ) -> Result<(), ShardError> {
+        let mut slot = codes.iter();
+        self.broadcast(name, || ShardReq::VindexAlter {
+            name: name.to_owned(),
+            contract,
+            codes: slot.next().expect("one slot per shard").clone(),
+        })
+        .await
     }
 
     /// Put back the contract an unfinished alter of `name` replaced, on every
@@ -478,6 +527,7 @@ impl ShardSet {
         &self,
         writable: &super::writable::WritableRoot<'_>,
         name: &str,
+        codes: &[super::worker::vindex::CodesSlot],
     ) -> Result<(), ShardError> {
         let intent = |e: std::io::Error| ShardError::Storage(format!("catalogue intent: {e}"));
         let old = crate::catalog_intent::pending(writable.path())
@@ -490,11 +540,7 @@ impl ShardSet {
         let Some(old) = old else {
             return Ok(());
         };
-        self.broadcast(name, || ShardReq::VindexAlter {
-            name: name.to_owned(),
-            contract: old,
-        })
-        .await?;
+        self.give_contract(name, old, codes).await?;
         writable.clear_intent(name).map_err(intent)
     }
 
@@ -511,7 +557,7 @@ impl ShardSet {
         let intent = |e: std::io::Error| ShardError::Storage(format!("catalogue intent: {e}"));
         // The drop's record would replace an unfinished alter's, and a drop
         // every shard refuses keeps the index: with two contracts, for good.
-        self.undo_alter(&writable, &name).await?;
+        self.undo_alter(&writable, &name, &self.no_codes()).await?;
 
         // How many LOGICAL rows this index holds, read before anything is
         // removed - afterwards there is nothing left to count.

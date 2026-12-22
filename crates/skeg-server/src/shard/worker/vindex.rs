@@ -519,15 +519,119 @@ pub(in crate::shard) async fn on_vindex_create(
     }
 }
 
-/// Give the index `contract` over the files it has, recorded before any
+/// The codes of one shard's copy of an index under a contract it does not
+/// serve yet, or no longer does. While they live the copy starts no fold and
+/// cannot be evicted.
+pub(in crate::shard) struct Prepared {
+    codes: skeg_vector::Recoded,
+    entry: VectorEntry,
+    _heavy: tokio::sync::OwnedSemaphorePermit,
+    _memory: crate::memory::MemoryReservation,
+}
+
+/// Where the coordinator of an alter keeps a shard's [`Prepared`] codes. It
+/// owns them, so they go when it does, wherever it stops.
+pub(in crate::shard) type CodesSlot = Arc<parking_lot::Mutex<Option<Prepared>>>;
+
+/// Build the codes of `entry` under `contract`, off the shard's thread.
+async fn prepare(
+    entry: VectorEntry,
+    dir: &std::path::Path,
+    contract: skeg_vector::contract::IndexContract,
+    memory: &Arc<crate::memory::MemoryGovernor>,
+) -> Result<Prepared, ShardError> {
+    let failed = |e: std::io::Error| ShardError::Storage(format!("building the codes: {e}"));
+    let name = entry.name().to_owned();
+    let heavy = entry.with_read(|idx| Arc::clone(&idx.heavy)).await;
+    let heavy = heavy
+        .acquire_owned()
+        .await
+        .expect("per-vindex heavy semaphore is never closed");
+    let bytes =
+        skeg_vector::open_heap_bound_for(&dir.join(format!("vindex-{name}")), contract.code)
+            .map_err(failed)?;
+    let held = memory
+        .try_reserve(bytes)
+        .map_err(|e| ShardError::Admission(crate::admission::AdmissionError::MemoryAtWrite(e)))?;
+    let job = {
+        let mut index = entry.write_async().await;
+        if index.dropped {
+            return Err(ShardError::NotFound { index: name });
+        }
+        index.writable(&name)?;
+        let VectorBackend::Disk(d) = &mut index.backend else {
+            return Err(ShardError::InvalidRequest(
+                "a flat index has no contract to alter".to_owned(),
+            ));
+        };
+        d.recode_begin(&contract).map_err(failed)?
+    };
+    let gate_key = dir.display().to_string();
+    let codes = tokio::task::spawn_blocking(move || {
+        crate::gate_blocking_at!(crate::failpoint::PlacementFailpoint::RecodeBuild, &gate_key);
+        job.build()
+    })
+    .await
+    .map_err(|e| ShardError::Storage(format!("building the codes panicked: {e}")))?
+    .map_err(failed)?;
+    Ok(Prepared {
+        codes,
+        entry,
+        _heavy: heavy,
+        _memory: held,
+    })
+}
+
+/// Build the codes of `name` under `contract` into `slot`. What the index
+/// serves does not change.
+pub(in crate::shard) async fn on_vindex_recode(
+    cx: WorkerCx<'_>,
+    name: String,
+    contract: skeg_vector::contract::IndexContract,
+    slot: CodesSlot,
+) -> ShardResp {
+    let WorkerCx {
+        vindexes,
+        dir,
+        memory,
+        tier,
+        mmap_tier,
+        mmap_graph,
+        read_only,
+        ..
+    } = cx;
+    let entry = match super::vector::resolve_vindex(
+        vindexes, dir, tier, mmap_tier, mmap_graph, read_only, &name, memory,
+    )
+    .await
+    {
+        Ok(entry) => entry,
+        Err(e) => return ShardResp::Refused(e),
+    };
+    match prepare(entry, dir, contract, memory).await {
+        Ok(prepared) => {
+            *slot.lock() = Some(prepared);
+            ShardResp::Done
+        }
+        Err(e) => ShardResp::Refused(e),
+    }
+}
+
+/// Give the index `contract` over the vectors it has, recorded before any
 /// search can see it. Nothing changes when the record is refused. One that was published
 /// but not made durable is served and reported as failed, and the coordinator
 /// then puts the old contract back everywhere.
+///
+/// Codes `contract` needs come from `slot`, or are built here: a copy
+/// reopened under the contract being undone has none waiting. Those replaced
+/// are left in `slot`.
 pub(in crate::shard) async fn on_vindex_alter(
     cx: WorkerCx<'_>,
     name: String,
     contract: skeg_vector::contract::IndexContract,
+    slot: CodesSlot,
 ) -> ShardResp {
+    use skeg_vector::contract::{AlterPlan, plan_alter};
     crate::gate_at!(
         crate::failpoint::PlacementFailpoint::VindexAlterHeld,
         &cx.dir.display().to_string()
@@ -551,6 +655,28 @@ pub(in crate::shard) async fn on_vindex_alter(
         Ok(arc) => arc,
         Err(e) => return ShardResp::Refused(e),
     };
+    let flat = || {
+        ShardResp::Refused(ShardError::InvalidRequest(
+            "a flat index has no contract to alter".to_owned(),
+        ))
+    };
+    let Some(old) = arc.with_read(|idx| idx.contract).await else {
+        return flat();
+    };
+    let mut prepared = None;
+    if plan_alter(&old, &contract) == AlterPlan::Rebuild {
+        let waiting = slot
+            .lock()
+            .take()
+            .filter(|p| Arc::ptr_eq(&p.entry, &arc) && *p.codes.contract() == contract);
+        prepared = match waiting {
+            Some(p) => Some(p),
+            None => match prepare(arc.clone(), dir, contract, memory).await {
+                Ok(p) => Some(p),
+                Err(e) => return ShardResp::Refused(e),
+            },
+        };
+    }
     let _ledgers = match memory.try_reserve(crate::shard::create_ledgers_bytes(
         dir,
         &catalogue.read(),
@@ -569,32 +695,42 @@ pub(in crate::shard) async fn on_vindex_alter(
     if index.dropped {
         return ShardResp::Refused(ShardError::NotFound { index: name });
     }
-    let Some(old) = index.contract else {
-        return ShardResp::Refused(ShardError::InvalidRequest(
-            "a flat index has no contract to alter".to_owned(),
-        ));
+    let taken = match prepared {
+        Some(p) => index
+            .recode(p.codes)
+            .map(|codes| Some(Prepared { codes, ..p }))
+            .map_err(|e| e.to_string()),
+        None => index.set_contract(contract).map(|()| None),
     };
-    if let Err(why) = index.set_contract(contract) {
-        return ShardResp::Refused(ShardError::InvalidRequest(why));
-    }
+    let back = match taken {
+        Ok(back) => back,
+        Err(why) => return ShardResp::Refused(ShardError::InvalidRequest(why)),
+    };
     let list = |identity| {
         if let Some(entry) = catalogue.write().get_mut(&name) {
             entry.set_identity(identity);
         }
     };
     list(index.identity());
-    match persist_registry(dir, catalogue) {
-        Ok(()) => ShardResp::Done,
-        Err(e) if e.published => ShardResp::Err(format!("vindex registry not made durable: {e}")),
-        Err(e) => {
-            if let Err(why) = index.set_contract(old) {
-                return ShardResp::Err(format!(
-                    "vindex registry not updated: {e}; the old contract was not put back: {why}"
-                ));
-            }
-            list(index.identity());
-            ShardResp::Err(format!("vindex registry not updated: {e}"))
-        }
+    let outcome = persist_registry(dir, catalogue);
+    let Err(e) = outcome else {
+        *slot.lock() = back;
+        return ShardResp::Done;
+    };
+    if e.published {
+        *slot.lock() = back;
+        return ShardResp::Err(format!("vindex registry not made durable: {e}"));
+    }
+    let undone = match back {
+        Some(p) => index.recode(p.codes).map(drop).map_err(|e| e.to_string()),
+        None => index.set_contract(old),
+    };
+    list(index.identity());
+    match undone {
+        Ok(()) => ShardResp::Err(format!("vindex registry not updated: {e}")),
+        Err(why) => ShardResp::Err(format!(
+            "vindex registry not updated: {e}; the old contract was not put back: {why}"
+        )),
     }
 }
 
