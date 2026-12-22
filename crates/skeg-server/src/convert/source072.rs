@@ -646,7 +646,7 @@ pub fn decode_wal(file: &Path, bytes: &[u8], dim: u32) -> Result<Wal, Defect> {
 }
 
 /// In-flight operations in `catalog-intents`, each `op name`: `SCI1`, one
-/// `create|drop name` line each, then `crc=` and the hex crc32c of those
+/// `create|drop|alter:<contract> name` line each, then `crc=` and the hex crc32c of those
 /// lines. Anything else (bad checksum, a line that is no operation) is a
 /// defect.
 pub fn decode_intents(file: &Path, bytes: &[u8]) -> Result<Vec<String>, Defect> {
@@ -684,7 +684,7 @@ pub fn decode_intents(file: &Path, bytes: &[u8]) -> Result<Vec<String>, Defect> 
             && name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
-        if !matches!(op, "create" | "drop") || !name_ok {
+        if !(matches!(op, "create" | "drop") || op.starts_with("alter:")) || !name_ok {
             return Err(bad(&format!(
                 "{line:?} is not an operation on an index name"
             )));

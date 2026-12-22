@@ -552,6 +552,31 @@ impl std::fmt::Display for ContractError {
 
 impl std::error::Error for ContractError {}
 
+/// What an ALTER asks for: the fields it names. The rest stay as they are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContractChange {
+    pub space: Option<Space>,
+    pub graph: Option<GraphKind>,
+    pub graph_space: Option<Space>,
+    pub code: Option<QuantKind>,
+    pub l: Option<u32>,
+}
+
+impl ContractChange {
+    /// `old` with this change made. A new space takes the graph with it
+    /// unless the graph's own is named, as at a create.
+    #[must_use]
+    pub fn apply(&self, old: &IndexContract) -> IndexContract {
+        let mut new = *old;
+        new.space = self.space.unwrap_or(old.space);
+        new.graph.kind = self.graph.unwrap_or(old.graph.kind);
+        new.graph.space = self.graph_space.or(self.space).unwrap_or(old.graph.space);
+        new.code = self.code.unwrap_or(old.code);
+        new.search.l = self.l.unwrap_or(old.search.l);
+        new
+    }
+}
+
 /// An ALTER rebuilds when the graph or the codes change, since both are
 /// files built in the graph's space; anything else is read at query time.
 #[must_use]

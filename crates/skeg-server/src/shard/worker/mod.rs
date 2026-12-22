@@ -1161,6 +1161,7 @@ fn is_mutation(req: &ShardReq) -> bool {
             | ShardReq::ErasePrefix { .. }
             | ShardReq::Reclaim
             | ShardReq::VindexCreate { .. }
+            | ShardReq::VindexAlter { .. }
             | ShardReq::VindexDrop { .. }
             | ShardReq::VindexConsolidate { .. }
             | ShardReq::SnapshotAndPayloadIndexes
@@ -1226,6 +1227,7 @@ fn telemetry_op(req: &ShardReq) -> Option<skeg_telemetry::Op> {
         | ShardReq::VindexIdentity { .. }
         | ShardReq::VindexCheck { .. }
         | ShardReq::WantsIvf { .. }
+        | ShardReq::VindexAlter { .. }
         | ShardReq::VindexDrop { .. }
         | ShardReq::VindexConsolidate { .. }
         | ShardReq::SnapshotAndPayloadIndexes
@@ -1400,6 +1402,9 @@ async fn process(
         }
         ShardReq::Evict { name } => crate::shard::worker::vindex::on_evict(cx, name).await,
         ShardReq::IndexStats => crate::shard::worker::vindex::on_index_stats(cx).await,
+        ShardReq::VindexAlter { name, contract } => {
+            crate::shard::worker::vindex::on_vindex_alter(cx, name, contract).await
+        }
         ShardReq::VindexDrop {
             name,
             tenant,
