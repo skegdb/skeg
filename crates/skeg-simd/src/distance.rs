@@ -92,26 +92,9 @@ fn cosine_f64(a: &[f32], b: &[f32]) -> f32 {
 /// # Panics
 ///
 /// Panics if `a.len() != b.len()`.
-// shortcut: one portable lane loop for every target, enough for the few rows a
-// rerank reads; a graph walked in this distance needs per-architecture kernels.
 #[must_use]
 pub fn l2_f32(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len(), "dimension mismatch");
-    const LANES: usize = 16;
-    let (ca, cb) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
-    let tail: f32 = ca
-        .remainder()
-        .iter()
-        .zip(cb.remainder())
-        .map(|(x, y)| (x - y) * (x - y))
-        .sum();
-    let mut lanes = [0.0f32; LANES];
-    for (x, y) in ca.zip(cb) {
-        for ((sum, x), y) in lanes.iter_mut().zip(x).zip(y) {
-            *sum += (x - y) * (x - y);
-        }
-    }
-    let sum = lanes.iter().sum::<f32>() + tail;
+    let sum = l2_squared_f32(a, b);
     if sum.is_finite() {
         sum.sqrt()
     } else {
@@ -1245,6 +1228,119 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+/// Sum of the squared differences of two f32 slices. Scalar reference.
+#[must_use]
+pub fn l2_squared_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b.iter()).map(|(x, y)| (x - y) * (x - y)).sum()
+}
+
+/// Sum of squared differences, NEON: the shape of [`dot_f32_neon`].
+#[cfg(target_arch = "aarch64")]
+#[must_use]
+pub fn l2_squared_f32_neon(a: &[f32], b: &[f32]) -> f32 {
+    // The loop bound comes from `a`, the loads come from both.
+    assert_eq!(a.len(), b.len(), "dimension mismatch");
+    use std::arch::aarch64::{vaddq_f32, vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32, vsubq_f32};
+    let n = a.len();
+    let block = n - (n % 16);
+    let mut i = 0;
+    // SAFETY: each `vld1q_f32` reads 4 f32 at offset `i + k*4 < block <= n`, in
+    // bounds for both slices (equal lengths, asserted above). Reads only. NEON
+    // is baseline on aarch64.
+    let mut sum = unsafe {
+        let mut acc = [vdupq_n_f32(0.0); 4];
+        while i < block {
+            for (k, slot) in acc.iter_mut().enumerate() {
+                let va = vld1q_f32(a.as_ptr().add(i + k * 4));
+                let vb = vld1q_f32(b.as_ptr().add(i + k * 4));
+                let d = vsubq_f32(va, vb);
+                *slot = vfmaq_f32(*slot, d, d);
+            }
+            i += 16;
+        }
+        vaddvq_f32(vaddq_f32(
+            vaddq_f32(acc[0], acc[1]),
+            vaddq_f32(acc[2], acc[3]),
+        ))
+    };
+    for i in i..n {
+        sum += (a[i] - b[i]) * (a[i] - b[i]);
+    }
+    sum
+}
+
+/// Sum of squared differences, AVX2 plus FMA: the shape of [`dot_f32_avx2`].
+///
+/// # Safety
+///
+/// The current CPU must support AVX2 and FMA, and both slices must have the
+/// same length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,sse3")]
+#[must_use]
+pub unsafe fn l2_squared_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    // The loop bound comes from `a`, the loads come from both.
+    assert_eq!(a.len(), b.len(), "dimension mismatch");
+    use std::arch::x86_64::{
+        _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_movehdup_ps, _mm_movehl_ps, _mm256_add_ps,
+        _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
+        _mm256_setzero_ps, _mm256_sub_ps,
+    };
+
+    let block = a.len() - (a.len() % 32);
+    let mut i = 0;
+    // SAFETY: the caller selected AVX2 and FMA at runtime. Each load reads 8
+    // f32 values at `i + k*8 < block <= a.len() == b.len()`. The slices are
+    // read-only and unaligned loads accept every valid slice alignment.
+    let mut sum = unsafe {
+        let mut acc = [_mm256_setzero_ps(); 4];
+        while i < block {
+            for (k, slot) in acc.iter_mut().enumerate() {
+                let va = _mm256_loadu_ps(a.as_ptr().add(i + k * 8));
+                let vb = _mm256_loadu_ps(b.as_ptr().add(i + k * 8));
+                let d = _mm256_sub_ps(va, vb);
+                *slot = _mm256_fmadd_ps(d, d, *slot);
+            }
+            i += 32;
+        }
+        let sum = _mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3]));
+        let sum = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+        let sum = _mm_add_ps(sum, _mm_movehdup_ps(sum));
+        _mm_cvtss_f32(_mm_add_ss(sum, _mm_movehl_ps(sum, sum)))
+    };
+    for i in i..a.len() {
+        sum += (a[i] - b[i]) * (a[i] - b[i]);
+    }
+    sum
+}
+
+/// Sum of the squared differences of two f32 slices: infinite when it passes
+/// `f32::MAX`.
+///
+/// # Panics
+///
+/// Panics if `a.len() != b.len()`.
+#[must_use]
+pub fn l2_squared_f32(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "dimension mismatch");
+    #[cfg(target_arch = "aarch64")]
+    {
+        l2_squared_f32_neon(a, b)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: both target features were checked immediately above.
+            return unsafe { l2_squared_f32_avx2(a, b) };
+        }
+        l2_squared_f32_scalar(a, b)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        l2_squared_f32_scalar(a, b)
+    }
+}
+
 /// Hamming distance (number of differing bits) of two byte slices.
 ///
 /// # Panics
@@ -1343,6 +1439,39 @@ mod tests {
     fn hamming_past_the_domain_is_refused() {
         let a = vec![0u8; MAX_POPCOUNT_BYTES + 1];
         let _ = hamming_binary(&a, &a);
+    }
+
+    /// Every kernel against an f64 sum, across the lane boundaries.
+    #[test]
+    fn l2_squared_kernels_match_an_f64_sum() {
+        for len in [0, 1, 3, 4, 15, 16, 17, 31, 32, 33, 63, 65, 768] {
+            let a: Vec<f32> = (0..len)
+                .map(|i| ((i * 37 % 19) as f32 - 9.0) / 7.0)
+                .collect();
+            let b: Vec<f32> = (0..len)
+                .map(|i| ((i * 53 % 23) as f32 - 11.0) / 5.0)
+                .collect();
+            let want = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| (f64::from(*x) - f64::from(*y)).powi(2))
+                .sum::<f64>() as f32;
+            #[allow(unused_mut)]
+            let mut kernels = vec![l2_squared_f32_scalar(&a, &b), l2_squared_f32(&a, &b)];
+            #[cfg(target_arch = "aarch64")]
+            kernels.push(l2_squared_f32_neon(&a, &b));
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                // SAFETY: both target features were checked immediately above.
+                kernels.push(unsafe { l2_squared_f32_avx2(&a, &b) });
+            }
+            for got in kernels {
+                assert!(
+                    (got - want).abs() <= 1e-5 * want,
+                    "len {len}: {got} vs {want}"
+                );
+            }
+        }
     }
 
     #[test]
