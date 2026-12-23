@@ -24,6 +24,7 @@ repository.
 
 ### Fixed
 
+- `BACKEND flat` indexes with `KIND int8`, `tq1`, `tq2` or `tq4` find the closest rows by cosine when vector lengths differ. They favoured long vectors and could miss most of the best rows. ([@lupodevelop](https://github.com/lupodevelop))
 - `BACKEND flat` indexes with `KIND tq4` no longer let the last rows inserted, up to 31 of them, displace closer ones from the candidates. ([@lupodevelop](https://github.com/lupodevelop))
 - `SKEG.VINDEX.INFO`, `CREATE ... IFNOTEXISTS`, `VSEARCH` and consolidate sent while another client creates or drops the same index wait for that to finish and answer from the result, instead of failing with `INDEX_FAULT`. ([#48](https://github.com/skegdb/skeg/issues/48), [@lupodevelop](https://github.com/lupodevelop))
 

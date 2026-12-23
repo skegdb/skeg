@@ -1177,6 +1177,57 @@ impl QuantizedVectors {
         Self { dim, n, repr }
     }
 
+    /// [`build`](Self::build), with a proxy that no row's length changes. The
+    /// int8 and `TurboQuant` proxies are inner products with the row as it was
+    /// given, so there each row counts as divided by its norm; binary and PQ
+    /// codes have no length in them. Queries must be unit vectors.
+    ///
+    /// # Panics
+    ///
+    /// As [`build`](Self::build).
+    #[must_use]
+    pub fn build_cosine(f32_data: &[f32], dim: usize, kind: QuantKind) -> Self {
+        if !matches!(kind, QuantKind::Int8 | QuantKind::TurboQuant { .. }) {
+            return Self::build(f32_data, dim, kind);
+        }
+        // A zero row keeps its zeros.
+        let norm = |row: &[f32]| match skeg_simd::norm_f32(row) {
+            0.0 => 1.0,
+            norm => norm,
+        };
+        if kind != QuantKind::Int8 {
+            let mut set = Self::build(f32_data, dim, kind);
+            if let QuantRepr::TurboQuant { scales, .. } = &mut set.repr {
+                scales
+                    .par_iter_mut()
+                    .zip(f32_data.par_chunks_exact(dim))
+                    .for_each(|(scale, row)| *scale /= norm(row));
+            }
+            return set;
+        }
+        assert!(dim > 0, "dim must be positive");
+        assert_eq!(f32_data.len() % dim, 0, "f32_data is not a multiple of dim");
+        let max_abs = f32_data
+            .par_chunks_exact(dim)
+            .map(|row| row.iter().fold(0.0f32, |m, x| m.max(x.abs())) / norm(row))
+            .reduce(|| 0.0, f32::max);
+        let scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
+        let mut data = vec![0i8; f32_data.len()];
+        data.par_chunks_exact_mut(dim)
+            .zip(f32_data.par_chunks_exact(dim))
+            .for_each(|(codes, row)| {
+                let norm = norm(row);
+                for (code, &x) in codes.iter_mut().zip(row) {
+                    *code = quantize_i8(x / norm, scale);
+                }
+            });
+        Self {
+            dim,
+            n: f32_data.len() / dim,
+            repr: QuantRepr::Int8 { data, scale },
+        }
+    }
+
     /// Build an int8 set from a streamed f32 source, without ever holding the
     /// whole f32 set in RAM at once.
     ///
@@ -2554,6 +2605,35 @@ mod tests {
         ] {
             let refused = kind.validate_dim(0).unwrap_err();
             assert!(refused.contains("positive"), "{kind:?}: {refused}");
+        }
+    }
+
+    /// Powers of two scale a row exactly, so its proxy must match bit for bit.
+    #[test]
+    fn a_cosine_proxy_does_not_see_a_rows_length() {
+        let (n, dim) = (40, 64);
+        let plain = unit_rows(n, dim);
+        let mut stretched = plain.clone();
+        for (i, row) in stretched.chunks_exact_mut(dim).enumerate() {
+            let by = [1.0f32 / 64.0, 1.0, 32.0][i % 3];
+            row.iter_mut().for_each(|x| *x *= by);
+        }
+        for kind in [
+            QuantKind::Int8,
+            QuantKind::Binary,
+            QuantKind::TurboQuant { bits: 1 },
+            QuantKind::TurboQuant { bits: 2 },
+            QuantKind::TurboQuant { bits: 4 },
+        ] {
+            let a = QuantizedVectors::build_cosine(&plain, dim, kind);
+            let b = QuantizedVectors::build_cosine(&stretched, dim, kind);
+            let (qa, qb) = (
+                a.quantize_query(&plain[..dim]),
+                b.quantize_query(&plain[..dim]),
+            );
+            for row in 0..n {
+                assert_eq!(a.proxy(row, &qa), b.proxy(row, &qb), "{kind:?} row {row}");
+            }
         }
     }
 

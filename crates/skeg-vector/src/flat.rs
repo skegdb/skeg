@@ -615,7 +615,11 @@ impl FlatIndex {
     fn prepare_quant(&mut self, stats: &mut SearchStats) {
         if self.quant.is_none() {
             let t0 = Instant::now();
-            self.quant = Some(QuantizedVectors::build(&self.f32_data, self.dim, self.kind));
+            self.quant = Some(QuantizedVectors::build_cosine(
+                &self.f32_data,
+                self.dim,
+                self.kind,
+            ));
             stats.prepare_ns += t0.elapsed().as_nanos() as u64;
         }
     }
@@ -648,7 +652,7 @@ impl FlatIndex {
         self.prepare_quant(stats);
         let quant = self.quant.as_ref().expect("quant just built");
         let t_scan = Instant::now();
-        let code = quant.quantize_query(query);
+        let code = quant.quantize_query(&self.space.prepare(query));
 
         let width = rerank_width(k).min(self.live_count);
         let candidates = self.select_top_k(width, exclude, |row| quant.proxy(row, &code));
@@ -1352,6 +1356,38 @@ mod tests {
                 exact.insert(i as u64, v);
             }
             assert_eq!(index.search(q, 8), exact.search(q, 8), "query {seed}");
+        }
+    }
+
+    /// A cosine does not see a vector's length, so stretching rows and query
+    /// leaves every answer as it was. The factors are powers of two: the
+    /// arithmetic is then exact and the answers match bit for bit.
+    #[test]
+    fn row_and_query_lengths_change_no_cosine_answer() {
+        let dim = 64;
+        let rows = random_vectors(300, dim, 5);
+        for kind in [
+            QuantKind::F32,
+            QuantKind::Int8,
+            QuantKind::Binary,
+            QuantKind::TurboQuant { bits: 1 },
+            QuantKind::TurboQuant { bits: 2 },
+            QuantKind::TurboQuant { bits: 4 },
+        ] {
+            let mut plain = FlatIndex::new(dim, kind);
+            let mut stretched = FlatIndex::new(dim, kind);
+            for (i, v) in rows.iter().enumerate() {
+                let by = [0.125f32, 1.0, 16.0, 2.0, 0.5][i % 5];
+                plain.insert(i as u64, v);
+                stretched.insert(i as u64, &v.iter().map(|x| x * by).collect::<Vec<_>>());
+            }
+            for q in &random_vectors(10, dim, 7) {
+                let want = plain.search(q, 10);
+                for by in [1.0f32, 0.25, 32.0] {
+                    let q: Vec<f32> = q.iter().map(|x| x * by).collect();
+                    assert_eq!(stretched.search(&q, 10), want, "{kind:?}, query x{by}");
+                }
+            }
         }
     }
 
