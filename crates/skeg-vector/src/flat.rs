@@ -164,14 +164,28 @@ impl FlatIndex {
     /// stored, not in the quantizer's assert on the first search.
     #[must_use]
     pub fn new(dim: usize, kind: QuantKind) -> Self {
+        Self::with_space(dim, kind, Space::Cosine)
+    }
+
+    /// [`new`](Self::new) scoring in `space`.
+    ///
+    /// # Panics
+    ///
+    /// As [`new`](Self::new), and for a `kind` not served in `space` (see
+    /// [`flat_supported`](crate::contract::flat_supported)).
+    #[must_use]
+    pub fn with_space(dim: usize, kind: QuantKind, space: Space) -> Self {
         assert!(dim > 0, "dim must be positive");
         if let Err(reason) = kind.validate_dim(dim) {
             panic!("{reason}");
         }
+        if let Err(refused) = crate::contract::flat_supported(space, kind) {
+            panic!("{refused}");
+        }
         Self {
             dim,
             kind,
-            space: Space::Cosine,
+            space,
             f32_data: Vec::new(),
             ids: Vec::new(),
             versions: Vec::new(),
@@ -615,11 +629,22 @@ impl FlatIndex {
     fn prepare_quant(&mut self, stats: &mut SearchStats) {
         if self.quant.is_none() {
             let t0 = Instant::now();
-            self.quant = Some(QuantizedVectors::build_cosine(
-                &self.f32_data,
-                self.dim,
-                self.kind,
-            ));
+            self.quant = Some(match (self.space, self.kind) {
+                (Space::Dot | Space::L2, QuantKind::TurboQuant { bits }) => {
+                    QuantizedVectors::build_turboquant_split_streaming(
+                        self.ids.len(),
+                        self.dim,
+                        bits,
+                        self.space,
+                        |emit| {
+                            self.f32_data.chunks_exact(self.dim).for_each(emit);
+                            Ok(())
+                        },
+                    )
+                    .expect("rows in memory cannot fail to read")
+                }
+                _ => QuantizedVectors::build_cosine(&self.f32_data, self.dim, self.kind),
+            });
             stats.prepare_ns += t0.elapsed().as_nanos() as u64;
         }
     }
@@ -695,7 +720,7 @@ impl FlatIndex {
     ///
     /// Returns `None` (delegating to the row-major path is the
     /// caller's responsibility) when the tier is not
-    /// `TurboQuant { bits = 4 }`.
+    /// `TurboQuant { bits = 4 }`, or the space is not cosine.
     ///
     /// # Panics
     ///
@@ -728,7 +753,9 @@ impl FlatIndex {
         // Block path is TurboQuant-bits-4-only. Pre-empt the build
         // call for the F32 tier, which would panic in
         // `QuantizedVectors::build`.
-        if !matches!(self.kind, QuantKind::TurboQuant { bits: 4 }) {
+        // shortcut: the block kernel reads only codes and scales, not the exact
+        // part of a dot or L2 split code; those scan row by row until it does.
+        if !matches!(self.kind, QuantKind::TurboQuant { bits: 4 }) || self.space != Space::Cosine {
             return None;
         }
         if k == 0 || self.live_count == 0 {

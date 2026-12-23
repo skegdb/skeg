@@ -204,6 +204,28 @@ const fn space_from_code(code: u8) -> Option<Space> {
     }
 }
 
+/// Whether a code's estimate keeps a row's length, as ranking by inner
+/// product or distance needs.
+const fn keeps_length(code: QuantKind) -> bool {
+    matches!(code, QuantKind::TurboQuant { bits: 2 | 4 })
+}
+
+/// Whether a flat index serves `code` in `space`. It walks no graph: in dot
+/// and L2 it takes exact f32 or a code that keeps a row's length.
+///
+/// # Errors
+/// [`ContractError::Unsupported`] naming the code and what is allowed.
+pub fn flat_supported(space: Space, code: QuantKind) -> Result<(), ContractError> {
+    if space == Space::Cosine || code == QuantKind::F32 || keeps_length(code) {
+        return Ok(());
+    }
+    Err(ContractError::Unsupported(format!(
+        "code {} on a flat {} index; served: f32, tq2, tq4",
+        code.wire_name().unwrap_or("?"),
+        space.name()
+    )))
+}
+
 /// The graphs this build serves: index space, graph kind, graph space.
 const SERVED_GRAPHS: &[(Space, GraphKind, Space)] = &[
     (Space::Cosine, GraphKind::Vamana, Space::Cosine),
@@ -443,7 +465,7 @@ impl IndexContract {
             Space::L2 => Some("an l2"),
         };
         if let Some(under) = under
-            && !matches!(self.code, QuantKind::TurboQuant { bits: 2 | 4 })
+            && !keeps_length(self.code)
         {
             return refuse(format!(
                 "code {:?} under {under} graph; served: tq2, tq4",
