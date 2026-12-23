@@ -441,7 +441,9 @@ indexes. This build serves `GRAPH vamana` and three metrics:
 
 `METRIC dot GRAPHSPACE cosine` finds candidates by direction, on a cosine
 graph and its codes, and scores them by inner product. A long row that is not
-close in direction can be missed; `METRIC dot` alone looks for it.
+close in direction can be missed; `METRIC dot` alone looks for it. When vector
+lengths vary widely, most of the best rows are missed and a larger `L` does not
+bring them back, so use this only when lengths are close to each other.
 
 `METRIC l2 GRAPHSPACE cosine` likewise finds candidates by direction and ranks
 them by distance, so a row near the query but at a wide angle to it, as short
