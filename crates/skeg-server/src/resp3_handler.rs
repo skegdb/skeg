@@ -2306,12 +2306,11 @@ async fn skeg_vindex_create(args: &[Bytes], shards: &ShardSet, tenant: TenantId)
     if let Err(e) = spec.contract().map_or(Ok(()), |c| c.supported()) {
         return Frame::Error(format!("ERR SKEG.VINDEX.CREATE {e}"));
     }
-    // A flat index scans in cosine; another metric needs a graph index.
-    if spec.graph.is_none() && spec.space != Space::Cosine {
-        return Frame::Error(format!(
-            "ERR SKEG.VINDEX.CREATE METRIC {} needs BACKEND disk",
-            spec.space.name()
-        ));
+    if spec.graph.is_none()
+        && let Some(code) = QuantKind::from_wire(spec.kind)
+        && let Err(e) = skeg_vector::contract::flat_supported(spec.space, code)
+    {
+        return Frame::Error(format!("ERR SKEG.VINDEX.CREATE {e}"));
     }
     // IFNOTEXISTS: the idempotence is decided here, on the server, against
     // the index's effective configuration, because on a client it would be
@@ -2332,6 +2331,17 @@ async fn skeg_vindex_create(args: &[Bytes], shards: &ShardSet, tenant: TenantId)
         Some(contract) => {
             shards
                 .vindex_create_scoped_with_contract(&scoped, spec.dim, contract)
+                .await
+        }
+        None if spec.backend == 0 => {
+            shards
+                .vindex_create_scoped_flat(
+                    &scoped,
+                    spec.dim,
+                    spec.kind,
+                    spec.persistence,
+                    spec.space,
+                )
                 .await
         }
         None => {
@@ -7655,6 +7665,277 @@ mod tests {
         }
     }
 
+    /// Rows of very different lengths, and one long row at a wide angle to the
+    /// query that wins in dot and L2 without winning in cosine.
+    fn metric_rows() -> Vec<(u64, Vec<f32>)> {
+        let pad = |x: f32, y: f32, z: f32| vec![x, y, z, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mut rows: Vec<(u64, Vec<f32>)> = (0..20u64)
+            .flat_map(|i| {
+                let t = i as f32 / 100.0;
+                [(i, pad(1.0, t, 0.0)), (100 + i, pad(t, 1.0, 0.1))]
+            })
+            .collect();
+        rows.push((999, pad(6.0, 7.0, 0.0)));
+        rows
+    }
+
+    fn metric_query() -> Vec<f32> {
+        vec![10.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    }
+
+    /// Writes `metric_rows` into `name`, every other row tagged `alice`.
+    async fn write_metric_rows(shards: &ShardSet, name: &str) {
+        for (id, row) in metric_rows() {
+            let who: &[u8] = if id % 2 == 1 {
+                b"user=alice"
+            } else {
+                b"user=bob"
+            };
+            let set = skeg_vset(
+                &[
+                    Bytes::from(name.to_owned()),
+                    Bytes::from(id.to_string()),
+                    vec_arg(&row),
+                    Bytes::from_static(b"PAYLOAD"),
+                    Bytes::copy_from_slice(who),
+                ],
+                shards,
+                TenantId::ZERO,
+                None,
+            )
+            .await;
+            assert!(matches!(set, Frame::Simple(_)), "{set:?}");
+        }
+    }
+
+    /// The whole reply to a search of `name` for the metric query.
+    async fn metric_search(shards: &ShardSet, name: &str, filtered: bool) -> Frame {
+        let mut search = vec![
+            Bytes::from(name.to_owned()),
+            Bytes::from_static(b"5"),
+            Bytes::from_static(b"0"),
+            vec_arg(&metric_query()),
+        ];
+        if filtered {
+            search.push(Bytes::from_static(b"FILTER"));
+            search.push(Bytes::from_static(b"user = alice"));
+        }
+        skeg_vsearch(&search, shards, TenantId::ZERO).await
+    }
+
+    /// The ids of the five best rows by brute force.
+    fn metric_best(space: Space, filtered: bool) -> Vec<String> {
+        let query = metric_query();
+        let mut all: Vec<(f32, u64)> = metric_rows()
+            .iter()
+            .filter(|(id, _)| !filtered || id % 2 == 1)
+            .map(|(id, row)| (space.similarity(&query, row), *id))
+            .collect();
+        all.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        all[..5].iter().map(|(_, id)| id.to_string()).collect()
+    }
+
+    fn hit_ids(reply: &Frame) -> Vec<String> {
+        let Frame::Array(items) = reply else {
+            panic!("not a list of hits: {reply:?}");
+        };
+        items.iter().step_by(2).map(text).collect()
+    }
+
+    fn flat_form<'a>(name: &'a str, kind: &'a str, metric: &'a str) -> Vec<&'a str> {
+        vec![
+            name,
+            "8",
+            "KIND",
+            kind,
+            "BACKEND",
+            "flat",
+            "PERSISTENCE",
+            "ephemeral",
+            "METRIC",
+            metric,
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_flat_dot_or_l2_index_answers_as_a_disk_index_on_several_shards() {
+        let tenant = TenantId::ZERO;
+        for (space, kind) in [
+            (Space::Dot, "f32"),
+            (Space::Dot, "tq2"),
+            (Space::Dot, "tq4"),
+            (Space::L2, "f32"),
+            (Space::L2, "tq2"),
+            (Space::L2, "tq4"),
+        ] {
+            let what = format!("{} {kind}", space.name());
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), 3).unwrap();
+            let made =
+                skeg_vindex_create(&args(&flat_form("f", kind, space.name())), &shards, tenant)
+                    .await;
+            assert!(matches!(made, Frame::Simple(_)), "{what}: {made:?}");
+            let made = skeg_vindex_create(
+                &args(&["d", "8", "BACKEND", "disk", "METRIC", space.name()]),
+                &shards,
+                tenant,
+            )
+            .await;
+            assert!(matches!(made, Frame::Simple(_)), "{made:?}");
+            write_metric_rows(&shards, "f").await;
+            write_metric_rows(&shards, "d").await;
+
+            let info = info_map(&skeg_vindex_info(b"f", &shards, tenant).await);
+            assert_eq!(text(&info["metric"]), space.name(), "{what}");
+            assert_eq!(info["graph"], Frame::Null, "{what}");
+            assert_eq!(info["graph_space"], Frame::Null, "{what}");
+
+            let check = async |when: &str| {
+                for filtered in [false, true] {
+                    let got = metric_search(&shards, "f", filtered).await;
+                    assert_eq!(
+                        hit_ids(&got),
+                        metric_best(space, filtered),
+                        "{what}, {when}, filtered {filtered}"
+                    );
+                    let disk = metric_search(&shards, "d", filtered).await;
+                    assert_eq!(got, disk, "{what}, {when}, filtered {filtered}");
+                }
+            };
+            check("written").await;
+
+            let again = async |metric: &str| {
+                let mut form = flat_form("f", kind, metric);
+                form.push("IFNOTEXISTS");
+                skeg_vindex_create(&args(&form), &shards, tenant).await
+            };
+            let same = again(space.name()).await;
+            assert!(matches!(same, Frame::Simple(_)), "{what}: {same:?}");
+            let other = if space == Space::Dot { "l2" } else { "dot" };
+            for metric in ["cosine", other] {
+                let Frame::Error(e) = again(metric).await else {
+                    panic!("{what}: {metric} was taken for the same index");
+                };
+                assert!(e.contains("different metric"), "{what}: {e}");
+            }
+
+            for change in [&["f", "METRIC", "cosine"][..], &["f", "L", "9"]] {
+                let Frame::Error(e) = skeg_vindex_alter(&args(change), &shards, tenant).await
+                else {
+                    panic!("{what}: ALTER {change:?} of a flat index was taken");
+                };
+                assert!(e.contains("disk index"), "{what}: {e}");
+            }
+
+            // A routed index asks every shard: the router ranks them by angle.
+            let scoped = scope_vindex_or_reject(tenant, "f").unwrap();
+            shards.reshard(&scoped, 0.25, 15, 0).await.unwrap();
+            let probed: Vec<String> = shards
+                .vsearch_with_probe(&scoped, metric_query(), 5, 0, 0, false, None, 1)
+                .await
+                .unwrap()
+                .hits
+                .iter()
+                .map(|h| h.0.to_string())
+                .collect();
+            assert_eq!(probed, metric_best(space, false), "{what}: probed");
+            for filtered in [false, true] {
+                let got = metric_search(&shards, "f", filtered).await;
+                assert_eq!(
+                    hit_ids(&got),
+                    metric_best(space, filtered),
+                    "{what}: resharded"
+                );
+            }
+            shards.overlap(&scoped, 1.0, 0).await.unwrap();
+            for filtered in [false, true] {
+                let got = metric_search(&shards, "f", filtered).await;
+                assert_eq!(
+                    hit_ids(&got),
+                    metric_best(space, filtered),
+                    "{what}: overlapped"
+                );
+            }
+            let info = info_map(&skeg_vindex_info(b"f", &shards, tenant).await);
+            assert_eq!(text(&info["metric"]), space.name(), "{what}: resharded");
+            shards.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flat_dot_or_l2_index_refuses_codes_that_drop_the_length() {
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        let tenant = TenantId::ZERO;
+        for metric in ["dot", "l2"] {
+            for kind in ["int8", "tq1", "binary"] {
+                let form = flat_form("f", kind, metric);
+                let Frame::Error(e) = skeg_vindex_create(&args(&form), &shards, tenant).await
+                else {
+                    panic!("{metric} {kind} was taken");
+                };
+                assert!(e.contains("served: f32, tq2, tq4"), "{metric} {kind}: {e}");
+                assert!(shards.vindex_info_scoped("f").await.unwrap().is_none());
+                // The in-process door refuses it too.
+                let space = Space::from_name(metric).unwrap();
+                let code = QuantKind::from_wire(parse_kind_arg(&args(&[kind])[0]).unwrap());
+                let refused = shards
+                    .vindex_create_scoped_flat(
+                        "f",
+                        8,
+                        code.unwrap().to_wire().unwrap(),
+                        Persistence::Ephemeral,
+                        space,
+                    )
+                    .await;
+                assert!(refused.is_err(), "{metric} {kind}: {refused:?}");
+                assert!(shards.vindex_info_scoped("f").await.unwrap().is_none());
+            }
+        }
+        // A durable one would come back from a restart as a disk index.
+        let kind = QuantKind::F32.to_wire().unwrap();
+        let refused = shards
+            .vindex_create_scoped_flat("f", 8, kind, Persistence::Durable, Space::Dot)
+            .await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(shards.vindex_info_scoped("f").await.unwrap().is_none());
+        shards.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_flat_index_takes_its_metric_from_the_index_defaults_or_a_template() {
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        let defaults: serde_json::Value =
+            serde_json::from_str(r#"{"space":{"type":"dot"}}"#).unwrap();
+        let templates: serde_json::Value =
+            serde_json::from_str(r#"{"near":{"space":{"type":"l2"}}}"#).unwrap();
+        let d =
+            skeg_config::schema::index_settings(Some(&defaults), None, "index_defaults").unwrap();
+        let t = skeg_config::schema::templates(Some(&templates), &d).unwrap();
+        shards.set_index_settings(
+            crate::index_settings::IndexSettings::from_checked(&d, &t).unwrap(),
+        );
+        let tenant = TenantId::ZERO;
+        for (name, extra, want) in [
+            ("a", &[][..], "dot"),
+            ("b", &["TEMPLATE", "near"][..], "l2"),
+            ("c", &["METRIC", "cosine"][..], "cosine"),
+        ] {
+            let mut form = vec![name, "8", "BACKEND", "flat", "PERSISTENCE", "ephemeral"];
+            form.extend_from_slice(extra);
+            let made = skeg_vindex_create(&args(&form), &shards, tenant).await;
+            assert!(matches!(made, Frame::Simple(_)), "{name}: {made:?}");
+            let info = info_map(&skeg_vindex_info(name.as_bytes(), &shards, tenant).await);
+            assert_eq!(text(&info["metric"]), want, "{name}");
+            assert_eq!(info["graph"], Frame::Null, "{name}");
+            form.push("IFNOTEXISTS");
+            let again = skeg_vindex_create(&args(&form), &shards, tenant).await;
+            assert!(matches!(again, Frame::Simple(_)), "{name}: {again:?}");
+        }
+        shards.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn vindex_alter_changes_what_it_names_and_info_reports_it() {
         let dir = TempDir::new().unwrap();
@@ -7787,20 +8068,6 @@ mod tests {
                 "twice",
             ),
             (
-                "METRIC dot on a flat index",
-                vec![
-                    "docs",
-                    "4",
-                    "BACKEND",
-                    "flat",
-                    "PERSISTENCE",
-                    "ephemeral",
-                    "METRIC",
-                    "dot",
-                ],
-                "BACKEND disk",
-            ),
-            (
                 "METRIC dot with a code dot is not served on",
                 vec![
                     "docs", "8", "KIND", "int8", "BACKEND", "disk", "METRIC", "dot",
@@ -7813,20 +8080,6 @@ mod tests {
                     "docs", "8", "KIND", "tq1", "BACKEND", "disk", "METRIC", "l2",
                 ],
                 "under an l2 graph",
-            ),
-            (
-                "METRIC l2 on a flat index",
-                vec![
-                    "docs",
-                    "4",
-                    "BACKEND",
-                    "flat",
-                    "PERSISTENCE",
-                    "ephemeral",
-                    "METRIC",
-                    "l2",
-                ],
-                "BACKEND disk",
             ),
             (
                 "a metric this build does not serve",
