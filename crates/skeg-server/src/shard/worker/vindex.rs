@@ -429,17 +429,20 @@ pub(in crate::shard) async fn on_vindex_create(
                     }
                 }
             } else {
+                let space = contract.map_or_else(skeg_vector::Space::default, |c| c.space);
+                let mut vindex = Vindex::new_at(
+                    VectorBackend::Flat(Box::new(FlatIndex::with_space(dim, kind, space))),
+                    kind.to_wire()
+                        .expect("accepted flat kind has a wire encoding"),
+                    generation,
+                    Arc::clone(memory),
+                )
+                .with_persistence(persistence)
+                .with_catalog_memory(entry);
+                vindex.contract = contract;
                 e.insert(Arc::new(crate::shard::index_lock::IndexLock::new(
                     &created_name,
-                    Vindex::new_at(
-                        VectorBackend::Flat(Box::new(FlatIndex::new(dim, kind))),
-                        kind.to_wire()
-                            .expect("accepted flat kind has a wire encoding"),
-                        generation,
-                        Arc::clone(memory),
-                    )
-                    .with_persistence(persistence)
-                    .with_catalog_memory(entry),
+                    vindex,
                 )));
                 Ok(false)
             }

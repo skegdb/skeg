@@ -3158,8 +3158,8 @@ enum DropCredit {
 }
 
 impl VindexInfoRow {
-    /// The space results are scored in. A flat index has no contract and
-    /// scans in the default space.
+    /// The space results are scored in; the default where no contract says
+    /// otherwise.
     #[must_use]
     pub fn metric(&self) -> skeg_vector::Space {
         self.contract
@@ -3169,7 +3169,9 @@ impl VindexInfoRow {
     /// The graph and the space it is built in; `None` for a flat index.
     #[must_use]
     pub fn graph(&self) -> Option<(skeg_vector::contract::GraphKind, skeg_vector::Space)> {
-        self.contract.map(|c| (c.graph.kind, c.graph.space))
+        self.contract
+            .filter(|_| self.backend == 1)
+            .map(|c| (c.graph.kind, c.graph.space))
     }
 }
 
