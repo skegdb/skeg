@@ -418,7 +418,7 @@ pub fn validate_process(value: &Value) -> Result<Map<String, Value>, String> {
     Ok(effective)
 }
 
-const SPACES: &[&str] = &["cosine", "dot"];
+const SPACES: &[&str] = &["cosine", "dot", "l2"];
 
 const COMPONENTS: &[(&str, &str, &str)] = &[
     ("space", "cosine", r#"{"type":"cosine@1"}"#),

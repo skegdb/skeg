@@ -368,6 +368,46 @@ mod dot {
         }
     }
 
+    /// A row not yet folded and one read from a segment are scored by the
+    /// same Euclidean distance, summed here apart from the engine.
+    #[test]
+    fn l2_scores_the_delta_and_the_segments_alike() {
+        let code = QuantKind::TurboQuant { bits: 2 };
+        let l2 = IndexContract::with_defaults(Space::L2, GraphKind::Vamana, Space::Cosine, code, L);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut idx = folded_with(tmp.path(), &l2, row);
+        for id in N..N + 40 {
+            idx.insert(id, &row(id)).unwrap();
+        }
+        let want = |q: &[f32], id: u64| {
+            let sum: f64 = q
+                .iter()
+                .zip(row(id))
+                .map(|(x, y)| (f64::from(*x) - f64::from(y)).powi(2))
+                .sum();
+            -(sum.sqrt() as f32)
+        };
+        for id in [3, N + 3] {
+            let q = row(id);
+            let hits = idx.search(&q, 10).unwrap();
+            assert_eq!(hits[0], (id, 0.0));
+            for &(hit, score) in &hits {
+                assert!(
+                    (score - want(&q, hit)).abs() <= 1e-5 * score.abs(),
+                    "row {hit}"
+                );
+            }
+        }
+        // The same row, read from the delta and then from a segment.
+        let q = row(5);
+        let in_delta = idx.search(&row(N + 3), 1).unwrap();
+        let job = idx.consolidate_begin().unwrap().expect("rows to fold");
+        let built = job.build(tmp.path()).unwrap();
+        idx.consolidate_finish(built).unwrap().expect_clean();
+        assert_eq!(idx.search(&row(N + 3), 1).unwrap(), in_delta);
+        assert_eq!(idx.search(&q, 1).unwrap()[0], (5, 0.0));
+    }
+
     /// Dot over a cosine graph: the files are a cosine index's, codes and
     /// graph alike, and only the exact scores are inner products. So an index
     /// written as cosine serves dot under the mixed contract as it stands,
