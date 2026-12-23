@@ -56,6 +56,7 @@ impl CodeBacking {
     }
 }
 
+use crate::space::Space;
 use crate::turboquant::{FastRotation, lm_boundaries_n01, lm_centroids_n01, tq1_adc_swar};
 
 /// Largest dense-vector dimension accepted by the engine.
@@ -377,6 +378,9 @@ pub enum QueryCode {
         /// The unit query's component along a split tier's axis, which each
         /// row's own component multiplies; zero for the other tiers.
         along: f32,
+        /// The query's length, which an L2 split tier weighs against each
+        /// row's; zero for the other tiers.
+        norm: f32,
     },
     /// `TurboQuant` 1-bit symmetric query: the rotated unit query reduced to its
     /// sign bits (`dim.div_ceil(8)` bytes, same LSB-first packing as the stored
@@ -779,9 +783,10 @@ pub struct Tq1Aniso {
     /// centering on the RAW distribution, where the mean is meaningful - unlike
     /// the post-rotation shift). Decoupled from `shift/inv_scale`.
     center: Vec<f32>,
-    /// The dot space's split of a tier: `Some` when the codes hold each row
-    /// without its component along one axis.
-    split: Option<AxisSplit>,
+    /// The dot and L2 spaces' split of a tier: `Some` when the codes hold each
+    /// row without its component along one axis.
+    // Boxed: most tiers have none, and it would set the size of them all.
+    split: Option<Box<AxisSplit>>,
 }
 
 /// Rows split along the direction of their mean: the codes hold what is
@@ -794,6 +799,8 @@ struct AxisSplit {
     axis: Vec<f32>,
     /// Each row's inner product with `axis`.
     along: Vec<f32>,
+    /// Half of each row's squared norm, for L2; empty for dot.
+    half_norm2: Vec<f32>,
 }
 
 impl AxisSplit {
@@ -811,13 +818,16 @@ impl AxisSplit {
 impl Tq1Aniso {
     /// Field access for the tier cache: these three vectors are the only
     /// data-dependent part of the aniso state.
-    /// A split tier has no shift and no center: its per-row components and
-    /// its axis take their places in the cache.
+    /// A split tier has no shift, center or scale compensation: its per-row
+    /// components, its axis and, for L2, its half squared norms take their
+    /// places in the cache.
     pub(crate) fn shift_slice(&self) -> &[f32] {
         self.split.as_ref().map_or(&self.shift, |s| &s.along)
     }
     pub(crate) fn inv_scale_slice(&self) -> &[f32] {
-        &self.inv_scale
+        self.split
+            .as_ref()
+            .map_or(&self.inv_scale, |s| &s.half_norm2)
     }
     pub(crate) fn center_slice(&self) -> &[f32] {
         self.split.as_ref().map_or(&self.center, |s| &s.axis)
@@ -843,7 +853,7 @@ impl Tq1Aniso {
         let split = self
             .split
             .as_ref()
-            .map_or(0, |s| s.axis.len() + s.along.len());
+            .map_or(0, |s| s.axis.len() + s.along.len() + s.half_norm2.len());
         (self.shift.len() + self.inv_scale.len() + self.center.len() + split) * 4
     }
 }
@@ -1400,11 +1410,13 @@ impl QuantizedVectors {
         Self::build_turboquant_streaming_from(n, dim, bits, Tq1Aniso::default(), for_each_row)
     }
 
-    /// A 2- or 4-bit `TurboQuant` tier for the dot space. The rows are read
+    /// A 2- or 4-bit `TurboQuant` tier for the dot or L2 space. The rows are read
     /// twice: for the direction of their mean, then to keep each row's exact
-    /// component along it and encode the rest. The proxy estimates the unit
-    /// query times the whole row, at any norm. Costs four bytes a row over a
-    /// plain tier.
+    /// component along it and encode the rest. For dot the proxy estimates the
+    /// unit query times the whole row, at any norm; for L2 it estimates
+    /// `q.x - |x|^2 / 2`, which orders rows by distance. Costs four bytes a row
+    /// over a plain tier, eight for L2, which also keeps each row's exact
+    /// half squared norm.
     ///
     /// # Errors
     /// The row source's error.
@@ -1416,6 +1428,7 @@ impl QuantizedVectors {
         n: usize,
         dim: usize,
         bits: u8,
+        space: Space,
         mut for_each_row: impl FnMut(&mut dyn FnMut(&[f32])) -> std::io::Result<()>,
     ) -> std::io::Result<Self> {
         assert!(matches!(bits, 2 | 4), "a split code is 2- or 4-bit");
@@ -1432,43 +1445,57 @@ impl QuantizedVectors {
         } else {
             vec![0.0; dim]
         };
+        let l2 = space == Space::L2;
         let mut along = Vec::with_capacity(n);
+        let mut half_norm2 = Vec::with_capacity(if l2 { n } else { 0 });
         let seed = Tq1Aniso {
-            split: Some(AxisSplit {
+            split: Some(Box::new(AxisSplit {
                 axis: axis.clone(),
                 along: Vec::new(),
-            }),
+                half_norm2: Vec::new(),
+            })),
             ..Tq1Aniso::default()
         };
         let mut set = Self::build_turboquant_streaming_from(n, dim, bits, seed, |emit| {
             for_each_row(&mut |row| {
                 along.push(skeg_simd::dot_f32(row, &axis));
+                if l2 {
+                    let sum: f64 = row.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+                    #[allow(clippy::cast_possible_truncation)]
+                    half_norm2.push((0.5 * sum) as f32);
+                }
                 emit(row);
             })
         })?;
         if let QuantRepr::TurboQuant { aniso, .. } = &mut set.repr {
-            aniso.split = Some(AxisSplit { axis, along });
+            aniso.split = Some(Box::new(AxisSplit {
+                axis,
+                along,
+                half_norm2,
+            }));
         }
         Ok(set)
     }
 
-    /// Read a restored cache as the split tier the dot space builds. `None`
-    /// if it does not hold an axis and one component per row: the caller
-    /// rebuilds from the vectors.
+    /// Read a restored cache as the split tier `space` builds. `None` if it
+    /// does not hold an axis, one component per row and, for L2 only, one
+    /// half squared norm per row: the caller rebuilds from the vectors.
     #[must_use]
-    pub fn into_split(mut self) -> Option<Self> {
+    pub fn into_split(mut self, space: Space) -> Option<Self> {
         let (n, dim) = (self.n, self.dim);
         let QuantRepr::TurboQuant { aniso, .. } = &mut self.repr else {
             return None;
         };
         let plain = std::mem::take(aniso);
-        if plain.center.len() != dim || plain.shift.len() != n || !plain.inv_scale.is_empty() {
+        let norms = if space == Space::L2 { n } else { 0 };
+        if plain.center.len() != dim || plain.shift.len() != n || plain.inv_scale.len() != norms {
             return None;
         }
-        aniso.split = Some(AxisSplit {
+        aniso.split = Some(Box::new(AxisSplit {
             axis: plain.center,
             along: plain.shift,
-        });
+            half_norm2: plain.inv_scale,
+        }));
         Some(self)
     }
 
@@ -2088,7 +2115,15 @@ impl QuantizedVectors {
             } => {
                 let mut unit = vec![0.0f32; self.dim];
                 let mut along = 0.0f32;
+                let mut norm = 0.0f32;
                 if let Some(split) = &aniso.split {
+                    if !split.half_norm2.is_empty() {
+                        let sum: f64 = query.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+                        #[allow(clippy::cast_possible_truncation)]
+                        {
+                            norm = sum.sqrt() as f32;
+                        }
+                    }
                     let mut whole = vec![0.0f32; self.dim];
                     normalize_into(query, &mut whole);
                     along = split.take(&whole, &mut unit);
@@ -2166,6 +2201,7 @@ impl QuantizedVectors {
                             qm,
                             q_i8,
                             along,
+                            norm,
                         }
                     }
                     Tq1ProxyMode::BitPlane => {
@@ -2256,6 +2292,7 @@ impl QuantizedVectors {
                     qm,
                     q_i8,
                     along,
+                    norm,
                 },
             ) => {
                 // Asymmetric inner product: for each coord, multiply the
@@ -2306,7 +2343,12 @@ impl QuantizedVectors {
                 // legacy path is unchanged); E_hat = acc - qm.
                 let ip = scales[row] * (acc - qm);
                 if let Some(split) = &aniso.split {
-                    return order_key(ip + along * split.along[row]);
+                    // The unit query times the row.
+                    let unit = ip + along * split.along[row];
+                    return order_key(match split.half_norm2.get(row) {
+                        Some(half) => norm * unit - half,
+                        None => unit,
+                    });
                 }
                 // Greater inner product = closer, clamped to the range the
                 // i32 contract holds: see `TQ_PROXY_CLAMP`.
@@ -2670,7 +2712,8 @@ mod tests {
         for bits in [2u8, 4] {
             let whole = QuantizedVectors::build_turboquant_streaming(n, dim, bits, rows).unwrap();
             let split =
-                QuantizedVectors::build_turboquant_split_streaming(n, dim, bits, rows).unwrap();
+                QuantizedVectors::build_turboquant_split_streaming(n, dim, bits, Space::Dot, rows)
+                    .unwrap();
             let (w, r) = (
                 proxy_recall(&whole, &data, &queries, dim),
                 proxy_recall(&split, &data, &queries, dim),
@@ -2684,7 +2727,7 @@ mod tests {
             let back =
                 QuantizedVectors::from_tier_payload(&split.tier_payload().unwrap(), dim, bits, n)
                     .unwrap()
-                    .into_split()
+                    .into_split(Space::Dot)
                     .unwrap();
             let code = split.quantize_query(&queries[..dim]);
             let code_back = back.quantize_query(&queries[..dim]);
@@ -2701,11 +2744,12 @@ mod tests {
         let (n, dim) = (500, 128);
         for scale in [1e-3f32, 1.0, 1e3] {
             let data: Vec<f32> = cone(n, dim, 7).iter().map(|x| x * scale).collect();
-            let q = QuantizedVectors::build_turboquant_split_streaming(n, dim, 4, |emit| {
-                data.chunks_exact(dim).for_each(&mut *emit);
-                Ok(())
-            })
-            .unwrap();
+            let q =
+                QuantizedVectors::build_turboquant_split_streaming(n, dim, 4, Space::Dot, |emit| {
+                    data.chunks_exact(dim).for_each(&mut *emit);
+                    Ok(())
+                })
+                .unwrap();
             for sign in [1.0f32, -1.0] {
                 let query: Vec<f32> = data[..dim].iter().map(|x| x * sign).collect();
                 let norm = query.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -2718,6 +2762,108 @@ mod tests {
                         "scale {scale} sign {sign} row {row}: {got}, exact {exact}"
                     );
                 }
+            }
+        }
+    }
+
+    /// Rows with norms spread over 25 times, in no shared direction.
+    fn uneven(n: usize, dim: usize, seed: u64) -> Vec<f32> {
+        let mut st = seed | 1;
+        let mut data = vec![0.0f32; n * dim];
+        for (i, row) in data.chunks_exact_mut(dim).enumerate() {
+            for x in row.iter_mut() {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                *x = (st >> 40) as f32 / (1u64 << 24) as f32 - 0.5;
+            }
+            let norm = row.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let len = 0.2 * 25.0f32.powf((i * 7919 % 101) as f32 / 100.0);
+            row.iter_mut().for_each(|x| *x *= len / norm);
+        }
+        data
+    }
+
+    fn l2_split(data: &[f32], dim: usize, bits: u8) -> QuantizedVectors {
+        QuantizedVectors::build_turboquant_split_streaming(
+            data.len() / dim,
+            dim,
+            bits,
+            Space::L2,
+            |emit| {
+                data.chunks_exact(dim).for_each(&mut *emit);
+                Ok(())
+            },
+        )
+        .unwrap()
+    }
+
+    /// The query's length decides how much a row's own length costs, so the
+    /// same direction at another length has another nearest rows.
+    #[test]
+    fn an_l2_split_code_ranks_by_distance_at_any_query_norm() {
+        let (n, dim) = (1000, 128);
+        let data = uneven(n, dim, 5);
+        let queries = uneven(20, dim, 6);
+        let nearest = |q: &[f32]| {
+            let mut ids: Vec<usize> = (0..n).collect();
+            let d = |r: usize| Space::L2.distance(q, &data[r * dim..(r + 1) * dim]);
+            ids.sort_by(|&a, &b| d(a).total_cmp(&d(b)));
+            ids.truncate(10);
+            ids
+        };
+        for bits in [2u8, 4] {
+            let built = l2_split(&data, dim, bits);
+            let cached = built.tier_payload().unwrap();
+            let back = QuantizedVectors::from_tier_payload(&cached, dim, bits, n)
+                .unwrap()
+                .into_split(Space::L2)
+                .unwrap();
+            let mut differ = 0;
+            for scale in [0.1f32, 1.0, 10.0] {
+                let mut hit = 0;
+                for q in queries.chunks_exact(dim) {
+                    let unit = q.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    let q: Vec<f32> = q.iter().map(|x| x / unit * scale).collect();
+                    let code = built.quantize_query(&q);
+                    let again = back.quantize_query(&q);
+                    let mut ids: Vec<usize> = (0..n).collect();
+                    ids.sort_by_key(|&r| std::cmp::Reverse(built.proxy(r, &code)));
+                    assert!(
+                        ids.iter()
+                            .all(|&r| built.proxy(r, &code) == back.proxy(r, &again))
+                    );
+                    let want = nearest(&q);
+                    hit += want.iter().filter(|r| ids[..50].contains(r)).count();
+                    let ten: Vec<f32> = q.iter().map(|x| x * 100.0).collect();
+                    differ += usize::from(scale < 1.0 && nearest(&ten) != want);
+                }
+                assert!(hit >= 180, "tq{bits} query norm {scale}: {hit} of 200");
+            }
+            assert!(differ > 0, "the query's length changes nothing here");
+        }
+    }
+
+    /// The estimate is `q.x - |x|^2 / 2`, the part of `-||q - x||^2 / 2` that
+    /// depends on the row.
+    #[test]
+    fn an_l2_split_estimate_is_the_distance_less_the_querys_square() {
+        let (n, dim) = (300, 128);
+        let data = uneven(n, dim, 9);
+        let q = l2_split(&data, dim, 4);
+        for scale in [0.1f32, 1.0, 10.0] {
+            let query: Vec<f32> = uneven(1, dim, 10).iter().map(|x| x * 5.0 * scale).collect();
+            let norm = query.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let code = q.quantize_query(&query);
+            for (row, v) in data.chunks_exact(dim).enumerate() {
+                let ip: f32 = query.iter().zip(v).map(|(a, b)| a * b).sum();
+                let len2: f32 = v.iter().map(|x| x * x).sum();
+                let got = from_order_key(q.proxy(row, &code));
+                assert!(
+                    (got - (ip - 0.5 * len2)).abs() <= 0.1 * norm * len2.sqrt(),
+                    "scale {scale} row {row}: {got}, exact {}",
+                    ip - 0.5 * len2
+                );
             }
         }
     }
@@ -2736,20 +2882,28 @@ mod tests {
             QuantizedVectors::from_tier_payload(&q.tier_payload().unwrap(), dim, 2, n).unwrap()
         };
         let plain = QuantizedVectors::build_turboquant_streaming(n, dim, 2, rows).unwrap();
-        assert!(restore(&plain).into_split().is_none());
-        let split = QuantizedVectors::build_turboquant_split_streaming(n, dim, 2, rows).unwrap();
-        assert!(restore(&split).into_split().is_some());
+        assert!(restore(&plain).into_split(Space::Dot).is_none());
+        let split = QuantizedVectors::build_turboquant_split_streaming(n, dim, 2, Space::Dot, rows)
+            .unwrap();
+        assert!(restore(&split).into_split(Space::Dot).is_some());
+        // A cache of one space is short, or long, a number a row for the other.
+        assert!(restore(&split).into_split(Space::L2).is_none());
+        assert!(restore(&plain).into_split(Space::L2).is_none());
+        let l2 = l2_split(&data, dim, 2);
+        assert!(restore(&l2).into_split(Space::L2).is_some());
+        assert!(restore(&l2).into_split(Space::Dot).is_none());
         for cut in [
             |s: &mut AxisSplit| s.along.truncate(1),
             |s: &mut AxisSplit| s.axis.truncate(1),
         ] {
             let mut short =
-                QuantizedVectors::build_turboquant_split_streaming(n, dim, 2, rows).unwrap();
+                QuantizedVectors::build_turboquant_split_streaming(n, dim, 2, Space::Dot, rows)
+                    .unwrap();
             let QuantRepr::TurboQuant { aniso, .. } = &mut short.repr else {
                 unreachable!()
             };
             cut(aniso.split.as_mut().unwrap());
-            assert!(restore(&short).into_split().is_none());
+            assert!(restore(&short).into_split(Space::Dot).is_none());
         }
     }
 
@@ -2764,11 +2918,12 @@ mod tests {
             .copied()
             .chain(half.iter().map(|x| -x))
             .collect();
-        let q = QuantizedVectors::build_turboquant_split_streaming(40, dim, 4, |emit| {
-            data.chunks_exact(dim).for_each(&mut *emit);
-            Ok(())
-        })
-        .unwrap();
+        let q =
+            QuantizedVectors::build_turboquant_split_streaming(40, dim, 4, Space::Dot, |emit| {
+                data.chunks_exact(dim).for_each(&mut *emit);
+                Ok(())
+            })
+            .unwrap();
         let query = &data[..dim];
         let code = q.quantize_query(query);
         let best = (0..40).max_by_key(|&r| q.proxy(r, &code)).unwrap();

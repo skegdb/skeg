@@ -669,6 +669,7 @@ async fn an_open_undoes_a_recorded_alter_wherever_it_stopped() {
         mixed(),
         contract_of(Space::Dot, TQ2),
         contract_of(Space::Cosine, TQ4),
+        contract_of(Space::L2, TQ2),
     ] {
         an_open_undoes_a_recorded_alter_to(new).await;
     }
@@ -745,6 +746,11 @@ async fn an_alter_that_needs_codes_serves_at_once_and_a_fold_builds_the_edges() 
             (Space::Cosine, TQ4, true),
             (Space::Cosine, QuantKind::Int8, false),
             (Space::Dot, TQ2, true),
+            (Space::L2, TQ2, true),
+            (Space::Dot, TQ2, true),
+            (Space::L2, TQ4, true),
+            (Space::L2, TQ2, false),
+            (Space::Cosine, TQ2, true),
         ] {
             let when = format!("{shards} shards, {space:?} {code:?}");
             let want = contract_of(space, code);

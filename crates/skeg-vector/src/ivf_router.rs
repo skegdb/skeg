@@ -692,10 +692,16 @@ mod tests {
 
     /// Rows whose norms vary widely, as a dot index stores them. Assigned by
     /// inner product they would all fall to the longest centroid, and one
-    /// cell routes nothing: rows are grouped by distance, cells ranked by
-    /// inner product.
+    /// cell routes nothing: rows are grouped by distance, and cells ranked by
+    /// the space's own score.
     #[test]
-    fn a_dot_router_spreads_rows_of_uneven_norms_over_its_cells() {
+    fn a_router_spreads_rows_of_uneven_norms_over_its_cells() {
+        for space in [Space::Dot, Space::L2] {
+            spreads_rows_of_uneven_norms(space);
+        }
+    }
+
+    fn spreads_rows_of_uneven_norms(space: Space) {
         let (n, dim, n_cells) = (2000u32, 16, 32);
         let mut st = 0x1234_5678_9ABC_DEF1u64;
         let mut next = || {
@@ -710,11 +716,14 @@ mod tests {
                 (0..dim).map(|_| (next() + 0.5) * scale).collect::<Vec<_>>()
             })
             .collect();
-        let ivf = IvfRouter::build(&data, n, dim, n_cells, 4, Space::Dot);
+        let ivf = IvfRouter::build(&data, n, dim, n_cells, 4, space);
         let mut sizes = vec![0usize; n_cells];
         ivf.cell_of.iter().for_each(|&c| sizes[c as usize] += 1);
         let biggest = *sizes.iter().max().unwrap();
-        assert!(biggest <= n as usize / 4, "one cell holds {biggest} of {n}");
+        assert!(
+            biggest <= n as usize / 4,
+            "{space:?}: one cell holds {biggest} of {n}"
+        );
 
         let s: Vec<u64> = (0..u64::from(n)).collect();
         let row = |r: usize| &data[r * dim..(r + 1) * dim];
@@ -722,8 +731,8 @@ mod tests {
         for q in (0..40).map(|i| row(i * 37)) {
             let mut exact: Vec<usize> = (0..n as usize).collect();
             exact.sort_by(|&a, &b| {
-                let ip = |r| Space::Dot.similarity(q, row(r));
-                ip(b).total_cmp(&ip(a))
+                let score = |r| space.similarity(q, row(r));
+                score(b).total_cmp(&score(a))
             });
             let short = ivf.probe(q, &s, n as usize / 5);
             hit += exact[..10]
@@ -731,7 +740,10 @@ mod tests {
                 .filter(|&&r| short.contains(&(r as u64)))
                 .count();
         }
-        assert!(hit >= 360, "{hit} of 400 best rows in a fifth of the index");
+        assert!(
+            hit >= 360,
+            "{space:?}: {hit} of 400 best rows in a fifth of the index"
+        );
     }
 
     /// The same vectors give the same router, byte for byte, whatever the

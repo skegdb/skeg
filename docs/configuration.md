@@ -182,9 +182,9 @@ file later does not change indexes that already exist. This build refuses a
 `cache` setting.
 
 `space` is `cosine`, `dot` or `l2`. `graph.space` is the space the graph is
-built in; without it the graph follows the index's metric, and `l2` needs
-`cosine` there. It goes with the `space` it was written for: a template that
-sets `space`, or a create that names `METRIC`, does not inherit it.
+built in; without it the graph follows the index's metric. It goes with the
+`space` it was written for: a template that sets `space`, or a create that
+names `METRIC`, does not inherit it.
 
 ```yaml
 version: 1
