@@ -58,7 +58,7 @@ name = "vamana"
 harness = false
 
 [[bench]]
-name = "dot_gates"
+name = "metric_gates"
 harness = false
 
 [[bench]]

@@ -2,19 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #![allow(clippy::cast_precision_loss)]
-//! The dot gates, measured on a disk index.
+//! The dot and L2 gates, measured on a disk index.
 //!
-//! Builds one index under `METRIC dot` and one under `METRIC cosine` on the
+//! `SKEG_METRIC` picks `dot` (default) or `l2`.
+//! Builds one index under that metric and one under `METRIC cosine` on the
 //! same rows (`SKEG_CORPUS`, the first `SKEG_BENCH_N`, default 50000), folds
 //! each into its base, and runs `SKEG_NQ` queries (default 200) from
 //! `SKEG_QUERY`, or from the last corpus rows without it. It prints:
 //!
-//! - G2: recall@10 of the dot index against the exact inner-product top-10,
+//! - G2: recall@10 of the index against its metric's exact top-10,
 //!   at the index's default `L` and rerank budget;
 //! - G3: the same with every walked candidate reranked, so a gap between the
 //!   two says how much of the loss is in the walk;
-//! - p50 of one search on each index, the dot one over the cosine one;
-//! - the cosine index moved to dot: how long its codes take, its recall and
+//! - p50 of one search on each index, the metric one over the cosine one;
+//! - the cosine index moved to the metric: how long its codes take, its recall and
 //!   p50 over the cosine graph, then again once a fold has built the graph.
 //!
 //! `SKEG_KIND` picks the code: `tq2` (default) or `tq4`. `SKEG_SHARDS`
@@ -170,6 +171,12 @@ fn main() {
         Ok("tq4") => QuantKind::TurboQuant { bits: 4 },
         _ => QuantKind::TurboQuant { bits: 2 },
     };
+    let space = match std::env::var("SKEG_METRIC").as_deref() {
+        Ok("l2") => Space::L2,
+        Ok("dot") | Err(_) => Space::Dot,
+        other => panic!("SKEG_METRIC: dot or l2, not {other:?}"),
+    };
+    let name = space.name();
     let (data, total, dim) = load_npy(&corpus_path);
     let (corpus, queries) = match std::env::var("SKEG_QUERY") {
         Ok(qp) => {
@@ -191,25 +198,25 @@ fn main() {
             let mut s: Vec<(f32, u64)> = corpus
                 .iter()
                 .enumerate()
-                .map(|(i, v)| (Space::Dot.similarity(q, v), i as u64))
+                .map(|(i, v)| (space.similarity(q, v), i as u64))
                 .collect();
             s.sort_by(|a, b| b.0.total_cmp(&a.0));
             s[..K].iter().map(|x| x.1).collect()
         })
         .collect();
 
-    let dot = IndexContract::with_defaults(Space::Dot, GraphKind::Vamana, Space::Dot, code, l());
-    let mut wide = dot;
+    let metric = IndexContract::with_defaults(space, GraphKind::Vamana, space, code, l());
+    let mut wide = metric;
     wide.rerank.mult = u32::MAX / K as u32;
     let cosine = IndexContract::legacy_cosine(code, l());
 
     let tmp = tempfile::TempDir::new().unwrap();
     let t = Instant::now();
-    let mut idx = build(&tmp.path().join("dot"), &corpus, &dot, shards);
+    let mut idx = build(&tmp.path().join(name), &corpus, &metric, shards);
     let build_s = t.elapsed().as_secs_f32();
     let g2 = recall(&idx, &queries, &truth);
-    let p50_dot = p50_us(&idx, &queries);
-    let prof_dot = profile(&idx[0], &queries);
+    let p50_metric = p50_us(&idx, &queries);
+    let prof_metric = profile(&idx[0], &queries);
     for shard in &mut idx {
         shard.apply_contract(&wide).unwrap();
     }
@@ -218,19 +225,19 @@ fn main() {
     let mut cos = build(&tmp.path().join("cos"), &corpus, &cosine, shards);
     let p50_cos = p50_us(&cos, &queries);
     println!(
-        "  dot    {prof_dot}\n  cosine {}",
+        "  {name:<6} {prof_metric}\n  cosine {}",
         profile(&cos[0], &queries)
     );
     println!(
-        "{corpus_path} n={} shards={shards} {code:?} build={build_s:.1}s G2 recall@10={g2:.3} G3 all-candidates={g3:.3} (gap {:.3}) p50 dot={p50_dot:.0}us cosine={p50_cos:.0}us ratio={:.2}",
+        "{corpus_path} n={} shards={shards} {code:?} build={build_s:.1}s G2 recall@10={g2:.3} G3 all-candidates={g3:.3} (gap {:.3}) p50 {name}={p50_metric:.0}us cosine={p50_cos:.0}us ratio={:.2}",
         corpus.len(),
         g3 - g2,
-        p50_dot / p50_cos
+        p50_metric / p50_cos
     );
 
     let t = Instant::now();
     for idx in &mut cos {
-        let built = idx.recode_begin(&dot).unwrap().build().unwrap();
+        let built = idx.recode_begin(&metric).unwrap().build().unwrap();
         drop(idx.recode_finish(built).unwrap());
     }
     let codes_s = t.elapsed().as_secs_f32();
@@ -243,7 +250,7 @@ fn main() {
         idx.consolidate_finish(built).unwrap().expect_clean();
     }
     println!(
-        "  cosine moved to dot: codes={codes_s:.2}s recall@10={moved:.3} p50={p50_moved:.0}us; fold={:.1}s recall@10={:.3} p50={:.0}us",
+        "  cosine moved to {name}: codes={codes_s:.2}s recall@10={moved:.3} p50={p50_moved:.0}us; fold={:.1}s recall@10={:.3} p50={:.0}us",
         t.elapsed().as_secs_f32(),
         recall(&cos, &queries, &truth),
         p50_us(&cos, &queries)
