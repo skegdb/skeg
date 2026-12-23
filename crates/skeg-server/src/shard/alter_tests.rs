@@ -263,6 +263,38 @@ async fn each_metric_ranks_and_scores_its_own_way_across_reopens() {
     }
 }
 
+/// Equal rows tie in every space, on whichever shard they are, and ties come
+/// back by id: the walk each search seeds for the next must not show.
+#[tokio::test]
+async fn ties_across_shards_come_back_by_id_in_every_space() {
+    let dir = TempDir::new().unwrap();
+    let s = ShardSet::open(dir.path(), 2).unwrap();
+    s.vindex_create_scoped_with_contract(NAME, DIM as u32, cosine())
+        .await
+        .unwrap();
+    for id in 0..12 {
+        s.vset(NAME, id, row(1), 0, None, None).await.unwrap();
+    }
+    s.vindex_consolidate(NAME).await.unwrap();
+    for space in [Space::Cosine, Space::Dot, Space::L2] {
+        let change = ContractChange {
+            space: Some(space),
+            graph_space: Some(Space::Cosine),
+            ..ContractChange::default()
+        };
+        s.vindex_alter_scoped(NAME, change).await.unwrap();
+        for _ in 0..4 {
+            let found = s
+                .vsearch(NAME, query(), 12, 0, 0, false, None)
+                .await
+                .unwrap();
+            let ids: Vec<u64> = found.hits.iter().map(|h| h.0).collect();
+            assert_eq!(ids, (0..12).collect::<Vec<_>>(), "{space:?}");
+        }
+    }
+    s.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn an_evicted_index_is_altered() {
     let dir = TempDir::new().unwrap();
