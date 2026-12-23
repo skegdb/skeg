@@ -52,13 +52,16 @@ pub mod distance;
 pub use distance::{
     MAX_POPCOUNT_BYTES, cosine_f32, cosine_f32_normed, cosine_f32_normed_scalar, cosine_f32_scalar,
     dot_f32, dot_f32_scalar, dot_int8, dot_int8_scalar, hamming_binary, hamming_binary_scalar,
-    l2_f32, norm_f32, norm_f32_scalar,
+    l2_f32, l2_squared_f32, l2_squared_f32_scalar, norm_f32, norm_f32_scalar,
 };
 #[cfg(target_arch = "x86_64")]
-pub use distance::{cosine_f32_avx2, dot_f32_avx2, dot_int8_avx2, hamming_binary_avx2};
+pub use distance::{
+    cosine_f32_avx2, dot_f32_avx2, dot_int8_avx2, hamming_binary_avx2, l2_squared_f32_avx2,
+};
 #[cfg(target_arch = "aarch64")]
 pub use distance::{
     cosine_f32_neon, dot_f32_neon, dot_int8_neon, dot_int8_sdot, hamming_binary_neon,
+    l2_squared_f32_neon,
 };
 #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 pub use distance::{dot_int8_avx512, hamming_binary_avx512};
