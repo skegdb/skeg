@@ -74,6 +74,20 @@ use skeg_core::partition::KeyPartition;
 /// channel, and as many again in flight to the shards.
 pub(crate) const IN_FLIGHT: usize = 256;
 
+/// Rows a test lets be in flight, so that a heap measured over the writes
+/// does not move with how they interleave.
+#[cfg(test)]
+pub(crate) static TEST_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(IN_FLIGHT);
+
+/// [`IN_FLIGHT`], as a test has it.
+pub(crate) fn rows_in_flight() -> usize {
+    #[cfg(test)]
+    return TEST_IN_FLIGHT.load(Ordering::Acquire);
+    #[cfg(not(test))]
+    IN_FLIGHT
+}
+
 /// The replay's own memory: the sort's charge and each read window.
 pub(crate) const REPLAY: ReplayMemory = ReplayMemory {
     sort: 16 << 20,
@@ -776,7 +790,7 @@ async fn consume(
     if let Some(charged) = charged {
         let _gone = charged.send(());
     }
-    let writes = items.map(write).buffer_unordered(IN_FLIGHT);
+    let writes = items.map(write).buffer_unordered(rows_in_flight());
     let mut writes = std::pin::pin!(writes);
     while let Some(done) = writes.next().await {
         done?;
@@ -941,7 +955,7 @@ pub(crate) async fn write_routed(
     let governor = budget.governor();
     let mut emitting = super::trace::phase("write-routed-emit", Some(&governor));
     let merge = sorter.finish().map_err(spilled)?;
-    let (tx, rx) = tokio::sync::mpsc::channel::<Item<'_>>(IN_FLIGHT);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Item<'_>>(rows_in_flight());
     let handle = tokio::runtime::Handle::current();
     let written = tokio::task::block_in_place(|| {
         std::thread::scope(|scope| {

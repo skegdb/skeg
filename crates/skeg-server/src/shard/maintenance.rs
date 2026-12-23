@@ -636,6 +636,8 @@ pub(super) async fn converted_write_gate(
     row: bool,
 ) -> Result<(), super::ShardError> {
     let limit = super::CONVERSION_FLUSH_ROWS;
+    #[cfg(test)]
+    let limit = limit.max(super::CONVERTED_GATE_ROWS.load(Ordering::Acquire));
     loop {
         if arc
             .read_async()
