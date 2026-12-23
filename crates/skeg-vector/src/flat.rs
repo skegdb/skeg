@@ -20,7 +20,7 @@ use fixedbitset::FixedBitSet;
 use ordered_float::OrderedFloat;
 
 use crate::VectorVersion;
-use crate::quant::{QuantKind, QuantizedVectors};
+use crate::quant::{QuantKind, QuantizedVectors, TQ_PROXY_SCALE};
 use crate::vamana::{SearchPlan, SearchStats};
 
 /// Keeps the best `k` hits of a stream in a block of bounded size.
@@ -790,7 +790,6 @@ impl FlatIndex {
         // candidate scores higher.
         let rerank = rerank_width(k).min(n);
         let mut cands: BinaryHeap<Reverse<(i64, usize)>> = BinaryHeap::with_capacity(rerank + 1);
-        let scale_to_i64 = 1_000_000.0_f32;
         let mut block_out = [0.0f32; TQ4_BLOCK];
         let push_cand =
             |cands: &mut BinaryHeap<Reverse<(i64, usize)>>, score_i64: i64, row: usize| {
@@ -820,7 +819,7 @@ impl FlatIndex {
                     continue;
                 }
                 let score = block_out[lane] * scales[row];
-                let score_i64 = (score * scale_to_i64) as i64;
+                let score_i64 = (score * TQ_PROXY_SCALE) as i64;
                 push_cand(&mut cands, score_i64, row);
             }
         }
@@ -1326,6 +1325,33 @@ mod tests {
             let hits = index.search(&vectors[probe], 3);
             assert_eq!(hits.len(), 3, "expected 3 hits from a 20-row corpus");
             assert_eq!(hits[0].0, probe as u64, "exact match not at top-1");
+        }
+    }
+
+    /// The rows after the last whole block compete with the block rows on one
+    /// scale. The 64 rows close to the query fill two blocks and exactly the
+    /// candidate width, so all of them reach the exact re-rank unless a far
+    /// row of the tail takes a place.
+    #[test]
+    fn far_rows_in_the_tq4_tail_take_no_place_from_close_ones() {
+        let dim = 64;
+        for (seed, q) in random_vectors(8, dim, 31).iter().enumerate() {
+            let noise = random_vectors(64 + 31, dim, 100 + seed as u64);
+            let rows: Vec<Vec<f32>> = noise
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    let (near, far) = if i < 64 { (1.0, 0.05) } else { (0.3, 1.0) };
+                    q.iter().zip(e).map(|(x, y)| near * x + far * y).collect()
+                })
+                .collect();
+            let mut index = FlatIndex::new(dim, QuantKind::TurboQuant { bits: 4 });
+            let mut exact = FlatIndex::new(dim, QuantKind::F32);
+            for (i, v) in rows.iter().enumerate() {
+                index.insert(i as u64, v);
+                exact.insert(i as u64, v);
+            }
+            assert_eq!(index.search(q, 8), exact.search(q, 8), "query {seed}");
         }
     }
 
