@@ -434,12 +434,11 @@ indexes. This build serves `GRAPH vamana` and three metrics:
 - `cosine`, the default: scores lie in `[-1, 1]` and a vector's norm does
   not change its rank;
 - `dot`: the score is the raw inner product, higher is closer and unbounded.
-  It needs `BACKEND disk`, and `KIND tq2` or `tq4` unless `GRAPHSPACE` is
-  `cosine`;
+  It needs `KIND tq2` or `tq4` unless `GRAPHSPACE` is `cosine`; a flat index
+  takes `f32`, `tq2` or `tq4`;
 - `l2`: the score is minus the Euclidean distance, `-||q - x||`, so higher is
-  closer and an identical vector scores 0. It needs `BACKEND disk`, and
-  `KIND tq2` or `tq4` unless `GRAPHSPACE` is `cosine`. A query much longer
-  than the rows can need a larger `L`.
+  closer and an identical vector scores 0. It takes the same kinds as `dot`.
+  On a disk index, a query much longer than the rows can need a larger `L`.
 
 `METRIC dot GRAPHSPACE cosine` finds candidates by direction, on a cosine
 graph and its codes, and scores them by inner product. A long row that is not
