@@ -1226,7 +1226,9 @@ impl ShardSet {
         merged.retain(|&(id, _, _, _, _)| seen.insert(id));
         // Scores decide the ranking, so restore that order once one hit per
         // id survives: the pass above only chose WHICH copy of an id to keep.
-        merged.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        // Equal scores go by id, so an answer does not depend on which shard
+        // replied first.
+        merged.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         merged.truncate(k);
         let merged: Vec<(u64, f32, Option<Bytes>)> = std::mem::take(&mut held.value)
             .into_iter()
