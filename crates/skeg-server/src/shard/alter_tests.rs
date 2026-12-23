@@ -207,6 +207,62 @@ async fn an_alter_changes_the_scores_and_survives_every_reopen() {
     s.shutdown().await.unwrap();
 }
 
+/// Rows 0, 1 and 2 against the query `[1, 0]`: cosine ranks them 0 2 1, the
+/// inner product 1 0 2 and the Euclidean distance 2 0 1, at distances 2, 5
+/// and 0.125. Every value is zero past the second coordinate.
+#[tokio::test]
+async fn each_metric_ranks_and_scores_its_own_way_across_reopens() {
+    let pad = |a: f32, b: f32| {
+        let mut v = vec![0.0; DIM];
+        (v[0], v[1]) = (a, b);
+        v
+    };
+    for shards in [1, 2] {
+        let dir = TempDir::new().unwrap();
+        let s = ShardSet::open(dir.path(), shards).unwrap();
+        s.vindex_create_scoped_with_contract(NAME, DIM as u32, cosine())
+            .await
+            .unwrap();
+        for (id, (a, b)) in (0u64..).zip([(3.0, 0.0), (4.0, 4.0), (1.0, 0.125)]) {
+            s.vset(NAME, id, pad(a, b), 0, None, None).await.unwrap();
+        }
+        let ranked = async |s: &ShardSet, when: &str| {
+            let found = s
+                .vsearch(NAME, pad(1.0, 0.0), 3, 0, 0, false, None)
+                .await
+                .unwrap_or_else(|e| panic!("{when}: {e}"));
+            found.hits.iter().map(|h| (h.0, h.1)).collect::<Vec<_>>()
+        };
+        let ids = |hits: &[(u64, f32)]| hits.iter().map(|h| h.0).collect::<Vec<_>>();
+        let alter = |space| ContractChange {
+            space: Some(space),
+            graph_space: Some(Space::Cosine),
+            ..ContractChange::default()
+        };
+        let l2 = [(2, -0.125), (0, -2.0), (1, -5.0)];
+        let dot = [(1, 4.0), (0, 3.0), (2, 1.0)];
+
+        assert_eq!(ids(&ranked(&s, "cosine").await), [0, 2, 1]);
+        s.vindex_alter_scoped(NAME, alter(Space::L2)).await.unwrap();
+        assert_eq!(ranked(&s, "in the delta").await, l2, "{shards}");
+        s.vindex_consolidate(NAME).await.unwrap();
+        assert_eq!(ranked(&s, "in a segment").await, l2, "{shards}");
+        s.shutdown().await.unwrap();
+
+        let s = ShardSet::open(dir.path(), shards).unwrap();
+        assert_eq!(ranked(&s, "after a restart").await, l2, "{shards}");
+        s.vindex_alter_scoped(NAME, alter(Space::Dot))
+            .await
+            .unwrap();
+        assert_eq!(ranked(&s, "dot").await, dot, "{shards}");
+        s.vindex_alter_scoped(NAME, alter(Space::Cosine))
+            .await
+            .unwrap();
+        assert_eq!(ids(&ranked(&s, "back").await), [0, 2, 1]);
+        s.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn an_evicted_index_is_altered() {
     let dir = TempDir::new().unwrap();

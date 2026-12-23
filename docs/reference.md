@@ -427,17 +427,24 @@ indexes. It sets the search list length used when `SKEG.VSEARCH` passes
 `METRIC` is the space results are scored in. `GRAPH` is the kind of graph a
 disk index walks, and `GRAPHSPACE` the space that graph is built in; without
 it the graph uses the index's `METRIC`. `GRAPH` and `GRAPHSPACE` apply to disk
-indexes. This build serves `GRAPH vamana` and two metrics:
+indexes. This build serves `GRAPH vamana` and three metrics:
 
 - `cosine`, the default: scores lie in `[-1, 1]` and a vector's norm does
   not change its rank;
 - `dot`: the score is the raw inner product, higher is closer and unbounded.
   It needs `BACKEND disk`, and `KIND tq2` or `tq4` unless `GRAPHSPACE` is
-  `cosine`.
+  `cosine`;
+- `l2`: the score is minus the Euclidean distance, `-||q - x||`, so higher is
+  closer and an identical vector scores 0. It needs `BACKEND disk` and
+  `GRAPHSPACE cosine`: this build builds no L2 graph.
 
 `METRIC dot GRAPHSPACE cosine` finds candidates by direction, on a cosine
 graph and its codes, and scores them by inner product. A long row that is not
 close in direction can be missed; `METRIC dot` alone looks for it.
+
+`METRIC l2 GRAPHSPACE cosine` likewise finds candidates by direction and ranks
+them by distance, so a row near the query but at a wide angle to it, as short
+vectors can be, can be missed.
 
 What a create does not name comes from the template it names with
 `TEMPLATE`, else from the server's `index_defaults`; see
@@ -453,7 +460,8 @@ from the vectors it already holds. What is not named stays as it is, except
 that `METRIC` alone also asks for a graph in that space. When it answers `OK`,
 searches use the new settings.
 
-- `L`, and `METRIC dot GRAPHSPACE cosine` on a cosine index, change at once.
+- `L`, and `METRIC dot` or `l2` with `GRAPHSPACE cosine` on a cosine index,
+  change at once.
 - `KIND`, and a change of the graph's space, first read every vector to encode
   it again. The index serves its old settings until then.
 - After a change of the graph's space, each shard builds its graph again in the

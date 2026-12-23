@@ -7531,6 +7531,27 @@ mod tests {
         assert_eq!(text(&info["metric"]), "dot");
         assert_eq!(text(&info["graph_space"]), "cosine");
 
+        // METRIC l2 is served over a cosine graph.
+        let l2 = skeg_vindex_create(
+            &args(&[
+                "euclid",
+                "8",
+                "BACKEND",
+                "disk",
+                "METRIC",
+                "l2",
+                "GRAPHSPACE",
+                "cosine",
+            ]),
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(ok(&l2), "{l2:?}");
+        let info = info_map(&skeg_vindex_info(b"euclid", &shards, tenant).await);
+        assert_eq!(text(&info["metric"]), "l2");
+        assert_eq!(text(&info["graph_space"]), "cosine");
+
         // A flat index has a metric and no graph.
         let flat = skeg_vindex_create(
             &args(&[
@@ -7586,6 +7607,11 @@ mod tests {
             (&["d", "METRIC", "dot"], config("dot", "dot", 50)),
             (&["d", "KIND", "tq4"], config("dot", "dot", 50)),
             (&["d", "METRIC", "cosine"], config("cosine", "cosine", 50)),
+            (
+                &["d", "METRIC", "l2", "GRAPHSPACE", "cosine"],
+                config("l2", "cosine", 50),
+            ),
+            (&["d", "METRIC", "cosine"], config("cosine", "cosine", 50)),
         ] {
             let (answer, now) = served(change).await;
             assert!(
@@ -7601,6 +7627,7 @@ mod tests {
                 "under a dot graph",
             ),
             (&["d", "METRIC", "l1"], "METRIC 'l1'"),
+            (&["d", "METRIC", "l2"], "use GRAPHSPACE cosine"),
             (&["d", "GRAPH", "hnsw"], "GRAPH 'hnsw'"),
             (&["d", "L", "0"], "at least 1"),
             (&["d", "L", "1", "l", "2"], "L given twice"),
@@ -7692,6 +7719,25 @@ mod tests {
                     "docs", "8", "KIND", "int8", "BACKEND", "disk", "METRIC", "dot",
                 ],
                 "under a dot graph",
+            ),
+            (
+                "METRIC l2 asks for an l2 graph",
+                vec!["docs", "4", "BACKEND", "disk", "METRIC", "l2"],
+                "use GRAPHSPACE cosine",
+            ),
+            (
+                "METRIC l2 on a flat index",
+                vec![
+                    "docs",
+                    "4",
+                    "BACKEND",
+                    "flat",
+                    "PERSISTENCE",
+                    "ephemeral",
+                    "METRIC",
+                    "l2",
+                ],
+                "BACKEND disk",
             ),
             (
                 "a metric this build does not serve",

@@ -219,6 +219,13 @@ mod tests {
         assert_eq!(of(Some("again")), (Space::Dot, None));
         assert_eq!(of(Some("both")), (Space::Dot, Some(Space::Dot)));
         assert_eq!(of(Some("graph")), (Space::Dot, Some(Space::Dot)));
+        let l2 = checked(
+            r#"{"space":{"type":"l2"},"graph":{"space":"cosine"}}"#,
+            "{}",
+        )
+        .unwrap();
+        let b = l2.base(None).unwrap();
+        assert_eq!((b.space, b.graph_space), (Space::L2, Some(Space::Cosine)));
         let err = checked(r#"{"graph":{"space":"l3"}}"#, "{}").unwrap_err();
         assert!(err.contains("index_defaults.graph.space"), "{err}");
     }
