@@ -76,7 +76,7 @@ const PQ_PROXY_SCALE: f32 = 1e7;
 /// Maps a `TurboQuant` asymmetric inner product (in roughly `[-1, 1]` for unit
 /// vectors) to the i32 "greater is closer" proxy contract. Resolution
 /// ~1e-7, well inside `i32` even with adversarial scales.
-const TQ_PROXY_SCALE: f32 = 1e7;
+pub(crate) const TQ_PROXY_SCALE: f32 = 1e7;
 /// Default rotation seed for production `TurboQuant` tier. Fixed: an algorithm
 /// change would require a version bump. The rotation is deterministic from `(dim, bits, TQ_ROTATION_SEED)`.
 const TQ_ROTATION_SEED: u64 = 0xC0DE_BEEF;
