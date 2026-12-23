@@ -333,6 +333,9 @@ mod tests {
                 contract(Space::Cosine, QuantKind::Int8),
                 contract(Space::Dot, TQ4),
             ),
+            (contract(Space::Cosine, TQ2), contract(Space::L2, TQ2)),
+            (contract(Space::L2, TQ2), contract(Space::Dot, TQ2)),
+            (contract(Space::Dot, TQ4), contract(Space::L2, TQ4)),
         ] {
             let tmp = tempfile::TempDir::new().unwrap();
             let mut idx = layered(tmp.path(), &from);
@@ -361,6 +364,30 @@ mod tests {
                     .unwrap();
             assert_eq!(idx.edges_outdated(), c.graph.space == Space::Dot);
             assert_serves(&idx, c.space, N);
+        }
+    }
+
+    /// Cosine, L2, dot, L2 and cosine again, each over the edges of the one
+    /// before it, then over its own after a fold, and after a reopen.
+    #[test]
+    fn a_chain_of_spaces_serves_each_before_and_after_its_fold() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut idx = layered(tmp.path(), &contract(Space::Cosine, TQ2));
+        for space in [Space::L2, Space::Dot, Space::L2, Space::Cosine] {
+            let to = contract(space, TQ2);
+            drop(recode(&mut idx, &to));
+            assert!(idx.edges_outdated(), "{space:?}");
+            assert_serves(&idx, space, N);
+            // A write gives the fold something to do.
+            idx.insert(0, &row(0)).unwrap();
+            fold(&mut idx, tmp.path());
+            assert!(!idx.edges_outdated(), "{space:?}");
+            assert_serves(&idx, space, N);
+            drop(idx);
+            idx = DiskVamanaIndex::open_with_contract(tmp.path(), &to, Placement::default(), false)
+                .unwrap();
+            assert!(!idx.edges_outdated(), "{space:?} reopened");
+            assert_serves(&idx, space, N);
         }
     }
 

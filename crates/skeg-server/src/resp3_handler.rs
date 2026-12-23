@@ -7575,6 +7575,89 @@ mod tests {
         assert_eq!(info["graph_space"], Frame::Null);
     }
 
+    /// `METRIC l2` alone builds its graph in L2, and a filtered search over
+    /// it, on one shard or two, returns the matching rows nearest by distance.
+    #[tokio::test]
+    async fn a_filtered_search_of_an_l2_index_returns_the_nearest_matches() {
+        let tenant = TenantId::ZERO;
+        let row = |id: u32| -> Vec<f32> {
+            let scale = 0.5 + (id % 7) as f32 / 4.0;
+            (0..8u32)
+                .map(|d| (((id * 31 + d * 17) % 23) as f32 - 11.0) / 11.0 * scale)
+                .collect()
+        };
+        let query = row(3);
+        let mut want: Vec<(f32, u32)> = (0..200)
+            .filter(|id| id % 2 == 1)
+            .map(|id| (skeg_vector::Space::L2.similarity(&query, &row(id)), id))
+            .collect();
+        want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let want: Vec<Bytes> = want[..5]
+            .iter()
+            .map(|(_, id)| Bytes::from(id.to_string()))
+            .collect();
+
+        for count in [1, 2] {
+            let dir = TempDir::new().unwrap();
+            let shards = ShardSet::open(dir.path(), count).unwrap();
+            let made = skeg_vindex_create(
+                &args(&["d", "8", "BACKEND", "disk", "METRIC", "l2"]),
+                &shards,
+                tenant,
+            )
+            .await;
+            assert!(matches!(made, Frame::Simple(_)), "{made:?}");
+            let info = info_map(&skeg_vindex_info(b"d", &shards, tenant).await);
+            assert_eq!(text(&info["metric"]), "l2");
+            assert_eq!(text(&info["graph_space"]), "l2");
+            for id in 0..200u32 {
+                let who: &[u8] = if id % 2 == 1 {
+                    b"user=alice"
+                } else {
+                    b"user=bob"
+                };
+                let set = skeg_vset(
+                    &[
+                        Bytes::from_static(b"d"),
+                        Bytes::from(id.to_string()),
+                        vec_arg(&row(id)),
+                        Bytes::from_static(b"PAYLOAD"),
+                        Bytes::copy_from_slice(who),
+                    ],
+                    &shards,
+                    tenant,
+                    None,
+                )
+                .await;
+                assert!(matches!(set, Frame::Simple(_)), "{set:?}");
+            }
+            let search = [
+                Bytes::from_static(b"d"),
+                Bytes::from_static(b"5"),
+                Bytes::from_static(b"0"),
+                vec_arg(&query),
+                Bytes::from_static(b"FILTER"),
+                Bytes::from_static(b"user = alice"),
+            ];
+            for when in ["in the delta", "folded"] {
+                let Frame::Array(items) = skeg_vsearch(&search, &shards, tenant).await else {
+                    panic!("{when}: not a list of hits");
+                };
+                let ids: Vec<Bytes> = items
+                    .iter()
+                    .step_by(2)
+                    .map(|f| match f {
+                        Frame::Bulk(b) => b.clone(),
+                        other => panic!("expected an id, got {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(ids, want, "{count} shards, {when}");
+                shards.vindex_consolidate("d").await.unwrap();
+            }
+            shards.shutdown().await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn vindex_alter_changes_what_it_names_and_info_reports_it() {
         let dir = TempDir::new().unwrap();
@@ -7611,6 +7694,9 @@ mod tests {
                 &["d", "METRIC", "l2", "GRAPHSPACE", "cosine"],
                 config("l2", "cosine", 50),
             ),
+            (&["d", "METRIC", "l2"], config("l2", "l2", 50)),
+            (&["d", "METRIC", "dot"], config("dot", "dot", 50)),
+            (&["d", "METRIC", "l2"], config("l2", "l2", 50)),
             (&["d", "METRIC", "cosine"], config("cosine", "cosine", 50)),
         ] {
             let (answer, now) = served(change).await;
@@ -7627,7 +7713,11 @@ mod tests {
                 "under a dot graph",
             ),
             (&["d", "METRIC", "l1"], "METRIC 'l1'"),
-            (&["d", "METRIC", "l2"], "use GRAPHSPACE cosine"),
+            (
+                &["d", "METRIC", "l2", "GRAPHSPACE", "dot"],
+                "use GRAPHSPACE cosine",
+            ),
+            (&["d", "METRIC", "l2", "KIND", "int8"], "under an l2 graph"),
             (&["d", "GRAPH", "hnsw"], "GRAPH 'hnsw'"),
             (&["d", "L", "0"], "at least 1"),
             (&["d", "L", "1", "l", "2"], "L given twice"),
@@ -7721,9 +7811,11 @@ mod tests {
                 "under a dot graph",
             ),
             (
-                "METRIC l2 asks for an l2 graph",
-                vec!["docs", "4", "BACKEND", "disk", "METRIC", "l2"],
-                "use GRAPHSPACE cosine",
+                "METRIC l2 with a code an l2 graph is not served on",
+                vec![
+                    "docs", "8", "KIND", "tq1", "BACKEND", "disk", "METRIC", "l2",
+                ],
+                "under an l2 graph",
             ),
             (
                 "METRIC l2 on a flat index",

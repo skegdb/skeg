@@ -435,8 +435,9 @@ indexes. This build serves `GRAPH vamana` and three metrics:
   It needs `BACKEND disk`, and `KIND tq2` or `tq4` unless `GRAPHSPACE` is
   `cosine`;
 - `l2`: the score is minus the Euclidean distance, `-||q - x||`, so higher is
-  closer and an identical vector scores 0. It needs `BACKEND disk` and
-  `GRAPHSPACE cosine`: this build builds no L2 graph.
+  closer and an identical vector scores 0. It needs `BACKEND disk`, and
+  `KIND tq2` or `tq4` unless `GRAPHSPACE` is `cosine`. A query much longer
+  than the rows can need a larger `L`.
 
 `METRIC dot GRAPHSPACE cosine` finds candidates by direction, on a cosine
 graph and its codes, and scores them by inner product. A long row that is not
@@ -444,7 +445,7 @@ close in direction can be missed; `METRIC dot` alone looks for it.
 
 `METRIC l2 GRAPHSPACE cosine` likewise finds candidates by direction and ranks
 them by distance, so a row near the query but at a wide angle to it, as short
-vectors can be, can be missed.
+vectors can be, can be missed; `METRIC l2` alone looks for it.
 
 What a create does not name comes from the template it names with
 `TEMPLATE`, else from the server's `index_defaults`; see

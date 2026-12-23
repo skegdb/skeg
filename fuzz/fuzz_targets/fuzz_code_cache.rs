@@ -14,7 +14,7 @@
 use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
-use skeg_vector::QuantizedVectors;
+use skeg_vector::{QuantizedVectors, Space};
 
 const DIM: usize = 8;
 const ROWS: usize = 5;
@@ -24,7 +24,7 @@ fn valid() -> &'static [u8] {
     static CACHE: OnceLock<Vec<u8>> = OnceLock::new();
     CACHE.get_or_init(|| {
         let rows: Vec<f32> = (0..DIM * ROWS).map(|i| (i % 7) as f32 - 1.0).collect();
-        QuantizedVectors::build_turboquant_split_streaming(ROWS, DIM, BITS, |emit| {
+        QuantizedVectors::build_turboquant_split_streaming(ROWS, DIM, BITS, Space::L2, |emit| {
             rows.chunks_exact(DIM).for_each(&mut *emit);
             Ok(())
         })
@@ -35,12 +35,12 @@ fn valid() -> &'static [u8] {
 }
 
 fn open(cache: &[u8]) {
-    for split in [false, true] {
+    for split in [None, Some(Space::Dot), Some(Space::L2)] {
         let Some(mut set) = QuantizedVectors::from_tier_payload(cache, DIM, BITS, ROWS) else {
             return;
         };
-        if split {
-            match set.into_split() {
+        if let Some(space) = split {
+            match set.into_split(space) {
                 Some(s) => set = s,
                 None => return,
             }

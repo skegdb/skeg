@@ -14004,19 +14004,28 @@ mod tests {
         /// once the shard reopens it from its registry and after an evict.
         #[tokio::test]
         async fn a_dot_index_stays_dot_through_both_reopens() {
-            stays_dot_through_both_reopens(skeg_vector::Space::Dot).await;
+            stays_through_both_reopens(skeg_vector::Space::Dot, skeg_vector::Space::Dot).await;
+        }
+
+        /// L2 over its own graph: exact distances, the row itself first.
+        #[tokio::test]
+        async fn an_l2_index_stays_l2_through_both_reopens() {
+            stays_through_both_reopens(skeg_vector::Space::L2, skeg_vector::Space::L2).await;
         }
 
         /// The same over a cosine graph, whose files say nothing of dot.
         #[tokio::test]
         async fn a_dot_index_over_a_cosine_graph_stays_dot_through_both_reopens() {
-            stays_dot_through_both_reopens(skeg_vector::Space::Cosine).await;
+            stays_through_both_reopens(skeg_vector::Space::Dot, skeg_vector::Space::Cosine).await;
         }
 
-        async fn stays_dot_through_both_reopens(graph_space: skeg_vector::Space) {
+        async fn stays_through_both_reopens(
+            space: skeg_vector::Space,
+            graph_space: skeg_vector::Space,
+        ) {
             let dir = TempDir::new().unwrap();
             let c = skeg_vector::contract::IndexContract::with_defaults(
-                skeg_vector::Space::Dot,
+                space,
                 skeg_vector::contract::GraphKind::Vamana,
                 graph_space,
                 TQ2,
@@ -14042,18 +14051,14 @@ mod tests {
             shards.vindex_consolidate("docs").await.unwrap();
             let q = row(7);
             let mut exact: Vec<(f32, u64)> = (0..400u64)
-                .map(|id| (skeg_vector::Space::Dot.similarity(&q, &row(id)), id))
+                .map(|id| (space.similarity(&q, &row(id)), id))
                 .collect();
             exact.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
             let check = |answer: PayloadAnswer, when: &str| {
                 let hits: Vec<(u64, f32)> = answer.iter().map(|h| (h.0, h.1)).collect();
                 assert_eq!(hits.len(), 5, "{when}");
                 for (id, score) in &hits {
-                    assert_eq!(
-                        *score,
-                        skeg_vector::Space::Dot.similarity(&q, &row(*id)),
-                        "{when}"
-                    );
+                    assert_eq!(*score, space.similarity(&q, &row(*id)), "{when}");
                 }
                 assert!(
                     hits.windows(2).all(|w| w[0].1 >= w[1].1),
@@ -14061,7 +14066,7 @@ mod tests {
                 );
                 // A cosine graph finds rows by direction, so only a dot one
                 // promises the largest inner product.
-                if graph_space == skeg_vector::Space::Dot {
+                if graph_space == space {
                     assert_eq!(hits[0].1, exact[0].0, "{when}: the best row first");
                 }
             };

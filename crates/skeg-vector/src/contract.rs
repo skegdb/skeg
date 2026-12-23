@@ -209,6 +209,7 @@ const SERVED_GRAPHS: &[(Space, GraphKind, Space)] = &[
     (Space::Cosine, GraphKind::Vamana, Space::Cosine),
     (Space::Dot, GraphKind::Vamana, Space::Dot),
     (Space::Dot, GraphKind::Vamana, Space::Cosine),
+    (Space::L2, GraphKind::Vamana, Space::L2),
     (Space::L2, GraphKind::Vamana, Space::Cosine),
 ];
 const SERVED_DEGREE: u32 = 64;
@@ -432,15 +433,20 @@ impl IndexContract {
             QuantKind::Int8 | QuantKind::TurboQuant { bits: 1 | 2 | 4 } => {}
             other => return refuse(format!("code {other:?}; served: int8, tq1, tq2, tq4")),
         }
-        // A dot graph walks codes that estimate the inner product: tq2 and
-        // tq4 keep the norm in their per-row scale; int8 and tq1 are not
+        // A dot or L2 graph walks codes that estimate the inner product: tq2
+        // and tq4 keep the norm in their per-row scale; int8 and tq1 are not
         // measured there. A cosine graph walks its cosine codes whatever
         // space the index scores in.
-        if self.graph.space == Space::Dot
+        let under = match self.graph.space {
+            Space::Cosine => None,
+            Space::Dot => Some("a dot"),
+            Space::L2 => Some("an l2"),
+        };
+        if let Some(under) = under
             && !matches!(self.code, QuantKind::TurboQuant { bits: 2 | 4 })
         {
             return refuse(format!(
-                "code {:?} under a dot graph; served: tq2, tq4",
+                "code {:?} under {under} graph; served: tq2, tq4",
                 self.code
             ));
         }
@@ -711,11 +717,28 @@ mod tests {
     }
 
     #[test]
-    fn an_l2_graph_is_refused_naming_the_graph_space_that_serves() {
+    fn an_l2_graph_is_served_on_tq2_and_tq4_only() {
+        let l2 =
+            |code| IndexContract::with_defaults(Space::L2, GraphKind::Vamana, Space::L2, code, 100);
+        for code in DISK_CODES {
+            let c = l2(code);
+            if matches!(code, QuantKind::TurboQuant { bits: 2 | 4 }) {
+                c.supported().unwrap();
+                let bytes = c.encode().unwrap();
+                assert_eq!(IndexContract::decode(&bytes).unwrap(), (c, bytes.len()));
+            } else {
+                let err = c.supported().unwrap_err().to_string();
+                assert!(err.contains("under an l2 graph"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_graph_of_another_metric_is_refused_naming_what_serves() {
         for (space, graph_space) in [
-            (Space::L2, Space::L2),
             (Space::L2, Space::Dot),
             (Space::Cosine, Space::L2),
+            (Space::Dot, Space::L2),
         ] {
             let c = IndexContract::with_defaults(
                 space,

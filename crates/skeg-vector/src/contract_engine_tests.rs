@@ -559,3 +559,168 @@ mod dot {
         assert!(c.supported().is_ok());
     }
 }
+
+/// A graph and codes built in L2, over rows whose lengths differ.
+mod l2 {
+    use crate::contract::{GraphKind, IndexContract};
+    use crate::{DiskVamanaIndex, Placement, QuantKind, Space, VamanaConfig, VamanaIndex};
+
+    const DIM: usize = 64;
+    const L: u32 = 150;
+    const N: u64 = 2000;
+
+    /// A direction with a log-normal length, sigma 0.5.
+    fn row(seed: u64) -> Vec<f32> {
+        let v: Vec<f32> = (0..4)
+            .flat_map(|part| super::row(seed * 4 + part))
+            .collect();
+        let u = |part: u64| (super::row(seed ^ (part << 40))[0] + 0.5).max(1e-6);
+        let normal = (-2.0 * u(1).ln()).sqrt() * (std::f32::consts::TAU * u(2)).cos();
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let len = (0.5 * normal).exp();
+        v.iter().map(|x| x / norm * len).collect()
+    }
+
+    fn contract(code: QuantKind) -> IndexContract {
+        IndexContract::with_defaults(Space::L2, GraphKind::Vamana, Space::L2, code, L)
+    }
+
+    fn folded(
+        dir: &std::path::Path,
+        c: &IndexContract,
+        row: impl Fn(u64) -> Vec<f32>,
+    ) -> DiskVamanaIndex {
+        let mut idx =
+            DiskVamanaIndex::create_empty_with_contract(dir, DIM, c, Placement::default()).unwrap();
+        idx.set_auto_flush(false);
+        for id in 0..N {
+            idx.insert(id, &row(id)).unwrap();
+        }
+        let job = idx.consolidate_begin().unwrap().expect("rows to fold");
+        let built = job.build(dir).unwrap();
+        idx.consolidate_finish(built).unwrap().expect_clean();
+        idx
+    }
+
+    fn open(dir: &std::path::Path, c: &IndexContract) -> DiskVamanaIndex {
+        DiskVamanaIndex::open_with_contract(dir, c, Placement::default(), false).unwrap()
+    }
+
+    /// A query as long as the rows are, each its own length.
+    fn query(q: u64) -> Vec<f32> {
+        row(1_000_000 + q)
+    }
+
+    fn exact(q: &[f32], rows: &[Vec<f32>]) -> Vec<u64> {
+        let mut all: Vec<(f32, u64)> = (0u64..)
+            .zip(rows)
+            .map(|(id, v)| (Space::L2.similarity(q, v), id))
+            .collect();
+        all.sort_by(|a, b| b.0.total_cmp(&a.0));
+        all[..10].iter().map(|x| x.1).collect()
+    }
+
+    /// Recall@10 against brute force, every score the row's own distance.
+    fn recall(idx: &DiskVamanaIndex) -> f32 {
+        let rows: Vec<Vec<f32>> = (0..N).map(row).collect();
+        let mut hit = 0;
+        for q in (0..60).map(query) {
+            let want = exact(&q, &rows);
+            let got = idx.search(&q, 10).unwrap();
+            for &(id, score) in &got {
+                assert_eq!(score, Space::L2.similarity(&q, &row(id)), "row {id}");
+            }
+            hit += got.iter().filter(|(id, _)| want.contains(id)).count();
+        }
+        hit as f32 / 600.0
+    }
+
+    fn caches(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .flat_map(|e| {
+                let p = e.path();
+                if p.is_dir() {
+                    caches(&p)
+                } else if p.file_name().is_some_and(|n| n == "tier.cache.bin") {
+                    vec![p]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect()
+    }
+
+    /// Built, read back from the cache, and rebuilt from a cache cut short or
+    /// written under dot.
+    #[test]
+    fn an_l2_index_serves_the_nearest_rows_across_reopens() {
+        for bits in [2, 4] {
+            let c = contract(QuantKind::TurboQuant { bits });
+            let tmp = tempfile::TempDir::new().unwrap();
+            let idx = folded(tmp.path(), &c, row);
+            let built = recall(&idx);
+            assert!(built >= 0.95, "tq{bits} recall@10 {built}");
+            drop(idx);
+            assert_eq!(recall(&open(tmp.path(), &c)), built, "from the cache");
+
+            let files = caches(tmp.path());
+            assert!(!files.is_empty());
+            for f in &files {
+                let bytes = std::fs::read(f).unwrap();
+                std::fs::write(f, &bytes[..bytes.len() - 100]).unwrap();
+            }
+            assert_eq!(recall(&open(tmp.path(), &c)), built, "cache cut short");
+
+            let mut dot = c;
+            (dot.space, dot.graph.space) = (Space::Dot, Space::Dot);
+            drop(open(tmp.path(), &dot));
+            assert_eq!(recall(&open(tmp.path(), &c)), built, "a dot cache");
+        }
+    }
+
+    /// Unit rows lie in the same order by angle and by distance, and the two
+    /// build distances differ by a factor the prune does not see.
+    #[test]
+    fn on_unit_rows_the_l2_graph_finds_what_the_cosine_one_does() {
+        let data: Vec<f32> = (0..N)
+            .flat_map(|id| Space::Cosine.prepare(&row(id)))
+            .collect();
+        let found = |space| {
+            let config = VamanaConfig {
+                space,
+                ..Default::default()
+            };
+            let idx = VamanaIndex::build(data.clone(), (0..N).collect(), DIM, &config);
+            let rows: Vec<Vec<f32>> = data.chunks_exact(DIM).map(<[f32]>::to_vec).collect();
+            let hit: usize = (0..100)
+                .map(|q| {
+                    let q = Space::Cosine.prepare(&row(2_000_000 + q));
+                    let want = exact(&q, &rows);
+                    idx.search(&q, 10)
+                        .iter()
+                        .filter(|(id, _)| want.contains(id))
+                        .count()
+                })
+                .sum();
+            hit as f32 / 1000.0
+        };
+        let (l2, cos) = (found(Space::L2), found(Space::Cosine));
+        assert!((l2 - cos).abs() <= 0.02, "l2 {l2}, cosine {cos}");
+    }
+
+    /// Equal rows lie at build distance zero from each other.
+    #[test]
+    fn an_l2_graph_over_repeated_rows_finds_every_copy() {
+        let c = contract(QuantKind::TurboQuant { bits: 2 });
+        let tmp = tempfile::TempDir::new().unwrap();
+        let idx = folded(tmp.path(), &c, |id| row(id % 250));
+        for seed in [0, 17, 249] {
+            let mut got = idx.search(&row(seed), 8).unwrap();
+            got.sort_by_key(|x| x.0);
+            let want: Vec<(u64, f32)> = (0..8).map(|i| (seed + 250 * i, 0.0)).collect();
+            assert_eq!(got, want);
+        }
+    }
+}

@@ -21,7 +21,7 @@
 //! distance that is never negative. [`BuildMetric`] gives it one for every
 //! space.
 
-use skeg_simd::{cosine_f32, cosine_f32_normed, dot_f32, l2_f32, norm_f32};
+use skeg_simd::{cosine_f32, cosine_f32_normed, dot_f32, l2_f32, l2_squared_f32, norm_f32};
 
 /// The metric of an index.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -206,7 +206,9 @@ impl Space {
 /// The distance a graph build compares rows with: never negative, so the
 /// prune's `alpha * d(p*, v) <= d(p, v)` keeps its meaning.
 ///
-/// Cosine and L2 use [`Space::distance`], which is never negative. Dot maps
+/// Cosine uses [`Space::distance`], which is never negative. L2 uses the
+/// squared distance, capped at `f32::MAX`: the prune's `alpha` is set on
+/// `1 - cos`, half that square between unit rows. Dot maps
 /// every row `x` to `[x, sqrt(M^2 - |x|^2)]`, with `M` the largest norm of the
 /// build, and measures the squared L2 distance between the mapped rows. A
 /// query mapped to `[q, 0]` lies at `|q|^2 + M^2 - 2 q.x` from every row, an
@@ -228,7 +230,8 @@ impl BuildMetric {
     pub fn distance(&self, source: &dyn crate::VectorSource, a: u32, b: u32) -> f32 {
         let (va, vb) = (source.row(a), source.row(b));
         match self.space {
-            Space::Cosine | Space::L2 => self.space.distance(va, vb),
+            Space::Cosine => self.space.distance(va, vb),
+            Space::L2 => l2_squared_f32(va, vb).min(f32::MAX),
             Space::Dot => {
                 let lifts = self.lifts[a as usize] * self.lifts[b as usize];
                 (2.0 * (self.max_norm2 - dot_f32(va, vb) - lifts)).max(0.0)
@@ -381,6 +384,37 @@ mod tests {
     }
 
     #[test]
+    fn the_l2_build_metric_is_the_squared_distance_and_stays_finite() {
+        let r = rows(14, 12, 24);
+        let src = crate::source::InMemoryVectorSource::new(r.concat(), 24);
+        let m = Space::L2.build_metric(&src, 12);
+        for (i, a) in (0u32..).zip(&r) {
+            for (j, b) in (0u32..).zip(&r) {
+                let want: f32 = a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum();
+                assert!((m.distance(&src, i, j) - want).abs() <= 1e-5 * want);
+            }
+        }
+        // The prune's alpha is set on `1 - cos`: between unit rows the L2
+        // build distance is twice it, which the prune cannot tell apart.
+        let unit: Vec<Vec<f32>> = r.iter().map(|v| Space::Cosine.prepare(v)).collect();
+        let src = crate::source::InMemoryVectorSource::new(unit.concat(), 24);
+        let (l2, cos) = (
+            Space::L2.build_metric(&src, 12),
+            Space::Cosine.build_metric(&src, 12),
+        );
+        for i in 0..12 {
+            for j in 0..12 {
+                assert!((l2.distance(&src, i, j) - 2.0 * cos.distance(&src, i, j)).abs() < 1e-5);
+            }
+        }
+        let far = crate::source::InMemoryVectorSource::new(vec![1e19, -1e19], 1);
+        assert_eq!(
+            Space::L2.build_metric(&far, 2).distance(&far, 0, 1),
+            f32::MAX
+        );
+    }
+
+    #[test]
     fn the_l2_build_and_cell_orders_are_the_distance() {
         let r = rows(13, 12, 24);
         let src = crate::source::InMemoryVectorSource::new(r.concat(), 24);
@@ -388,7 +422,13 @@ mod tests {
         for (i, a) in (0u32..).zip(&r) {
             assert_eq!(m.distance(&src, i, i), 0.0);
             for (j, b) in (0u32..).zip(&r) {
-                assert_eq!(m.distance(&src, i, j), Space::L2.distance(a, b));
+                // The same order as the distance a walk ranks by.
+                for (k, c) in (0u32..).zip(&r) {
+                    assert_eq!(
+                        m.distance(&src, i, j) < m.distance(&src, i, k),
+                        Space::L2.distance(a, b) < Space::L2.distance(a, c)
+                    );
+                }
                 assert!(m.distance(&src, i, j) >= 0.0);
             }
         }
@@ -397,6 +437,14 @@ mod tests {
         assert!(
             Space::L2.cell_affinity(&v, &[1.0, 0.5]) > Space::L2.cell_affinity(&v, &[9.0, 0.0])
         );
+    }
+
+    /// Codes cached under one space are read back differently under another.
+    #[test]
+    fn every_space_tags_its_code_cache_apart() {
+        let tags: std::collections::HashSet<u32> =
+            Space::ALL.iter().map(|s| s.code_cache_tag()).collect();
+        assert_eq!(tags.len(), Space::ALL.len());
     }
 
     #[test]

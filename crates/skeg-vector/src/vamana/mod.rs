@@ -1672,6 +1672,13 @@ fn hash_table_bytes(rows: u64, slot: usize) -> u64 {
     sized_table::table_bytes(usize::try_from(buckets).unwrap_or(usize::MAX), slot) as u64
 }
 
+/// What a split tier keeps for each row beside its code and scale: two f32
+/// for L2, one for dot. Counted whatever the space, which the callers do not
+/// know: over by eight bytes a row for cosine.
+fn split_row_bytes(bits: u8) -> u64 {
+    if matches!(bits, 2 | 4) { 8 } else { 0 }
+}
+
 /// What the tier of a segment of `n` rows at `dim` holds while the segment
 /// opens: its codes, and the scratch of building them from `vectors.bin`
 /// (the read chunk; `TurboQuant`'s encode chunk, per-row outputs and
@@ -1705,7 +1712,10 @@ fn tier_open_bytes(n: u64, dim: usize, tier: QuantKind, workers: u64) -> u64 {
             let rows = n.min(8192);
             let mut t = mul(8192, mul(4, d))
                 .saturating_add(mul(rows, code.saturating_add(32)))
-                .saturating_add(mul(3, mul(n, code.saturating_add(4))).saturating_add(88))
+                .saturating_add(
+                    mul(3, mul(n, code.saturating_add(4 + split_row_bytes(bits))))
+                        .saturating_add(88),
+                )
                 .saturating_add(mul(
                     workers,
                     mul(4, d)
@@ -1751,7 +1761,7 @@ fn segment_kept_bytes(n: u64, dim: usize, tier: QuantKind) -> u64 {
         QuantKind::TurboQuant { bits } => mul(
             n,
             (mul(crate::quant::tq_code_dim(dim, bits) as u64, u64::from(bits)) / 8)
-                .saturating_add(4),
+                .saturating_add(4 + split_row_bytes(bits)),
         ),
         QuantKind::Int8 | QuantKind::F32 | QuantKind::Binary => mul(n, dim as u64),
     };
@@ -2051,14 +2061,14 @@ fn open_segment(
     };
     let (src_len, src_mtime) = fingerprint(src_meta.as_ref());
     let tier_tag = u32::from(tier.to_wire().unwrap_or(0)) | space.code_cache_tag();
-    // Under dot a 2- or 4-bit tier keeps each row's component along the
-    // segment's mean exact (see `build_turboquant_split_streaming`); its cache
-    // is bound to the space by the tag and read back the same way.
-    let split = space == Space::Dot && matches!(tier, QuantKind::TurboQuant { bits: 2 | 4 });
+    // Under dot and L2 a 2- or 4-bit tier keeps each row's component along
+    // the segment's mean exact (see `build_turboquant_split_streaming`); its
+    // cache is bound to the space by the tag and read back the same way.
+    let split = space != Space::Cosine && matches!(tier, QuantKind::TurboQuant { bits: 2 | 4 });
     let cached = if let QuantKind::TurboQuant { bits } = tier {
         read_tier_cache(&cache_path, n, dim, tier_tag, src_len, src_mtime)
             .and_then(|body| QuantizedVectors::from_tier_payload(&body, dim, bits, n_usize))
-            .and_then(|q| if split { q.into_split() } else { Some(q) })
+            .and_then(|q| if split { q.into_split(space) } else { Some(q) })
     } else {
         None
     };
@@ -2072,7 +2082,9 @@ fn open_segment(
                 QuantizedVectors::build_pq_streaming(n_usize, dim, m, k, read_rows)?
             }
             QuantKind::TurboQuant { bits } if split => {
-                QuantizedVectors::build_turboquant_split_streaming(n_usize, dim, bits, read_rows)?
+                QuantizedVectors::build_turboquant_split_streaming(
+                    n_usize, dim, bits, space, read_rows,
+                )?
             }
             QuantKind::TurboQuant { bits } => {
                 QuantizedVectors::build_turboquant_streaming(n_usize, dim, bits, read_rows)?
