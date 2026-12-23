@@ -11,12 +11,12 @@
 
 use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
 use skeg_simd::{
-    BLOCK, bucketize_x8, bucketize_x8_scalar, cosine_f32, cosine_f32_scalar, dot_f32_scalar,
-    dot_int8, dot_int8_scalar, flip_signs, flip_signs_scalar, fwht_f32, fwht_f32_scalar,
-    hamming_binary, hamming_binary_scalar, simd_backend, tq1_bitplane_score,
-    tq1_bitplane_score_scalar, tq1_masked_sum, tq1_masked_sum_scalar, tq2_adc_i8,
-    tq2_adc_i8_scalar, tq4_adc_i8, tq4_adc_i8_scalar, tq4_block32_score_u8,
-    tq4_block32_score_u8_scalar,
+    BLOCK, bucketize_x8, bucketize_x8_scalar, cosine_f32, cosine_f32_scalar, dot_f32,
+    dot_f32_scalar, dot_int8, dot_int8_scalar, flip_signs, flip_signs_scalar, fwht_f32,
+    fwht_f32_scalar, hamming_binary, hamming_binary_scalar, l2_squared_f32, l2_squared_f32_scalar,
+    simd_backend, tq1_bitplane_score, tq1_bitplane_score_scalar, tq1_masked_sum,
+    tq1_masked_sum_scalar, tq2_adc_i8, tq2_adc_i8_scalar, tq4_adc_i8, tq4_adc_i8_scalar,
+    tq4_block32_score_u8, tq4_block32_score_u8_scalar,
 };
 #[cfg(target_arch = "x86_64")]
 use skeg_simd::{
@@ -86,6 +86,15 @@ fn bench_kernels(c: &mut Criterion) {
     });
     g.bench_function("dot_f32_scalar", |x| {
         x.iter(|| dot_f32_scalar(black_box(&fa), black_box(&fb)));
+    });
+    g.bench_function("dot_f32", |x| {
+        x.iter(|| dot_f32(black_box(&fa), black_box(&fb)));
+    });
+    g.bench_function("l2_squared_f32_scalar", |x| {
+        x.iter(|| l2_squared_f32_scalar(black_box(&fa), black_box(&fb)));
+    });
+    g.bench_function("l2_squared_f32", |x| {
+        x.iter(|| l2_squared_f32(black_box(&fa), black_box(&fb)));
     });
     g.bench_function("hamming_scalar", |x| {
         x.iter(|| hamming_binary_scalar(black_box(&ba), black_box(&bb)));
