@@ -1,10 +1,10 @@
 // Copyright 2026 skeg contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Distance kernels: cosine and dot over f32, dot over i8, and Hamming over
-//! packed binary codes. Every kernel keeps its scalar reference next to its
-//! NEON, AVX2 and AVX-512 counterparts, because a technique fix lands on all
-//! of them at once.
+//! Distance kernels: cosine, dot and Euclidean over f32, dot over i8, and
+//! Hamming over packed binary codes. A per-architecture kernel keeps its
+//! scalar reference next to its NEON, AVX2 and AVX-512 counterparts, because
+//! a technique fix lands on all of them at once.
 
 /// Cosine similarity of two equal-length f32 slices. Result in `[-1.0, 1.0]`.
 ///
@@ -81,6 +81,54 @@ fn cosine_f64(a: &[f32], b: &[f32]) -> f32 {
     } else {
         (dot / denom) as f32
     }
+}
+
+/// Euclidean distance of two equal-length f32 slices, finite for any two rows
+/// whose squared norms are.
+///
+/// The square of the distance can pass `f32::MAX` where the distance does
+/// not, and then it is taken again in `f64`.
+///
+/// # Panics
+///
+/// Panics if `a.len() != b.len()`.
+// shortcut: one portable lane loop for every target, enough for the few rows a
+// rerank reads; a graph walked in this distance needs per-architecture kernels.
+#[must_use]
+pub fn l2_f32(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "dimension mismatch");
+    const LANES: usize = 16;
+    let (ca, cb) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
+    let tail: f32 = ca
+        .remainder()
+        .iter()
+        .zip(cb.remainder())
+        .map(|(x, y)| (x - y) * (x - y))
+        .sum();
+    let mut lanes = [0.0f32; LANES];
+    for (x, y) in ca.zip(cb) {
+        for ((sum, x), y) in lanes.iter_mut().zip(x).zip(y) {
+            *sum += (x - y) * (x - y);
+        }
+    }
+    let sum = lanes.iter().sum::<f32>() + tail;
+    if sum.is_finite() {
+        sum.sqrt()
+    } else {
+        l2_f64(a, b)
+    }
+}
+
+#[cold]
+fn l2_f64(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| {
+            let d = f64::from(*x) - f64::from(*y);
+            d * d
+        })
+        .sum::<f64>()
+        .sqrt() as f32
 }
 
 /// Longest input a popcount kernel answers exactly: the result is a u32 and
@@ -1295,6 +1343,51 @@ mod tests {
     fn hamming_past_the_domain_is_refused() {
         let a = vec![0u8; MAX_POPCOUNT_BYTES + 1];
         let _ = hamming_binary(&a, &a);
+    }
+
+    #[test]
+    fn l2_matches_an_f64_sum_across_the_lane_boundaries() {
+        for len in [0, 1, 7, 8, 9, 15, 16, 17, 31, 33, 768] {
+            let a: Vec<f32> = (0..len)
+                .map(|i| ((i * 37 % 19) as f32 - 9.0) / 7.0)
+                .collect();
+            let b: Vec<f32> = (0..len)
+                .map(|i| ((i * 53 % 23) as f32 - 11.0) / 5.0)
+                .collect();
+            let want = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| (f64::from(*x) - f64::from(*y)).powi(2))
+                .sum::<f64>()
+                .sqrt() as f32;
+            let got = l2_f32(&a, &b);
+            assert!(
+                (got - want).abs() <= 1e-5 * want,
+                "len {len}: {got} vs {want}"
+            );
+        }
+    }
+
+    /// The square of a difference leaves f32 before the difference does.
+    #[test]
+    fn l2_is_finite_where_its_square_is_not() {
+        assert_eq!(l2_f32(&[1e19], &[-1e19]), 2e19);
+        let (a, b) = (vec![1e18f32; 100], vec![-1e18f32; 100]);
+        assert_eq!(l2_f32(&a, &b), 2e19);
+    }
+
+    #[test]
+    fn l2_of_tiny_differences_is_never_nan_and_keeps_the_order() {
+        let q = [0.0f32; 9];
+        let mut last = 0.0;
+        for x in [0.0f32, f32::from_bits(1), 1e-30, 1e-22, 1e-19, 1e-10] {
+            let mut v = q;
+            v[8] = x;
+            let d = l2_f32(&q, &v);
+            assert!(d >= last, "{x}: {d} under {last}");
+            last = d;
+        }
+        assert_eq!(l2_f32(&[0.5; 17], &[0.5; 17]), 0.0);
     }
 
     #[test]

@@ -191,6 +191,7 @@ const fn space_code(space: Space) -> u8 {
     match space {
         Space::Cosine => 1,
         Space::Dot => 2,
+        Space::L2 => 3,
     }
 }
 
@@ -198,6 +199,7 @@ const fn space_from_code(code: u8) -> Option<Space> {
     match code {
         1 => Some(Space::Cosine),
         2 => Some(Space::Dot),
+        3 => Some(Space::L2),
         _ => None,
     }
 }
@@ -207,6 +209,7 @@ const SERVED_GRAPHS: &[(Space, GraphKind, Space)] = &[
     (Space::Cosine, GraphKind::Vamana, Space::Cosine),
     (Space::Dot, GraphKind::Vamana, Space::Dot),
     (Space::Dot, GraphKind::Vamana, Space::Cosine),
+    (Space::L2, GraphKind::Vamana, Space::Cosine),
 ];
 const SERVED_DEGREE: u32 = 64;
 
@@ -420,7 +423,8 @@ impl IndexContract {
         let graph = (self.space, self.graph.kind, self.graph.space);
         if !SERVED_GRAPHS.contains(&graph) {
             return refuse(format!(
-                "index space {:?} with a {:?} graph in {:?}; served: {SERVED_GRAPHS:?}",
+                "index space {:?} with a {:?} graph in {:?}; served: {SERVED_GRAPHS:?}; \
+                 use GRAPHSPACE cosine",
                 graph.0, graph.1, graph.2
             ));
         }
@@ -685,6 +689,44 @@ mod tests {
             let mut record = bytes.clone();
             record.extend_from_slice(b"rest of the record");
             assert_eq!(IndexContract::decode(&record).unwrap(), (c, bytes.len()));
+        }
+    }
+
+    #[test]
+    fn an_l2_index_over_a_cosine_graph_is_served_and_persisted_as_three() {
+        for code in DISK_CODES {
+            let c = IndexContract::with_defaults(
+                Space::L2,
+                GraphKind::Vamana,
+                Space::Cosine,
+                code,
+                100,
+            );
+            c.supported().unwrap();
+            let bytes = c.encode().unwrap();
+            // Length, then the space entry: role, then its persisted code.
+            assert_eq!(bytes[2..4], [ROLE_SPACE, 3]);
+            assert_eq!(IndexContract::decode(&bytes).unwrap(), (c, bytes.len()));
+        }
+    }
+
+    #[test]
+    fn an_l2_graph_is_refused_naming_the_graph_space_that_serves() {
+        for (space, graph_space) in [
+            (Space::L2, Space::L2),
+            (Space::L2, Space::Dot),
+            (Space::Cosine, Space::L2),
+        ] {
+            let c = IndexContract::with_defaults(
+                space,
+                GraphKind::Vamana,
+                graph_space,
+                QuantKind::TurboQuant { bits: 2 },
+                100,
+            );
+            let err = c.supported().unwrap_err().to_string();
+            assert!(err.contains("use GRAPHSPACE cosine"), "{err}");
+            assert!(err.contains("(L2, Vamana, Cosine)"), "{err}");
         }
     }
 
