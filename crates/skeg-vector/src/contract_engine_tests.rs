@@ -724,3 +724,107 @@ mod l2 {
         }
     }
 }
+
+/// What maintenance leaves behind is still served in the index's own space.
+mod maintenance {
+    use super::{DIM, row};
+    use crate::contract::{GraphKind, IndexContract};
+    use crate::{DiskVamanaIndex, Placement, QuantKind, Space};
+
+    const BASE: u64 = 1000;
+    const RUN: u64 = 300;
+    const ROWS: u64 = BASE + 2 * RUN;
+
+    /// A row whose length is unrelated to its direction.
+    fn long_or_short(id: u64) -> Vec<f32> {
+        let len = 0.5 + (id * 7 % 11) as f32 / 4.0;
+        row(id).iter().map(|x| x * len).collect()
+    }
+
+    fn deleted(id: u64) -> bool {
+        id.is_multiple_of(5)
+    }
+
+    /// Recall@10 against brute force over the rows not deleted, every score
+    /// the row's own.
+    fn recall(idx: &DiskVamanaIndex, space: Space) -> f32 {
+        let mut hit = 0;
+        for q in (0..60).map(|q| long_or_short(1_000_000 + q)) {
+            let mut all: Vec<(f32, u64)> = (0..ROWS)
+                .filter(|&id| !deleted(id))
+                .map(|id| (space.similarity(&q, &long_or_short(id)), id))
+                .collect();
+            all.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let got = idx.search(&q, 10).unwrap();
+            assert_eq!(got.len(), 10);
+            for &(id, score) in &got {
+                assert!(!deleted(id), "row {id} was deleted");
+                let own = space.similarity(&q, &long_or_short(id));
+                assert!((score - own).abs() <= 1e-5 * own.abs().max(1.0), "row {id}");
+            }
+            hit += got
+                .iter()
+                .filter(|(id, _)| all[..10].iter().any(|x| x.1 == *id))
+                .count();
+        }
+        hit as f32 / 600.0
+    }
+
+    #[test]
+    fn a_delete_patch_and_a_runs_merge_keep_the_top_ten_in_every_space() {
+        for space in [Space::Cosine, Space::Dot, Space::L2] {
+            for bits in [2, 4] {
+                let code = QuantKind::TurboQuant { bits };
+                let c = IndexContract::with_defaults(space, GraphKind::Vamana, space, code, 100);
+                let tmp = tempfile::TempDir::new().unwrap();
+                let dir = tmp.path();
+                let mut idx =
+                    DiskVamanaIndex::create_empty_with_contract(dir, DIM, &c, Placement::default())
+                        .unwrap();
+                idx.set_auto_flush(false);
+                for id in 0..BASE {
+                    idx.insert(id, &long_or_short(id)).unwrap();
+                }
+                let built = idx
+                    .consolidate_begin()
+                    .unwrap()
+                    .unwrap()
+                    .build(dir)
+                    .unwrap();
+                idx.consolidate_finish(built).unwrap().expect_clean();
+                for ids in [BASE..BASE + RUN, BASE + RUN..ROWS] {
+                    for id in ids {
+                        idx.insert(id, &long_or_short(id)).unwrap();
+                    }
+                    let built = idx.flush_begin().unwrap().unwrap().build(dir).unwrap();
+                    idx.flush_finish(built).unwrap().expect_clean();
+                }
+                for id in (0..ROWS).filter(|&id| deleted(id)) {
+                    idx.delete(id).unwrap();
+                }
+
+                let at = |step: &str, r: f32| {
+                    assert!(r >= 0.95, "{space:?} tq{bits} {step}: recall@10 {r}");
+                };
+                at("deleted", recall(&idx, space));
+                let built = idx
+                    .delete_patch_begin()
+                    .unwrap()
+                    .unwrap()
+                    .build(dir)
+                    .unwrap();
+                idx.delete_patch_finish(built).unwrap().expect_clean();
+                assert_eq!(idx.base_dead_count(), 0);
+                at("patched", recall(&idx, space));
+                let built = idx.merge_runs_begin().unwrap().unwrap().build(dir).unwrap();
+                idx.merge_runs_finish(built).unwrap().expect_clean();
+                assert_eq!(idx.run_count(), 1);
+                at("merged", recall(&idx, space));
+                drop(idx);
+                let idx = DiskVamanaIndex::open_with_contract(dir, &c, Placement::default(), false)
+                    .unwrap();
+                at("reopened", recall(&idx, space));
+            }
+        }
+    }
+}
