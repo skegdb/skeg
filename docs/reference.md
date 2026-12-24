@@ -457,12 +457,14 @@ What a create does not name comes from the template it names with
 ```text
 SKEG.VINDEX.ALTER <name> [METRIC <space>] [GRAPH <graph>]
                   [GRAPHSPACE <space>] [KIND <kind>] [L <n>]
+                  [TEMPLATE <name>]
 ```
 
 `SKEG.VINDEX.ALTER` changes a disk index in place, on every shard or on none,
 from the vectors it already holds. What is not named stays as it is, except
-that `METRIC` alone also asks for a graph in that space. When it answers `OK`,
-searches use the new settings.
+that `METRIC` alone also asks for a graph in that space. With `TEMPLATE`, what is
+not named comes from the template, as at a create. When it answers `OK`, searches
+use the new settings; a new `l_build` applies to the graphs built from then on.
 
 - `L`, and `METRIC dot` or `l2` with `GRAPHSPACE cosine` on a cosine index,
   change at once.

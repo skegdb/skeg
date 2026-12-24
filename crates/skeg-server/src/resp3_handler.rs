@@ -2377,13 +2377,15 @@ impl VindexCreateSpec {
     /// index or a code with no contract.
     fn contract(&self) -> Option<IndexContract> {
         let (graph, graph_space) = self.graph?;
-        let code = QuantKind::from_wire(self.kind)?;
-        let l = self.l_search.unwrap_or(self.base.l);
-        let mut c = IndexContract::with_defaults(self.space, graph, graph_space, code, l);
-        c.graph.degree = self.base.degree;
-        c.graph.l_build = self.base.l_build;
-        c.rerank = self.base.rerank;
-        Some(c)
+        let base = IndexBase {
+            space: self.space,
+            graph,
+            graph_space: Some(graph_space),
+            code: QuantKind::from_wire(self.kind)?,
+            l: self.l_search.unwrap_or(self.base.l),
+            ..self.base
+        };
+        Some(base.contract())
     }
 }
 
@@ -2506,7 +2508,10 @@ fn tenant_u128(tenant: TenantId) -> u128 {
 
 /// The pairs of `SKEG.VINDEX.ALTER name keyword value ...`, in any order,
 /// each keyword at most once.
-fn parse_vindex_alter(pairs: &[Bytes]) -> Result<ContractChange, Frame> {
+fn parse_vindex_alter(
+    pairs: &[Bytes],
+    settings: &crate::index_settings::IndexSettings,
+) -> Result<ContractChange, Frame> {
     let mut change = ContractChange::default();
     for pair in pairs.chunks(2) {
         let word = String::from_utf8_lossy(&pair[0]).to_ascii_uppercase();
@@ -2516,9 +2521,10 @@ fn parse_vindex_alter(pairs: &[Bytes]) -> Result<ContractChange, Frame> {
             "GRAPHSPACE" => change.graph_space.is_some(),
             "KIND" => change.code.is_some(),
             "L" => change.l.is_some(),
+            "TEMPLATE" => change.template.is_some(),
             other => {
                 return Err(Frame::Error(format!(
-                    "ERR SKEG.VINDEX.ALTER unknown keyword '{other}'; expected METRIC, GRAPH, GRAPHSPACE, KIND or L"
+                    "ERR SKEG.VINDEX.ALTER unknown keyword '{other}'; expected METRIC, GRAPH, GRAPHSPACE, KIND, L or TEMPLATE"
                 )));
             }
         };
@@ -2542,15 +2548,21 @@ fn parse_vindex_alter(pairs: &[Bytes]) -> Result<ContractChange, Frame> {
                     Frame::Error("ERR SKEG.VINDEX.ALTER KIND is not served by this build".into())
                 })?);
             }
+            "TEMPLATE" => {
+                let base = settings
+                    .base(Some(&String::from_utf8_lossy(value)))
+                    .map_err(|e| Frame::Error(format!("ERR SKEG.VINDEX.ALTER {e}")))?;
+                change.template = Some(base.contract());
+            }
             _ => change.l = Some(parse_l_arg("ALTER", value)?),
         }
     }
     Ok(change)
 }
 
-/// `SKEG.VINDEX.ALTER name keyword value ...`: what is not named stays as it
-/// is, except that `METRIC` takes the graph with it unless `GRAPHSPACE` is
-/// named too, as at a create.
+/// `SKEG.VINDEX.ALTER name keyword value ...`: what is not named comes from
+/// the `TEMPLATE` named, and without one stays as it is, except that `METRIC`
+/// takes the graph with it unless `GRAPHSPACE` is named too, as at a create.
 async fn skeg_vindex_alter(args: &[Bytes], shards: &ShardSet, tenant: TenantId) -> Frame {
     let Some((name, pairs)) = args.split_first() else {
         return Frame::Error("ERR wrong number of arguments for 'SKEG.VINDEX.ALTER'".into());
@@ -2560,7 +2572,7 @@ async fn skeg_vindex_alter(args: &[Bytes], shards: &ShardSet, tenant: TenantId) 
         Ok(s) => s,
         Err(e) => return e,
     };
-    let change = match parse_vindex_alter(pairs) {
+    let change = match parse_vindex_alter(pairs, shards.index_settings()) {
         Ok(change) => change,
         Err(e) => return e,
     };
@@ -8012,6 +8024,81 @@ mod tests {
         // Another tenant's index of the same name is not this one.
         let other = skeg_vindex_alter(&args(&["d", "L", "9"]), &shards, TenantId::ZERO).await;
         assert!(matches!(other, Frame::Error(_)), "{other:?}");
+        shards.shutdown().await.unwrap();
+    }
+
+    /// An index altered to a template is what a create from it makes, whatever
+    /// it was before, and the other keywords win over it as they do there.
+    #[tokio::test]
+    async fn vindex_alter_to_a_template_gives_what_a_create_from_it_gives() {
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        let templates: serde_json::Value = serde_json::from_str(
+            r#"{"near":{"space":{"type":"l2"},"code":{"type":"tq4"},"search":{"l":60},
+                        "graph":{"l_build":70},"rerank":{"mult":5,"floor":90}},
+                "mixed":{"space":{"type":"dot"},"graph":{"space":"cosine"}}}"#,
+        )
+        .unwrap();
+        let d = skeg_config::schema::index_settings(None, None, "index_defaults").unwrap();
+        let t = skeg_config::schema::templates(Some(&templates), &d).unwrap();
+        shards.set_index_settings(
+            crate::index_settings::IndexSettings::from_checked(&d, &t).unwrap(),
+        );
+        let tenant = TenantId::ZERO;
+        let contract = async |name: &str| {
+            let row = shards.vindex_info_scoped(name).await.unwrap().unwrap();
+            row.contract.unwrap()
+        };
+        let made = skeg_vindex_create(
+            &args(&["d", "8", "KIND", "int8", "BACKEND", "disk", "L", "33"]),
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(matches!(made, Frame::Simple(_)), "{made:?}");
+        for (i, words) in [
+            &["TEMPLATE", "near"][..],
+            &["TEMPLATE", "mixed"],
+            &["METRIC", "dot", "TEMPLATE", "mixed"],
+            &["L", "44", "TEMPLATE", "near", "KIND", "tq2"],
+            &["TEMPLATE", "near", "METRIC", "cosine"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("c{i}");
+            let mut create = vec![name.as_str(), "8", "BACKEND", "disk"];
+            create.extend_from_slice(words);
+            let made = skeg_vindex_create(&args(&create), &shards, tenant).await;
+            assert!(matches!(made, Frame::Simple(_)), "{words:?}: {made:?}");
+            let mut alter = vec!["d"];
+            alter.extend_from_slice(words);
+            let done = skeg_vindex_alter(&args(&alter), &shards, tenant).await;
+            assert!(matches!(done, Frame::Simple(_)), "{words:?}: {done:?}");
+            let now = contract("d").await;
+            assert_eq!(now, contract(&name).await, "{words:?}");
+            if words == ["TEMPLATE", "near"] {
+                assert_eq!((now.space, now.graph.space), (Space::L2, Space::L2));
+                assert_eq!((now.search.l, now.graph.l_build), (60, 70));
+                assert_eq!((now.rerank.mult, now.rerank.floor), (5, 90));
+            } else if words == ["TEMPLATE", "mixed"] {
+                assert_eq!((now.space, now.graph.space), (Space::Dot, Space::Cosine));
+            }
+        }
+        let before = contract("d").await;
+        for (words, says) in [
+            (&["d", "TEMPLATE", "far"][..], "unknown TEMPLATE 'far'"),
+            (
+                &["d", "TEMPLATE", "near", "template", "near"],
+                "TEMPLATE given twice",
+            ),
+        ] {
+            let Frame::Error(e) = skeg_vindex_alter(&args(words), &shards, tenant).await else {
+                panic!("{words:?} was not refused");
+            };
+            assert!(e.contains(says), "{words:?}: {e}");
+            assert_eq!(contract("d").await, before, "{words:?}");
+        }
         shards.shutdown().await.unwrap();
     }
 

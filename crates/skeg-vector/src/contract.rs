@@ -584,9 +584,12 @@ impl std::fmt::Display for ContractError {
 
 impl std::error::Error for ContractError {}
 
-/// What an ALTER asks for: the fields it names. The rest stay as they are.
+/// What an ALTER asks for: the fields it names. The rest come from the
+/// template it names, and without one stay as they are.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ContractChange {
+    /// What a create from the template alone would give.
+    pub template: Option<IndexContract>,
     pub space: Option<Space>,
     pub graph: Option<GraphKind>,
     pub graph_space: Option<Space>,
@@ -599,12 +602,13 @@ impl ContractChange {
     /// unless the graph's own is named, as at a create.
     #[must_use]
     pub fn apply(&self, old: &IndexContract) -> IndexContract {
-        let mut new = *old;
-        new.space = self.space.unwrap_or(old.space);
-        new.graph.kind = self.graph.unwrap_or(old.graph.kind);
-        new.graph.space = self.graph_space.or(self.space).unwrap_or(old.graph.space);
-        new.code = self.code.unwrap_or(old.code);
-        new.search.l = self.l.unwrap_or(old.search.l);
+        let from = self.template.as_ref().unwrap_or(old);
+        let mut new = *from;
+        new.space = self.space.unwrap_or(from.space);
+        new.graph.kind = self.graph.unwrap_or(from.graph.kind);
+        new.graph.space = self.graph_space.or(self.space).unwrap_or(from.graph.space);
+        new.code = self.code.unwrap_or(from.code);
+        new.search.l = self.l.unwrap_or(from.search.l);
         new
     }
 }
