@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
-use skeg_vector::contract::{GraphKind, RerankSpec};
+use skeg_vector::contract::{GraphKind, IndexContract, RerankSpec};
 use skeg_vector::{QuantKind, Space};
 
 /// One resolved table: everything a disk index's contract needs but its
@@ -30,6 +30,20 @@ pub struct IndexBase {
     pub l_build: u32,
     pub l: u32,
     pub rerank: RerankSpec,
+}
+
+impl IndexBase {
+    /// The contract a disk index gets from this table alone.
+    #[must_use]
+    pub fn contract(&self) -> IndexContract {
+        let graph_space = self.graph_space.unwrap_or(self.space);
+        let mut c =
+            IndexContract::with_defaults(self.space, self.graph, graph_space, self.code, self.l);
+        c.graph.degree = self.degree;
+        c.graph.l_build = self.l_build;
+        c.rerank = self.rerank;
+        c
+    }
 }
 
 /// The `index_defaults` and the templates a server creates indexes from.
@@ -151,7 +165,6 @@ fn base(path: &str, t: &Value) -> Result<IndexBase, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use skeg_vector::contract::IndexContract;
 
     fn checked(defaults: &str, templates: &str) -> Result<IndexSettings, String> {
         let defaults: Value = serde_json::from_str(defaults).unwrap();
