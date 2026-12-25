@@ -219,13 +219,12 @@ pub(super) fn build_disk_graph(
 /// [`build_disk_graph`] that gives up once `stop` is set: `None` then, and
 /// the points not yet inserted are never searched for.
 pub(super) fn build_disk_graph_until(
-    vectors: Vec<f32>,
+    rows: Box<dyn VectorSource>,
     ids: Vec<u64>,
-    dim: usize,
     config: &VamanaConfig,
     stop: &std::sync::atomic::AtomicBool,
 ) -> Option<VamanaIndex> {
-    VamanaIndex::build_until(vectors, ids, dim, config, stop)
+    VamanaIndex::build_until(rows, ids, config, stop)
 }
 
 /// Fold the base, runs, and delta into one graph WITHOUT rebuilding the base.
