@@ -111,7 +111,10 @@ use crate::VectorVersion;
 use crate::ivf_router::IvfRouter;
 use crate::quant::{MAX_VECTOR_DIM, QuantKind, QuantizedVectors, Tq1ProxyMode};
 use crate::query_cache::{Credit, QueryCacheGovernor};
-use crate::source::{InMemoryVectorSource, MmapVectorSource, VectorSource};
+use crate::source::{
+    InMemoryVectorSource, MmapVectorSource, SHARED_ROW_BYTES, SharedRow, SharedVectorSource,
+    VectorSource,
+};
 use crate::tq1_control::Tq1ProxyController;
 use crate::visited::VisitedBitset;
 
@@ -671,15 +674,12 @@ impl VamanaIndex {
     /// [`try_build`](Self::try_build) that gives up once `stop` is set,
     /// answering `None`. Panics where `try_build` does.
     pub(super) fn build_until(
-        vectors: Vec<f32>,
+        rows: Box<dyn VectorSource>,
         ids: Vec<u64>,
-        dim: usize,
         config: &VamanaConfig,
         stop: &std::sync::atomic::AtomicBool,
     ) -> Option<Self> {
-        let source = InMemoryVectorSource::new(vectors, dim);
-        Self::build_source_until(Box::new(source), None, ids, config, stop)
-            .unwrap_or_else(|e| panic!("{e}"))
+        Self::build_source_until(rows, None, ids, config, stop).unwrap_or_else(|e| panic!("{e}"))
     }
 
     fn build_source_until(
@@ -2487,8 +2487,8 @@ pub struct ConsolidateJob {
     covered_flush: Option<u64>,
     staging: BuildDirGuard,
     /// Newest layer: the delta captured directly at `begin` (no flush, no graph
-    /// build on the caller). Row-major, paired with `delta_ids`.
-    delta_vectors: Vec<f32>,
+    /// build on the caller), its rows shared with it. Paired with `delta_ids`.
+    delta_rows: Vec<SharedRow>,
     delta_ids: Vec<u64>,
     /// The version of each `delta_ids` row, in the same order.
     delta_versions: Vec<u64>,
@@ -2599,7 +2599,7 @@ impl ConsolidateJob {
             lease,
             covered_flush,
             staging,
-            delta_vectors,
+            delta_rows,
             delta_ids,
             delta_versions,
             survivors,
@@ -2619,7 +2619,7 @@ impl ConsolidateJob {
         let base_file = seg_files[0].try_clone()?;
         let (rows, ids, versions, base_origin) = assemble_fold_rows(
             &tmp.join(VECTORS_FILE),
-            delta_vectors,
+            delta_rows,
             &delta_ids,
             &delta_versions,
             survivors,
@@ -2690,17 +2690,17 @@ impl ConsolidateJob {
 }
 
 /// The rows a fold builds from, in id order (near neighbours land at nearby
-/// rows, so the re-rank stays cache-local): the delta's from the copy the
-/// fold's begin took, the base's and runs' read from their `vectors.bin`.
+/// rows, so the re-rank stays cache-local): the delta's as the fold's
+/// begin found them, the base's and runs' read from their `vectors.bin`.
 /// Writes them to `path`, the new base's `vectors.bin`, and returns that file
 /// mapped, the ids, versions, and for each row the base row it came from
 /// (`u32::MAX` for a row new to the base).
 ///
-/// Takes the delta copy by value, so it is freed when this returns: the delta
-/// itself stays in memory, served, until the fold's finish.
+/// Takes the delta's rows by value: past this, one overwritten in the delta
+/// is freed there and then.
 fn assemble_fold_rows(
     path: &Path,
-    delta_vectors: Vec<f32>,
+    delta_rows: Vec<SharedRow>,
     delta_ids: &[u64],
     delta_versions: &[u64],
     survivors: Vec<(u64, usize, u32, u64)>,
@@ -2728,7 +2728,7 @@ fn assemble_fold_rows(
     for (id, src, version) in items {
         match src {
             Src::Delta(i) => {
-                file.write_all(bytemuck::cast_slice(&delta_vectors[i * dim..(i + 1) * dim]))?;
+                file.write_all(bytemuck::cast_slice(&delta_rows[i]))?;
                 base_origin.push(u32::MAX);
             }
             Src::Seg(seg, row) => {
@@ -3259,7 +3259,8 @@ impl JobLease {
 pub struct FlushJob {
     lease: Arc<JobLease>,
     staging: BuildDirGuard,
-    vectors: Vec<f32>,
+    /// The rows, shared with the index's staging that serves them meanwhile.
+    rows: Vec<SharedRow>,
     ids: Vec<u64>,
     /// Version per row of `ids`, carried into the run's version column.
     versions: Vec<u64>,
@@ -3358,7 +3359,7 @@ impl FlushJob {
         let Self {
             lease,
             staging,
-            vectors,
+            rows,
             ids,
             versions,
             dim,
@@ -3376,7 +3377,8 @@ impl FlushJob {
         let stop = &lease.superseded;
         let pool = rebuild_pool(consolidate_thread_cap(ConsolidatePace::Serving));
         let rebuilt = on_pool(pool.as_ref(), || {
-            build_disk_graph_until(vectors, ids, dim, &cfg, stop)
+            let rows = Box::new(SharedVectorSource::new(rows, dim));
+            build_disk_graph_until(rows, ids, &cfg, stop)
         });
         // Stopped: the fold that took these rows has published them, and
         // revoked this reservation.
@@ -3621,7 +3623,7 @@ pub struct DiskVamanaIndex {
     last_vacuum_seq: u64,
     dir: PathBuf,
     /// Streaming inserts since open / last consolidation: external id -> f32.
-    delta: SizedTable<u64, Vec<f32>>,
+    delta: SizedTable<u64, SharedRow>,
     /// The version of each `delta` row, kept beside it rather than inside it
     /// so the f32 buffers stay contiguous `Vec<f32>` values the fold and the
     /// flat scan can hand out by slice.
@@ -3648,7 +3650,7 @@ pub struct DiskVamanaIndex {
     /// precedence `delta > flushing > runs > base`, so the batch stays visible
     /// during the build; `flush_finish` clears it once the run is spliced in.
     /// Empty except during an off-thread flush.
-    flushing: SizedTable<u64, Vec<f32>>,
+    flushing: SizedTable<u64, SharedRow>,
     /// Versions of the `flushing` rows. Same key set, same reason as
     /// `delta_ver`: a row moved aside by a flush must not lose its version on
     /// the way into a run.
@@ -4474,7 +4476,7 @@ impl DiskVamanaIndex {
         id: u64,
         version: VectorVersion,
         payload_ref: PayloadRef,
-        vector: Vec<f32>,
+        vector: SharedRow,
     ) {
         if version.get() < self.known_version(id) {
             return;
@@ -4984,8 +4986,8 @@ impl DiskVamanaIndex {
     /// their tables, versions and payload references at the buckets each
     /// holds, deleted slots included.
     fn mutable_heap(&self) -> usize {
-        let vectors =
-            (self.delta.len() + self.flushing.len()) * self.dim * std::mem::size_of::<f32>();
+        let row = self.dim * std::mem::size_of::<f32>() + SHARED_ROW_BYTES;
+        let vectors = (self.delta.len() + self.flushing.len()) * row;
         vectors
             + self.delta.heap_bytes()
             + self.flushing.heap_bytes()
@@ -5535,7 +5537,7 @@ impl DiskVamanaIndex {
             id,
             version,
             payload_ref,
-            vector: vector.to_vec(),
+            vector: Arc::new(vector.into()),
         };
         let rec = encode_wal_record(self.wal_format, &op);
         // THE COMMIT POINT of a vector and the payload blob staged for it.
