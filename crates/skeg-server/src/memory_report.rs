@@ -19,22 +19,26 @@ pub(crate) struct VindexMemoryReport {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct EngineMemory {
+    pub vectors_heap: u64,
     pub graph_heap: u64,
     pub graph_mapped: u64,
     pub quant_heap: u64,
     pub quant_mapped: u64,
     pub ids_versions_maps_heap: u64,
     pub mutable_heap: u64,
+    pub router_heap: u64,
     pub query_cache_heap: u64,
 }
 
 impl EngineMemory {
     #[must_use]
     pub(crate) fn heap_bytes(self) -> u64 {
-        self.graph_heap
+        self.vectors_heap
+            .saturating_add(self.graph_heap)
             .saturating_add(self.quant_heap)
             .saturating_add(self.ids_versions_maps_heap)
             .saturating_add(self.mutable_heap)
+            .saturating_add(self.router_heap)
     }
 
     #[must_use]
@@ -99,12 +103,14 @@ mod tests {
             99,
             7,
             EngineMemory {
+                vectors_heap: 1000,
                 graph_heap: 10,
                 graph_mapped: 20,
                 quant_heap: 30,
                 quant_mapped: 40,
                 ids_versions_maps_heap: 50,
                 mutable_heap: 60,
+                router_heap: 2000,
                 query_cache_heap: 70,
             },
             80,
@@ -112,7 +118,7 @@ mod tests {
             100,
             110,
         );
-        assert_eq!(report.bytes_ram, 330);
+        assert_eq!(report.bytes_ram, 3330);
         assert_eq!(report.bytes_mapped, 150);
         assert_eq!(report.query_cache_bytes, 70);
         assert_eq!(report.query_cache_budget, 110);
