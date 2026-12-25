@@ -82,6 +82,22 @@ asks for. `SKEG.VINDEX.INFO` says what each index actually holds:
 - `pageable` is used rather than "cold", because an open may have touched every
   page.
 
+`bytes_ram` is the heap the index holds, and these fields add up to it:
+
+| field | what it holds |
+|---|---|
+| `bytes_ram_vectors` | the full vectors, on a flat index only: on disk they stay in the files |
+| `bytes_ram_graph` | the graph |
+| `bytes_ram_codes` | the compressed codes; on a flat index, once a search has built them |
+| `bytes_ram_ids` | ids, versions and the tables that find a row |
+| `bytes_ram_writes` | rows written and not yet flushed to disk |
+| `bytes_ram_router` | what sends a search to a part of the index |
+| `bytes_ram_payload` | the payload index |
+
+`query_cache_bytes` is counted apart, under its own budget. The process uses more
+than the sum of its indexes: request buffers, the key-value cache, and pages the
+allocator has not returned yet.
+
 When a TurboQuant index meant to map its codes finds its `tier.cache.bin` missing
 or damaged and cannot write it back, those codes are rebuilt on the heap. This
 happens in serve mode, which writes nothing, or when the write fails. The server

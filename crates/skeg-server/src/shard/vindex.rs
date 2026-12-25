@@ -921,7 +921,9 @@ impl ShardSet {
         // `n_shards` times.
         Ok(merged.map(|mut row| {
             if let Some(router) = self.inner.routers.read().get(scoped) {
-                row.bytes_ram = row.bytes_ram.saturating_add(router_heap_bytes(router));
+                let router = router_heap_bytes(router);
+                row.bytes_ram = row.bytes_ram.saturating_add(router);
+                row.ram.router = row.ram.router.saturating_add(router);
             }
             row
         }))
@@ -991,6 +993,7 @@ impl ShardSet {
                 _ => None,
             };
             acc.bytes_ram = acc.bytes_ram.saturating_add(row.bytes_ram);
+            acc.ram.add(&row.ram);
             acc.bytes_mapped = acc.bytes_mapped.saturating_add(row.bytes_mapped);
             acc.graph_heap = acc.graph_heap.saturating_add(row.graph_heap);
             acc.graph_mapped = acc.graph_mapped.saturating_add(row.graph_mapped);
