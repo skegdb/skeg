@@ -16,7 +16,6 @@ use ahash::{AHashMap, AHashSet};
 
 use crate::VectorVersion;
 
-use super::build::build_disk_graph;
 use super::reclaim::{Pending, TombstoneKeep, may_drop_folded_wal, tombstone_keep};
 use super::sized_table::SizedTable;
 
@@ -72,7 +71,7 @@ impl DiskVamanaIndex {
         let staging = BuildDirGuard::create(&self.dir, "flushing")?;
         let seq = self.run_seq;
         self.run_seq += 1;
-        let rebuilt = build_disk_graph(vectors, ids, self.dim, &self.build_config());
+        let rebuilt = super::VamanaIndex::build(vectors, ids, self.dim, &self.build_config());
         // Opened in the staging, as every rebuild opens what it built; the
         // segment's files follow the publish's rename.
         let run = super::save_and_open(
@@ -4178,6 +4177,86 @@ mod tests {
             let idx = DiskVamanaIndex::open_with_tier(dir.path(), tier).unwrap();
             assert_eq!(idx.len(), left, "{job}, reopened");
             assert_eq!(idx.get(75).unwrap(), Some(vec_of(75)), "{job}");
+        }
+    }
+
+    /// A rebuild reads its rows from the file it writes: the thread that runs
+    /// it never holds them, whichever way the graph is made, and the file
+    /// holds what the index served.
+    #[test]
+    fn a_rebuild_does_not_hold_its_rows() {
+        use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
+        const DIM: usize = 1024;
+        let vector = |id: u64| -> Vec<f32> {
+            (0..DIM as u64)
+                .map(|d| ((id * 31 + d * 7) % 97) as f32 - 48.0)
+                .collect()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let tier = QuantKind::TurboQuant { bits: 2 };
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(dir.path(), DIM, 64, tier).unwrap();
+        idx.set_auto_flush(false);
+        let add = |idx: &mut DiskVamanaIndex, ids: std::ops::Range<u64>| {
+            for id in ids {
+                idx.insert(id, &vector(id)).unwrap();
+            }
+            idx.flush().unwrap();
+        };
+        let lean = |what: &str, rows: usize, build: &mut dyn FnMut()| {
+            let before = live_bytes();
+            reset_peak();
+            build();
+            let held = peak_bytes() - before;
+            let weigh = (rows * DIM * 4) as isize;
+            assert!(
+                held < weigh / 2,
+                "{what}: {held} bytes over rows of {weigh}"
+            );
+        };
+
+        add(&mut idx, 0..300);
+        add(&mut idx, 300..600);
+        let mut job = Some(idx.merge_runs_begin().unwrap().unwrap());
+        let mut built = None;
+        lean("runs merge", 600, &mut || {
+            built = Some(job.take().unwrap().build(dir.path()).unwrap());
+        });
+        idx.merge_runs_finish(built.unwrap())
+            .unwrap()
+            .expect_clean();
+
+        for (what, patched) in [("full fold", false), ("patched fold", true)] {
+            let mut job = Some(idx.consolidate_begin().unwrap().unwrap());
+            let rows = if patched { 700 } else { 600 };
+            let mut built = None;
+            lean(what, rows, &mut || {
+                let job = job.take().unwrap();
+                built = Some(job.build_with_thread_cap(dir.path(), Some(1)).unwrap());
+            });
+            let built = built.unwrap();
+            assert_eq!(built.patched, patched, "{what}");
+            idx.consolidate_finish(built).unwrap().expect_clean();
+            add(&mut idx, 600..700);
+        }
+
+        for id in 0..20 {
+            idx.delete(id).unwrap();
+        }
+        let mut job = Some(idx.delete_patch_begin().unwrap().unwrap());
+        let mut built = None;
+        lean("delete patch", 700, &mut || {
+            built = Some(job.take().unwrap().build(dir.path()).unwrap());
+        });
+        idx.delete_patch_finish(built.unwrap())
+            .unwrap()
+            .expect_clean();
+
+        drop(idx);
+        let idx = DiskVamanaIndex::open_with_tier(dir.path(), tier).unwrap();
+        assert_eq!(idx.len(), 680);
+        for id in 0..700 {
+            let row = idx.get(id).unwrap();
+            assert_eq!(row, (id >= 20).then(|| vector(id)), "row {id}");
         }
     }
 }

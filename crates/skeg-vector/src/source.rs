@@ -9,6 +9,7 @@
 //! memory-mapped file ([`MmapVectorSource`]); the latter lets `skeg-tool`
 //! build an index without copying the whole dataset into the heap.
 
+use std::fs::File;
 use std::io;
 use std::path::Path;
 
@@ -96,6 +97,23 @@ impl MmapVectorSource {
     ///
     /// Panics if `dim == 0`.
     pub fn open(path: &Path, byte_offset: usize, n: usize, dim: usize) -> io::Result<Self> {
+        Self::view(MappedFile::open(path)?, byte_offset, n, dim)
+    }
+
+    /// [`open`](Self::open) on a file already open.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dim == 0`.
+    pub fn from_file(file: &File, byte_offset: usize, n: usize, dim: usize) -> io::Result<Self> {
+        Self::view(MappedFile::from_file(file)?, byte_offset, n, dim)
+    }
+
+    fn view(mapped: MappedFile, byte_offset: usize, n: usize, dim: usize) -> io::Result<Self> {
         assert!(dim > 0, "dim must be positive");
         let overflow =
             || io::Error::new(io::ErrorKind::InvalidInput, "vector payload size overflow");
@@ -105,7 +123,6 @@ impl MmapVectorSource {
             .ok_or_else(overflow)?;
         let need = byte_offset.checked_add(payload).ok_or_else(overflow)?;
 
-        let mapped = MappedFile::open(path)?;
         if mapped.len() < need {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

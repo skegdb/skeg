@@ -197,12 +197,23 @@ fn write_versions(dir: &Path, versions: &[u64]) -> io::Result<()> {
 /// a segment should ever reach disk: `save` alone leaves the column absent,
 /// and absent reads back as legacy - a silent downgrade of every row.
 pub(super) fn save_segment(index: &VamanaIndex, dir: &Path, versions: &[u64]) -> io::Result<()> {
+    index.write_vectors(dir)?;
+    save_segment_over_vectors(index, dir, versions)
+}
+
+/// [`save_segment`] where `index` was built from the `vectors.bin` already in
+/// `dir`.
+pub(super) fn save_segment_over_vectors(
+    index: &VamanaIndex,
+    dir: &Path,
+    versions: &[u64],
+) -> io::Result<()> {
     assert_eq!(
         versions.len(),
         index.ids.len(),
         "version column and row count disagree"
     );
-    index.write_segment(dir)?;
+    index.write_graph(dir)?;
     crate::build_stage!(crate::failpoint::BuildStage::BaseWritten, dir);
     write_versions(dir, versions)
 }
@@ -286,6 +297,8 @@ pub(super) const HEADER_LEN: usize = 64;
 /// Bounds peak open-path RAM to one chunk (`TIER_CHUNK_ROWS * dim * 4` bytes)
 /// plus the tier itself, instead of a transient the size of the f32 set.
 pub(super) const TIER_CHUNK_ROWS: usize = 4096;
+/// And at most this much, a row at least, whatever the dimension.
+pub(super) const TIER_CHUNK_BYTES: usize = 1 << 22;
 
 /// Buffered sequential write size for `vectors.bin`. This bounds save-path
 /// staging while avoiding the 8 KiB default buffer on large persistent volumes.
