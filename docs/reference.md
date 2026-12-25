@@ -44,7 +44,7 @@ keys and values on RESP2. `HELLO 3` includes the same map under `skeg`.
 | `wire`, `resp_versions` | `resp` and `[2, 3]`: what the server speaks (the connection's own protocol is `proto` in `HELLO`) |
 | `kinds` | the tiers `SKEG.VINDEX.CREATE` accepts, in wire order: `f32 int8 binary tq1 tq2 tq4` |
 | `kind_constraints` | per kind, the rule a dimension must satisfy: `dim_multiple` (8 for `tq1`, 4 for `tq2`, 2 for `tq4`, 1 otherwise), the same rule `SKEG.VINDEX.CREATE` enforces |
-| `create_default_kind` | the kind `SKEG.VINDEX.CREATE` uses when the request names none (`tq2`; `--tier` does not change it) |
+| `create_default_kind` | the kind `SKEG.VINDEX.CREATE` uses when the request names none: the `code` of `index_defaults`, or `tq2` without one; `--tier` does not change it |
 | `backends` | `flat` and `disk`: the search structure |
 | `persistence` | `ephemeral` and `durable`: whether the index survives a restart. Advertised separately from `backends` because the create takes them separately; not every pairing is accepted, and the create's own refusals name which |
 | `features` | names a client checks before using them, the build's surface: `vindex.info`, `vindex.create.keywords`, `vindex.create.persistence`, `vindex.create.l`, `vindex.create.ifnotexists`, `vindex.alter`, `vsearch.withpayload`, `vsearch.filter`, `vsearch.explain`, `vget.withpayload` |
