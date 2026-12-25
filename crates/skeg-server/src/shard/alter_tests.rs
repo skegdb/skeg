@@ -20,7 +20,8 @@ use super::registry::{VINDEX_REGISTRY, read_registry, restore_contract, write_re
 use super::{IdentityAnswer, ShardError, ShardReq, ShardResp, ShardSet};
 use crate::catalog_intent::{self, Op};
 use crate::failpoint::PlacementFailpoint::{
-    RecodeBuild, ReopenBeforePublish, VindexAlterHeld, VindexDropHeld,
+    AlterBeforeTurn, ConsolidateHeld, RecodeBuild, ReopenBeforePublish, VindexAlterHeld,
+    VindexDropHeld,
 };
 use crate::failpoint::{arm_gate_at, release_gate_at, wait_reached};
 
@@ -879,13 +880,14 @@ async fn an_alter_behind_an_abandoned_one_finishes() {
     let s = filled(dir.path(), 2).await;
     let key = key(dir.path(), 1);
     let first = building(&s, dir.path(), 1).await;
+    let root = dir.path().display().to_string();
+    arm_gate_at(AlterBeforeTurn, &root);
     let second = tokio::spawn({
         let s = s.clone();
         async move { s.vindex_alter_scoped(NAME, to(Space::L2, TQ2)).await }
     });
-    // Time for the second to queue behind the first. Too short only lets a
-    // broken build pass.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_reached(AlterBeforeTurn, &root).await;
+    release_gate_at(AlterBeforeTurn, &root);
     arm_gate_at(VindexAlterHeld, &key);
     release_gate_at(RecodeBuild, &key);
     wait_reached(VindexAlterHeld, &key).await;
@@ -975,22 +977,20 @@ async fn consolidates_waiting_for_an_alter_hold_up_nothing_else() {
 async fn a_consolidate_keeps_its_turn_when_its_caller_leaves() {
     let dir = TempDir::new().unwrap();
     let s = filled(dir.path(), 2).await;
-    let alter = building(&s, dir.path(), 1).await;
+    let key = key(dir.path(), 1);
+    arm_gate_at(ConsolidateHeld, &key);
     let caller = tokio::spawn({
         let s = s.clone();
         async move { s.vindex_consolidate(NAME).await }
     });
-    // Time for it to reach the shards. Too short fails the test.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_reached(ConsolidateHeld, &key).await;
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
-    let next = tokio::time::timeout(
-        Duration::from_millis(200),
-        s.consolidate_turn(NAME).acquire_owned(),
+    assert!(
+        s.consolidate_turn(NAME).try_acquire().is_err(),
+        "the turn was free while a shard works"
     );
-    assert!(next.await.is_err(), "the turn was free while a shard waits");
-    release_gate_at(RecodeBuild, &key(dir.path(), 1));
-    alter.await.unwrap().unwrap();
+    release_gate_at(ConsolidateHeld, &key);
     tokio::time::timeout(Duration::from_secs(30), s.vindex_consolidate(NAME))
         .await
         .expect("the turn never came back")
