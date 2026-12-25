@@ -466,6 +466,23 @@ mod tests {
     }
 
     /// Writes, deletes and a whole flush between the begin and the finish.
+    /// The caller records the new contract only when the finish succeeds, so a
+    /// router whose removal may not last must fail it.
+    #[test]
+    fn a_router_removal_that_is_not_durable_keeps_the_old_contract() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let old = contract(Space::Cosine, TQ2);
+        let mut idx = layered(tmp.path(), &old);
+        fold(&mut idx, tmp.path());
+        idx.build_ivf(4, 2).unwrap().expect_clean();
+        let job = idx.recode_begin(&contract(Space::Dot, TQ2)).unwrap();
+        let built = job.build().unwrap();
+        super::super::fsx::fail_next(super::super::fsx::Fault::DirSync);
+        assert!(idx.recode_finish(built).is_err());
+        assert_eq!(idx.contract(), old);
+        assert_serves(&idx, Space::Cosine, N);
+    }
+
     #[test]
     fn what_is_written_while_the_codes_are_built_is_served() {
         let to = contract(Space::Dot, TQ2);
