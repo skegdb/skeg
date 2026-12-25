@@ -870,6 +870,67 @@ async fn codes_half_given_when_the_caller_went_away_are_undone() {
     s.shutdown().await.unwrap();
 }
 
+/// An alter waits behind one that changes some shards and is then abandoned.
+/// Undoing the first may take the heavy permits the second needs, so the
+/// second does it before it takes any.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alter_behind_an_abandoned_one_finishes() {
+    let dir = TempDir::new().unwrap();
+    let s = filled(dir.path(), 2).await;
+    let key = key(dir.path(), 1);
+    let first = building(&s, dir.path(), 1).await;
+    let second = tokio::spawn({
+        let s = s.clone();
+        async move { s.vindex_alter_scoped(NAME, to(Space::L2, TQ2)).await }
+    });
+    // Time for the second to queue behind the first. Too short only lets a
+    // broken build pass.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    arm_gate_at(VindexAlterHeld, &key);
+    release_gate_at(RecodeBuild, &key);
+    wait_reached(VindexAlterHeld, &key).await;
+    until_shard_0(&s, contract_of(Space::Dot, TQ2)).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    release_gate_at(VindexAlterHeld, &key);
+    tokio::time::timeout(Duration::from_secs(30), second)
+        .await
+        .expect("the second alter waits for a permit it holds")
+        .unwrap()
+        .unwrap();
+    all_are(&s, dir.path(), contract_of(Space::L2, TQ2), "after").await;
+    scores_in(&s, Space::L2, "after").await;
+    s.shutdown().await.unwrap();
+}
+
+/// An alter that needs no codes is abandoned halfway while another builds
+/// some. Undoing it takes no heavy permit, so the one that holds them can.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alter_undoes_one_abandoned_while_its_codes_are_built() {
+    let dir = TempDir::new().unwrap();
+    let s = filled(dir.path(), 2).await;
+    let key = key(dir.path(), 1);
+    let builds = building(&s, dir.path(), 1).await;
+    arm_gate_at(VindexAlterHeld, &key);
+    let quick = tokio::spawn({
+        let s = s.clone();
+        async move { s.vindex_alter_scoped(NAME, to_dot()).await }
+    });
+    wait_reached(VindexAlterHeld, &key).await;
+    until_shard_0(&s, mixed()).await;
+    quick.abort();
+    assert!(quick.await.unwrap_err().is_cancelled());
+    release_gate_at(VindexAlterHeld, &key);
+    release_gate_at(RecodeBuild, &key);
+    tokio::time::timeout(Duration::from_secs(30), builds)
+        .await
+        .expect("the undo waits for a permit its caller holds")
+        .unwrap()
+        .unwrap();
+    all_are(&s, dir.path(), contract_of(Space::Dot, TQ2), "after").await;
+    s.shutdown().await.unwrap();
+}
+
 /// The codes were built for an index that is no longer the one there.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_index_changed_while_its_codes_are_built_is_left_alone() {
