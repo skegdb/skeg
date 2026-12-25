@@ -408,6 +408,12 @@ pub(crate) const FLUSH_ROWS: usize = 4096;
 /// an index whose delta holds this many waits for the flush that takes them.
 pub(crate) const CONVERSION_FLUSH_ROWS: usize = 1024;
 
+/// The delta a converted row waits at for a flush: a test that measures the
+/// writes' heap raises it, so no flush runs beside them.
+#[cfg(test)]
+pub(crate) static CONVERTED_GATE_ROWS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(CONVERSION_FLUSH_ROWS);
+
 /// The value cache of a store opened for its conversion, per shard: one
 /// byte, which no entry fits.
 pub(crate) const CONVERSION_VALUE_CACHE: usize = 1;

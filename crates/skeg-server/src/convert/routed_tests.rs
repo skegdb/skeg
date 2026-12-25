@@ -891,51 +891,29 @@ async fn a_routed_write_held_by_the_shards_keeps_its_credit_and_does_not_return_
 }
 
 const WRITE_WATCH_CHILD: &str = "SKEG_TEST_ROUTED_WRITE_WATCH_CHILD";
-/// How far the emission's growth and the destination's alone part with
-/// nothing held: two measurements, each moving run to run by some 30-40 KB
-/// at its peak (the index's build and the writes in flight interleave
-/// differently), their difference by some 50 KB. Above three times that;
-/// a copy of the rows held, a row's worth at ten thousand rows, adds some
-/// 500 KB.
+/// How far the emission's growth and the destination's alone may part with
+/// nothing held. A copy of the rows held, a row's worth at ten thousand rows,
+/// adds some 360 KB.
 const WRITE_JITTER: i64 = 160 << 10;
-/// How many times each side is measured at each size, the least kept. The
-/// destination flushes its index in the background and reopens the segment
-/// it built; whether that reopen is live at the phase's peak varies run to
-/// run, by some 330 KB, on either side. A copy the write holds is there in
-/// every repeat, so the least of them keeps it; the reopen stays in it only
-/// if every repeat catches it, which on macOS, where one run in two does, is
-/// one in 2048. At ten thousand rows the repeats spread over some 400 KB on
-/// Linux, near a copy's size: the more of them, the steadier their least.
-const WRITE_REPEATS: usize = 11;
-/// How far below the median of its repeats the destination's measurement
-/// may fall and still be one of them. Now and then a phase's heap is read
-/// from a start taken while something of the run before it was still live,
-/// and reads up to 1.3 MB low; the repeats otherwise sit within some 150 KB
-/// of one another, or 330 KB above with the reopen. A copy the write holds
-/// raises every repeat of its size, the median with them.
-const WRITE_LOW_READ: i64 = 500 << 10;
 
-/// The least of `heaps` once those read low ([`WRITE_LOW_READ`]) are set
-/// aside; most of them are kept.
-fn least_read(mut heaps: Vec<i64>, what: &str) -> i64 {
-    heaps.sort_unstable();
-    let median = heaps[heaps.len() / 2];
-    let kept: Vec<i64> = heaps
-        .iter()
-        .copied()
-        .filter(|h| *h >= median - WRITE_LOW_READ)
-        .collect();
-    assert!(
-        kept.len() > heaps.len() / 2,
-        "{what}: most repeats read low: {heaps:?}"
-    );
-    kept[0]
+/// The runs of the routed write's watch, as sorts, rows and whether it is
+/// run as a conversion runs, rows in flight and flushes. The growth is
+/// measured with the sorts small, so that both sizes spill, at ten times the
+/// rows, with one row in flight and no flush: otherwise the heap's peak moves
+/// run to run by more than a copy's size, with how many writes the shards
+/// hold at once and how much of a flush is live. The other runs watch the
+/// writes in flight and the flush against their credit.
+const WRITE_RUNS: [(&str, u64, bool); 4] = [
+    ("small", 1_000, false),
+    ("small", 10_000, false),
+    ("small", 10_000, true),
+    ("production", 10_000, true),
+];
+
+/// The flushes the process has counted.
+fn flushes() -> u64 {
+    skeg_telemetry::counter_value(skeg_telemetry::Counter::MaintenanceFlush)
 }
-
-/// The runs of the routed write's watch: the sorts small, so that both
-/// sizes spill, at ten times the rows; and the sorts as a conversion has
-/// them, measured.
-const WRITE_RUNS: [(&str, u64); 3] = [("small", 1_000), ("small", 10_000), ("production", 10_000)];
 
 /// What the destination holds for `rows` routed rows, written to it alone
 /// as the conversion writes them: three shards, the source's records `kv`
@@ -985,8 +963,9 @@ fn destination_alone(
     let governor = budget.governor();
     let mut alone = crate::convert::trace::phase("destination-alone", Some(&governor));
     alone.add("rows", rows);
+    let flushed = flushes();
     rt.block_on(futures_util::stream::iter(1..=rows).for_each_concurrent(
-        crate::convert::writer::IN_FLIGHT,
+        crate::convert::writer::rows_in_flight(),
         |id| {
             let credit = budget.charge("a row", 1 << 16).unwrap().into_reservation();
             let payload = bytes::Bytes::from(id.to_le_bytes().to_vec());
@@ -1006,6 +985,7 @@ fn destination_alone(
             }
         },
     ));
+    alone.add("flushes", flushes() - flushed);
     alone.ok();
     drop(alone);
     rt.block_on(s.shutdown()).unwrap();
@@ -1018,9 +998,8 @@ fn destination_alone(
 /// of every thread; and its vectors' phase - where the routed rows are
 /// written in either writer - its sorts spilling at both sizes, for ten
 /// times the rows its heap at its most grown by no more than a destination
-/// grows holding those rows, written to it alone, within [`WRITE_JITTER`],
-/// each side the least of [`WRITE_REPEATS`]: no copy held. Nothing reserved
-/// once it is over.
+/// grows holding those rows, written to it alone, within [`WRITE_JITTER`]:
+/// no copy held. Nothing reserved once it is over.
 #[test]
 fn the_routed_write_holds_no_copy_whatever_the_rows() {
     if std::env::var_os(WRITE_WATCH_CHILD).is_none() {
@@ -1033,6 +1012,8 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
             ])
             .env(WRITE_WATCH_CHILD, "1")
             .env("SKEG_CONVERT_TRACE", "1")
+            // No idle sweep: it would flush the deltas the writes leave.
+            .env("SKEG_IDLE_MAINT_MS", "3600000")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1041,76 +1022,6 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
             output.status.success(),
             "the child failed\n{stdout}\n{stderr}"
         );
-        // Each run's line on stderr after its phases': the vectors' phase
-        // heap of the run it follows, added to the line.
-        let mut lines = Vec::new();
-        let mut vectors = Vec::new();
-        let mut emitted = Vec::new();
-        let mut alone = std::collections::BTreeMap::new();
-        let mut alone_runs = 0;
-        for l in stderr.lines() {
-            if let Some(at) = l.find("convert-phase name=destination-alone ") {
-                let f = |k: &str| -> i64 {
-                    l[at..]
-                        .split(' ')
-                        .find_map(|w| w.strip_prefix(k))
-                        .unwrap_or_else(|| panic!("{l}"))
-                        .parse()
-                        .unwrap()
-                };
-                let (rows, heap) = (f("rows="), f("heap_peak="));
-                alone_runs += 1;
-                alone.entry(rows).or_insert_with(Vec::new).push(heap);
-            }
-            if let Some(at) = l.find("convert-phase name=write-routed-emit ") {
-                emitted.push(
-                    l[at..]
-                        .split(' ')
-                        .find_map(|f| f.strip_prefix("heap_peak="))
-                        .unwrap_or_else(|| panic!("{l}"))
-                        .to_owned(),
-                );
-            } else if let Some(at) = l.find("convert-phase name=write-vectors-streamed ") {
-                vectors.push(
-                    l[at..]
-                        .split(' ')
-                        .find_map(|f| f.strip_prefix("heap_peak="))
-                        .unwrap_or_else(|| panic!("{l}"))
-                        .to_owned(),
-                );
-            } else if let Some(at) = l.find("ROUTED-WRITE-WATCH ") {
-                assert_eq!(
-                    (vectors.len(), emitted.len()),
-                    (1, 1),
-                    "the vectors' and the emission's phase of: {l}"
-                );
-                lines.push(format!(
-                    "{} vectors_heap={} emit_heap={}",
-                    &l[at..],
-                    vectors.pop().unwrap(),
-                    emitted.pop().unwrap()
-                ));
-            }
-        }
-        // Every line, before any is judged: the run's numbers kept whatever fails.
-        println!("{}\nDESTINATION-ALONE {alone:?}", lines.join("\n"));
-        let small_runs = WRITE_RUNS.iter().filter(|(s, _)| *s == "small").count();
-        assert_eq!(
-            lines.len(),
-            WRITE_RUNS.len() + small_runs * (WRITE_REPEATS - 1),
-            "{stdout}\n{stderr}"
-        );
-        assert_eq!(alone_runs, small_runs * WRITE_REPEATS, "{stderr}");
-        let alone: std::collections::BTreeMap<i64, i64> = alone
-            .into_iter()
-            .map(|(rows, heaps)| (rows, least_read(heaps, &format!("alone at {rows}"))))
-            .collect();
-        let (small, large) = (WRITE_RUNS[0].1 as i64, WRITE_RUNS[1].1 as i64);
-        let grown = alone[&large] - alone[&small];
-        assert!(
-            grown > 0,
-            "the destination alone did not grow: the bound proves nothing: {alone:?}"
-        );
         let field = |l: &str, k: &str| -> i64 {
             l.split(' ')
                 .find_map(|f| f.strip_prefix(&format!("{k}=")))
@@ -1118,37 +1029,55 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
                 .parse()
                 .unwrap()
         };
-        for l in &lines {
+        // Each run's line on stderr after its phases': the emission's phase
+        // heap and the flushes of the run it follows, added to the line.
+        let mut lines = Vec::new();
+        let mut flushed = Vec::new();
+        let mut emitted = Vec::new();
+        let mut alone = std::collections::BTreeMap::new();
+        for l in stderr.lines() {
+            if let Some(at) = l.find("convert-phase name=destination-alone ") {
+                let l = &l[at..];
+                assert_eq!(field(l, "flushes"), 0, "a flush beside the rows: {l}");
+                alone.insert(field(l, "rows"), field(l, "heap_peak"));
+            }
+            if let Some(at) = l.find("convert-phase name=write-routed-emit ") {
+                emitted.push(field(&l[at..], "heap_peak"));
+            } else if let Some(at) = l.find("convert-phase name=write-vectors-streamed ") {
+                flushed.push(field(&l[at..], "flushes"));
+            } else if let Some(at) = l.find("ROUTED-WRITE-WATCH ") {
+                assert_eq!(
+                    (flushed.len(), emitted.len()),
+                    (1, 1),
+                    "the vectors' and the emission's phase of: {l}"
+                );
+                lines.push(format!(
+                    "{} flushes={} emit_heap={}",
+                    &l[at..],
+                    flushed.pop().unwrap(),
+                    emitted.pop().unwrap()
+                ));
+            }
+        }
+        // Every line, before any is judged: the run's numbers kept whatever fails.
+        println!("{}\nDESTINATION-ALONE {alone:?}", lines.join("\n"));
+        assert_eq!(lines.len(), WRITE_RUNS.len(), "{stdout}\n{stderr}");
+        for (l, (_, _, flushing)) in lines.iter().zip(WRITE_RUNS) {
             assert!(l.contains(" ok=true "), "{l}");
             assert_eq!(field(l, "deficit"), 0, "{l}");
             assert_eq!(field(l, "reserved"), 0, "{l}");
+            assert_eq!(field(l, "flushes") > 0, flushing, "{l}");
         }
-        // The emission's low reads carry their sign: the vectors' phase they
-        // fall in rose no higher than the verdict's heap, so it saw no write.
-        // A copy the write holds raises that phase, so such a repeat cannot
-        // be one that holds it. Most of the repeats are kept.
-        let least_emitted = |rows: i64| -> i64 {
-            let runs: Vec<&String> = lines
-                .iter()
-                .filter(|l| l.contains("sorts=small ") && field(l, "rows") == rows)
-                .collect();
-            assert_eq!(runs.len(), WRITE_REPEATS, "{rows}: {lines:?}");
-            let heaps: Vec<i64> = runs
-                .iter()
-                .filter(|l| field(l, "vectors_heap") > field(l, "verdict_heap"))
-                .map(|l| field(l, "emit_heap"))
-                .collect();
-            assert!(
-                heaps.len() > WRITE_REPEATS / 2,
-                "{rows}: most repeats saw no write: {lines:?}"
-            );
-            heaps.into_iter().min().unwrap()
-        };
-        let small = [least_emitted(small), least_emitted(large)];
-        let excess = small[1] - small[0] - grown - WRITE_JITTER;
+        let (small, large) = (WRITE_RUNS[0].1 as i64, WRITE_RUNS[1].1 as i64);
+        let grown = alone[&large] - alone[&small];
+        assert!(
+            grown > 0,
+            "the destination alone did not grow: the bound proves nothing: {alone:?}"
+        );
+        let grew = field(&lines[1], "emit_heap") - field(&lines[0], "emit_heap");
+        let excess = grew - grown - WRITE_JITTER;
         println!(
-            "ROUTED-WRITE-GROWTH grew={} bound={} excess={excess}",
-            small[1] - small[0],
+            "ROUTED-WRITE-GROWTH grew={grew} bound={} excess={excess}",
             grown + WRITE_JITTER
         );
         assert!(
@@ -1163,7 +1092,23 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
         .enable_all()
         .build()
         .unwrap();
-    for (sorts, rows) in WRITE_RUNS {
+    for (sorts, rows, flushing) in WRITE_RUNS {
+        crate::shard::CONVERTED_GATE_ROWS.store(
+            if flushing {
+                crate::shard::CONVERSION_FLUSH_ROWS
+            } else {
+                usize::MAX
+            },
+            std::sync::atomic::Ordering::Release,
+        );
+        crate::convert::writer::TEST_IN_FLIGHT.store(
+            if flushing {
+                crate::convert::writer::IN_FLIGHT
+            } else {
+                1
+            },
+            std::sync::atomic::Ordering::Release,
+        );
         crate::convert::classify::SMALL_SORTS
             .store(sorts == "small", std::sync::atomic::Ordering::Release);
         {
@@ -1195,7 +1140,7 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
                     other.map(|r| r.map(|_| ()).map_err(|r| r.lines().to_vec()))
                 ),
             };
-            if sorts == "small" {
+            if !flushing {
                 // The reference: the destination of these records alone, from
                 // the whole read.
                 let content = rt
@@ -1203,9 +1148,7 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
                     .unwrap()
                     .unwrap();
                 let (kv, _) = destination_kv(&content, PrefixedKeys::Undeclared).unwrap();
-                for _ in 0..WRITE_REPEATS {
-                    destination_alone(&rt, &kv, rows);
-                }
+                destination_alone(&rt, &kv, rows);
             }
             // What the run charges before it writes, as `convert` does.
             let floor = budget
@@ -1221,40 +1164,32 @@ fn the_routed_write_holds_no_copy_whatever_the_rows() {
                         .and_then(|b| b.checked_mul(n as u64)),
                 )
                 .unwrap();
-            // What the run holds before it writes - the floor, the inboxes,
-            // the verdict's counts - stays charged across the repeats: what
-            // a write left is what is reserved past it.
             let held = budget.reserved();
-            let repeats = if sorts == "small" { WRITE_REPEATS } else { 1 };
-            for repeat in 0..repeats {
-                let dest =
-                    create_destination(&locks, &out.path().join(format!("converted-{repeat}")))
-                        .unwrap();
-                governor.reset_peak();
-                let (ok, seen, heap) = crate::convert::unrecorded(|| {
-                    rt.block_on(async {
-                        let watch = ProcessWatch::arm(&governor);
-                        process_reset_peak();
-                        let written =
-                            write(&locks, &dest, n, &budget, PrefixedKeys::Undeclared, &|_| {
-                                true
-                            })
-                            .await;
-                        let ok = written.is_ok();
-                        drop(written);
-                        let heap = process_peak_bytes();
-                        let seen = watch.finish();
-                        (ok, seen, heap - seen.unwatched)
-                    })
-                });
-                let credit = budget.peak();
-                eprintln!(
-                    "ROUTED-WRITE-WATCH sorts={sorts} rows={rows} ok={ok} deficit={} heap={heap} credit_peak={credit} verdict_deficit={} verdict_heap={verdict_heap} verdict_credit_peak={verdict_credit} reserved={}",
-                    seen.deficit,
-                    verdict.deficit,
-                    budget.reserved() - held
-                );
-            }
+            let dest = create_destination(&locks, &out.path().join("converted")).unwrap();
+            governor.reset_peak();
+            let (ok, seen, heap) = crate::convert::unrecorded(|| {
+                rt.block_on(async {
+                    let watch = ProcessWatch::arm(&governor);
+                    process_reset_peak();
+                    let written =
+                        write(&locks, &dest, n, &budget, PrefixedKeys::Undeclared, &|_| {
+                            true
+                        })
+                        .await;
+                    let ok = written.is_ok();
+                    drop(written);
+                    let heap = process_peak_bytes();
+                    let seen = watch.finish();
+                    (ok, seen, heap - seen.unwatched)
+                })
+            });
+            let credit = budget.peak();
+            eprintln!(
+                "ROUTED-WRITE-WATCH sorts={sorts} rows={rows} ok={ok} deficit={} heap={heap} credit_peak={credit} verdict_deficit={} verdict_heap={verdict_heap} verdict_credit_peak={verdict_credit} reserved={}",
+                seen.deficit,
+                verdict.deficit,
+                budget.reserved() - held
+            );
             drop((floor, inboxes, counts));
             assert_eq!(budget.reserved(), 0, "{sorts} {rows}: credit left");
         }

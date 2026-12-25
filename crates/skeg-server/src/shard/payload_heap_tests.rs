@@ -79,10 +79,22 @@ where
     F: std::future::Future<Output = W>,
     W: std::future::Future<Output = T>,
 {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    watched_on(
+        tokio::runtime::Builder::new_current_thread().enable_all(),
+        governor,
+        case,
+    );
+}
+
+fn watched_on<F, W, T>(
+    runtime: &mut tokio::runtime::Builder,
+    governor: &Arc<crate::memory::MemoryGovernor>,
+    case: F,
+) where
+    F: std::future::Future<Output = W>,
+    W: std::future::Future<Output = T>,
+{
+    let rt = runtime.build().unwrap();
     let seen = rt.block_on(async {
         let work = case.await;
         let watch = crate::counting_allocator::ProcessWatch::arm(governor);
@@ -698,7 +710,11 @@ fn a_built_private_rebuild_frees_heap_before_returning_credit() {
     let m = memory.clone();
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().to_path_buf();
-    watched(&memory, async move {
+    // One thread for the reads: each one started keeps some heap of its own,
+    // and how many start is a matter of timing.
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    runtime.enable_all().max_blocking_threads(1);
+    watched_on(&mut runtime, &memory, async move {
         // Existing backend memory is outside the rebuild governor, so it
         // cannot mask the private payload's release ordering.
         let fixture = crate::memory::MemoryGovernor::unlimited_for_tests();
