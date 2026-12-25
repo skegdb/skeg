@@ -412,6 +412,10 @@ impl ShardSet {
             AlterPlan::Rebuild => {
                 // Not under the catalogue lock: this reads every vector.
                 drop(catalog);
+                crate::gate_at!(
+                    crate::failpoint::PlacementFailpoint::AlterBeforeTurn,
+                    &self.inner.root.display().to_string()
+                );
                 _alter = self.inner.alter.lock().await;
                 // The alter that held it may have been abandoned halfway.
                 // Undoing one that built codes takes the heavy permits, so it
