@@ -1399,7 +1399,12 @@ async fn process(
         ShardReq::SnapshotAndPayloadIndexes => {
             crate::shard::worker::vindex::on_snapshot_and_payload_indexes(cx).await
         }
-        ShardReq::VindexConsolidate { name } => {
+        ShardReq::VindexConsolidate { name, turn } => {
+            let _turn = turn;
+            crate::gate_at!(
+                crate::failpoint::PlacementFailpoint::ConsolidateHeld,
+                &cx.dir.display().to_string()
+            );
             crate::shard::worker::vindex::on_vindex_consolidate(cx, name).await
         }
         ShardReq::Evict { name } => crate::shard::worker::vindex::on_evict(cx, name).await,

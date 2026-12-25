@@ -8,6 +8,8 @@
 //! calls from the rest of the impl: it orchestrates the per-shard workers and
 //! the placement registry beneath it.
 
+use std::sync::Arc;
+
 #[cfg(test)]
 use skeg_vector::QuantKind;
 use tracing::error;
@@ -392,6 +394,13 @@ impl ShardSet {
         let old = was.contract.ok_or_else(|| {
             ShardError::InvalidRequest("ALTER applies to a disk index".to_owned())
         })?;
+        // Before anything is recorded: such a copy takes no write.
+        if let super::Incarnation::LegacyUnknown(form) = was.incarnation {
+            return Err(ShardError::IndexNeedsConversion {
+                index: name.to_owned(),
+                form,
+            });
+        }
         let new = change.apply(&old);
         new.supported()
             .map_err(|e| ShardError::InvalidRequest(e.to_string()))?;
@@ -403,7 +412,26 @@ impl ShardSet {
             AlterPlan::Rebuild => {
                 // Not under the catalogue lock: this reads every vector.
                 drop(catalog);
+                crate::gate_at!(
+                    crate::failpoint::PlacementFailpoint::AlterBeforeTurn,
+                    &self.inner.root.display().to_string()
+                );
                 _alter = self.inner.alter.lock().await;
+                // The alter that held it may have been abandoned halfway.
+                // Undoing one that built codes takes the heavy permits, so it
+                // is done here, before the shards take them for this alter;
+                // none can be left behind while `alter` is held.
+                let changed = || {
+                    ShardError::InvalidRequest(format!(
+                        "vindex '{name}' was changed while the alter was under way; ask again"
+                    ))
+                };
+                {
+                    let _catalog = self.inner.catalog.lock().await;
+                    if self.alterable(&writable, name).await? != was {
+                        return Err(changed());
+                    }
+                }
                 let mut slot = codes.iter();
                 self.broadcast(name, || ShardReq::VindexRecode {
                     name: name.to_owned(),
@@ -413,9 +441,7 @@ impl ShardSet {
                 .await?;
                 catalog = self.inner.catalog.lock().await;
                 if self.alterable(&writable, name).await? != was {
-                    return Err(ShardError::InvalidRequest(format!(
-                        "vindex '{name}' was changed while its codes were built; ask again"
-                    )));
+                    return Err(changed());
                 }
             }
         }
@@ -726,6 +752,18 @@ impl ShardSet {
         Ok(out)
     }
 
+    /// The turn explicit consolidates of `name` take, one at a time.
+    pub(super) fn consolidate_turn(&self, name: &str) -> Arc<tokio::sync::Semaphore> {
+        let mut turns = self.inner.consolidates.lock();
+        turns.retain(|_, turn| turn.strong_count() > 0);
+        if let Some(turn) = turns.get(name).and_then(std::sync::Weak::upgrade) {
+            return turn;
+        }
+        let turn = Arc::new(tokio::sync::Semaphore::new(1));
+        turns.insert(name.to_owned(), Arc::downgrade(&turn));
+        turn
+    }
+
     /// Consolidate a disk vindex on every shard: fold each shard's streaming
     /// delta into its graph. A no-op for flat indices. Useful after a bulk load.
     ///
@@ -736,12 +774,30 @@ impl ShardSet {
         self.writable()?;
         validate_vindex_name(name)?;
         let name = name.to_owned();
-        let once = || self.broadcast(&name, || ShardReq::VindexConsolidate { name: name.clone() });
+        let once = || async {
+            let turn = self
+                .consolidate_turn(&name)
+                .acquire_owned()
+                .await
+                .expect("the consolidate semaphore is never closed");
+            let turn = Arc::new(turn);
+            self.broadcast(&name, || ShardReq::VindexConsolidate {
+                name: name.clone(),
+                turn: Arc::clone(&turn),
+            })
+            .await
+        };
         let done = once().await;
-        match self.wait_if_partial(&name, &done).await {
-            Some(_catalog) => once().await,
-            None => done,
-        }
+        let Some(catalog) = self.wait_if_partial(&name, &done).await else {
+            return done;
+        };
+        // An alter building codes holds the heavy permit a consolidate waits
+        // for, and asks for the catalogue lock before it lets go. `alter` is
+        // free only when none does, and is taken first, as an alter does.
+        drop(catalog);
+        let _alter = self.inner.alter.lock().await;
+        let _catalog = self.inner.catalog.lock().await;
+        once().await
     }
 
     /// `SKEG.VINDEX.INFO` for an already SCOPED name.

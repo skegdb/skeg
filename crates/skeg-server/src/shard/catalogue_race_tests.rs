@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 
-use crate::failpoint::PlacementFailpoint::{self, VindexCreateHeld, VindexDropHeld};
+use crate::failpoint::PlacementFailpoint::{self, RecodeBuild, VindexCreateHeld, VindexDropHeld};
 use crate::failpoint::{arm_gate_at, release_gate_at, wait_reached};
 use crate::shard::{ShardError, ShardReq, ShardResp, ShardSet, VindexPresence};
 
@@ -163,6 +163,43 @@ async fn a_consolidate_during_a_create_runs_on_the_created_index() {
         .await;
     held.finish().await;
     done.unwrap();
+}
+
+/// An alter waiting for the catalogue lock holds each shard's heavy permit, so
+/// a consolidate must not wait for a permit while it holds that lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consolidate_and_an_alter_behind_a_create_both_finish() {
+    let held = Held::create().await;
+    arm_gate_at(RecodeBuild, &held.key);
+    let alter = tokio::spawn({
+        let s = held.s.clone();
+        async move {
+            let change = skeg_vector::contract::ContractChange {
+                space: Some(skeg_vector::Space::Dot),
+                ..Default::default()
+            };
+            s.vindex_alter_scoped(NAME, change).await
+        }
+    });
+    // The alter queues for the catalogue lock before the consolidate does.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let consolidate = tokio::spawn({
+        let s = held.s.clone();
+        async move { s.vindex_consolidate(NAME).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    release_gate_at(held.gate, &held.key);
+    wait_reached(RecodeBuild, &held.key).await;
+    // Time for the consolidate to ask again while the codes are built.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    release_gate_at(RecodeBuild, &held.key);
+    let both = async { (alter.await.unwrap(), consolidate.await.unwrap()) };
+    let (altered, consolidated) = tokio::time::timeout(Duration::from_secs(30), both)
+        .await
+        .expect("the alter and the consolidate wait for each other");
+    held.finish().await;
+    altered.unwrap();
+    consolidated.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

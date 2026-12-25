@@ -728,6 +728,12 @@ pub enum PlacementFailpoint {
     /// read: no lock is held. SYNCHRONOUS: the thread parks. Keyed by the
     /// shard's directory.
     RecodeBuild,
+    /// An alter that needs codes, its change checked, before it waits for
+    /// the one ahead of it. Keyed by the store's root.
+    AlterBeforeTurn,
+    /// The shard worker, an explicit consolidate received with its turn,
+    /// before it starts. Keyed by the shard's directory.
+    ConsolidateHeld,
 }
 
 /// Gates on the read path. A gate is not a refusal: the site PARKS there
@@ -872,6 +878,8 @@ impl PlacementFailpoint {
             Self::VindexAlterHeld => 1 << 24,
             Self::ReopenBeforePublish => 1 << 25,
             Self::RecodeBuild => 1 << 26,
+            Self::AlterBeforeTurn => 1 << 27,
+            Self::ConsolidateHeld => 1 << 28,
         }
     }
 }
@@ -908,6 +916,8 @@ const _: () = {
         VindexAlterHeld,
         ReopenBeforePublish,
         RecodeBuild,
+        AlterBeforeTurn,
+        ConsolidateHeld,
     ];
     let mut seen = 0u64;
     let mut i = 0;

@@ -408,6 +408,12 @@ pub(crate) const FLUSH_ROWS: usize = 4096;
 /// an index whose delta holds this many waits for the flush that takes them.
 pub(crate) const CONVERSION_FLUSH_ROWS: usize = 1024;
 
+/// The delta a converted row waits at for a flush: a test that measures the
+/// writes' heap raises it, so no flush runs beside them.
+#[cfg(test)]
+pub(crate) static CONVERTED_GATE_ROWS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(CONVERSION_FLUSH_ROWS);
+
 /// The value cache of a store opened for its conversion, per shard: one
 /// byte, which no entry fits.
 pub(crate) const CONVERSION_VALUE_CACHE: usize = 1;
@@ -2901,6 +2907,8 @@ enum ShardReq {
     SnapshotAndPayloadIndexes,
     VindexConsolidate {
         name: String,
+        /// Held until the shard is done, also when the caller has gone.
+        turn: Arc<tokio::sync::OwnedSemaphorePermit>,
     },
     /// Non-destructive evict: drop the in-RAM entry for `name` without touching
     /// its files, so the next access reopens it lazily. `name` is the scoped
@@ -6520,6 +6528,11 @@ struct ShardSetInner {
     /// over: it holds the index's heavy gate on every shard, and two would
     /// wait on each other's. Taken with no catalogue lock held.
     alter: tokio::sync::Mutex<()>,
+    /// One turn per index for its explicit consolidates, while any runs or
+    /// waits. The shards would run them one after another anyway, each in a
+    /// place it keeps while it waits for the index's heavy permit, and an
+    /// alter that holds the permit needs a place to finish.
+    consolidates: parking_lot::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>>,
     /// Per-id serialisation of point writes, [`OWNER_STRIPES`] of them. A
     /// routed vset/vdel is read-await-write on `owners` with shard calls
     /// between, and a hash-placed vset stages a blob, commits and reclaims
@@ -7544,6 +7557,7 @@ impl ShardSet {
                 memory: memory.clone(),
                 catalog: tokio::sync::Mutex::new(()),
                 alter: tokio::sync::Mutex::new(()),
+                consolidates: parking_lot::Mutex::new(HashMap::new()),
                 owner_locks: (0..OWNER_STRIPES)
                     .map(|_| tokio::sync::Mutex::new(()))
                     .collect(),
