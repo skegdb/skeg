@@ -199,10 +199,12 @@ impl DiskVamanaIndex {
         }
         let back = self.contract();
         if to.contract.graph.space != self.graph_space {
-            gone(super::fsx::remove_file(&ivf::sidecar_path(&base_dir(
-                &self.dir,
-            )?)))?;
+            let base = base_dir(&self.dir)?;
+            gone(super::fsx::remove_file(&ivf::sidecar_path(&base)))?;
             self.ivf = None;
+            // Durable before the caller records the new contract: a file that
+            // came back after a power loss would be read in the new space.
+            super::fsx::sync_dir(&base)?;
         }
         // What an open without a contract goes by.
         if to.contract.code != self.tier {
