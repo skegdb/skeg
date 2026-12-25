@@ -3540,6 +3540,9 @@ pub struct DiskVamanaIndex {
     tier: QuantKind,
     /// Where every segment of this index is kept: see [`Placement`].
     placement: Placement,
+    /// Runs an inline flush published without their marker: a reopen takes
+    /// their rows from the WAL, so the WAL keeps them until they are marked.
+    unmarked_runs: Vec<u64>,
     /// Monotonic run-directory counter, so flushed run dirs never collide.
     run_seq: u64,
     /// `run_seq` at the last vacuum: one rewrite per generation of runs,
@@ -4297,6 +4300,7 @@ impl DiskVamanaIndex {
             },
             run_seq: run_seq_next,
             last_vacuum_seq: u64::MAX,
+            unmarked_runs: Vec::new(),
             dir: dir.to_path_buf(),
             delta: SizedTable::new(),
             delta_ver: SizedTable::new(),
