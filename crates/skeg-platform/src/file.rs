@@ -554,6 +554,18 @@ impl MappedFile {
         Ok(Self { mmap })
     }
 
+    /// Memory-map an open file read-only, whatever its path names by now.
+    ///
+    /// # Errors
+    ///
+    /// Returns an IO error if the file cannot be mapped.
+    pub fn from_file(file: &File) -> io::Result<Self> {
+        // SAFETY: same envelope as `open`: the file is already written and is
+        // not modified while mapped.
+        let mmap = unsafe { memmap2::Mmap::map(file)? };
+        Ok(Self { mmap })
+    }
+
     /// Memory-map `path` read-only, prefaulting page tables up front
     /// (`MAP_POPULATE` on Linux; a no-op elsewhere, same mapping as
     /// [`open`](Self::open)).
