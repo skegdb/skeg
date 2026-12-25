@@ -15,8 +15,8 @@ repository.
 
 ### Added
 
-- `METRIC dot` and `METRIC l2` at `SKEG.VINDEX.CREATE` rank a disk index by inner product or by Euclidean distance; `cosine` stays the default. The graph is built for the same metric, on `KIND tq2` or `tq4`; `GRAPHSPACE cosine` keeps a cosine graph and applies the metric to the final ranking only. ([#98](https://github.com/skegdb/skeg/pull/98), [#100](https://github.com/skegdb/skeg/pull/100), [#103](https://github.com/skegdb/skeg/pull/103), [@lupodevelop](https://github.com/lupodevelop))
-- `SKEG.VINDEX.ALTER` changes the metric, graph space, kind or `L` of a disk index in place, from the vectors it already holds. ([#102](https://github.com/skegdb/skeg/pull/102), [@lupodevelop](https://github.com/lupodevelop))
+- `METRIC dot` and `METRIC l2` at `SKEG.VINDEX.CREATE` rank a disk index by inner product or by Euclidean distance; `cosine` stays the default. The graph is built for the same metric, on `KIND tq2` or `tq4`; `GRAPHSPACE cosine` keeps a cosine graph and applies the metric to the final ranking only. `BACKEND flat` indexes take both metrics too, on `KIND f32`, `tq2` or `tq4`. ([#98](https://github.com/skegdb/skeg/pull/98), [#100](https://github.com/skegdb/skeg/pull/100), [#103](https://github.com/skegdb/skeg/pull/103), [@lupodevelop](https://github.com/lupodevelop))
+- `SKEG.VINDEX.ALTER` changes the metric, graph space, kind or `L` of a disk index in place, from the vectors it already holds; `TEMPLATE <name>` takes them from a template. ([#102](https://github.com/skegdb/skeg/pull/102), [@lupodevelop](https://github.com/lupodevelop))
 - `index_defaults` and `templates` in the config file set what a create starts from, and `TEMPLATE <name>` picks one. An index keeps the settings it was created with. ([#98](https://github.com/skegdb/skeg/pull/98), [@lupodevelop](https://github.com/lupodevelop))
 - `SKEG.VMSET <name> NOPAYLOAD <id> <vector> ...` inserts vectors without a payload field for each. The form with a payload per item is unchanged, and its argument error now says that an empty field means none. ([#57](https://github.com/skegdb/skeg/issues/57), [@lupodevelop](https://github.com/lupodevelop))
 
