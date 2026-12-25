@@ -696,6 +696,12 @@ pub(in crate::shard) async fn on_vindex_alter(
     if index.dropped {
         return ShardResp::Refused(ShardError::NotFound { index: name });
     }
+    // Not when it asks for what the copy has: an undo must get through.
+    if plan_alter(&old, &contract) != AlterPlan::NoOp
+        && let Err(e) = index.writable(&name)
+    {
+        return ShardResp::Refused(e);
+    }
     // The coordinator is gone and its catalogue lock with it: an undo may
     // already have been here, and this change would land on top of it.
     if Arc::strong_count(&slot) == 1 {

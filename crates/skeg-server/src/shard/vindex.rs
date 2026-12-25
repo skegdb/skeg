@@ -392,6 +392,13 @@ impl ShardSet {
         let old = was.contract.ok_or_else(|| {
             ShardError::InvalidRequest("ALTER applies to a disk index".to_owned())
         })?;
+        // Before anything is recorded: such a copy takes no write.
+        if let super::Incarnation::LegacyUnknown(form) = was.incarnation {
+            return Err(ShardError::IndexNeedsConversion {
+                index: name.to_owned(),
+                form,
+            });
+        }
         let new = change.apply(&old);
         new.supported()
             .map_err(|e| ShardError::InvalidRequest(e.to_string()))?;
