@@ -4108,7 +4108,7 @@ async fn skeg_vindex_info(name: &[u8], shards: &ShardSet, tenant: TenantId) -> F
     } else {
         row.rows_considered as f64 / row.count as f64
     };
-    Frame::Map(vec![
+    let mut map = vec![
         (key("dim"), int(u64::from(row.dim))),
         (key("kind"), key(kind)),
         (key("backend"), key(backend)),
@@ -4168,7 +4168,9 @@ async fn skeg_vindex_info(name: &[u8], shards: &ShardSet, tenant: TenantId) -> F
             key("payload_fields_truncated"),
             Frame::Boolean(row.fields_truncated),
         ),
-    ])
+    ];
+    map.extend(row.ram.named().map(|(name, bytes)| (key(name), int(bytes))));
+    Frame::Map(map)
 }
 
 async fn skeg_vindex_list(shards: &ShardSet, tenant: TenantId) -> Frame {
@@ -6334,6 +6336,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vindex_info_says_what_the_ram_is_made_of() {
+        for backend in ["flat", "disk"] {
+            let (_dir, shards) = fresh_shards().await;
+            docs_with_rows(&shards, 40, backend).await;
+            let written = info_map(&skeg_vindex_info(b"docs", &shards, TenantId::ZERO).await);
+            shards.vindex_consolidate("docs").await.unwrap();
+            let built = info_map(&skeg_vindex_info(b"docs", &shards, TenantId::ZERO).await);
+            for info in [&written, &built] {
+                let parts = [
+                    "vectors", "graph", "codes", "ids", "writes", "router", "payload",
+                ];
+                let sum: i64 = parts
+                    .iter()
+                    .map(|part| int(&info[&format!("bytes_ram_{part}")]))
+                    .sum();
+                assert_eq!(sum, int(&info["bytes_ram"]), "{backend}");
+            }
+            assert!(int(&built["bytes_ram_ids"]) > 0, "{backend}");
+            let dim = int(&built["dim"]);
+            let rows = 40 * dim * 4;
+            if backend == "flat" {
+                assert_eq!(int(&written["bytes_ram_vectors"]), rows);
+                assert_eq!(int(&written["bytes_ram_graph"]), 0);
+            } else {
+                assert_eq!(int(&built["bytes_ram_vectors"]), 0);
+                assert!(int(&written["bytes_ram_writes"]) >= rows);
+                assert!(
+                    int(&built["bytes_ram_writes"]) <= int(&written["bytes_ram_writes"]) - rows
+                );
+                assert!(int(&built["bytes_ram_graph"]) > 0);
+                assert!(int(&built["bytes_ram_codes"]) > 0);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn vindex_info_survives_a_restart_and_an_evict() {
         let dir = TempDir::new().unwrap();
         let tenant = TenantId::ZERO;
@@ -6661,6 +6699,7 @@ mod tests {
             base: 0,
             bytes_disk: None,
             bytes_ram: 0,
+            ram: crate::shard::RamParts::default(),
             bytes_mapped: 0,
             graph_heap: 0,
             graph_mapped: 0,
@@ -6721,6 +6760,7 @@ mod tests {
             dirty: false,
             bytes_disk: None,
             bytes_ram: 0,
+            ram: crate::shard::RamParts::default(),
             bytes_mapped: 0,
             graph_heap: 0,
             graph_mapped: 0,
@@ -6772,6 +6812,7 @@ mod tests {
             base: 1,
             bytes_disk: Some(10),
             bytes_ram: 10,
+            ram: crate::shard::RamParts::default(),
             bytes_mapped: 0,
             graph_heap: 0,
             graph_mapped: 0,
@@ -7436,6 +7477,7 @@ mod tests {
             dirty: false,
             bytes_disk: None,
             bytes_ram: 0,
+            ram: crate::shard::RamParts::default(),
             bytes_mapped: 0,
             graph_heap: 0,
             graph_mapped: 0,
