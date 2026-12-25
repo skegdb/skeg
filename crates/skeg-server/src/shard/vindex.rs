@@ -8,6 +8,8 @@
 //! calls from the rest of the impl: it orchestrates the per-shard workers and
 //! the placement registry beneath it.
 
+use std::sync::Arc;
+
 #[cfg(test)]
 use skeg_vector::QuantKind;
 use tracing::error;
@@ -746,6 +748,18 @@ impl ShardSet {
         Ok(out)
     }
 
+    /// The turn explicit consolidates of `name` take, one at a time.
+    pub(super) fn consolidate_turn(&self, name: &str) -> Arc<tokio::sync::Semaphore> {
+        let mut turns = self.inner.consolidates.lock();
+        turns.retain(|_, turn| turn.strong_count() > 0);
+        if let Some(turn) = turns.get(name).and_then(std::sync::Weak::upgrade) {
+            return turn;
+        }
+        let turn = Arc::new(tokio::sync::Semaphore::new(1));
+        turns.insert(name.to_owned(), Arc::downgrade(&turn));
+        turn
+    }
+
     /// Consolidate a disk vindex on every shard: fold each shard's streaming
     /// delta into its graph. A no-op for flat indices. Useful after a bulk load.
     ///
@@ -756,7 +770,19 @@ impl ShardSet {
         self.writable()?;
         validate_vindex_name(name)?;
         let name = name.to_owned();
-        let once = || self.broadcast(&name, || ShardReq::VindexConsolidate { name: name.clone() });
+        let once = || async {
+            let turn = self
+                .consolidate_turn(&name)
+                .acquire_owned()
+                .await
+                .expect("the consolidate semaphore is never closed");
+            let turn = Arc::new(turn);
+            self.broadcast(&name, || ShardReq::VindexConsolidate {
+                name: name.clone(),
+                turn: Arc::clone(&turn),
+            })
+            .await
+        };
         let done = once().await;
         let Some(catalog) = self.wait_if_partial(&name, &done).await else {
             return done;
