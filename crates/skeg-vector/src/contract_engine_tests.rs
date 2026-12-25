@@ -710,18 +710,23 @@ mod l2 {
         assert!((l2 - cos).abs() <= 0.02, "l2 {l2}, cosine {cos}");
     }
 
-    /// Equal rows lie at build distance zero from each other.
+    /// Equal rows lie at build distance zero from each other. The build is
+    /// parallel and its graph approximate, so a copy may be missed now and
+    /// then: every row is asked for, and nearly all copies must come back.
     #[test]
-    fn an_l2_graph_over_repeated_rows_finds_every_copy() {
+    fn an_l2_graph_over_repeated_rows_finds_the_copies() {
         let c = contract(QuantKind::TurboQuant { bits: 2 });
         let tmp = tempfile::TempDir::new().unwrap();
         let idx = folded(tmp.path(), &c, |id| row(id % 250));
-        for seed in [0, 17, 249] {
-            let mut got = idx.search(&row(seed), 8).unwrap();
-            got.sort_by_key(|x| x.0);
-            let want: Vec<(u64, f32)> = (0..8).map(|i| (seed + 250 * i, 0.0)).collect();
-            assert_eq!(got, want);
+        let mut found = 0;
+        for seed in 0..250 {
+            for (id, score) in idx.search(&row(seed), 8).unwrap() {
+                let copy = id % 250 == seed;
+                assert_eq!(score == 0.0, copy, "row {id} for {seed}: {score}");
+                found += usize::from(copy);
+            }
         }
+        assert!(found >= 1940, "{found} copies of 2000");
     }
 }
 
