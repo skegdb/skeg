@@ -799,8 +799,10 @@ struct AxisSplit {
     axis: Vec<f32>,
     /// Each row's inner product with `axis`.
     along: Vec<f32>,
-    /// Half of each row's squared norm, for L2; empty for dot.
-    half_norm2: Vec<f32>,
+    /// Half the squared norm of what each row's code holds, the row without
+    /// its component along the axis, for L2; empty for dot. Not the whole
+    /// row's: far from the origin that rounds away the distances between rows.
+    half_rest2: Vec<f32>,
 }
 
 impl AxisSplit {
@@ -819,7 +821,7 @@ impl Tq1Aniso {
     /// Field access for the tier cache: these three vectors are the only
     /// data-dependent part of the aniso state.
     /// A split tier has no shift, center or scale compensation: its per-row
-    /// components, its axis and, for L2, its half squared norms take their
+    /// components, its axis and, for L2, its rests' half squared norms take their
     /// places in the cache.
     pub(crate) fn shift_slice(&self) -> &[f32] {
         self.split.as_ref().map_or(&self.shift, |s| &s.along)
@@ -827,7 +829,7 @@ impl Tq1Aniso {
     pub(crate) fn inv_scale_slice(&self) -> &[f32] {
         self.split
             .as_ref()
-            .map_or(&self.inv_scale, |s| &s.half_norm2)
+            .map_or(&self.inv_scale, |s| &s.half_rest2)
     }
     pub(crate) fn center_slice(&self) -> &[f32] {
         self.split.as_ref().map_or(&self.center, |s| &s.axis)
@@ -853,7 +855,7 @@ impl Tq1Aniso {
         let split = self
             .split
             .as_ref()
-            .map_or(0, |s| s.axis.len() + s.along.len() + s.half_norm2.len());
+            .map_or(0, |s| s.axis.len() + s.along.len() + s.half_rest2.len());
         (self.shift.len() + self.inv_scale.len() + self.center.len() + split) * 4
     }
 }
@@ -1414,9 +1416,10 @@ impl QuantizedVectors {
     /// twice: for the direction of their mean, then to keep each row's exact
     /// component along it and encode the rest. For dot the proxy estimates the
     /// unit query times the whole row, at any norm; for L2 it estimates
-    /// `q.x - |x|^2 / 2`, which orders rows by distance. Costs four bytes a row
-    /// over a plain tier, eight for L2, which also keeps each row's exact
-    /// half squared norm.
+    /// `-||q - x||^2 / 2` plus a term of the query's own, from the distance
+    /// along the axis, which is exact, and the one across it. Costs four bytes
+    /// a row over a plain tier, eight for L2, which also keeps half the exact
+    /// squared norm of what is left of each row.
     ///
     /// # Errors
     /// The row source's error.
@@ -1447,22 +1450,27 @@ impl QuantizedVectors {
         };
         let l2 = space == Space::L2;
         let mut along = Vec::with_capacity(n);
-        let mut half_norm2 = Vec::with_capacity(if l2 { n } else { 0 });
+        let mut half_rest2 = Vec::with_capacity(if l2 { n } else { 0 });
         let seed = Tq1Aniso {
             split: Some(Box::new(AxisSplit {
                 axis: axis.clone(),
                 along: Vec::new(),
-                half_norm2: Vec::new(),
+                half_rest2: Vec::new(),
             })),
             ..Tq1Aniso::default()
         };
         let mut set = Self::build_turboquant_streaming_from(n, dim, bits, seed, |emit| {
             for_each_row(&mut |row| {
-                along.push(skeg_simd::dot_f32(row, &axis));
+                let on_axis = skeg_simd::dot_f32(row, &axis);
+                along.push(on_axis);
                 if l2 {
-                    let sum: f64 = row.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+                    let sum: f64 = row
+                        .iter()
+                        .zip(&axis)
+                        .map(|(&x, &a)| f64::from(x - on_axis * a).powi(2))
+                        .sum();
                     #[allow(clippy::cast_possible_truncation)]
-                    half_norm2.push((0.5 * sum) as f32);
+                    half_rest2.push((0.5 * sum) as f32);
                 }
                 emit(row);
             })
@@ -1471,7 +1479,7 @@ impl QuantizedVectors {
             aniso.split = Some(Box::new(AxisSplit {
                 axis,
                 along,
-                half_norm2,
+                half_rest2,
             }));
         }
         Ok(set)
@@ -1479,7 +1487,7 @@ impl QuantizedVectors {
 
     /// Read a restored cache as the split tier `space` builds. `None` if it
     /// does not hold an axis, one component per row and, for L2 only, one
-    /// half squared norm per row: the caller rebuilds from the vectors.
+    /// half squared rest per row: the caller rebuilds from the vectors.
     #[must_use]
     pub fn into_split(mut self, space: Space) -> Option<Self> {
         let (n, dim) = (self.n, self.dim);
@@ -1494,7 +1502,7 @@ impl QuantizedVectors {
         aniso.split = Some(Box::new(AxisSplit {
             axis: plain.center,
             along: plain.shift,
-            half_norm2: plain.inv_scale,
+            half_rest2: plain.inv_scale,
         }));
         Some(self)
     }
@@ -2117,7 +2125,7 @@ impl QuantizedVectors {
                 let mut along = 0.0f32;
                 let mut norm = 0.0f32;
                 if let Some(split) = &aniso.split {
-                    if !split.half_norm2.is_empty() {
+                    if !split.half_rest2.is_empty() {
                         let sum: f64 = query.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
                         #[allow(clippy::cast_possible_truncation)]
                         {
@@ -2343,11 +2351,13 @@ impl QuantizedVectors {
                 // legacy path is unchanged); E_hat = acc - qm.
                 let ip = scales[row] * (acc - qm);
                 if let Some(split) = &aniso.split {
-                    // The unit query times the row.
-                    let unit = ip + along * split.along[row];
-                    return order_key(match split.half_norm2.get(row) {
-                        Some(half) => norm * unit - half,
-                        None => unit,
+                    return order_key(match split.half_rest2.get(row) {
+                        Some(half) => {
+                            let apart = norm * along - split.along[row];
+                            norm * ip - half - 0.5 * apart * apart
+                        }
+                        // The unit query times the row.
+                        None => ip + along * split.along[row],
                     });
                 }
                 // Greater inner product = closer, clamped to the range the
@@ -2844,10 +2854,39 @@ mod tests {
         }
     }
 
-    /// The estimate is `q.x - |x|^2 / 2`, the part of `-||q - x||^2 / 2` that
-    /// depends on the row.
+    /// Rows close together and far from the origin: a distance taken from the
+    /// rows' own norms is lost to rounding.
     #[test]
-    fn an_l2_split_estimate_is_the_distance_less_the_querys_square() {
+    fn an_l2_split_code_ranks_rows_far_from_the_origin() {
+        let (n, dim) = (1000, 128);
+        for offset in [0.0f32, 1e3, 1e4] {
+            let far = |seed, n| {
+                let mut rows = uneven(n, dim, seed);
+                rows.iter_mut().for_each(|x| *x += offset);
+                rows
+            };
+            let (data, queries) = (far(5, n), far(6, 20));
+            for bits in [2u8, 4] {
+                let built = l2_split(&data, dim, bits);
+                let mut hit = 0;
+                for q in queries.chunks_exact(dim) {
+                    let d = |r: usize| Space::L2.distance(q, &data[r * dim..(r + 1) * dim]);
+                    let mut want: Vec<usize> = (0..n).collect();
+                    want.sort_by(|&a, &b| d(a).total_cmp(&d(b)));
+                    let code = built.quantize_query(q);
+                    let mut got: Vec<usize> = (0..n).collect();
+                    got.sort_by_key(|&r| std::cmp::Reverse(built.proxy(r, &code)));
+                    hit += want[..10].iter().filter(|r| got[..50].contains(r)).count();
+                }
+                assert!(hit >= 180, "tq{bits} at {offset}: {hit} of 200");
+            }
+        }
+    }
+
+    /// The estimate is `-||q - x||^2 / 2` but for a term that is the query's
+    /// alone: half the square of what the axis does not hold of it.
+    #[test]
+    fn an_l2_split_estimate_is_the_distance_but_for_the_querys_part() {
         let (n, dim) = (300, 128);
         let data = uneven(n, dim, 9);
         let q = l2_split(&data, dim, 4);
@@ -2855,14 +2894,20 @@ mod tests {
             let query: Vec<f32> = uneven(1, dim, 10).iter().map(|x| x * 5.0 * scale).collect();
             let norm = query.iter().map(|x| x * x).sum::<f32>().sqrt();
             let code = q.quantize_query(&query);
+            let QuantRepr::TurboQuant { aniso, .. } = &q.repr else {
+                unreachable!()
+            };
+            let mut rest = vec![0.0; dim];
+            aniso.split.as_ref().unwrap().take(&query, &mut rest);
+            let own = 0.5 * rest.iter().map(|x| x * x).sum::<f32>();
             for (row, v) in data.chunks_exact(dim).enumerate() {
-                let ip: f32 = query.iter().zip(v).map(|(a, b)| a * b).sum();
-                let len2: f32 = v.iter().map(|x| x * x).sum();
+                let d2: f32 = query.iter().zip(v).map(|(a, b)| (a - b) * (a - b)).sum();
+                let len: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
                 let got = from_order_key(q.proxy(row, &code));
+                let want = own - 0.5 * d2;
                 assert!(
-                    (got - (ip - 0.5 * len2)).abs() <= 0.1 * norm * len2.sqrt(),
-                    "scale {scale} row {row}: {got}, exact {}",
-                    ip - 0.5 * len2
+                    (got - want).abs() <= 0.1 * norm * len,
+                    "scale {scale} row {row}: {got}, exact {want}"
                 );
             }
         }

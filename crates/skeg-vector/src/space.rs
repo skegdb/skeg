@@ -175,7 +175,8 @@ impl Space {
         match self {
             Self::Cosine => 0,
             Self::Dot => 1 << 8,
-            Self::L2 => 2 << 8,
+            // 2 << 8 marked caches that held the rows' whole norms.
+            Self::L2 => 3 << 8,
         }
     }
 
