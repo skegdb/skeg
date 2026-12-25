@@ -738,10 +738,16 @@ impl ShardSet {
         let name = name.to_owned();
         let once = || self.broadcast(&name, || ShardReq::VindexConsolidate { name: name.clone() });
         let done = once().await;
-        match self.wait_if_partial(&name, &done).await {
-            Some(_catalog) => once().await,
-            None => done,
-        }
+        let Some(catalog) = self.wait_if_partial(&name, &done).await else {
+            return done;
+        };
+        // An alter building codes holds the heavy permit a consolidate waits
+        // for, and asks for the catalogue lock before it lets go. `alter` is
+        // free only when none does, and is taken first, as an alter does.
+        drop(catalog);
+        let _alter = self.inner.alter.lock().await;
+        let _catalog = self.inner.catalog.lock().await;
+        once().await
     }
 
     /// `SKEG.VINDEX.INFO` for an already SCOPED name.
