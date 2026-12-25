@@ -51,8 +51,8 @@ fn covers(base: &Segment, runs: &[Segment], pending: &AHashSet<u64>, id: u64) ->
 impl DiskVamanaIndex {
     /// Build the L0 delta into a fresh immutable run and clear L0. A pure
     /// in-process optimisation: the WAL is left intact, so a crash mid-flush
-    /// loses nothing (the run is rebuildable from the WAL). See
-    /// `docs/adr-incremental-flush.md`. No-op when L0 is empty.
+    /// loses nothing (the run is rebuildable from the WAL). No-op when L0 is
+    /// empty.
     ///
     /// # Errors
     ///
@@ -88,6 +88,7 @@ impl DiskVamanaIndex {
         self.publish_run(&staging.path, seq)?;
         self.runs.push(run);
         self.run_dirs.push(seq);
+        self.unmarked_runs.push(seq);
         self.delta.clear();
         self.delta_ver.clear();
         self.payload_refs.clear();
@@ -1757,7 +1758,16 @@ impl DiskVamanaIndex {
 
     /// [`Self::compact_wal`] leaving out the tombstones of the ids `dropped`
     /// names, which the caller removes from memory once this has committed.
+    ///
+    /// The rows of every served run leave the log here, so a run still without
+    /// its marker gets it first, or a reopen would find them nowhere.
     fn compact_wal_without(&mut self, dropped: impl Fn(u64) -> bool) -> FinishResult {
+        while let Some(&seq) = self.unmarked_runs.last() {
+            if self.run_dirs.contains(&seq) {
+                self.mark_run_durable(seq)?;
+            }
+            self.unmarked_runs.pop();
+        }
         let mut ops: Vec<DeltaWalOp> = Vec::with_capacity(self.tombstones.len() + self.delta.len());
         for (&id, &version) in self.tombstones.iter().filter(|&(&id, _)| !dropped(id)) {
             ops.push(DeltaWalOp::Delete {
@@ -4124,5 +4134,50 @@ mod tests {
         let built = job.build(tmp.path()).unwrap();
         re.flush_finish(built).unwrap().expect_clean();
         assert_eq!(re.run_count(), 3, "post-reopen flush adds a new run");
+    }
+
+    /// An inline flush leaves its rows in the log and its run without the
+    /// marker a reopen asks for. Every job that then shortens the log keeps
+    /// them: the next flush, a delete patch, an idle compaction.
+    #[test]
+    fn a_job_that_shortens_the_log_keeps_an_inline_flushs_rows() {
+        for job in ["flush", "delete patch", "compaction"] {
+            let dir = tempfile::tempdir().unwrap();
+            let tier = QuantKind::TurboQuant { bits: 2 };
+            let mut idx =
+                DiskVamanaIndex::create_empty_with_tier(dir.path(), 16, 64, tier).unwrap();
+            idx.set_auto_flush(false);
+            for id in 0..50 {
+                idx.insert(id, &vec_of(id)).unwrap();
+            }
+            idx.consolidate().unwrap();
+            for id in 50..100 {
+                idx.insert(id, &vec_of(id)).unwrap();
+            }
+            idx.flush().unwrap();
+            let mut left = 100;
+            match job {
+                "flush" => {
+                    idx.insert(100, &vec_of(100)).unwrap();
+                    left += 1;
+                    let built = idx.flush_begin().unwrap().unwrap().build(dir.path());
+                    idx.flush_finish(built.unwrap()).unwrap().expect_clean();
+                }
+                "delete patch" => {
+                    idx.delete(0).unwrap();
+                    left -= 1;
+                    let built = idx.delete_patch_begin().unwrap().unwrap().build(dir.path());
+                    idx.delete_patch_finish(built.unwrap())
+                        .unwrap()
+                        .expect_clean();
+                }
+                _ => idx.compact_wal_when_idle().unwrap().unwrap().expect_clean(),
+            }
+            assert_eq!(idx.len(), left, "{job}");
+            drop(idx);
+            let idx = DiskVamanaIndex::open_with_tier(dir.path(), tier).unwrap();
+            assert_eq!(idx.len(), left, "{job}, reopened");
+            assert_eq!(idx.get(75).unwrap(), Some(vec_of(75)), "{job}");
+        }
     }
 }
