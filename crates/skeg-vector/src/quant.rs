@@ -1055,6 +1055,51 @@ fn turboquant_encode_vec(
     (code, scale)
 }
 
+/// Appends the code and the scale of every row of `rows`, in order, encoding
+/// on every core. Each code goes straight to its place: gathered first, they
+/// would be held twice.
+fn encode_rows(
+    rows: &[f32],
+    dim: usize,
+    code_bytes: usize,
+    codes: &mut Vec<u8>,
+    scales: &mut Vec<f32>,
+    encode: impl Fn(&[f32]) -> (Vec<u8>, f32) + Sync,
+) {
+    let (codes_from, scales_from) = (codes.len(), scales.len());
+    let n = rows.len() / dim;
+    codes.resize(codes_from + n * code_bytes, 0);
+    scales.resize(scales_from + n, 0.0);
+    codes[codes_from..]
+        .par_chunks_exact_mut(code_bytes)
+        .zip(&mut scales[scales_from..])
+        .zip(rows.par_chunks_exact(dim))
+        .for_each(|((code, scale), row)| {
+            let (c, s) = encode(row);
+            code.copy_from_slice(&c);
+            *scale = s;
+        });
+}
+
+/// What a code of `kind` holds for each row of `dim` floats in `space`, its
+/// scale and split parts included. Zero for `F32`, which has none, and for
+/// PQ, which no caller of this holds.
+pub(crate) fn code_row_bytes(kind: QuantKind, dim: usize, space: Space) -> usize {
+    match kind {
+        QuantKind::F32 | QuantKind::Pq { .. } => 0,
+        QuantKind::Int8 => dim,
+        QuantKind::Binary => dim.div_ceil(8),
+        QuantKind::TurboQuant { bits } => {
+            let per_row = match space {
+                Space::Cosine => 1,
+                Space::Dot => 2,
+                Space::L2 => 3,
+            };
+            tq_code_dim(dim, bits) * usize::from(bits) / 8 + per_row * 4
+        }
+    }
+}
+
 fn build_turboquant(f32_data: &[f32], dim: usize, bits: u8) -> QuantRepr {
     assert!(
         matches!(bits, 1 | 2 | 4),
@@ -1111,11 +1156,17 @@ fn build_turboquant(f32_data: &[f32], dim: usize, bits: u8) -> QuantRepr {
         aniso.center = mean;
     }
 
-    let encoded: Vec<(Vec<u8>, f32)> = (0..n)
-        .into_par_iter()
-        .map(|i| {
+    let mut codes_buf = Vec::with_capacity(n * code_bytes);
+    let mut scales = Vec::with_capacity(n);
+    encode_rows(
+        f32_data,
+        dim,
+        code_bytes,
+        &mut codes_buf,
+        &mut scales,
+        |row| {
             turboquant_encode_vec(
-                &f32_data[i * dim..(i + 1) * dim],
+                row,
                 dim,
                 bits,
                 code_bytes,
@@ -1124,14 +1175,8 @@ fn build_turboquant(f32_data: &[f32], dim: usize, bits: u8) -> QuantRepr {
                 &boundaries,
                 &aniso,
             )
-        })
-        .collect();
-    let mut codes_buf = Vec::with_capacity(n * code_bytes);
-    let mut scales = Vec::with_capacity(n);
-    for (c, s) in encoded {
-        codes_buf.extend_from_slice(&c);
-        scales.push(s);
-    }
+        },
+    );
     QuantRepr::TurboQuant {
         codes: CodeBacking::Owned(codes_buf),
         scales,
@@ -1672,38 +1717,36 @@ impl QuantizedVectors {
             // all cores; output stays in row order. Bounded extra RAM = one chunk
             // of f32 rows. This is the serve-open hot path at 500k+.
             const TQ_PAR_CHUNK_ROWS: usize = 8192;
+            // And at most this much, whatever the dimension.
+            const TQ_PAR_CHUNK_FLOATS: usize = 1 << 20;
+            let chunk = TQ_PAR_CHUNK_ROWS
+                .min(TQ_PAR_CHUNK_FLOATS.div_ceil(dim))
+                .min(n.max(1))
+                * dim;
             let identity = seed;
-            let mut buf: Vec<f32> = Vec::with_capacity(TQ_PAR_CHUNK_ROWS * dim);
+            let mut buf: Vec<f32> = Vec::with_capacity(chunk);
             let flush = |buf: &[f32], codes_buf: &mut Vec<u8>, scales: &mut Vec<f32>| {
-                let rows = buf.len() / dim;
                 #[cfg(any(test, feature = "failpoints"))]
                 crate::failpoint::TQ_ENCODE_POOL_THREADS.store(
                     rayon::current_num_threads(),
                     std::sync::atomic::Ordering::SeqCst,
                 );
-                let out: Vec<(Vec<u8>, f32)> = (0..rows)
-                    .into_par_iter()
-                    .map(|j| {
-                        turboquant_encode_vec(
-                            &buf[j * dim..(j + 1) * dim],
-                            dim,
-                            bits,
-                            code_bytes,
-                            &rotation,
-                            &centroids,
-                            &boundaries,
-                            &identity,
-                        )
-                    })
-                    .collect();
-                for (c, s) in out {
-                    codes_buf.extend_from_slice(&c);
-                    scales.push(s);
-                }
+                encode_rows(buf, dim, code_bytes, codes_buf, scales, |row| {
+                    turboquant_encode_vec(
+                        row,
+                        dim,
+                        bits,
+                        code_bytes,
+                        &rotation,
+                        &centroids,
+                        &boundaries,
+                        &identity,
+                    )
+                });
             };
             for_each_row(&mut |row| {
                 buf.extend_from_slice(row);
-                if buf.len() >= TQ_PAR_CHUNK_ROWS * dim {
+                if buf.len() >= chunk {
                     flush(&buf, &mut codes_buf, &mut scales);
                     buf.clear();
                 }
@@ -2087,9 +2130,34 @@ impl QuantizedVectors {
         }
     }
 
-    /// Row-major 4-bit codes (dim/2 bytes per vector). Caller is
-    /// responsible for interleaving them into the block layout via
-    /// `skeg_simd::interleave_tq4_codes` before scoring.
+    /// Put the 4-bit codes of every whole block of rows in the layout the
+    /// block kernel reads, in place: they are not held twice. The rows after
+    /// the last whole block stay as they were. [`proxy`](Self::proxy) no
+    /// longer reads the rows moved, so this is called once, by an owner that
+    /// scores them by block. `false` if the codes are not 4-bit or not owned.
+    pub(crate) fn interleave_tq4_blocks(&mut self) -> bool {
+        use skeg_simd::{BLOCK, interleave_tq4_codes};
+        let dim = self.dim;
+        let QuantRepr::TurboQuant {
+            bits: 4,
+            codes: CodeBacking::Owned(codes),
+            code_bytes,
+            ..
+        } = &mut self.repr
+        else {
+            return false;
+        };
+        let mut rows = vec![0u8; BLOCK * *code_bytes];
+        for block in codes.chunks_exact_mut(BLOCK * *code_bytes) {
+            rows.copy_from_slice(block);
+            let refs: Vec<&[u8]> = rows.chunks_exact(*code_bytes).collect();
+            interleave_tq4_codes(&refs, dim, block);
+        }
+        true
+    }
+
+    /// The 4-bit codes, `dim / 2` bytes a row: row by row, unless
+    /// `interleave_tq4_blocks` moved them.
     #[must_use]
     pub fn tq4_codes(&self) -> Option<&[u8]> {
         match &self.repr {

@@ -3740,6 +3740,9 @@ struct Tq1Runtime {
 /// would blur exactly that distinction.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IndexMemory {
+    /// The f32 rows a flat index scores and re-ranks with. Zero on disk, where
+    /// they stay in the files.
+    pub vectors_heap: u64,
     pub graph_heap: u64,
     pub graph_mapped: u64,
     pub quant_heap: u64,
@@ -3768,7 +3771,8 @@ impl IndexMemory {
     /// and summing them here would double-count against that budget.
     #[must_use]
     pub fn estimated_heap_bytes(&self) -> u64 {
-        self.graph_heap
+        self.vectors_heap
+            + self.graph_heap
             + self.quant_heap
             + self.ids_versions_maps_heap
             + self.mutable_heap
