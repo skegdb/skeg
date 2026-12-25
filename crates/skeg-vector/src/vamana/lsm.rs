@@ -9,12 +9,14 @@
 //! WAL, the segment format, the graph builder and the read path.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 
 use ahash::{AHashMap, AHashSet};
 
 use crate::VectorVersion;
+use crate::source::{SharedRow, SharedVectorSource};
 
 use super::reclaim::{Pending, TombstoneKeep, may_drop_folded_wal, tombstone_keep};
 use super::sized_table::SizedTable;
@@ -60,18 +62,19 @@ impl DiskVamanaIndex {
         if self.delta.is_empty() {
             return Ok(());
         }
-        let mut vectors: Vec<f32> = Vec::with_capacity(self.delta.len() * self.dim);
+        let mut rows: Vec<SharedRow> = Vec::with_capacity(self.delta.len());
         let mut ids: Vec<u64> = Vec::with_capacity(self.delta.len());
         let mut versions: Vec<u64> = Vec::with_capacity(self.delta.len());
         for (&id, v) in &self.delta {
-            vectors.extend_from_slice(v);
+            rows.push(Arc::clone(v));
             ids.push(id);
             versions.push(self.delta_ver.get(&id).copied().unwrap_or(0));
         }
         let staging = BuildDirGuard::create(&self.dir, "flushing")?;
         let seq = self.run_seq;
         self.run_seq += 1;
-        let rebuilt = super::VamanaIndex::build(vectors, ids, self.dim, &self.build_config());
+        let rows = Box::new(SharedVectorSource::new(rows, self.dim));
+        let rebuilt = super::build_disk_graph(rows, ids, &self.build_config());
         // Opened in the staging, as every rebuild opens what it built; the
         // segment's files follow the publish's rename.
         let run = super::save_and_open(
@@ -384,14 +387,14 @@ impl DiskVamanaIndex {
         let cap = self.delta.len() + self.flushing.len();
         let mut delta_ids: Vec<u64> = Vec::with_capacity(cap);
         let mut delta_versions: Vec<u64> = Vec::with_capacity(cap);
-        let mut delta_vectors: Vec<f32> = Vec::with_capacity(cap * self.dim);
+        let mut delta_rows: Vec<SharedRow> = Vec::with_capacity(cap);
         // delta first (newest), then any in-flight flush staging (delta shadows
         // it via `seen`). Tombstoned ids are already removed from both.
         for (&id, v) in self.delta.iter().chain(self.flushing.iter()) {
             if seen.insert(id) {
                 delta_ids.push(id);
                 delta_versions.push(self.known_version(id));
-                delta_vectors.extend_from_slice(v);
+                delta_rows.push(Arc::clone(v));
             }
         }
         // Base/runs, newest version first; delta already shadows via `seen`.
@@ -440,7 +443,7 @@ impl DiskVamanaIndex {
             // holding it is the one this fold covers.
             covered_flush: self.flush_slot.as_ref().map(|(id, _)| *id),
             staging,
-            delta_vectors,
+            delta_rows,
             delta_ids,
             delta_versions,
             survivors,
@@ -493,8 +496,8 @@ impl DiskVamanaIndex {
         let tier = self.tier;
         // WAL suffix = everything appended after begin. Copy it out before the
         // reopen truncates.
-        let wal_path = dir.join(DELTA_LOG_FILE);
-        let wal = std::fs::read(&wal_path)?;
+        let mut wal = File::open(dir.join(DELTA_LOG_FILE))?;
+        let mut tail = Vec::new();
         // If the WAL was REPLACED while this fold was building - a flush
         // completing in between calls `compact_wal` - the offset captured at
         // `begin` indexes into a file that no longer exists, and slicing at it
@@ -508,12 +511,16 @@ impl DiskVamanaIndex {
             // reads the header. Handing it to the PAYLOAD decoder made the
             // magic itself parse as an opcode: "unknown vector WAL operation
             // 83", which is the 'S' of SKEG.
-            decode_wal(&wal, self.dim)?.1
+            wal.read_to_end(&mut tail)?;
+            decode_wal(&tail, self.dim)?.1
         } else {
-            let suffix_start = usize::try_from(built.wal_offset).unwrap_or(wal.len());
-            let suffix = wal.get(suffix_start..).unwrap_or(&[]);
-            decode_wal_payload(self.wal_format, suffix, self.dim)?.0
+            // Only the suffix is read: what comes before it is every row the
+            // fold took, and the index is locked here.
+            wal.seek(SeekFrom::Start(built.wal_offset))?;
+            wal.read_to_end(&mut tail)?;
+            decode_wal_payload(self.wal_format, &tail, self.dim)?.0
         };
+        drop((wal, tail));
         // A flush that compacted the WAL while this fold built kept the
         // delta in it, and the delta still held the rows this fold took: the
         // new base has them at those versions. Replaying them would put a
@@ -1384,11 +1391,11 @@ impl DiskVamanaIndex {
                 }
             }
         }
-        let mut vectors: Vec<f32> = Vec::with_capacity(self.flushing.len() * self.dim);
+        let mut rows: Vec<SharedRow> = Vec::with_capacity(self.flushing.len());
         let mut ids: Vec<u64> = Vec::with_capacity(self.flushing.len());
         let mut versions: Vec<u64> = Vec::with_capacity(self.flushing.len());
         for (&id, v) in &self.flushing {
-            vectors.extend_from_slice(v);
+            rows.push(Arc::clone(v));
             ids.push(id);
             versions.push(self.flushing_ver.get(&id).copied().unwrap_or(0));
         }
@@ -1397,7 +1404,7 @@ impl DiskVamanaIndex {
         Ok(Some(FlushJob {
             lease,
             staging,
-            vectors,
+            rows,
             ids,
             versions,
             dim: self.dim,
@@ -1779,7 +1786,7 @@ impl DiskVamanaIndex {
                 id,
                 version: VectorVersion::new(self.delta_ver.get(&id).copied().unwrap_or(0)),
                 payload_ref: self.payload_refs.get(&id).copied().unwrap_or_default(),
-                vector: v.clone(),
+                vector: Arc::clone(v),
             });
         }
         self.replace_wal(&ops)
@@ -4149,7 +4156,7 @@ mod tests {
             for id in 0..50 {
                 idx.insert(id, &vec_of(id)).unwrap();
             }
-            idx.consolidate().unwrap();
+            idx.consolidate().unwrap().expect_clean();
             for id in 50..100 {
                 idx.insert(id, &vec_of(id)).unwrap();
             }
@@ -4225,6 +4232,17 @@ mod tests {
             .unwrap()
             .expect_clean();
 
+        // Rows not flushed yet are lent to the job, not copied for it.
+        for id in 0..600 {
+            idx.insert(id, &vector(id)).unwrap();
+        }
+        let mut flushed = None;
+        lean("flush", 600, &mut || {
+            let job = idx.flush_begin().unwrap().unwrap();
+            flushed = Some(job.build(dir.path()).unwrap());
+        });
+        idx.flush_finish(flushed.unwrap()).unwrap().expect_clean();
+
         for (what, patched) in [("full fold", false), ("patched fold", true)] {
             let mut job = Some(idx.consolidate_begin().unwrap().unwrap());
             let rows = if patched { 700 } else { 600 };
@@ -4238,6 +4256,15 @@ mod tests {
             idx.consolidate_finish(built).unwrap().expect_clean();
             add(&mut idx, 600..700);
         }
+
+        for id in 0..600 {
+            idx.insert(id, &vector(id)).unwrap();
+        }
+        lean("fold of unflushed rows, and its finish", 700, &mut || {
+            let job = idx.consolidate_begin().unwrap().unwrap();
+            let built = job.build_with_thread_cap(dir.path(), Some(1)).unwrap();
+            idx.consolidate_finish(built).unwrap().expect_clean();
+        });
 
         for id in 0..20 {
             idx.delete(id).unwrap();

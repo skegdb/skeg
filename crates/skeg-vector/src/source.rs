@@ -12,6 +12,7 @@
 use std::fs::File;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
 use skeg_platform::MappedFile;
 
@@ -70,6 +71,45 @@ impl VectorSource for InMemoryVectorSource {
     }
     fn heap_bytes(&self) -> usize {
         self.data.len() * std::mem::size_of::<f32>()
+    }
+}
+
+/// A row with several owners. The counts are an allocation of their own: beside
+/// the floats they would push a row of a power-of-two size, which most are,
+/// into the allocator's next size, a quarter larger.
+pub(crate) type SharedRow = Arc<Box<[f32]>>;
+
+/// What a [`SharedRow`] holds beside its floats: two counts and the box.
+pub(crate) const SHARED_ROW_BYTES: usize = 4 * std::mem::size_of::<usize>();
+
+/// A [`VectorSource`] over rows someone else holds too, each its own
+/// allocation: a job reads the rows of the write buffer without a copy.
+pub(crate) struct SharedVectorSource {
+    rows: Vec<SharedRow>,
+    dim: usize,
+}
+
+impl SharedVectorSource {
+    /// Every row must be `dim` long.
+    pub(crate) fn new(rows: Vec<SharedRow>, dim: usize) -> Self {
+        assert!(dim > 0, "dim must be positive");
+        assert!(rows.iter().all(|row| row.len() == dim), "row length");
+        Self { rows, dim }
+    }
+}
+
+impl VectorSource for SharedVectorSource {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+    fn row(&self, id: u32) -> &[f32] {
+        &self.rows[id as usize]
+    }
+    fn heap_bytes(&self) -> usize {
+        self.rows.len() * self.dim * std::mem::size_of::<f32>()
     }
 }
 
