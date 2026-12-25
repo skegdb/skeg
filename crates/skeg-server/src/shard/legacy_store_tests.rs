@@ -287,6 +287,14 @@ async fn refuses_every_write(s: &ShardSet, dir: &Path, shape: &str, form: Legacy
         matches!(e, super::ShardError::IndexNeedsConversion { form: f, .. } if *f == form)
             && names(&e.to_string(), form)
     };
+    let change = skeg_vector::contract::ContractChange {
+        l: Some(77),
+        ..Default::default()
+    };
+    let e = s.vindex_alter_scoped("docs", change).await.unwrap_err();
+    // Over several shards the copies cannot even be told to be one index.
+    let apart = matches!(e, super::ShardError::IndexPredatesGenerations { .. });
+    assert!(named(&e) || apart, "{shape}, alter: {e}");
     let e = s
         .vset(
             "docs",
