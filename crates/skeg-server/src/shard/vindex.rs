@@ -411,6 +411,21 @@ impl ShardSet {
                 // Not under the catalogue lock: this reads every vector.
                 drop(catalog);
                 _alter = self.inner.alter.lock().await;
+                // The alter that held it may have been abandoned halfway.
+                // Undoing one that built codes takes the heavy permits, so it
+                // is done here, before the shards take them for this alter;
+                // none can be left behind while `alter` is held.
+                let changed = || {
+                    ShardError::InvalidRequest(format!(
+                        "vindex '{name}' was changed while the alter was under way; ask again"
+                    ))
+                };
+                {
+                    let _catalog = self.inner.catalog.lock().await;
+                    if self.alterable(&writable, name).await? != was {
+                        return Err(changed());
+                    }
+                }
                 let mut slot = codes.iter();
                 self.broadcast(name, || ShardReq::VindexRecode {
                     name: name.to_owned(),
@@ -420,9 +435,7 @@ impl ShardSet {
                 .await?;
                 catalog = self.inner.catalog.lock().await;
                 if self.alterable(&writable, name).await? != was {
-                    return Err(ShardError::InvalidRequest(format!(
-                        "vindex '{name}' was changed while its codes were built; ask again"
-                    )));
+                    return Err(changed());
                 }
             }
         }
