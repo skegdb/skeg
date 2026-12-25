@@ -931,6 +931,73 @@ async fn an_alter_undoes_one_abandoned_while_its_codes_are_built() {
     s.shutdown().await.unwrap();
 }
 
+/// More consolidates than a shard has places wait for the permit an alter
+/// holds. The shards still take the request that lets the alter finish, and
+/// a consolidate of another index does not wait at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn consolidates_waiting_for_an_alter_hold_up_nothing_else() {
+    let dir = TempDir::new().unwrap();
+    let s = filled(dir.path(), 2).await;
+    s.vindex_create_scoped_with_contract("other", DIM as u32, cosine())
+        .await
+        .unwrap();
+    let alter = building(&s, dir.path(), 1).await;
+    let mut callers = tokio::task::JoinSet::new();
+    for _ in 0..=super::MAX_INFLIGHT_PER_SHARD {
+        let s = s.clone();
+        callers.spawn(async move { s.vindex_consolidate(NAME).await });
+    }
+    // Time for them to reach the shards. Too short only lets a broken build
+    // pass.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let limit = Duration::from_secs(30);
+    let other = tokio::time::timeout(limit, s.vindex_consolidate("other")).await;
+    release_gate_at(RecodeBuild, &key(dir.path(), 1));
+    other
+        .expect("a consolidate waited for another index's alter")
+        .unwrap();
+    tokio::time::timeout(limit, alter)
+        .await
+        .expect("the consolidates took every place on a shard")
+        .unwrap()
+        .unwrap();
+    callers.shutdown().await;
+    tokio::time::timeout(limit, s.vindex_consolidate(NAME))
+        .await
+        .expect("the turn of a caller that left never came back")
+        .unwrap();
+    s.shutdown().await.unwrap();
+}
+
+/// A caller that leaves does not free its turn while a shard still works on
+/// its consolidate.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consolidate_keeps_its_turn_when_its_caller_leaves() {
+    let dir = TempDir::new().unwrap();
+    let s = filled(dir.path(), 2).await;
+    let alter = building(&s, dir.path(), 1).await;
+    let caller = tokio::spawn({
+        let s = s.clone();
+        async move { s.vindex_consolidate(NAME).await }
+    });
+    // Time for it to reach the shards. Too short fails the test.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    let next = tokio::time::timeout(
+        Duration::from_millis(200),
+        s.consolidate_turn(NAME).acquire_owned(),
+    );
+    assert!(next.await.is_err(), "the turn was free while a shard waits");
+    release_gate_at(RecodeBuild, &key(dir.path(), 1));
+    alter.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), s.vindex_consolidate(NAME))
+        .await
+        .expect("the turn never came back")
+        .unwrap();
+    s.shutdown().await.unwrap();
+}
+
 /// The codes were built for an index that is no longer the one there.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_index_changed_while_its_codes_are_built_is_left_alone() {
