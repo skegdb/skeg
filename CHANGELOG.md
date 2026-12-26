@@ -15,18 +15,18 @@ repository.
 
 ### Added
 
-- `METRIC dot` and `METRIC l2` at `SKEG.VINDEX.CREATE` rank a disk index by inner product or by Euclidean distance; `cosine` stays the default. The graph is built for the same metric, on `KIND tq2` or `tq4`; `GRAPHSPACE cosine` keeps a cosine graph and applies the metric to the final ranking only. `BACKEND flat` indexes take both metrics too, on `KIND f32`, `tq2` or `tq4`. ([#98](https://github.com/skegdb/skeg/pull/98), [#100](https://github.com/skegdb/skeg/pull/100), [#103](https://github.com/skegdb/skeg/pull/103), [@lupodevelop](https://github.com/lupodevelop))
-- `SKEG.VINDEX.ALTER` changes the metric, graph space, kind or `L` of a disk index in place, from the vectors it already holds; `TEMPLATE <name>` takes them from a template. ([#102](https://github.com/skegdb/skeg/pull/102), [@lupodevelop](https://github.com/lupodevelop))
+- `METRIC dot` and `METRIC l2` at `SKEG.VINDEX.CREATE` rank a disk index by inner product or by Euclidean distance; `cosine` stays the default. The graph is built for the same metric, on `KIND tq2` or `tq4`; `GRAPHSPACE cosine` keeps a cosine graph and applies the metric to the final ranking only. `BACKEND flat` indexes take both metrics too, on `KIND f32`, `tq2` or `tq4`. ([#98](https://github.com/skegdb/skeg/pull/98), [#100](https://github.com/skegdb/skeg/pull/100), [#103](https://github.com/skegdb/skeg/pull/103), [#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
+- `SKEG.VINDEX.ALTER` changes the metric, graph space, kind or `L` of a disk index in place, from the vectors it already holds; `TEMPLATE <name>` takes them from a template. ([#102](https://github.com/skegdb/skeg/pull/102), [#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
 - `index_defaults` and `templates` in the config file set what a create starts from, and `TEMPLATE <name>` picks one. An index keeps the settings it was created with. ([#98](https://github.com/skegdb/skeg/pull/98), [@lupodevelop](https://github.com/lupodevelop))
 - `SKEG.VMSET <name> NOPAYLOAD <id> <vector> ...` inserts vectors without a payload field for each. The form with a payload per item is unchanged, and its argument error now says that an empty field means none. ([#57](https://github.com/skegdb/skeg/issues/57), [@lupodevelop](https://github.com/lupodevelop))
-- `SKEG.VINDEX.INFO` says what `bytes_ram` is made of: `bytes_ram_vectors`, `_graph`, `_codes`, `_ids`, `_writes`, `_router` and `_payload`. The total now includes the codes of `BACKEND flat` indexes and the router of disk indexes. ([@lupodevelop](https://github.com/lupodevelop))
+- `SKEG.VINDEX.INFO` says what `bytes_ram` is made of: `bytes_ram_vectors`, `_graph`, `_codes`, `_ids`, `_writes`, `_router` and `_payload`. The total now includes the codes of `BACKEND flat` indexes and the router of disk indexes. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
 
 ### Changed
 
 - tq1 bit-plane scoring, the default tq1 walk, is faster on NEON, AVX2 and AVX-512, and so are Hamming distances on short codes. ([#89](https://github.com/skegdb/skeg/pull/89), [@lupodevelop](https://github.com/lupodevelop))
 - On x86 with AVX2, and with AVX-512 VNNI in builds with the `avx512` feature, tq2 and tq4 indexes and the tq1 asymmetric mode score with an 8-bit query, as ARM already did: lower query latency, recall within 0.003 on the sets measured. `SKEG_TQ_QI8=0` restores the previous kernels. ([#89](https://github.com/skegdb/skeg/pull/89), [@lupodevelop](https://github.com/lupodevelop))
-- Rebuilding a disk index (consolidate, runs merge, delete patch, flush) no longer copies its vectors into memory: it reads them from the file it writes and from the rows already held, and reads only the new part of the write log at the end. ([@lupodevelop](https://github.com/lupodevelop))
-- `BACKEND flat` indexes with `KIND tq4` hold their codes once instead of twice, and codes count towards the memory limit from the first write. ([@lupodevelop](https://github.com/lupodevelop))
+- Rebuilding a disk index (consolidate, runs merge, delete patch, flush) no longer copies its vectors into memory: it reads them from the file it writes and from the rows already held, and reads only the new part of the write log at the end. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
+- `BACKEND flat` indexes with `KIND tq4` hold their codes once instead of twice, and codes count towards the memory limit from the first write. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
 
 ### Removed
 
@@ -34,10 +34,10 @@ repository.
 
 ### Fixed
 
-- `BACKEND flat` indexes with `KIND int8`, `tq1`, `tq2` or `tq4` find the closest rows by cosine when vector lengths differ. They favoured long vectors and could miss most of the best rows. ([@lupodevelop](https://github.com/lupodevelop))
-- `BACKEND flat` indexes with `KIND tq4` no longer let the last rows inserted, up to 31 of them, displace closer ones from the candidates. ([@lupodevelop](https://github.com/lupodevelop))
+- `BACKEND flat` indexes with `KIND int8`, `tq1`, `tq2` or `tq4` find the closest rows by cosine when vector lengths differ. They favoured long vectors and could miss most of the best rows. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
+- `BACKEND flat` indexes with `KIND tq4` no longer let the last rows inserted, up to 31 of them, displace closer ones from the candidates. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
 - `SKEG.VINDEX.INFO`, `CREATE ... IFNOTEXISTS`, `VSEARCH` and consolidate sent while another client creates or drops the same index wait for that to finish and answer from the result, instead of failing with `INDEX_FAULT`. ([#48](https://github.com/skegdb/skeg/issues/48), [@lupodevelop](https://github.com/lupodevelop))
-- An index opened as a library, with automatic flush on, keeps every row after a second flush, a delete patch or an idle compaction of its log. A reopen could lose the rows of an earlier automatic flush. The server was not affected. ([@lupodevelop](https://github.com/lupodevelop))
+- An index opened as a library, with automatic flush on, keeps every row after a second flush, a delete patch or an idle compaction of its log. A reopen could lose the rows of an earlier automatic flush. The server was not affected. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
 - Results with equal scores come back in id order when an index spans several shards. ([#103](https://github.com/skegdb/skeg/pull/103), [@lupodevelop](https://github.com/lupodevelop))
 
 ## [0.8.1] - 2026-12-10
