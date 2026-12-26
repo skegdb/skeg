@@ -637,13 +637,18 @@ impl FlatIndex {
             let t0 = Instant::now();
             self.quant = Some(match (self.space, self.kind) {
                 (Space::Dot | Space::L2, QuantKind::TurboQuant { bits }) => {
+                    // A dead row is never scored, so it is read as zero: it
+                    // would pull the axis away from the live ones.
+                    let dead = vec![0.0; self.dim];
                     QuantizedVectors::build_turboquant_split_streaming(
                         self.ids.len(),
                         self.dim,
                         bits,
                         self.space,
                         |emit| {
-                            self.f32_data.chunks_exact(self.dim).for_each(emit);
+                            for (row, v) in self.f32_data.chunks_exact(self.dim).enumerate() {
+                                emit(if self.live.contains(row) { v } else { &dead });
+                            }
                             Ok(())
                         },
                     )
@@ -1374,6 +1379,35 @@ mod tests {
                 exact.insert(i as u64, v);
             }
             assert_eq!(index.search(q, 8), exact.search(q, 8), "query {seed}");
+        }
+    }
+
+    /// One row short of a block, a whole one, and one row past it, around the
+    /// first block and the second: every row answers, dead ones never do.
+    #[test]
+    fn tq4_answers_as_exact_around_a_block_boundary() {
+        let dim = 64;
+        for n in [31, 32, 33, 63, 64] {
+            let rows = random_vectors(n, dim, 400 + n as u64);
+            let mut index = FlatIndex::new(dim, QuantKind::TurboQuant { bits: 4 });
+            let mut exact = FlatIndex::new(dim, QuantKind::F32);
+            for (i, v) in rows.iter().enumerate() {
+                index.insert(i as u64, v);
+                exact.insert(i as u64, v);
+            }
+            // The candidate width covers every row, so the answers are equal.
+            for q in &random_vectors(5, dim, 77) {
+                assert_eq!(index.search(q, n), exact.search(q, n), "{n} rows");
+            }
+            for id in [0, 30, n as u64 - 1] {
+                index.delete(id);
+                exact.delete(id);
+            }
+            for q in &random_vectors(5, dim, 78) {
+                let got = index.search(q, n);
+                assert_eq!(got.len(), index.len(), "{n} rows, some deleted");
+                assert_eq!(got, exact.search(q, n), "{n} rows, some deleted");
+            }
         }
     }
 

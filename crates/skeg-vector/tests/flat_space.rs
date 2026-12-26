@@ -157,6 +157,101 @@ fn coded_flat_indexes_stay_right_across_writes_and_deletes() {
     }
 }
 
+/// Shapes where the rows give the codes no spread or no mean direction. All
+/// rows fit in the candidate width, so the answer is brute force's.
+#[test]
+fn coded_flat_indexes_answer_exactly_on_degenerate_rows() {
+    let one = rows(1, 5);
+    let same = vec![one[0].clone(); 40];
+    // Every row beside its opposite: the mean, and so the axis, is zero.
+    let opposite: Vec<Vec<f32>> = rows(20, 6)
+        .into_iter()
+        .flat_map(|v| [v.iter().map(|x| -x).collect(), v])
+        .collect();
+    let zero = vec![vec![0.0; DIM]; 5];
+    for (what, data) in [
+        ("one row", &one),
+        ("equal rows", &same),
+        ("opposite rows", &opposite),
+        ("zero rows", &zero),
+    ] {
+        for kind in [TQ2, TQ4] {
+            for space in [Space::Dot, Space::L2] {
+                let mut idx = index(kind, space, data);
+                for q in rows(5, 8).iter().chain(&data[..1]) {
+                    assert_eq!(
+                        idx.search(q, K),
+                        brute(space, &all_rows(data), q),
+                        "{what}, {kind:?} {space:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn coded_flat_indexes_answer_when_every_row_was_deleted_and_one_comes_back() {
+    let data = rows(100, 1);
+    let back = &rows(1, 9)[0];
+    for kind in [TQ2, TQ4] {
+        for space in [Space::Dot, Space::L2] {
+            let what = format!("{kind:?} {space:?}");
+            let mut idx = index(kind, space, &data);
+            assert_eq!(idx.search(&data[0], K).len(), K, "{what}");
+            for id in 0..data.len() as u64 {
+                assert!(idx.delete(id), "{what}");
+            }
+            assert!(idx.search(&data[0], K).is_empty(), "{what}: all deleted");
+            idx.insert(42, back);
+            assert_eq!(
+                idx.search(&data[0], K),
+                [(42, space.similarity(&data[0], back))],
+                "{what}: one back"
+            );
+        }
+    }
+}
+
+/// Deleted rows stay in storage and in the mean the axis comes from. Long
+/// ones pointing elsewhere must not cost the live ones recall.
+#[test]
+fn deleted_rows_do_not_cost_the_live_ones_recall() {
+    let lean = 3.0;
+    let data = cone(3000, 1, lean);
+    for scale in [1.0, 1000.0] {
+        // Signs that alternate: at a right angle to the live rows' direction.
+        let dead: Vec<Vec<f32>> = cone(1500, 11, lean)
+            .into_iter()
+            .map(|v| {
+                let sign = |d| if d % 2 == 0 { scale } else { -scale };
+                v.iter().enumerate().map(|(d, x)| x * sign(d)).collect()
+            })
+            .collect();
+        for kind in [TQ2, TQ4] {
+            for space in [Space::Dot, Space::L2] {
+                let clean = recall(
+                    &mut index(kind, space, &data),
+                    space,
+                    &all_rows(&data),
+                    lean,
+                );
+                let mut idx = index(kind, space, &data);
+                for (i, v) in dead.iter().enumerate() {
+                    idx.insert(10_000 + i as u64, v);
+                    idx.delete(10_000 + i as u64);
+                }
+                let got = recall(&mut idx, space, &all_rows(&data), lean);
+                println!("{kind:?} {space:?} dead x{scale}: {got}, clean {clean}");
+                assert!(
+                    got >= clean - 0.05,
+                    "{kind:?} {space:?} dead x{scale}: {got}, clean {clean}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 #[should_panic(expected = "served: f32, tq2, tq4")]
 fn a_code_that_drops_the_length_is_refused_in_dot() {
