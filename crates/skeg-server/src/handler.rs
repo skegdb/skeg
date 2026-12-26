@@ -1539,6 +1539,67 @@ mod tests {
         );
     }
 
+    /// The native wire names no metric, so it must rank and score by the one
+    /// the index was made with.
+    #[tokio::test]
+    async fn a_native_search_answers_in_a_flat_index_metric() {
+        use skeg_vector::{QuantKind, Space};
+        let dir = tempfile::TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        let query = [1.0f32, 0.5, 0.25, 0.0];
+        // The longer a row, the wider its angle to the query: cosine and the
+        // inner product rank them in opposite orders.
+        let rows: Vec<[f32; 4]> = (0..40u8)
+            .map(|i| {
+                let t = f32::from(i);
+                [1.0 + t, 0.5 + 2.0 * t, 0.25, t]
+            })
+            .collect();
+        for (space, name) in [(Space::Dot, "dot"), (Space::L2, "l2")] {
+            for (kind, code) in [
+                (QuantKind::F32, "f32"),
+                (QuantKind::TurboQuant { bits: 2 }, "tq2"),
+                (QuantKind::TurboQuant { bits: 4 }, "tq4"),
+            ] {
+                let index = format!("{name}-{code}");
+                shards
+                    .vindex_create_scoped_flat(
+                        &index,
+                        4,
+                        kind.to_wire().unwrap(),
+                        crate::shard::Persistence::Ephemeral,
+                        space,
+                    )
+                    .await
+                    .unwrap();
+                for (id, row) in rows.iter().enumerate() {
+                    let request = skeg_proto::encode_vset(
+                        1,
+                        &index,
+                        id as u64,
+                        row,
+                        skeg_proto::Flags::empty(),
+                    );
+                    let reply = native_roundtrip(&shards, request).await;
+                    assert_eq!(reply.header.op, skeg_proto::Op::Ok, "{index}: {reply:?}");
+                }
+                let request = skeg_proto::encode_vsearch(2, &index, 5, &query);
+                let reply = native_roundtrip(&shards, request).await;
+                assert_eq!(reply.header.op, skeg_proto::Op::Ok, "{index}: {reply:?}");
+                let mut want: Vec<(u64, f32)> = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(id, row)| (id as u64, space.similarity(&query, row)))
+                    .collect();
+                want.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                want.truncate(5);
+                let got = skeg_proto::decode_vsearch_response(&reply.payload);
+                assert_eq!(got, want, "{index}");
+            }
+        }
+        shards.shutdown().await.unwrap();
+    }
+
     /// `native_persistence` refuses a V1 frame carrying the byte on its own,
     /// without relying on the decoder having refused it first. The two
     /// checks are not redundant: the decoder guards the wire shape, this
