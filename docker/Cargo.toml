@@ -33,7 +33,7 @@ manual_is_multiple_of = "allow"
 await_holding_lock = "deny"
 
 [workspace.dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["full", "parking_lot"] }
 futures-util = { version = "0.3", default-features = false }
 bytes = "1"
 bitflags = "2"
