@@ -48,8 +48,9 @@ chunks_exact_to_as_chunks = "allow" # 1.98 style-only churn; both forms have ide
 await_holding_lock = "deny"
 
 [workspace.dependencies]
-# Async
-tokio = { version = "1", features = ["full"] }
+# Async. `parking_lot`: on macOS a std lock allocates on its first use, heap
+# the memory budget does not see.
+tokio = { version = "1", features = ["full", "parking_lot"] }
 # Already in the tree transitively; used directly for bounded concurrency over
 # !Send futures (buffer_unordered), which tokio's JoinSet cannot express.
 futures-util = { version = "0.3", default-features = false }
