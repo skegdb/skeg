@@ -8145,6 +8145,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vindex_alter_to_a_template_whose_code_does_not_fit_the_dim_changes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let shards = ShardSet::open(dir.path(), 2).unwrap();
+        let templates: serde_json::Value =
+            serde_json::from_str(r#"{"packed":{"code":{"type":"tq2"},"search":{"l":60}}}"#)
+                .unwrap();
+        let d = skeg_config::schema::index_settings(None, None, "index_defaults").unwrap();
+        let t = skeg_config::schema::templates(Some(&templates), &d).unwrap();
+        shards.set_index_settings(
+            crate::index_settings::IndexSettings::from_checked(&d, &t).unwrap(),
+        );
+        let tenant = TenantId::ZERO;
+        let made = skeg_vindex_create(
+            &args(&["d", "7", "KIND", "int8", "BACKEND", "disk", "L", "33"]),
+            &shards,
+            tenant,
+        )
+        .await;
+        assert!(matches!(made, Frame::Simple(_)), "{made:?}");
+        for id in 0..20u64 {
+            let row: Vec<f32> = (0..7)
+                .map(|d| ((id * 5 + d * 3) % 11) as f32 + 1.0)
+                .collect();
+            shards.vset("d", id, row, 0, None, None).await.unwrap();
+        }
+        let query = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+        let answer = async || {
+            let hits = shards
+                .vsearch("d", query.clone(), 5, 0, 0, false, None)
+                .await;
+            hits.unwrap().hits
+        };
+        let contract = async || {
+            let row = shards.vindex_info_scoped("d").await.unwrap().unwrap();
+            row.contract
+        };
+        let (hits, before) = (answer().await, contract().await);
+        assert_eq!(hits.len(), 5);
+        let done = skeg_vindex_alter(&args(&["d", "TEMPLATE", "packed"]), &shards, tenant).await;
+        assert!(matches!(done, Frame::Error(_)), "{done:?}");
+        assert_eq!(contract().await, before);
+        assert_eq!(answer().await, hits);
+        // The index is not left held: a change that fits still goes through.
+        let fits = args(&["d", "TEMPLATE", "packed", "KIND", "int8"]);
+        let done = skeg_vindex_alter(&fits, &shards, tenant).await;
+        assert!(matches!(done, Frame::Simple(_)), "{done:?}");
+        assert_eq!(contract().await.unwrap().search.l, 60);
+        shards.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn vindex_create_refuses_a_bad_keyword_form_before_touching_disk_or_registry() {
         let dir = TempDir::new().unwrap();
         let shards = ShardSet::open(dir.path(), 2).unwrap();
