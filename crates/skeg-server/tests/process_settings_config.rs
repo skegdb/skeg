@@ -100,6 +100,7 @@ fn the_defaults_are_the_ones_in_force_before() {
         ("maintenance.idle_interval_ms", serde_json::json!(10000)),
         ("maintenance.fold_concurrency", serde_json::json!(2)),
         ("maintenance.consolidate_threads", serde_json::json!("auto")),
+        ("maintenance.max_threads", serde_json::json!("auto")),
         ("maintenance.vacuum_garbage", serde_json::json!(0.25)),
         ("server.max_fds", serde_json::json!(65536)),
         ("server.shutdown_timeout_ms", serde_json::json!(30000)),
@@ -184,7 +185,7 @@ fn the_environment_over_the_file_over_the_default() {
 #[test]
 fn every_new_setting_comes_from_the_file() {
     let (_dir, path) = file(
-        "search:\n  deadline_ms: 11\n  speed_window: 12\nmaintenance:\n  idle_interval_ms: 13\n  fold_concurrency: 14\n  consolidate_threads: auto\n  vacuum_garbage: 0\n\
+        "search:\n  deadline_ms: 11\n  speed_window: 12\nmaintenance:\n  idle_interval_ms: 13\n  fold_concurrency: 14\n  consolidate_threads: auto\n  max_threads: 17\n  vacuum_garbage: 0\n\
          server:\n  max_fds: 15\n  shutdown_timeout_ms: 16\nobservability:\n  trace_otlp_endpoint: \"http://collector:4317\"\n  trace_sample_rate: 0.5\n  trace_resource_attrs:\n    region: eu\n",
     );
     for (key, value) in [
@@ -193,6 +194,7 @@ fn every_new_setting_comes_from_the_file() {
         ("maintenance.idle_interval_ms", serde_json::json!(13)),
         ("maintenance.fold_concurrency", serde_json::json!(14)),
         ("maintenance.consolidate_threads", serde_json::json!("auto")),
+        ("maintenance.max_threads", serde_json::json!(17)),
         ("maintenance.vacuum_garbage", serde_json::json!(0.0)),
         ("server.max_fds", serde_json::json!(15)),
         ("server.shutdown_timeout_ms", serde_json::json!(16)),
@@ -223,6 +225,8 @@ fn what_does_not_parse_or_falls_out_of_range_refuses_the_start() {
         ("SKEG_FOLD_CONCURRENCY", "4294967296"),
         ("SKEG_CONSOLIDATE_THREADS", "half"),
         ("SKEG_CONSOLIDATE_THREADS", "-1"),
+        ("SKEG_MAINTENANCE__MAX_THREADS", "0"),
+        ("SKEG_MAINTENANCE__MAX_THREADS", "half"),
         ("SKEG_VACUUM_GARBAGE", "1.5"),
         ("SKEG_VACUUM_GARBAGE", "-0.1"),
         ("SKEG_VACUUM_GARBAGE", "NaN"),
@@ -234,6 +238,23 @@ fn what_does_not_parse_or_falls_out_of_range_refuses_the_start() {
     }
     let (_dir, path) = file("maintenance:\n  vacuum_garbage: 1.5\n");
     refused(&["--config", &path], &[], "maintenance.vacuum_garbage");
+}
+
+#[test]
+fn max_threads_from_the_environment_wins_over_the_file() {
+    let (_dir, path) = file("maintenance:\n  max_threads: 6\n");
+    let config = ["--config", path.as_str()];
+    let key = "maintenance.max_threads";
+    assert_eq!(resolved(key, &config, &[]).0, 6);
+    for (set, want) in [
+        ("3", serde_json::json!(3)),
+        ("auto", serde_json::json!("auto")),
+    ] {
+        assert_eq!(
+            resolved(key, &config, &[("SKEG_MAINTENANCE__MAX_THREADS", set)]),
+            (want, "env:SKEG_MAINTENANCE__MAX_THREADS".to_owned())
+        );
+    }
 }
 
 #[test]
@@ -394,7 +415,7 @@ fn plain(log: &str) -> String {
 #[test]
 fn each_value_is_read_back_from_the_component_it_was_installed_into() {
     let (_cfg, path) = file(
-        "search:\n  deadline_ms: 1234\n  speed_window: 7\nmaintenance:\n  idle_interval_ms: 4321\n  fold_concurrency: 3\n  consolidate_threads: 2\n  vacuum_garbage: 0.5\n\
+        "search:\n  deadline_ms: 1234\n  speed_window: 7\nmaintenance:\n  idle_interval_ms: 4321\n  fold_concurrency: 3\n  consolidate_threads: 2\n  max_threads: 5\n  vacuum_garbage: 0.5\n\
          server:\n  max_fds: 4096\n  shutdown_timeout_ms: 2500\n",
     );
     let dir = tempfile::TempDir::new().unwrap();
@@ -405,7 +426,7 @@ fn each_value_is_read_back_from_the_component_it_was_installed_into() {
     );
     let log = plain(&server.log.lock().unwrap());
     let want = "process settings: search.deadline_ms=1234 search.speed_window=7 maintenance.idle_interval_ms=4444 \
-                maintenance.fold_concurrency=3 maintenance.consolidate_threads=2 maintenance.vacuum_garbage=0.5 server.max_fds=4096 \
+                maintenance.fold_concurrency=3 maintenance.consolidate_threads=2 maintenance.max_threads=5 maintenance.vacuum_garbage=0.5 server.max_fds=4096 \
                 server.shutdown_timeout_ms=2500";
     assert!(log.contains(want), "{log}");
     drop(server);
@@ -414,7 +435,7 @@ fn each_value_is_read_back_from_the_component_it_was_installed_into() {
     let server = start(dir.path(), &[], &[]);
     let log = plain(&server.log.lock().unwrap());
     let want = "process settings: search.deadline_ms=30000 search.speed_window=5 maintenance.idle_interval_ms=10000 \
-                maintenance.fold_concurrency=2 maintenance.consolidate_threads=auto maintenance.vacuum_garbage=0.25 server.max_fds=65536 \
+                maintenance.fold_concurrency=2 maintenance.consolidate_threads=auto maintenance.max_threads=auto maintenance.vacuum_garbage=0.25 server.max_fds=65536 \
                 server.shutdown_timeout_ms=30000";
     assert!(log.contains(want), "{log}");
 }

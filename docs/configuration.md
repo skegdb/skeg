@@ -233,6 +233,7 @@ templates:
 | `maintenance.idle_interval_ms` | - | `SKEG_IDLE_MAINT_MS` | [reference](reference.md#settings-read-at-start) |
 | `maintenance.fold_concurrency` | - | `SKEG_FOLD_CONCURRENCY` | [reference](reference.md#settings-read-at-start) |
 | `maintenance.consolidate_threads` | - | `SKEG_CONSOLIDATE_THREADS` | [reference](reference.md#settings-read-at-start) |
+| `maintenance.max_threads` | - | schema form only | [reference](reference.md#settings-read-at-start) |
 | `maintenance.vacuum_garbage` | - | `SKEG_VACUUM_GARBAGE` | [reference](reference.md#settings-read-at-start) |
 | `observability.metrics_port` | `--metrics-port` | `SKEG_METRICS_PORT` | [observability](observability.md) |
 | `observability.trace_otlp_endpoint` | - | `SKEG_TRACE_OTLP_ENDPOINT` | [reference](reference.md#settings-read-at-start) |

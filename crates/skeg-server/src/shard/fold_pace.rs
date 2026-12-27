@@ -50,8 +50,15 @@ pub(crate) fn search_cpu_spent() -> u64 {
     SPENT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The operator's limit on one fold: `consolidate_threads`, and its even
+/// share of `max_threads` between the folds that may run at once, so the
+/// first does not leave the others one thread each.
+pub(super) fn limit(count: Option<usize>, max: Option<usize>, folds: usize) -> Option<usize> {
+    within(count, max.map(|m| (m / folds.max(1)).max(1)))
+}
+
 /// The thread cap of a fold of the index in `vdir` starting now, never past
-/// the operator's `consolidate_threads`.
+/// the operator's limits.
 pub(crate) fn fold_threads(vdir: &std::path::Path, writes_quiet: bool) -> Option<usize> {
     let machine = || {
         (
@@ -59,7 +66,11 @@ pub(crate) fn fold_threads(vdir: &std::path::Path, writes_quiet: bool) -> Option
             SEARCH_CPU.peak_at(now_secs()),
             skeg_vector::serving_threads(),
             super::fold_concurrency(),
-            skeg_vector::configured_thread_cap(),
+            limit(
+                skeg_vector::configured_thread_cap(),
+                skeg_vector::max_maintenance_threads(),
+                super::fold_concurrency(),
+            ),
         )
     };
     #[cfg(test)]
@@ -90,7 +101,7 @@ pub(crate) mod held {
         pub(crate) serving: Option<usize>,
         pub(crate) folds: usize,
         pub(crate) peak_nanos: u64,
-        /// The operator's `consolidate_threads`, as a cap.
+        /// The operator's limit on one fold.
         pub(crate) limit: Option<usize>,
     }
 

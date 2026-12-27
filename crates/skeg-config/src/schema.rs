@@ -196,6 +196,11 @@ pub const SETTINGS: &[Setting] = &[
         default: "\"auto\"",
     },
     Setting {
+        path: "maintenance.max_threads",
+        kind: Auto(1, u32::MAX as u64),
+        default: "\"auto\"",
+    },
+    Setting {
         path: "maintenance.vacuum_garbage",
         kind: Number(0.0, 1.0),
         default: "0.25",

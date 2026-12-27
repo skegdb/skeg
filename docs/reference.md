@@ -250,7 +250,8 @@ accepts are in [configuration](configuration.md).
 | `search.speed_window` | `SKEG_SPEED_WINDOW` | 1 to 2^32-1 | 5 | expansions without a change in the top `k` before `--speed` stops a walk; wider keeps recall, narrower is faster |
 | `maintenance.idle_interval_ms` | `SKEG_IDLE_MAINT_MS` | 1 or more | 10000 | how often each shard looks for runs to merge, rows to patch out or a delta to fold |
 | `maintenance.fold_concurrency` | `SKEG_FOLD_CONCURRENCY` | 1 to 2^32-1 | 2 | folds the process runs at once; a fold waits for a free one |
-| `maintenance.consolidate_threads` | `SKEG_CONSOLIDATE_THREADS` | `auto` or 0 to 2^32-1 | `auto` | threads a rebuild takes while queries are served: `auto` is a quarter of the cores (at least one); a count caps it; 0, or a count at or past the cores, is no cap. A rebuild started by idleness always takes every core |
+| `maintenance.consolidate_threads` | `SKEG_CONSOLIDATE_THREADS` | `auto` or 0 to 2^32-1 | `auto` | threads a rebuild takes while queries are served: `auto` is a quarter of the cores (at least one). A consolidate may take more while writes are quiet, up to the cores searches leave free. A count caps every rebuild; 0, or a count at or past the cores, is no cap |
+| `maintenance.max_threads` | `SKEG_MAINTENANCE__MAX_THREADS` | `auto` or 1 to 2^32-1 | `auto` | threads all rebuilds take together, flushes and `ALTER` included; `auto` is no limit. Each consolidate takes at most its share, the maximum divided by `maintenance.fold_concurrency`. A rebuild that finds no thread free runs on one instead of waiting. Searches, and the opening of the store at start, are not counted |
 | `maintenance.vacuum_garbage` | `SKEG_VACUUM_GARBAGE` | 0 to 1 | 0.25 | fraction of a run's rows that must be garbage before the run is rewritten on its own; at 0 a run is rewritten once it holds 4096 dead rows |
 | `server.max_fds` | `SKEG_MAX_FDS` | 1 to 2^32-1 | 65536 | descriptor limit raised toward at start |
 | `server.shutdown_timeout_ms` | `SKEG_SHUTDOWN_TIMEOUT_MS` | 1 or more | 30000 | how long `SIGTERM` lets running requests finish |
@@ -264,8 +265,9 @@ credentials, query and fragment with `***`.
 
 A program that embeds `skeg-vector` or `skeg-server` without the `skeg`
 binary reads the 0.8 environment names as before, at first use:
-`install_speed_window`, `install_vacuum_garbage` and
-`install_consolidate_threads` in `skeg-vector`, and the `install_*`
+`install_speed_window`, `install_vacuum_garbage`,
+`install_consolidate_threads` and `install_max_maintenance_threads` in
+`skeg-vector`, and the `install_*`
 functions of `skeg-server`, set them instead, once, before first use.
 Other environment variables the engine reads are not configuration: see
 [unstable switches](unstable-switches.md).

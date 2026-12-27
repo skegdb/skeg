@@ -191,3 +191,15 @@ async fn a_maintenance_fold_takes_its_writes_into_its_load() {
         "writes not quiet keep the fold to the serving cap"
     );
 }
+
+/// The lower of the operator's count and an even share of the maximum.
+#[test]
+fn a_folds_limit_is_its_share_of_the_maximum_or_the_lower_count() {
+    use super::fold_pace::limit;
+    assert_eq!(limit(None, None, 2), None);
+    assert_eq!(limit(Some(3), None, 2), Some(3));
+    assert_eq!(limit(None, Some(8), 2), Some(4));
+    assert_eq!(limit(Some(3), Some(8), 2), Some(3));
+    assert_eq!(limit(Some(6), Some(8), 2), Some(4));
+    assert_eq!(limit(None, Some(1), 2), Some(1), "never zero");
+}
