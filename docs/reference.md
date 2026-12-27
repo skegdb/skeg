@@ -442,6 +442,11 @@ indexes. This build serves `GRAPH vamana` and three metrics:
   closer and an identical vector scores 0. It takes the same kinds as `dot`.
   On a disk index, a query much longer than the rows can need a larger `L`.
 
+On a disk index with `METRIC dot` or `l2`, a search can miss some of the best
+rows when they are a small group, under about 1% of the index, much longer than
+the rest, such as a few rows scaled up to rank first. Raise `L` or the search's
+`l_search` to 800 or more in that case, and check the results on your own data.
+
 `METRIC dot GRAPHSPACE cosine` finds candidates by direction, on a cosine
 graph and its codes, and scores them by inner product. A long row that is not
 close in direction can be missed; `METRIC dot` alone looks for it. When vector
