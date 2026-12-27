@@ -20,7 +20,7 @@ use fixedbitset::FixedBitSet;
 use ordered_float::OrderedFloat;
 
 use crate::VectorVersion;
-use crate::quant::{QuantKind, QuantizedVectors};
+use crate::quant::{QuantKind, QuantizedVectors, TQ_PROXY_SCALE, code_row_bytes};
 use crate::vamana::{SearchPlan, SearchStats};
 
 /// Keeps the best `k` hits of a stream in a block of bounded size.
@@ -145,11 +145,10 @@ pub struct FlatIndex {
     live_count: usize,
     /// Quantized scan form; `None` means dirty (rebuilt on next search).
     quant: Option<QuantizedVectors>,
-    /// Block-interleaved `TurboQuant` 4-bit codes, built lazily by
-    /// [`FlatIndex::search_block_tq4`] and reused across subsequent
-    /// queries. Invalidated alongside `quant` whenever the index
-    /// mutates.
-    block_codes_tq4: Option<Vec<u8>>,
+    /// Whether the 4-bit codes of `quant` are in the block kernel's layout.
+    /// Put there by the first [`FlatIndex::search_block_tq4`]; `false`
+    /// whenever `quant` is `None`.
+    tq4_blocks: bool,
 }
 
 impl FlatIndex {
@@ -164,14 +163,28 @@ impl FlatIndex {
     /// stored, not in the quantizer's assert on the first search.
     #[must_use]
     pub fn new(dim: usize, kind: QuantKind) -> Self {
+        Self::with_space(dim, kind, Space::Cosine)
+    }
+
+    /// [`new`](Self::new) scoring in `space`.
+    ///
+    /// # Panics
+    ///
+    /// As [`new`](Self::new), and for a `kind` not served in `space` (see
+    /// [`flat_supported`](crate::contract::flat_supported)).
+    #[must_use]
+    pub fn with_space(dim: usize, kind: QuantKind, space: Space) -> Self {
         assert!(dim > 0, "dim must be positive");
         if let Err(reason) = kind.validate_dim(dim) {
             panic!("{reason}");
         }
+        if let Err(refused) = crate::contract::flat_supported(space, kind) {
+            panic!("{refused}");
+        }
         Self {
             dim,
             kind,
-            space: Space::Cosine,
+            space,
             f32_data: Vec::new(),
             ids: Vec::new(),
             versions: Vec::new(),
@@ -180,7 +193,7 @@ impl FlatIndex {
             live: FixedBitSet::new(),
             live_count: 0,
             quant: None,
-            block_codes_tq4: None,
+            tq4_blocks: false,
         }
     }
 
@@ -196,37 +209,44 @@ impl FlatIndex {
         self.kind
     }
 
-    /// Number of live vectors.
     #[must_use]
     /// Heap this index holds. Everything it has, because a flat index keeps
     /// every vector in RAM and nothing flushes it: unlike the disk backend it
-    /// never gives any of it back, which is why admission must see it.
+    /// never gives any of it back, which is why admission must see it. The
+    /// codes count from the write that will need them, not from the search
+    /// that builds them: that one cannot be refused.
     pub fn resident_bytes(&self) -> usize {
         self.f32_data.len() * std::mem::size_of::<f32>()
+            + self.ids.len() * code_row_bytes(self.kind, self.dim, self.space)
             + self.absent_tombstones.len() * TOMBSTONE_BYTES
     }
 
-    /// [`resident_bytes`](Self::resident_bytes), in the same
-    /// [`crate::IndexMemory`] shape the disk backend reports. A flat index
-    /// has no graph, no separate tier and no mapped form of anything - the
-    /// raw f32 rows ARE the index, so they are counted as `graph_heap`
-    /// (the closest analogue: the thing scored against, not a proxy of it)
-    /// and everything else this index owns lands in
-    /// `ids_versions_maps_heap`. `graph_mapped`, `quant_heap`,
-    /// `quant_mapped` and `query_cache_heap` are always zero: nothing here
-    /// is ever mapped, and a flat index keeps no row/entry cache.
+    /// The heap this index holds now, in the [`crate::IndexMemory`] shape the
+    /// disk backend reports: the f32 rows, the codes once a search has built
+    /// them, and the id tables. It has no graph, maps nothing and keeps no
+    /// query cache.
     #[must_use]
     pub fn memory_breakdown(&self) -> crate::IndexMemory {
+        let heap =
+            |f: fn(&QuantizedVectors) -> (u64, u64)| self.quant.as_ref().map_or(0, |q| f(q).0);
         crate::IndexMemory {
-            graph_heap: (self.f32_data.len() * std::mem::size_of::<f32>()) as u64,
-            ids_versions_maps_heap: (self.ids.len() * std::mem::size_of::<u64>()
-                + self.versions.len() * std::mem::size_of::<u64>()
+            vectors_heap: (self.f32_data.len() * std::mem::size_of::<f32>()) as u64,
+            quant_heap: heap(QuantizedVectors::heap_mapped_bytes),
+            codes_heap: heap(QuantizedVectors::code_bytes),
+            ids_versions_maps_heap: ((self.ids.capacity() + self.versions.capacity())
+                * std::mem::size_of::<u64>()
+                // A hash table keeps an eighth of its slots free, and a byte
+                // beside each.
+                + self.id_to_row.capacity() * 8 / 7 * (std::mem::size_of::<(u64, usize)>() + 1)
+                + self.live.len() / 8
                 + self.absent_tombstones.len() * TOMBSTONE_BYTES)
                 as u64,
             ..crate::IndexMemory::default()
         }
     }
 
+    /// Number of live vectors.
+    #[must_use]
     pub fn len(&self) -> usize {
         self.live_count
     }
@@ -294,7 +314,7 @@ impl FlatIndex {
             self.live_count += 1;
         }
         self.quant = None; // f32 data changed: quantized form is now stale
-        self.block_codes_tq4 = None; // and the interleaved cache too
+        self.tq4_blocks = false;
     }
 
     /// The version this index holds for `id`, live or tombstoned;
@@ -615,7 +635,27 @@ impl FlatIndex {
     fn prepare_quant(&mut self, stats: &mut SearchStats) {
         if self.quant.is_none() {
             let t0 = Instant::now();
-            self.quant = Some(QuantizedVectors::build(&self.f32_data, self.dim, self.kind));
+            self.quant = Some(match (self.space, self.kind) {
+                (Space::Dot | Space::L2, QuantKind::TurboQuant { bits }) => {
+                    // A dead row is never scored, so it is read as zero: it
+                    // would pull the axis away from the live ones.
+                    let dead = vec![0.0; self.dim];
+                    QuantizedVectors::build_turboquant_split_streaming(
+                        self.ids.len(),
+                        self.dim,
+                        bits,
+                        self.space,
+                        |emit| {
+                            for (row, v) in self.f32_data.chunks_exact(self.dim).enumerate() {
+                                emit(if self.live.contains(row) { v } else { &dead });
+                            }
+                            Ok(())
+                        },
+                    )
+                    .expect("rows in memory cannot fail to read")
+                }
+                _ => QuantizedVectors::build_cosine(&self.f32_data, self.dim, self.kind),
+            });
             stats.prepare_ns += t0.elapsed().as_nanos() as u64;
         }
     }
@@ -648,7 +688,7 @@ impl FlatIndex {
         self.prepare_quant(stats);
         let quant = self.quant.as_ref().expect("quant just built");
         let t_scan = Instant::now();
-        let code = quant.quantize_query(query);
+        let code = quant.quantize_query(&self.space.prepare(query));
 
         let width = rerank_width(k).min(self.live_count);
         let candidates = self.select_top_k(width, exclude, |row| quant.proxy(row, &code));
@@ -691,7 +731,7 @@ impl FlatIndex {
     ///
     /// Returns `None` (delegating to the row-major path is the
     /// caller's responsibility) when the tier is not
-    /// `TurboQuant { bits = 4 }`.
+    /// `TurboQuant { bits = 4 }`, or the space is not cosine.
     ///
     /// # Panics
     ///
@@ -716,15 +756,16 @@ impl FlatIndex {
         use std::collections::BinaryHeap;
 
         use skeg_simd::{
-            BLOCK as TQ4_BLOCK, build_tq4_lut_f32, interleave_tq4_codes, quantize_tq4_lut_u8,
-            tq4_block32_score_u8,
+            BLOCK as TQ4_BLOCK, build_tq4_lut_f32, quantize_tq4_lut_u8, tq4_block32_score_u8,
         };
 
         assert_eq!(query.len(), self.dim, "query dim mismatch");
         // Block path is TurboQuant-bits-4-only. Pre-empt the build
         // call for the F32 tier, which would panic in
         // `QuantizedVectors::build`.
-        if !matches!(self.kind, QuantKind::TurboQuant { bits: 4 }) {
+        // shortcut: the block kernel reads only codes and scales, not the exact
+        // part of a dot or L2 split code; those scan row by row until it does.
+        if !matches!(self.kind, QuantKind::TurboQuant { bits: 4 }) || self.space != Space::Cosine {
             return None;
         }
         if k == 0 || self.live_count == 0 {
@@ -737,32 +778,18 @@ impl FlatIndex {
             return None;
         }
 
-        // Lazy interleave: rebuild only after `insert` invalidates
-        // the cache. The block kernel iterates byte-group-major so
-        // every byte is touched exactly once per query - sequential
-        // memory pattern at minimal compute cost.
-        if self.block_codes_tq4.is_none() {
+        // Once per build of the codes. The block kernel iterates
+        // byte-group-major so every byte is touched exactly once per query -
+        // sequential memory pattern at minimal compute cost.
+        if !self.tq4_blocks {
             let t_layout = Instant::now();
-            let n = quant.len();
-            let n_blocks = n / TQ4_BLOCK;
-            let n_groups = self.dim / 2;
-            let row_codes = quant.tq4_codes().expect("guarded above");
-            let mut blocks = vec![0u8; n_blocks * n_groups * TQ4_BLOCK];
-            for b in 0..n_blocks {
-                let row_refs: Vec<&[u8]> = (0..TQ4_BLOCK)
-                    .map(|v| {
-                        let row = b * TQ4_BLOCK + v;
-                        &row_codes[row * n_groups..(row + 1) * n_groups]
-                    })
-                    .collect();
-                let block_slice =
-                    &mut blocks[b * n_groups * TQ4_BLOCK..(b + 1) * n_groups * TQ4_BLOCK];
-                interleave_tq4_codes(&row_refs, self.dim, block_slice);
-            }
-            self.block_codes_tq4 = Some(blocks);
+            let quant = self.quant.as_mut().expect("quant just built");
+            self.tq4_blocks = quant.interleave_tq4_blocks();
+            assert!(self.tq4_blocks, "a flat index owns its codes");
             stats.prepare_ns += t_layout.elapsed().as_nanos() as u64;
         }
-        let blocks = self.block_codes_tq4.as_ref().expect("just built");
+        let quant = self.quant.as_ref().expect("quant just built");
+        let blocks = quant.tq4_codes().expect("guarded above");
         let t_scan = Instant::now();
         let n = quant.len();
         let n_blocks = n / TQ4_BLOCK;
@@ -790,7 +817,6 @@ impl FlatIndex {
         // candidate scores higher.
         let rerank = rerank_width(k).min(n);
         let mut cands: BinaryHeap<Reverse<(i64, usize)>> = BinaryHeap::with_capacity(rerank + 1);
-        let scale_to_i64 = 1_000_000.0_f32;
         let mut block_out = [0.0f32; TQ4_BLOCK];
         let push_cand =
             |cands: &mut BinaryHeap<Reverse<(i64, usize)>>, score_i64: i64, row: usize| {
@@ -820,7 +846,7 @@ impl FlatIndex {
                     continue;
                 }
                 let score = block_out[lane] * scales[row];
-                let score_i64 = (score * scale_to_i64) as i64;
+                let score_i64 = (score * TQ_PROXY_SCALE) as i64;
                 push_cand(&mut cands, score_i64, row);
             }
         }
@@ -1329,6 +1355,94 @@ mod tests {
         }
     }
 
+    /// The rows after the last whole block compete with the block rows on one
+    /// scale. The 64 rows close to the query fill two blocks and exactly the
+    /// candidate width, so all of them reach the exact re-rank unless a far
+    /// row of the tail takes a place.
+    #[test]
+    fn far_rows_in_the_tq4_tail_take_no_place_from_close_ones() {
+        let dim = 64;
+        for (seed, q) in random_vectors(8, dim, 31).iter().enumerate() {
+            let noise = random_vectors(64 + 31, dim, 100 + seed as u64);
+            let rows: Vec<Vec<f32>> = noise
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    let (near, far) = if i < 64 { (1.0, 0.05) } else { (0.3, 1.0) };
+                    q.iter().zip(e).map(|(x, y)| near * x + far * y).collect()
+                })
+                .collect();
+            let mut index = FlatIndex::new(dim, QuantKind::TurboQuant { bits: 4 });
+            let mut exact = FlatIndex::new(dim, QuantKind::F32);
+            for (i, v) in rows.iter().enumerate() {
+                index.insert(i as u64, v);
+                exact.insert(i as u64, v);
+            }
+            assert_eq!(index.search(q, 8), exact.search(q, 8), "query {seed}");
+        }
+    }
+
+    /// One row short of a block, a whole one, and one row past it, around the
+    /// first block and the second: every row answers, dead ones never do.
+    #[test]
+    fn tq4_answers_as_exact_around_a_block_boundary() {
+        let dim = 64;
+        for n in [31, 32, 33, 63, 64] {
+            let rows = random_vectors(n, dim, 400 + n as u64);
+            let mut index = FlatIndex::new(dim, QuantKind::TurboQuant { bits: 4 });
+            let mut exact = FlatIndex::new(dim, QuantKind::F32);
+            for (i, v) in rows.iter().enumerate() {
+                index.insert(i as u64, v);
+                exact.insert(i as u64, v);
+            }
+            // The candidate width covers every row, so the answers are equal.
+            for q in &random_vectors(5, dim, 77) {
+                assert_eq!(index.search(q, n), exact.search(q, n), "{n} rows");
+            }
+            for id in [0, 30, n as u64 - 1] {
+                index.delete(id);
+                exact.delete(id);
+            }
+            for q in &random_vectors(5, dim, 78) {
+                let got = index.search(q, n);
+                assert_eq!(got.len(), index.len(), "{n} rows, some deleted");
+                assert_eq!(got, exact.search(q, n), "{n} rows, some deleted");
+            }
+        }
+    }
+
+    /// A cosine does not see a vector's length, so stretching rows and query
+    /// leaves every answer as it was. The factors are powers of two: the
+    /// arithmetic is then exact and the answers match bit for bit.
+    #[test]
+    fn row_and_query_lengths_change_no_cosine_answer() {
+        let dim = 64;
+        let rows = random_vectors(300, dim, 5);
+        for kind in [
+            QuantKind::F32,
+            QuantKind::Int8,
+            QuantKind::Binary,
+            QuantKind::TurboQuant { bits: 1 },
+            QuantKind::TurboQuant { bits: 2 },
+            QuantKind::TurboQuant { bits: 4 },
+        ] {
+            let mut plain = FlatIndex::new(dim, kind);
+            let mut stretched = FlatIndex::new(dim, kind);
+            for (i, v) in rows.iter().enumerate() {
+                let by = [0.125f32, 1.0, 16.0, 2.0, 0.5][i % 5];
+                plain.insert(i as u64, v);
+                stretched.insert(i as u64, &v.iter().map(|x| x * by).collect::<Vec<_>>());
+            }
+            for q in &random_vectors(10, dim, 7) {
+                let want = plain.search(q, 10);
+                for by in [1.0f32, 0.25, 32.0] {
+                    let q: Vec<f32> = q.iter().map(|x| x * by).collect();
+                    assert_eq!(stretched.search(&q, 10), want, "{kind:?}, query x{by}");
+                }
+            }
+        }
+    }
+
     /// `search_block_tq4` must refuse to handle non-TurboQuant tiers
     /// (returns None so the caller falls back to row-major).
     #[test]
@@ -1418,6 +1532,40 @@ mod tests {
     /// What is kept instead is the one thing such a row is there for - the
     /// version, so a replica written from a copy read before the delete cannot
     /// resurrect the row - at 16 bytes rather than 3 072, and counted.
+    /// What admission is told covers what the index holds once searched, and
+    /// the report says what that is, the 4-bit codes held once.
+    #[test]
+    fn the_codes_are_counted_before_and_after_they_are_built() {
+        let (n, dim) = (200usize, 64usize);
+        for (kind, space, code) in [
+            (QuantKind::F32, Space::Dot, 0),
+            (QuantKind::Int8, Space::Cosine, dim),
+            (QuantKind::Binary, Space::Cosine, dim / 8),
+            (QuantKind::TurboQuant { bits: 2 }, Space::Cosine, dim / 4),
+            (QuantKind::TurboQuant { bits: 2 }, Space::Dot, dim / 4),
+            (QuantKind::TurboQuant { bits: 4 }, Space::Cosine, dim / 2),
+            (QuantKind::TurboQuant { bits: 4 }, Space::L2, dim / 2),
+        ] {
+            let mut index = FlatIndex::with_space(dim, kind, space);
+            for (id, row) in random_vectors(n, dim, 3).iter().enumerate() {
+                index.insert(id as u64, row);
+            }
+            let promised = index.resident_bytes();
+            assert_eq!(index.memory_breakdown().quant_heap, 0, "nothing built yet");
+            index.search(&vec![1.0; dim], 5);
+            let held = index.memory_breakdown();
+            assert_eq!(held.vectors_heap as usize, n * dim * 4);
+            assert_eq!(held.codes_heap as usize, n * code, "{kind:?} {space:?}");
+            assert_eq!(index.resident_bytes(), promised);
+            // The tables a code is read with are a fixed few hundred bytes.
+            let rows = (held.vectors_heap + held.quant_heap) as usize;
+            assert!(
+                rows <= promised + 1024,
+                "{kind:?} {space:?}: {rows} of {promised}"
+            );
+        }
+    }
+
     #[test]
     fn deleting_ids_this_index_never_held_allocates_no_vector_storage() {
         const DIM: usize = 768;

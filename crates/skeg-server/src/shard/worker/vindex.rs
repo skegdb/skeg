@@ -116,6 +116,7 @@ pub(in crate::shard) async fn on_vindex_info(
         };
         let memory = idx.memory_snapshot();
         let engine = backend.memory_breakdown();
+        let (payload_directory, _, payload_delta) = idx.payload.memory_bytes();
         let row = VindexInfoRow {
             dim: backend.dim() as u32,
             kind: idx.kind,
@@ -133,6 +134,15 @@ pub(in crate::shard) async fn on_vindex_info(
             dirty: backend.has_unfolded_state(),
             bytes_disk: None,
             bytes_ram: memory.bytes_ram,
+            ram: super::super::RamParts {
+                vectors: engine.vectors_heap,
+                graph: engine.graph_heap,
+                codes: engine.quant_heap,
+                ids: engine.ids_versions_maps_heap,
+                writes: engine.mutable_heap,
+                router: engine.router_heap,
+                payload: payload_directory.saturating_add(payload_delta),
+            },
             bytes_mapped: memory.bytes_mapped,
             graph_heap: engine.graph_heap,
             graph_mapped: engine.graph_mapped,
@@ -429,17 +439,20 @@ pub(in crate::shard) async fn on_vindex_create(
                     }
                 }
             } else {
+                let space = contract.map_or_else(skeg_vector::Space::default, |c| c.space);
+                let mut vindex = Vindex::new_at(
+                    VectorBackend::Flat(Box::new(FlatIndex::with_space(dim, kind, space))),
+                    kind.to_wire()
+                        .expect("accepted flat kind has a wire encoding"),
+                    generation,
+                    Arc::clone(memory),
+                )
+                .with_persistence(persistence)
+                .with_catalog_memory(entry);
+                vindex.contract = contract;
                 e.insert(Arc::new(crate::shard::index_lock::IndexLock::new(
                     &created_name,
-                    Vindex::new_at(
-                        VectorBackend::Flat(Box::new(FlatIndex::new(dim, kind))),
-                        kind.to_wire()
-                            .expect("accepted flat kind has a wire encoding"),
-                        generation,
-                        Arc::clone(memory),
-                    )
-                    .with_persistence(persistence)
-                    .with_catalog_memory(entry),
+                    vindex,
                 )));
                 Ok(false)
             }

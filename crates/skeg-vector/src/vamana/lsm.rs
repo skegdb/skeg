@@ -9,14 +9,15 @@
 //! WAL, the segment format, the graph builder and the read path.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 
 use ahash::{AHashMap, AHashSet};
 
 use crate::VectorVersion;
+use crate::source::{SharedRow, SharedVectorSource};
 
-use super::build::build_disk_graph;
 use super::reclaim::{Pending, TombstoneKeep, may_drop_folded_wal, tombstone_keep};
 use super::sized_table::SizedTable;
 
@@ -51,8 +52,8 @@ fn covers(base: &Segment, runs: &[Segment], pending: &AHashSet<u64>, id: u64) ->
 impl DiskVamanaIndex {
     /// Build the L0 delta into a fresh immutable run and clear L0. A pure
     /// in-process optimisation: the WAL is left intact, so a crash mid-flush
-    /// loses nothing (the run is rebuildable from the WAL). See
-    /// `docs/adr-incremental-flush.md`. No-op when L0 is empty.
+    /// loses nothing (the run is rebuildable from the WAL). No-op when L0 is
+    /// empty.
     ///
     /// # Errors
     ///
@@ -61,18 +62,19 @@ impl DiskVamanaIndex {
         if self.delta.is_empty() {
             return Ok(());
         }
-        let mut vectors: Vec<f32> = Vec::with_capacity(self.delta.len() * self.dim);
+        let mut rows: Vec<SharedRow> = Vec::with_capacity(self.delta.len());
         let mut ids: Vec<u64> = Vec::with_capacity(self.delta.len());
         let mut versions: Vec<u64> = Vec::with_capacity(self.delta.len());
         for (&id, v) in &self.delta {
-            vectors.extend_from_slice(v);
+            rows.push(Arc::clone(v));
             ids.push(id);
             versions.push(self.delta_ver.get(&id).copied().unwrap_or(0));
         }
         let staging = BuildDirGuard::create(&self.dir, "flushing")?;
         let seq = self.run_seq;
         self.run_seq += 1;
-        let rebuilt = build_disk_graph(vectors, ids, self.dim, &self.build_config());
+        let rows = Box::new(SharedVectorSource::new(rows, self.dim));
+        let rebuilt = super::build_disk_graph(rows, ids, &self.build_config());
         // Opened in the staging, as every rebuild opens what it built; the
         // segment's files follow the publish's rename.
         let run = super::save_and_open(
@@ -88,6 +90,7 @@ impl DiskVamanaIndex {
         self.publish_run(&staging.path, seq)?;
         self.runs.push(run);
         self.run_dirs.push(seq);
+        self.unmarked_runs.push(seq);
         self.delta.clear();
         self.delta_ver.clear();
         self.payload_refs.clear();
@@ -384,14 +387,14 @@ impl DiskVamanaIndex {
         let cap = self.delta.len() + self.flushing.len();
         let mut delta_ids: Vec<u64> = Vec::with_capacity(cap);
         let mut delta_versions: Vec<u64> = Vec::with_capacity(cap);
-        let mut delta_vectors: Vec<f32> = Vec::with_capacity(cap * self.dim);
+        let mut delta_rows: Vec<SharedRow> = Vec::with_capacity(cap);
         // delta first (newest), then any in-flight flush staging (delta shadows
         // it via `seen`). Tombstoned ids are already removed from both.
         for (&id, v) in self.delta.iter().chain(self.flushing.iter()) {
             if seen.insert(id) {
                 delta_ids.push(id);
                 delta_versions.push(self.known_version(id));
-                delta_vectors.extend_from_slice(v);
+                delta_rows.push(Arc::clone(v));
             }
         }
         // Base/runs, newest version first; delta already shadows via `seen`.
@@ -440,7 +443,7 @@ impl DiskVamanaIndex {
             // holding it is the one this fold covers.
             covered_flush: self.flush_slot.as_ref().map(|(id, _)| *id),
             staging,
-            delta_vectors,
+            delta_rows,
             delta_ids,
             delta_versions,
             survivors,
@@ -493,8 +496,8 @@ impl DiskVamanaIndex {
         let tier = self.tier;
         // WAL suffix = everything appended after begin. Copy it out before the
         // reopen truncates.
-        let wal_path = dir.join(DELTA_LOG_FILE);
-        let wal = std::fs::read(&wal_path)?;
+        let mut wal = File::open(dir.join(DELTA_LOG_FILE))?;
+        let mut tail = Vec::new();
         // If the WAL was REPLACED while this fold was building - a flush
         // completing in between calls `compact_wal` - the offset captured at
         // `begin` indexes into a file that no longer exists, and slicing at it
@@ -508,12 +511,16 @@ impl DiskVamanaIndex {
             // reads the header. Handing it to the PAYLOAD decoder made the
             // magic itself parse as an opcode: "unknown vector WAL operation
             // 83", which is the 'S' of SKEG.
-            decode_wal(&wal, self.dim)?.1
+            wal.read_to_end(&mut tail)?;
+            decode_wal(&tail, self.dim)?.1
         } else {
-            let suffix_start = usize::try_from(built.wal_offset).unwrap_or(wal.len());
-            let suffix = wal.get(suffix_start..).unwrap_or(&[]);
-            decode_wal_payload(self.wal_format, suffix, self.dim)?.0
+            // Only the suffix is read: what comes before it is every row the
+            // fold took, and the index is locked here.
+            wal.seek(SeekFrom::Start(built.wal_offset))?;
+            wal.read_to_end(&mut tail)?;
+            decode_wal_payload(self.wal_format, &tail, self.dim)?.0
         };
+        drop((wal, tail));
         // A flush that compacted the WAL while this fold built kept the
         // delta in it, and the delta still held the rows this fold took: the
         // new base has them at those versions. Replaying them would put a
@@ -1384,11 +1391,11 @@ impl DiskVamanaIndex {
                 }
             }
         }
-        let mut vectors: Vec<f32> = Vec::with_capacity(self.flushing.len() * self.dim);
+        let mut rows: Vec<SharedRow> = Vec::with_capacity(self.flushing.len());
         let mut ids: Vec<u64> = Vec::with_capacity(self.flushing.len());
         let mut versions: Vec<u64> = Vec::with_capacity(self.flushing.len());
         for (&id, v) in &self.flushing {
-            vectors.extend_from_slice(v);
+            rows.push(Arc::clone(v));
             ids.push(id);
             versions.push(self.flushing_ver.get(&id).copied().unwrap_or(0));
         }
@@ -1397,7 +1404,7 @@ impl DiskVamanaIndex {
         Ok(Some(FlushJob {
             lease,
             staging,
-            vectors,
+            rows,
             ids,
             versions,
             dim: self.dim,
@@ -1757,7 +1764,16 @@ impl DiskVamanaIndex {
 
     /// [`Self::compact_wal`] leaving out the tombstones of the ids `dropped`
     /// names, which the caller removes from memory once this has committed.
+    ///
+    /// The rows of every served run leave the log here, so a run still without
+    /// its marker gets it first, or a reopen would find them nowhere.
     fn compact_wal_without(&mut self, dropped: impl Fn(u64) -> bool) -> FinishResult {
+        while let Some(&seq) = self.unmarked_runs.last() {
+            if self.run_dirs.contains(&seq) {
+                self.mark_run_durable(seq)?;
+            }
+            self.unmarked_runs.pop();
+        }
         let mut ops: Vec<DeltaWalOp> = Vec::with_capacity(self.tombstones.len() + self.delta.len());
         for (&id, &version) in self.tombstones.iter().filter(|&(&id, _)| !dropped(id)) {
             ops.push(DeltaWalOp::Delete {
@@ -1770,7 +1786,7 @@ impl DiskVamanaIndex {
                 id,
                 version: VectorVersion::new(self.delta_ver.get(&id).copied().unwrap_or(0)),
                 payload_ref: self.payload_refs.get(&id).copied().unwrap_or_default(),
-                vector: v.clone(),
+                vector: Arc::clone(v),
             });
         }
         self.replace_wal(&ops)
@@ -4124,5 +4140,150 @@ mod tests {
         let built = job.build(tmp.path()).unwrap();
         re.flush_finish(built).unwrap().expect_clean();
         assert_eq!(re.run_count(), 3, "post-reopen flush adds a new run");
+    }
+
+    /// An inline flush leaves its rows in the log and its run without the
+    /// marker a reopen asks for. Every job that then shortens the log keeps
+    /// them: the next flush, a delete patch, an idle compaction.
+    #[test]
+    fn a_job_that_shortens_the_log_keeps_an_inline_flushs_rows() {
+        for job in ["flush", "delete patch", "compaction"] {
+            let dir = tempfile::tempdir().unwrap();
+            let tier = QuantKind::TurboQuant { bits: 2 };
+            let mut idx =
+                DiskVamanaIndex::create_empty_with_tier(dir.path(), 16, 64, tier).unwrap();
+            idx.set_auto_flush(false);
+            for id in 0..50 {
+                idx.insert(id, &vec_of(id)).unwrap();
+            }
+            idx.consolidate().unwrap().expect_clean();
+            for id in 50..100 {
+                idx.insert(id, &vec_of(id)).unwrap();
+            }
+            idx.flush().unwrap();
+            let mut left = 100;
+            match job {
+                "flush" => {
+                    idx.insert(100, &vec_of(100)).unwrap();
+                    left += 1;
+                    let built = idx.flush_begin().unwrap().unwrap().build(dir.path());
+                    idx.flush_finish(built.unwrap()).unwrap().expect_clean();
+                }
+                "delete patch" => {
+                    idx.delete(0).unwrap();
+                    left -= 1;
+                    let built = idx.delete_patch_begin().unwrap().unwrap().build(dir.path());
+                    idx.delete_patch_finish(built.unwrap())
+                        .unwrap()
+                        .expect_clean();
+                }
+                _ => idx.compact_wal_when_idle().unwrap().unwrap().expect_clean(),
+            }
+            assert_eq!(idx.len(), left, "{job}");
+            drop(idx);
+            let idx = DiskVamanaIndex::open_with_tier(dir.path(), tier).unwrap();
+            assert_eq!(idx.len(), left, "{job}, reopened");
+            assert_eq!(idx.get(75).unwrap(), Some(vec_of(75)), "{job}");
+        }
+    }
+
+    /// A rebuild reads its rows from the file it writes: the thread that runs
+    /// it never holds them, whichever way the graph is made, and the file
+    /// holds what the index served.
+    #[test]
+    fn a_rebuild_does_not_hold_its_rows() {
+        use crate::counting_allocator::{live_bytes, peak_bytes, reset_peak};
+        const DIM: usize = 1024;
+        let vector = |id: u64| -> Vec<f32> {
+            (0..DIM as u64)
+                .map(|d| ((id * 31 + d * 7) % 97) as f32 - 48.0)
+                .collect()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let tier = QuantKind::TurboQuant { bits: 2 };
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(dir.path(), DIM, 64, tier).unwrap();
+        idx.set_auto_flush(false);
+        let add = |idx: &mut DiskVamanaIndex, ids: std::ops::Range<u64>| {
+            for id in ids {
+                idx.insert(id, &vector(id)).unwrap();
+            }
+            idx.flush().unwrap();
+        };
+        let lean = |what: &str, rows: usize, build: &mut dyn FnMut()| {
+            let before = live_bytes();
+            reset_peak();
+            build();
+            let held = peak_bytes() - before;
+            let weigh = (rows * DIM * 4) as isize;
+            assert!(
+                held < weigh / 2,
+                "{what}: {held} bytes over rows of {weigh}"
+            );
+        };
+
+        add(&mut idx, 0..300);
+        add(&mut idx, 300..600);
+        let mut job = Some(idx.merge_runs_begin().unwrap().unwrap());
+        let mut built = None;
+        lean("runs merge", 600, &mut || {
+            built = Some(job.take().unwrap().build(dir.path()).unwrap());
+        });
+        idx.merge_runs_finish(built.unwrap())
+            .unwrap()
+            .expect_clean();
+
+        // Rows not flushed yet are lent to the job, not copied for it.
+        for id in 0..600 {
+            idx.insert(id, &vector(id)).unwrap();
+        }
+        let mut flushed = None;
+        lean("flush", 600, &mut || {
+            let job = idx.flush_begin().unwrap().unwrap();
+            flushed = Some(job.build(dir.path()).unwrap());
+        });
+        idx.flush_finish(flushed.unwrap()).unwrap().expect_clean();
+
+        for (what, patched) in [("full fold", false), ("patched fold", true)] {
+            let mut job = Some(idx.consolidate_begin().unwrap().unwrap());
+            let rows = if patched { 700 } else { 600 };
+            let mut built = None;
+            lean(what, rows, &mut || {
+                let job = job.take().unwrap();
+                built = Some(job.build_with_thread_cap(dir.path(), Some(1)).unwrap());
+            });
+            let built = built.unwrap();
+            assert_eq!(built.patched, patched, "{what}");
+            idx.consolidate_finish(built).unwrap().expect_clean();
+            add(&mut idx, 600..700);
+        }
+
+        for id in 0..600 {
+            idx.insert(id, &vector(id)).unwrap();
+        }
+        lean("fold of unflushed rows, and its finish", 700, &mut || {
+            let job = idx.consolidate_begin().unwrap().unwrap();
+            let built = job.build_with_thread_cap(dir.path(), Some(1)).unwrap();
+            idx.consolidate_finish(built).unwrap().expect_clean();
+        });
+
+        for id in 0..20 {
+            idx.delete(id).unwrap();
+        }
+        let mut job = Some(idx.delete_patch_begin().unwrap().unwrap());
+        let mut built = None;
+        lean("delete patch", 700, &mut || {
+            built = Some(job.take().unwrap().build(dir.path()).unwrap());
+        });
+        idx.delete_patch_finish(built.unwrap())
+            .unwrap()
+            .expect_clean();
+
+        drop(idx);
+        let idx = DiskVamanaIndex::open_with_tier(dir.path(), tier).unwrap();
+        assert_eq!(idx.len(), 680);
+        for id in 0..700 {
+            let row = idx.get(id).unwrap();
+            assert_eq!(row, (id >= 20).then(|| vector(id)), "row {id}");
+        }
     }
 }

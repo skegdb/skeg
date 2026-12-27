@@ -19,7 +19,7 @@ use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
 use smallvec::SmallVec;
 
-use crate::source::{InMemoryVectorSource, VectorSource};
+use crate::source::VectorSource;
 use crate::visited::VisitedBitset;
 
 use super::{
@@ -209,24 +209,22 @@ fn robust_prune(
 
 /// The graph of a disk rebuild: the exact-f32 build.
 pub(super) fn build_disk_graph(
-    vectors: Vec<f32>,
+    rows: Box<dyn VectorSource>,
     ids: Vec<u64>,
-    dim: usize,
     config: &VamanaConfig,
 ) -> VamanaIndex {
-    VamanaIndex::build(vectors, ids, dim, config)
+    VamanaIndex::build_from_source(rows, ids, config)
 }
 
 /// [`build_disk_graph`] that gives up once `stop` is set: `None` then, and
 /// the points not yet inserted are never searched for.
 pub(super) fn build_disk_graph_until(
-    vectors: Vec<f32>,
+    rows: Box<dyn VectorSource>,
     ids: Vec<u64>,
-    dim: usize,
     config: &VamanaConfig,
     stop: &std::sync::atomic::AtomicBool,
 ) -> Option<VamanaIndex> {
-    VamanaIndex::build_until(vectors, ids, dim, config, stop)
+    VamanaIndex::build_until(rows, ids, config, stop)
 }
 
 /// Fold the base, runs, and delta into one graph WITHOUT rebuilding the base.
@@ -256,15 +254,15 @@ pub(super) fn build_disk_graph_until(
 /// silent recall loss.
 pub(super) fn build_patched_graph(
     patch: PatchBase,
-    vectors: Vec<f32>,
+    src: Box<dyn VectorSource>,
     ids: Vec<u64>,
     base_origin: &[u32],
-    dim: usize,
     cfg: &VamanaConfig,
 ) -> VamanaIndex {
     let n_new = ids.len() as u32;
-    let src = InMemoryVectorSource::new(vectors, dim);
-    let metric = &cfg.space.build_metric(&src, n_new);
+    let dim = src.dim();
+    let rows = &*src;
+    let metric = &cfg.space.build_metric(rows, n_new);
 
     // Old base row -> new row (u32::MAX = did not survive).
     let mut remap = vec![u32::MAX; patch.adj.len()];
@@ -277,7 +275,7 @@ pub(super) fn build_patched_graph(
         if (patch.medoid as usize) < remap.len() && remap[patch.medoid as usize] != u32::MAX {
             remap[patch.medoid as usize]
         } else {
-            approximate_medoid(&src, n_new, cfg.medoid_sample, cfg.seed, metric)
+            approximate_medoid(rows, n_new, cfg.medoid_sample, cfg.seed, metric)
         };
 
     // Surviving base rows first: verbatim remap, or bridge+re-prune where a
@@ -313,9 +311,9 @@ pub(super) fn build_patched_graph(
             }
             let mut scored: Vec<(f32, VecId)> = cand
                 .iter()
-                .map(|&c| (metric.distance(&src, new_row as u32, c), c))
+                .map(|&c| (metric.distance(rows, new_row as u32, c), c))
                 .collect();
-            let picked = robust_prune(new_row as u32, &mut scored, cfg.alpha2, cfg.r, &src, metric);
+            let picked = robust_prune(new_row as u32, &mut scored, cfg.alpha2, cfg.r, rows, metric);
             node.set(&picked);
             (node, true)
         })
@@ -340,7 +338,7 @@ pub(super) fn build_patched_graph(
         |scratch, &pt| {
             insert_point_concurrent(
                 &graph,
-                &src,
+                rows,
                 &[medoid],
                 pt,
                 cfg.alpha2,
@@ -354,7 +352,7 @@ pub(super) fn build_patched_graph(
     );
 
     let mut nodes: Vec<Node> = graph.into_iter().map(Mutex::into_inner).collect();
-    patch_connectivity(&mut nodes, &src, n_new, medoid, cfg.r, metric);
+    patch_connectivity(&mut nodes, rows, n_new, medoid, cfg.r, metric);
     tracing::info!(
         "patched fold: {} rows kept verbatim, {bridged} bridged, {inserted} inserted",
         n_new as usize - bridged - inserted,
@@ -362,7 +360,7 @@ pub(super) fn build_patched_graph(
     VamanaIndex {
         dim,
         n: n_new,
-        vectors: Box::new(src),
+        vectors: src,
         ids,
         nodes,
         medoid,
@@ -807,13 +805,15 @@ fn swap_off_tree(
 /// gets a fresh candidate set - its live neighbours plus the live neighbours of
 /// its dead ones (bridging the gap) - and a single `robust_prune` back down to
 /// `R`. No greedy search, so the cost is the pruning of affected nodes only.
+///
+/// `old` holds every row, `new` the rows that are not `dead`, in their order.
 pub(super) fn patch_graph(
-    vectors: Vec<f32>,
+    old: Box<dyn VectorSource>,
+    new: Box<dyn VectorSource>,
     ids: Vec<u64>,
     adj: Vec<Node>,
     dead: &[bool],
     old_medoid: VecId,
-    dim: usize,
     l_search: usize,
     cfg: &VamanaConfig,
 ) -> VamanaIndex {
@@ -821,22 +821,22 @@ pub(super) fn patch_graph(
     // old row -> new row (u32::MAX = removed).
     let mut remap = vec![u32::MAX; n_old];
     let mut new_ids: Vec<u64> = Vec::new();
-    let mut new_vectors: Vec<f32> = Vec::new();
     let mut survivors: Vec<u32> = Vec::new();
     for row in 0..n_old {
         if !dead[row] {
             remap[row] = new_ids.len() as u32;
             new_ids.push(ids[row]);
-            new_vectors.extend_from_slice(&vectors[row * dim..(row + 1) * dim]);
             survivors.push(row as u32);
         }
     }
     let n_new = new_ids.len();
     assert!(n_new > 0, "delete-patch left no survivors");
+    assert_eq!(new.len(), n_new, "one new row per survivor");
+    let dim = new.dim();
     // Distances during pruning are measured over the OLD row space (candidates
     // are old rows), so prune against a source indexed by old row.
-    let old_src = InMemoryVectorSource::new(vectors, dim);
-    let old_metric = &cfg.space.build_metric(&old_src, n_old as u32);
+    let old_src = &*old;
+    let old_metric = &cfg.space.build_metric(old_src, n_old as u32);
     let mut new_nodes: Vec<Node> = survivors
         .par_iter()
         .map(|&p| {
@@ -865,41 +865,34 @@ pub(super) fn patch_graph(
             }
             let mut scored: Vec<(f32, VecId)> = cand
                 .iter()
-                .map(|&c| (old_metric.distance(&old_src, p, c), c))
+                .map(|&c| (old_metric.distance(old_src, p, c), c))
                 .collect();
-            let picked = robust_prune(p, &mut scored, cfg.alpha2, cfg.r, &old_src, old_metric);
+            let picked = robust_prune(p, &mut scored, cfg.alpha2, cfg.r, old_src, old_metric);
             let remapped: SmallVec<[VecId; MAX_R]> =
                 picked.iter().map(|&w| remap[w as usize]).collect();
             node.set(&remapped);
             node
         })
         .collect();
-    drop(old_src);
+    drop(old);
 
-    let new_src = InMemoryVectorSource::new(new_vectors, dim);
-    let metric = &cfg.space.build_metric(&new_src, n_new as u32);
+    let new_src = &*new;
+    let metric = &cfg.space.build_metric(new_src, n_new as u32);
     let medoid = if old_medoid != u32::MAX && !dead[old_medoid as usize] {
         remap[old_medoid as usize]
     } else {
-        approximate_medoid(&new_src, n_new as u32, cfg.medoid_sample, cfg.seed, metric)
+        approximate_medoid(new_src, n_new as u32, cfg.medoid_sample, cfg.seed, metric)
     };
     // The re-prune keeps each node's best edges, not every path: a survivor
     // only a deleted row reached may be left behind. The same pass a build
     // ends with, on the remapped graph and the medoid it has now.
     if n_new > 0 {
-        patch_connectivity(
-            &mut new_nodes,
-            &new_src,
-            n_new as u32,
-            medoid,
-            cfg.r,
-            metric,
-        );
+        patch_connectivity(&mut new_nodes, new_src, n_new as u32, medoid, cfg.r, metric);
     }
     VamanaIndex {
         dim,
         n: n_new as u32,
-        vectors: Box::new(new_src),
+        vectors: new,
         ids: new_ids,
         nodes: new_nodes,
         medoid,
@@ -912,6 +905,7 @@ pub(super) fn patch_graph(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source::InMemoryVectorSource;
     use crate::vamana::tests::{random_vectors, row};
 
     /// Rows in a cone around one shared direction, as embeddings are, with a
@@ -1155,6 +1149,34 @@ mod tests {
             .collect()
     }
 
+    /// [`patch_graph`] over two-float rows on the heap.
+    fn patch_points(
+        rows: Vec<f32>,
+        ids: Vec<u64>,
+        adj: Vec<Node>,
+        dead: &[bool],
+        medoid: VecId,
+        l_search: usize,
+        cfg: &VamanaConfig,
+    ) -> VamanaIndex {
+        let kept = rows
+            .chunks_exact(2)
+            .zip(dead)
+            .filter(|&(_, &d)| !d)
+            .flat_map(|(row, _)| row.to_vec())
+            .collect();
+        patch_graph(
+            Box::new(InMemoryVectorSource::new(rows, 2)),
+            Box::new(InMemoryVectorSource::new(kept, 2)),
+            ids,
+            adj,
+            dead,
+            medoid,
+            l_search,
+            cfg,
+        )
+    }
+
     /// A delete-patch whose re-prune drops the survivor that only the deleted
     /// row reached: every survivor stays reachable.
     #[test]
@@ -1167,13 +1189,12 @@ mod tests {
         let adj = graph(&[&[1, 4], &[2, 3], &[0, 4], &[0, 4], &[0, 2]]);
         assert_eq!(reachable_from_medoid(&adj, 5, 0).1, 5, "fixture");
         let dead = [false, true, false, false, false];
-        let index = patch_graph(
+        let index = patch_points(
             points(&[0.0, 60.0, 10.0, 15.0, 5.0]),
             (0..5).collect(),
             adj,
             &dead,
             0,
-            2,
             16,
             &cfg,
         );
@@ -1192,24 +1213,22 @@ mod tests {
         };
         let adj = graph(&[&[1, 4], &[2, 3], &[0, 4], &[0, 4], &[0, 2]]);
         let dead = [true, false, false, false, false];
-        let index = patch_graph(
+        let index = patch_points(
             points(&[0.0, 60.0, 10.0, 15.0, 5.0]),
             (0..5).collect(),
             adj,
             &dead,
             0,
-            2,
             16,
             &cfg,
         );
         assert_eq!(patched(&index, &[0], 2), 4);
-        let one = patch_graph(
+        let one = patch_points(
             points(&[0.0, 60.0]),
             vec![0, 1],
             graph(&[&[1], &[0]]),
             &[true, false],
             0,
-            2,
             16,
             &cfg,
         );

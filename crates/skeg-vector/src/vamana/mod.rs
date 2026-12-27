@@ -79,9 +79,9 @@ use build::{
 
 use format::{
     BASE_ID_FILE, FORMAT_VERSION, GRAPH_FILE, GRAPH_MAGIC, HEADER_LEN, TIER_CACHE_FILE,
-    TIER_CACHE_HEADER, TIER_CHUNK_ROWS, TIER_FILE, VEC_MAGIC, VECTOR_WRITE_BUFFER_BYTES,
-    VECTORS_FILE, read_f32_rows_sequential, read_tier, read_tier_cache, read_versions,
-    save_segment, write_tier, write_tier_cache,
+    TIER_CACHE_HEADER, TIER_CHUNK_BYTES, TIER_CHUNK_ROWS, TIER_FILE, VEC_MAGIC,
+    VECTOR_WRITE_BUFFER_BYTES, VECTORS_FILE, read_f32_rows_sequential, read_tier, read_tier_cache,
+    read_versions, save_segment, write_tier, write_tier_cache,
 };
 
 use crate::contract::{IndexContract, RerankSpec};
@@ -111,7 +111,10 @@ use crate::VectorVersion;
 use crate::ivf_router::IvfRouter;
 use crate::quant::{MAX_VECTOR_DIM, QuantKind, QuantizedVectors, Tq1ProxyMode};
 use crate::query_cache::{Credit, QueryCacheGovernor};
-use crate::source::{InMemoryVectorSource, VectorSource};
+use crate::source::{
+    InMemoryVectorSource, MmapVectorSource, SHARED_ROW_BYTES, SharedRow, SharedVectorSource,
+    VectorSource,
+};
 use crate::tq1_control::Tq1ProxyController;
 use crate::visited::VisitedBitset;
 
@@ -671,15 +674,12 @@ impl VamanaIndex {
     /// [`try_build`](Self::try_build) that gives up once `stop` is set,
     /// answering `None`. Panics where `try_build` does.
     pub(super) fn build_until(
-        vectors: Vec<f32>,
+        rows: Box<dyn VectorSource>,
         ids: Vec<u64>,
-        dim: usize,
         config: &VamanaConfig,
         stop: &std::sync::atomic::AtomicBool,
     ) -> Option<Self> {
-        let source = InMemoryVectorSource::new(vectors, dim);
-        Self::build_source_until(Box::new(source), None, ids, config, stop)
-            .unwrap_or_else(|e| panic!("{e}"))
+        Self::build_source_until(rows, None, ids, config, stop).unwrap_or_else(|e| panic!("{e}"))
     }
 
     fn build_source_until(
@@ -869,14 +869,20 @@ impl VamanaIndex {
         // layout), so `save` and `open` agree on where the base lives.
         let dir = &base_dir(dir)?;
         fsx::create_dir_all(dir)?;
-        self.write_segment(dir)
+        self.write_vectors(dir)?;
+        self.write_graph(dir)
     }
 
-    /// Write this segment's files into `dir`, which must already exist: a
+    /// Write the f32 rows into `dir`, which must already exist.
+    pub(super) fn write_vectors(&self, dir: &Path) -> io::Result<()> {
+        write_vectors_bin(&dir.join(VECTORS_FILE), &*self.vectors)
+    }
+
+    /// Write the files beside the rows into `dir`, which must already exist: a
     /// maintenance build writes into the staging directory its job owns, and
     /// if that directory is gone - the index was dropped - the build fails
     /// instead of recreating it wherever the path now points.
-    pub(super) fn write_segment(&self, dir: &Path) -> io::Result<()> {
+    pub(super) fn write_graph(&self, dir: &Path) -> io::Result<()> {
         check_l_search(self.l_search, false)?;
         write_graph_vmn(
             &dir.join(GRAPH_FILE),
@@ -888,7 +894,6 @@ impl VamanaIndex {
             &self.ids,
             &self.nodes,
         )?;
-        write_vectors_bin(&dir.join(VECTORS_FILE), &*self.vectors)?;
         fsx::write(&dir.join(BASE_ID_FILE), &rand::random::<[u8; 16]>())?;
         if self.space != Space::Cosine {
             fsx::write(
@@ -945,8 +950,19 @@ fn write_graph_vmn(
 
 #[allow(clippy::cast_possible_truncation)]
 fn write_vectors_bin(path: &Path, source: &dyn VectorSource) -> io::Result<()> {
-    let n = source.len() as u32;
-    let dim = source.dim() as u32;
+    let n = source.len();
+    let mut f = start_vectors_bin(path, n, source.dim())?;
+    // One row at a time: an mmap source never materialises the whole dataset.
+    for id in 0..n as u32 {
+        f.write_all(bytemuck::cast_slice(source.row(id)))?;
+    }
+    f.flush()
+}
+
+/// A `vectors.bin` of `n` rows with its header written: the rows follow, each
+/// `dim` little-endian f32.
+fn start_vectors_bin(path: &Path, n: usize, dim: usize) -> io::Result<BufWriter<fsx::FsFile>> {
+    let (n, dim) = (n as u32, dim as u32);
     let mut f = BufWriter::with_capacity(VECTOR_WRITE_BUFFER_BYTES, fsx::create(path)?);
     let mut hdr = [0u8; HEADER_LEN];
     hdr[0..4].copy_from_slice(&VEC_MAGIC.to_le_bytes());
@@ -954,11 +970,15 @@ fn write_vectors_bin(path: &Path, source: &dyn VectorSource) -> io::Result<()> {
     hdr[8..12].copy_from_slice(&n.to_le_bytes());
     hdr[12..16].copy_from_slice(&dim.to_le_bytes());
     f.write_all(&hdr)?;
-    // One row at a time: an mmap source never materialises the whole dataset.
-    for id in 0..n {
-        f.write_all(bytemuck::cast_slice(source.row(id)))?;
-    }
-    f.flush()
+    Ok(f)
+}
+
+/// The rows of a finished `vectors.bin`, read where they are: a rebuild holds
+/// none of them on the heap, and the kernel takes their pages back under
+/// pressure.
+fn map_vectors_bin(path: &Path, n: usize, dim: usize) -> io::Result<Box<dyn VectorSource>> {
+    let rows = MmapVectorSource::open(path, HEADER_LEN, n, dim)?;
+    Ok(Box::new(rows))
 }
 
 fn read_u32(b: &[u8], at: usize) -> u32 {
@@ -2023,11 +2043,14 @@ fn open_segment(
     // long after the buffers were freed).
     let n_usize = n as usize;
     let read_rows = |emit: &mut dyn FnMut(&[f32])| -> io::Result<()> {
-        let mut buf = vec![0u8; TIER_CHUNK_ROWS.min(n_usize.max(1)) * dim * 4];
+        let chunk = TIER_CHUNK_ROWS
+            .min(TIER_CHUNK_BYTES.div_ceil(dim * 4))
+            .min(n_usize.max(1));
+        let mut buf = vec![0u8; chunk * dim * 4];
         let mut row = vec![0f32; dim];
         let mut done = 0usize;
         while done < n_usize {
-            let rows = TIER_CHUNK_ROWS.min(n_usize - done);
+            let rows = chunk.min(n_usize - done);
             let span = &mut buf[..rows * dim * 4];
             vectors_file.read_exact_at(span, HEADER_LEN as u64 + (done * dim * 4) as u64)?;
             for chunk in span.chunks_exact(dim * 4) {
@@ -2464,8 +2487,8 @@ pub struct ConsolidateJob {
     covered_flush: Option<u64>,
     staging: BuildDirGuard,
     /// Newest layer: the delta captured directly at `begin` (no flush, no graph
-    /// build on the caller). Row-major, paired with `delta_ids`.
-    delta_vectors: Vec<f32>,
+    /// build on the caller), its rows shared with it. Paired with `delta_ids`.
+    delta_rows: Vec<SharedRow>,
     delta_ids: Vec<u64>,
     /// The version of each `delta_ids` row, in the same order.
     delta_versions: Vec<u64>,
@@ -2576,7 +2599,7 @@ impl ConsolidateJob {
             lease,
             covered_flush,
             staging,
-            delta_vectors,
+            delta_rows,
             delta_ids,
             delta_versions,
             survivors,
@@ -2594,8 +2617,9 @@ impl ConsolidateJob {
         } = self;
         let tmp = staging.start(index_dir)?.to_path_buf();
         let base_file = seg_files[0].try_clone()?;
-        let (vectors, ids, versions, base_origin) = assemble_fold_rows(
-            delta_vectors,
+        let (rows, ids, versions, base_origin) = assemble_fold_rows(
+            &tmp.join(VECTORS_FILE),
+            delta_rows,
             &delta_ids,
             &delta_versions,
             survivors,
@@ -2621,8 +2645,8 @@ impl ConsolidateJob {
                 // Keep the surviving base edges, insert only what is new. Edge
                 // repair stays on f32, the choice the recall measurements forced
                 // (int8 pruning scored 0.31 on real data).
-                Some(pb) => build_patched_graph(pb, vectors, ids, &base_origin, dim, &cfg),
-                None => build_disk_graph(vectors, ids, dim, &cfg),
+                Some(pb) => build_patched_graph(pb, rows, ids, &base_origin, &cfg),
+                None => build_disk_graph(rows, ids, &cfg),
             }
         };
         let pool = rebuild_pool(cap);
@@ -2632,7 +2656,7 @@ impl ConsolidateJob {
         // now, not on the shard thread in finish. The vectors.bin fd survives
         // the finish rename (inode), so the segment stays valid after the file
         // moves into place.
-        let base = save_and_open(
+        let base = save_over_vectors_and_open(
             pool.as_ref(),
             &rebuilt,
             &tmp,
@@ -2666,22 +2690,23 @@ impl ConsolidateJob {
 }
 
 /// The rows a fold builds from, in id order (near neighbours land at nearby
-/// rows, so the re-rank stays cache-local): the delta's from the copy the
-/// fold's begin took, the base's and runs' read from their `vectors.bin`.
-/// Returns the vectors, ids, versions, and for each row the base row it came
-/// from (`u32::MAX` for a row new to the base).
+/// rows, so the re-rank stays cache-local): the delta's as the fold's
+/// begin found them, the base's and runs' read from their `vectors.bin`.
+/// Writes them to `path`, the new base's `vectors.bin`, and returns that file
+/// mapped, the ids, versions, and for each row the base row it came from
+/// (`u32::MAX` for a row new to the base).
 ///
-/// Takes the delta copy by value, so it is freed when this returns: the graph
-/// build that follows holds the assembled rows for the rest of the fold, and
-/// the delta itself stays in memory, served, until the fold's finish.
+/// Takes the delta's rows by value: past this, one overwritten in the delta
+/// is freed there and then.
 fn assemble_fold_rows(
-    delta_vectors: Vec<f32>,
+    path: &Path,
+    delta_rows: Vec<SharedRow>,
     delta_ids: &[u64],
     delta_versions: &[u64],
     survivors: Vec<(u64, usize, u32, u64)>,
     seg_files: &[File],
     dim: usize,
-) -> io::Result<(Vec<f32>, Vec<u64>, Vec<u64>, Vec<u32>)> {
+) -> io::Result<(Box<dyn VectorSource>, Vec<u64>, Vec<u64>, Vec<u32>)> {
     enum Src {
         Delta(usize),
         Seg(usize, u32),
@@ -2695,7 +2720,7 @@ fn assemble_fold_rows(
         items.push((id, Src::Seg(seg, row), version));
     }
     items.sort_unstable_by_key(|&(id, _, _)| id);
-    let mut vectors: Vec<f32> = Vec::with_capacity(total * dim);
+    let mut file = start_vectors_bin(path, total, dim)?;
     let mut ids: Vec<u64> = Vec::with_capacity(total);
     let mut versions: Vec<u64> = Vec::with_capacity(total);
     let mut base_origin: Vec<u32> = Vec::with_capacity(total);
@@ -2703,23 +2728,26 @@ fn assemble_fold_rows(
     for (id, src, version) in items {
         match src {
             Src::Delta(i) => {
-                vectors.extend_from_slice(&delta_vectors[i * dim..(i + 1) * dim]);
+                file.write_all(bytemuck::cast_slice(&delta_rows[i]))?;
                 base_origin.push(u32::MAX);
             }
             Src::Seg(seg, row) => {
                 let off = HEADER_LEN as u64 + u64::from(row) * dim as u64 * 4;
                 seg_files[seg].read_exact_at(&mut buf, off)?;
-                vectors.extend(
-                    buf.chunks_exact(4)
-                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
-                );
+                file.write_all(&buf)?;
                 base_origin.push(if seg == 0 { row } else { u32::MAX });
             }
         }
         ids.push(id);
         versions.push(version);
     }
-    Ok((vectors, ids, versions, base_origin))
+    file.flush()?;
+    Ok((
+        map_vectors_bin(path, total, dim)?,
+        ids,
+        versions,
+        base_origin,
+    ))
 }
 
 /// The pool a rebuild runs on: `cap` threads, or `None` for every core.
@@ -2751,6 +2779,31 @@ fn save_and_open(
     placement: Placement,
 ) -> io::Result<Segment> {
     save_segment(graph, dir, versions)?;
+    open_built(pool, dir, space, tier, placement)
+}
+
+/// [`save_and_open`] for a graph built from the `vectors.bin` already in
+/// `dir`.
+fn save_over_vectors_and_open(
+    pool: Option<&rayon::ThreadPool>,
+    graph: &VamanaIndex,
+    dir: &Path,
+    versions: &[u64],
+    space: Space,
+    tier: QuantKind,
+    placement: Placement,
+) -> io::Result<Segment> {
+    format::save_segment_over_vectors(graph, dir, versions)?;
+    open_built(pool, dir, space, tier, placement)
+}
+
+fn open_built(
+    pool: Option<&rayon::ThreadPool>,
+    dir: &Path,
+    space: Space,
+    tier: QuantKind,
+    placement: Placement,
+) -> io::Result<Segment> {
     on_pool(pool, || {
         open_segment(
             dir,
@@ -3074,8 +3127,10 @@ impl RunMergeJob {
                 merged_seq,
             });
         }
-        // Read survivor vectors OFF-THREAD from the duped run fds.
-        let mut vectors: Vec<f32> = Vec::with_capacity(survivors.len() * dim);
+        // Copy survivor vectors OFF-THREAD from the duped run fds into the
+        // merged run's file.
+        let (path, n) = (dir.join(VECTORS_FILE), survivors.len());
+        let mut file = start_vectors_bin(&path, n, dim)?;
         // Per merged row: the donor-run row it came from (keeps its edges), or
         // u32::MAX (inserted fresh). Same contract as the patched consolidate.
         let mut base_origin: Vec<u32> = Vec::with_capacity(survivors.len());
@@ -3083,26 +3138,26 @@ impl RunMergeJob {
         for (seg, row) in survivors {
             let off = HEADER_LEN as u64 + u64::from(row) * dim as u64 * 4;
             seg_files[seg].read_exact_at(&mut buf, off)?;
-            vectors.extend(
-                buf.chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
-            );
+            file.write_all(&buf)?;
             base_origin.push(if seg == donor_seg { row } else { u32::MAX });
         }
+        file.flush()?;
+        drop(file);
+        let rows = map_vectors_bin(&path, n, dim)?;
         let cfg = disk_build_config(l_search, space, l_build);
         // Always cautious: these two are O(runs) and short, and the window
         // they would open by taking the machine is not worth the seconds saved.
         let build = move || match patch {
             // Edge repair on the patched route stays on f32 (int8 pruning
             // scored 0.31 recall on real data - the standing constraint).
-            Some(pb) => build_patched_graph(pb, vectors, ids, &base_origin, dim, &cfg),
-            None => build_disk_graph(vectors, ids, dim, &cfg),
+            Some(pb) => build_patched_graph(pb, rows, ids, &base_origin, &cfg),
+            None => build_disk_graph(rows, ids, &cfg),
         };
         let pool = rebuild_pool(consolidate_thread_cap(ConsolidatePace::Serving));
         let rebuilt = on_pool(pool.as_ref(), build);
         // Opened HERE, off-thread: the quant-tier build for the merged run
         // happens now, not on the shard thread in finish.
-        let merged = save_and_open(
+        let merged = save_over_vectors_and_open(
             pool.as_ref(),
             &rebuilt,
             &dir,
@@ -3204,7 +3259,8 @@ impl JobLease {
 pub struct FlushJob {
     lease: Arc<JobLease>,
     staging: BuildDirGuard,
-    vectors: Vec<f32>,
+    /// The rows, shared with the index's staging that serves them meanwhile.
+    rows: Vec<SharedRow>,
     ids: Vec<u64>,
     /// Version per row of `ids`, carried into the run's version column.
     versions: Vec<u64>,
@@ -3303,7 +3359,7 @@ impl FlushJob {
         let Self {
             lease,
             staging,
-            vectors,
+            rows,
             ids,
             versions,
             dim,
@@ -3321,7 +3377,8 @@ impl FlushJob {
         let stop = &lease.superseded;
         let pool = rebuild_pool(consolidate_thread_cap(ConsolidatePace::Serving));
         let rebuilt = on_pool(pool.as_ref(), || {
-            build_disk_graph_until(vectors, ids, dim, &cfg, stop)
+            let rows = Box::new(SharedVectorSource::new(rows, dim));
+            build_disk_graph_until(rows, ids, &cfg, stop)
         });
         // Stopped: the fold that took these rows has published them, and
         // revoked this reservation.
@@ -3426,14 +3483,22 @@ impl DeletePatchJob {
         } = self;
         let tmp = staging.start(index_dir)?.to_path_buf();
         let base_file = seg_file.try_clone()?;
-        // O(live) vector read, OFF-THREAD (was on the shard thread in begin).
-        let vectors = read_f32_rows_sequential(&seg_file, 0, n_rows, dim)?;
+        // The O(live) copy of the survivors, OFF-THREAD.
+        let old = MmapVectorSource::from_file(&seg_file, HEADER_LEN, n_rows, dim)?;
+        let (path, live) = (tmp.join(VECTORS_FILE), dead.iter().filter(|&&d| !d).count());
+        let mut file = start_vectors_bin(&path, live, dim)?;
+        for (row, _) in dead.iter().enumerate().filter(|&(_, &d)| !d) {
+            file.write_all(bytemuck::cast_slice(old.row(row as u32)))?;
+        }
+        file.flush()?;
+        drop(file);
+        let new = map_vectors_bin(&path, live, dim)?;
         let cfg = disk_build_config(l_search, edges, l_build);
         // Same rayon cap as the consolidate: keep a background patch from
         // starving the foreground of every core while it runs.
         let pool = rebuild_pool(consolidate_thread_cap(ConsolidatePace::Serving));
         let patched = on_pool(pool.as_ref(), || {
-            patch_graph(vectors, ids, adj, &dead, medoid, dim, l_search, &cfg)
+            patch_graph(Box::new(old), new, ids, adj, &dead, medoid, l_search, &cfg)
         });
         // `patch_graph` keeps the survivors in old-row order, so filtering the
         // column the same way is what keeps the two aligned.
@@ -3445,7 +3510,15 @@ impl DeletePatchJob {
             .collect();
         // Opened HERE, off-thread: the O(live) tier rebuild happens off the
         // shard thread, not in finish.
-        let base = save_and_open(pool.as_ref(), &patched, &tmp, &kept, space, tier, placement)?;
+        let base = save_over_vectors_and_open(
+            pool.as_ref(),
+            &patched,
+            &tmp,
+            &kept,
+            space,
+            tier,
+            placement,
+        )?;
         Ok(DeletePatchBuilt {
             lease,
             base,
@@ -3540,6 +3613,9 @@ pub struct DiskVamanaIndex {
     tier: QuantKind,
     /// Where every segment of this index is kept: see [`Placement`].
     placement: Placement,
+    /// Runs an inline flush published without their marker: a reopen takes
+    /// their rows from the WAL, so the WAL keeps them until they are marked.
+    unmarked_runs: Vec<u64>,
     /// Monotonic run-directory counter, so flushed run dirs never collide.
     run_seq: u64,
     /// `run_seq` at the last vacuum: one rewrite per generation of runs,
@@ -3547,7 +3623,7 @@ pub struct DiskVamanaIndex {
     last_vacuum_seq: u64,
     dir: PathBuf,
     /// Streaming inserts since open / last consolidation: external id -> f32.
-    delta: SizedTable<u64, Vec<f32>>,
+    delta: SizedTable<u64, SharedRow>,
     /// The version of each `delta` row, kept beside it rather than inside it
     /// so the f32 buffers stay contiguous `Vec<f32>` values the fold and the
     /// flat scan can hand out by slice.
@@ -3574,7 +3650,7 @@ pub struct DiskVamanaIndex {
     /// precedence `delta > flushing > runs > base`, so the batch stays visible
     /// during the build; `flush_finish` clears it once the run is spliced in.
     /// Empty except during an off-thread flush.
-    flushing: SizedTable<u64, Vec<f32>>,
+    flushing: SizedTable<u64, SharedRow>,
     /// Versions of the `flushing` rows. Same key set, same reason as
     /// `delta_ver`: a row moved aside by a flush must not lose its version on
     /// the way into a run.
@@ -3740,6 +3816,9 @@ struct Tq1Runtime {
 /// would blur exactly that distinction.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IndexMemory {
+    /// The f32 rows a flat index scores and re-ranks with. Zero on disk, where
+    /// they stay in the files.
+    pub vectors_heap: u64,
     pub graph_heap: u64,
     pub graph_mapped: u64,
     pub quant_heap: u64,
@@ -3768,7 +3847,8 @@ impl IndexMemory {
     /// and summing them here would double-count against that budget.
     #[must_use]
     pub fn estimated_heap_bytes(&self) -> u64 {
-        self.graph_heap
+        self.vectors_heap
+            + self.graph_heap
             + self.quant_heap
             + self.ids_versions_maps_heap
             + self.mutable_heap
@@ -4293,6 +4373,7 @@ impl DiskVamanaIndex {
             },
             run_seq: run_seq_next,
             last_vacuum_seq: u64::MAX,
+            unmarked_runs: Vec::new(),
             dir: dir.to_path_buf(),
             delta: SizedTable::new(),
             delta_ver: SizedTable::new(),
@@ -4395,7 +4476,7 @@ impl DiskVamanaIndex {
         id: u64,
         version: VectorVersion,
         payload_ref: PayloadRef,
-        vector: Vec<f32>,
+        vector: SharedRow,
     ) {
         if version.get() < self.known_version(id) {
             return;
@@ -4905,8 +4986,8 @@ impl DiskVamanaIndex {
     /// their tables, versions and payload references at the buckets each
     /// holds, deleted slots included.
     fn mutable_heap(&self) -> usize {
-        let vectors =
-            (self.delta.len() + self.flushing.len()) * self.dim * std::mem::size_of::<f32>();
+        let row = self.dim * std::mem::size_of::<f32>() + SHARED_ROW_BYTES;
+        let vectors = (self.delta.len() + self.flushing.len()) * row;
         vectors
             + self.delta.heap_bytes()
             + self.flushing.heap_bytes()
@@ -5456,7 +5537,7 @@ impl DiskVamanaIndex {
             id,
             version,
             payload_ref,
-            vector: vector.to_vec(),
+            vector: Arc::new(vector.into()),
         };
         let rec = encode_wal_record(self.wal_format, &op);
         // THE COMMIT POINT of a vector and the payload blob staged for it.

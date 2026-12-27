@@ -10,8 +10,8 @@
 
 use std::sync::Arc;
 
-#[cfg(test)]
 use skeg_vector::QuantKind;
+use skeg_vector::contract::{GraphKind, IndexContract};
 use tracing::error;
 
 use super::Persistence;
@@ -152,6 +152,37 @@ impl ShardSet {
             .await
     }
 
+    /// Create a flat index scoring in `space`, for a name the caller has
+    /// already tenant-scoped.
+    ///
+    /// # Errors
+    ///
+    /// As `vindex_create_scoped`, and if the code is not served in `space`.
+    pub async fn vindex_create_scoped_flat(
+        &self,
+        name: &str,
+        dim: u32,
+        kind: u8,
+        persistence: Persistence,
+        space: skeg_vector::Space,
+    ) -> Result<(), ShardError> {
+        // A cosine flat index records no contract; in another space one
+        // carries it, and only its space and code are read.
+        let contract = QuantKind::from_wire(kind)
+            .filter(|_| space != skeg_vector::Space::Cosine)
+            .map(|code| {
+                IndexContract::with_defaults(
+                    space,
+                    GraphKind::Vamana,
+                    space,
+                    code,
+                    super::VAMANA_L_SEARCH as u32,
+                )
+            });
+        self.vindex_create_of(name, dim, kind, 0, persistence, None, None, contract)
+            .await
+    }
+
     /// Create a durable disk index under `contract`, its code and its `L`
     /// taken from it, for a name the caller has already tenant-scoped (see
     /// [`vindex_create_scoped`](Self::vindex_create_scoped)). Its engine
@@ -199,7 +230,18 @@ impl ShardSet {
     ) -> Result<(), ShardError> {
         let writable = self.writable()?;
         validate_vindex_name(name)?;
-        if let Some(c) = &contract {
+        if let Some(c) = &contract
+            && backend == 0
+        {
+            skeg_vector::contract::flat_supported(c.space, c.code)
+                .map_err(|e| ShardError::InvalidRequest(e.to_string()))?;
+            // A durable one would be reopened as a disk index.
+            if persistence != Persistence::Ephemeral {
+                return Err(ShardError::InvalidRequest(
+                    "a flat index is ephemeral".to_owned(),
+                ));
+            }
+        } else if let Some(c) = &contract {
             c.supported()
                 .map_err(|e| ShardError::InvalidRequest(e.to_string()))?;
             if backend != 1 || c.code.to_wire() != Some(kind) || Some(c.search.l) != l_search {
@@ -391,7 +433,7 @@ impl ShardSet {
         validate_vindex_name(name)?;
         let mut catalog = self.inner.catalog.lock().await;
         let was = self.alterable(&writable, name).await?;
-        let old = was.contract.ok_or_else(|| {
+        let old = was.contract.filter(|_| was.disk).ok_or_else(|| {
             ShardError::InvalidRequest("ALTER applies to a disk index".to_owned())
         })?;
         // Before anything is recorded: such a copy takes no write.
@@ -879,7 +921,9 @@ impl ShardSet {
         // `n_shards` times.
         Ok(merged.map(|mut row| {
             if let Some(router) = self.inner.routers.read().get(scoped) {
-                row.bytes_ram = row.bytes_ram.saturating_add(router_heap_bytes(router));
+                let router = router_heap_bytes(router);
+                row.bytes_ram = row.bytes_ram.saturating_add(router);
+                row.ram.router = row.ram.router.saturating_add(router);
             }
             row
         }))
@@ -949,6 +993,7 @@ impl ShardSet {
                 _ => None,
             };
             acc.bytes_ram = acc.bytes_ram.saturating_add(row.bytes_ram);
+            acc.ram.add(&row.ram);
             acc.bytes_mapped = acc.bytes_mapped.saturating_add(row.bytes_mapped);
             acc.graph_heap = acc.graph_heap.saturating_add(row.graph_heap);
             acc.graph_mapped = acc.graph_mapped.saturating_add(row.graph_mapped);

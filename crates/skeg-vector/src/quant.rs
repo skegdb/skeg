@@ -77,7 +77,7 @@ const PQ_PROXY_SCALE: f32 = 1e7;
 /// Maps a `TurboQuant` asymmetric inner product (in roughly `[-1, 1]` for unit
 /// vectors) to the i32 "greater is closer" proxy contract. Resolution
 /// ~1e-7, well inside `i32` even with adversarial scales.
-const TQ_PROXY_SCALE: f32 = 1e7;
+pub(crate) const TQ_PROXY_SCALE: f32 = 1e7;
 /// The largest `|inner product|` a `TurboQuant` proxy keeps apart: wide
 /// enough for compensated cosine queries; `214 * 1e7` still fits an i32.
 const TQ_PROXY_CLAMP: f32 = 214.0;
@@ -1055,6 +1055,51 @@ fn turboquant_encode_vec(
     (code, scale)
 }
 
+/// Appends the code and the scale of every row of `rows`, in order, encoding
+/// on every core. Each code goes straight to its place: gathered first, they
+/// would be held twice.
+fn encode_rows(
+    rows: &[f32],
+    dim: usize,
+    code_bytes: usize,
+    codes: &mut Vec<u8>,
+    scales: &mut Vec<f32>,
+    encode: impl Fn(&[f32]) -> (Vec<u8>, f32) + Sync,
+) {
+    let (codes_from, scales_from) = (codes.len(), scales.len());
+    let n = rows.len() / dim;
+    codes.resize(codes_from + n * code_bytes, 0);
+    scales.resize(scales_from + n, 0.0);
+    codes[codes_from..]
+        .par_chunks_exact_mut(code_bytes)
+        .zip(&mut scales[scales_from..])
+        .zip(rows.par_chunks_exact(dim))
+        .for_each(|((code, scale), row)| {
+            let (c, s) = encode(row);
+            code.copy_from_slice(&c);
+            *scale = s;
+        });
+}
+
+/// What a code of `kind` holds for each row of `dim` floats in `space`, its
+/// scale and split parts included. Zero for `F32`, which has none, and for
+/// PQ, which no caller of this holds.
+pub(crate) fn code_row_bytes(kind: QuantKind, dim: usize, space: Space) -> usize {
+    match kind {
+        QuantKind::F32 | QuantKind::Pq { .. } => 0,
+        QuantKind::Int8 => dim,
+        QuantKind::Binary => dim.div_ceil(8),
+        QuantKind::TurboQuant { bits } => {
+            let per_row = match space {
+                Space::Cosine => 1,
+                Space::Dot => 2,
+                Space::L2 => 3,
+            };
+            tq_code_dim(dim, bits) * usize::from(bits) / 8 + per_row * 4
+        }
+    }
+}
+
 fn build_turboquant(f32_data: &[f32], dim: usize, bits: u8) -> QuantRepr {
     assert!(
         matches!(bits, 1 | 2 | 4),
@@ -1111,11 +1156,17 @@ fn build_turboquant(f32_data: &[f32], dim: usize, bits: u8) -> QuantRepr {
         aniso.center = mean;
     }
 
-    let encoded: Vec<(Vec<u8>, f32)> = (0..n)
-        .into_par_iter()
-        .map(|i| {
+    let mut codes_buf = Vec::with_capacity(n * code_bytes);
+    let mut scales = Vec::with_capacity(n);
+    encode_rows(
+        f32_data,
+        dim,
+        code_bytes,
+        &mut codes_buf,
+        &mut scales,
+        |row| {
             turboquant_encode_vec(
-                &f32_data[i * dim..(i + 1) * dim],
+                row,
                 dim,
                 bits,
                 code_bytes,
@@ -1124,14 +1175,8 @@ fn build_turboquant(f32_data: &[f32], dim: usize, bits: u8) -> QuantRepr {
                 &boundaries,
                 &aniso,
             )
-        })
-        .collect();
-    let mut codes_buf = Vec::with_capacity(n * code_bytes);
-    let mut scales = Vec::with_capacity(n);
-    for (c, s) in encoded {
-        codes_buf.extend_from_slice(&c);
-        scales.push(s);
-    }
+        },
+    );
     QuantRepr::TurboQuant {
         codes: CodeBacking::Owned(codes_buf),
         scales,
@@ -1238,6 +1283,57 @@ impl QuantizedVectors {
             QuantKind::F32 => panic!("QuantizedVectors::build does not accept QuantKind::F32"),
         };
         Self { dim, n, repr }
+    }
+
+    /// [`build`](Self::build), with a proxy that no row's length changes. The
+    /// int8 and `TurboQuant` proxies are inner products with the row as it was
+    /// given, so there each row counts as divided by its norm; binary and PQ
+    /// codes have no length in them. Queries must be unit vectors.
+    ///
+    /// # Panics
+    ///
+    /// As [`build`](Self::build).
+    #[must_use]
+    pub fn build_cosine(f32_data: &[f32], dim: usize, kind: QuantKind) -> Self {
+        if !matches!(kind, QuantKind::Int8 | QuantKind::TurboQuant { .. }) {
+            return Self::build(f32_data, dim, kind);
+        }
+        // A zero row keeps its zeros.
+        let norm = |row: &[f32]| match skeg_simd::norm_f32(row) {
+            0.0 => 1.0,
+            norm => norm,
+        };
+        if kind != QuantKind::Int8 {
+            let mut set = Self::build(f32_data, dim, kind);
+            if let QuantRepr::TurboQuant { scales, .. } = &mut set.repr {
+                scales
+                    .par_iter_mut()
+                    .zip(f32_data.par_chunks_exact(dim))
+                    .for_each(|(scale, row)| *scale /= norm(row));
+            }
+            return set;
+        }
+        assert!(dim > 0, "dim must be positive");
+        assert_eq!(f32_data.len() % dim, 0, "f32_data is not a multiple of dim");
+        let max_abs = f32_data
+            .par_chunks_exact(dim)
+            .map(|row| row.iter().fold(0.0f32, |m, x| m.max(x.abs())) / norm(row))
+            .reduce(|| 0.0, f32::max);
+        let scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
+        let mut data = vec![0i8; f32_data.len()];
+        data.par_chunks_exact_mut(dim)
+            .zip(f32_data.par_chunks_exact(dim))
+            .for_each(|(codes, row)| {
+                let norm = norm(row);
+                for (code, &x) in codes.iter_mut().zip(row) {
+                    *code = quantize_i8(x / norm, scale);
+                }
+            });
+        Self {
+            dim,
+            n: f32_data.len() / dim,
+            repr: QuantRepr::Int8 { data, scale },
+        }
     }
 
     /// Build an int8 set from a streamed f32 source, without ever holding the
@@ -1621,38 +1717,36 @@ impl QuantizedVectors {
             // all cores; output stays in row order. Bounded extra RAM = one chunk
             // of f32 rows. This is the serve-open hot path at 500k+.
             const TQ_PAR_CHUNK_ROWS: usize = 8192;
+            // And at most this much, whatever the dimension.
+            const TQ_PAR_CHUNK_FLOATS: usize = 1 << 20;
+            let chunk = TQ_PAR_CHUNK_ROWS
+                .min(TQ_PAR_CHUNK_FLOATS.div_ceil(dim))
+                .min(n.max(1))
+                * dim;
             let identity = seed;
-            let mut buf: Vec<f32> = Vec::with_capacity(TQ_PAR_CHUNK_ROWS * dim);
+            let mut buf: Vec<f32> = Vec::with_capacity(chunk);
             let flush = |buf: &[f32], codes_buf: &mut Vec<u8>, scales: &mut Vec<f32>| {
-                let rows = buf.len() / dim;
                 #[cfg(any(test, feature = "failpoints"))]
                 crate::failpoint::TQ_ENCODE_POOL_THREADS.store(
                     rayon::current_num_threads(),
                     std::sync::atomic::Ordering::SeqCst,
                 );
-                let out: Vec<(Vec<u8>, f32)> = (0..rows)
-                    .into_par_iter()
-                    .map(|j| {
-                        turboquant_encode_vec(
-                            &buf[j * dim..(j + 1) * dim],
-                            dim,
-                            bits,
-                            code_bytes,
-                            &rotation,
-                            &centroids,
-                            &boundaries,
-                            &identity,
-                        )
-                    })
-                    .collect();
-                for (c, s) in out {
-                    codes_buf.extend_from_slice(&c);
-                    scales.push(s);
-                }
+                encode_rows(buf, dim, code_bytes, codes_buf, scales, |row| {
+                    turboquant_encode_vec(
+                        row,
+                        dim,
+                        bits,
+                        code_bytes,
+                        &rotation,
+                        &centroids,
+                        &boundaries,
+                        &identity,
+                    )
+                });
             };
             for_each_row(&mut |row| {
                 buf.extend_from_slice(row);
-                if buf.len() >= TQ_PAR_CHUNK_ROWS * dim {
+                if buf.len() >= chunk {
                     flush(&buf, &mut codes_buf, &mut scales);
                     buf.clear();
                 }
@@ -2036,9 +2130,34 @@ impl QuantizedVectors {
         }
     }
 
-    /// Row-major 4-bit codes (dim/2 bytes per vector). Caller is
-    /// responsible for interleaving them into the block layout via
-    /// `skeg_simd::interleave_tq4_codes` before scoring.
+    /// Put the 4-bit codes of every whole block of rows in the layout the
+    /// block kernel reads, in place: they are not held twice. The rows after
+    /// the last whole block stay as they were. [`proxy`](Self::proxy) no
+    /// longer reads the rows moved, so this is called once, by an owner that
+    /// scores them by block. `false` if the codes are not 4-bit or not owned.
+    pub(crate) fn interleave_tq4_blocks(&mut self) -> bool {
+        use skeg_simd::{BLOCK, interleave_tq4_codes};
+        let dim = self.dim;
+        let QuantRepr::TurboQuant {
+            bits: 4,
+            codes: CodeBacking::Owned(codes),
+            code_bytes,
+            ..
+        } = &mut self.repr
+        else {
+            return false;
+        };
+        let mut rows = vec![0u8; BLOCK * *code_bytes];
+        for block in codes.chunks_exact_mut(BLOCK * *code_bytes) {
+            rows.copy_from_slice(block);
+            let refs: Vec<&[u8]> = rows.chunks_exact(*code_bytes).collect();
+            interleave_tq4_codes(&refs, dim, block);
+        }
+        true
+    }
+
+    /// The 4-bit codes, `dim / 2` bytes a row: row by row, unless
+    /// `interleave_tq4_blocks` moved them.
     #[must_use]
     pub fn tq4_codes(&self) -> Option<&[u8]> {
         match &self.repr {
@@ -3075,6 +3194,35 @@ mod tests {
         ] {
             let refused = kind.validate_dim(0).unwrap_err();
             assert!(refused.contains("positive"), "{kind:?}: {refused}");
+        }
+    }
+
+    /// Powers of two scale a row exactly, so its proxy must match bit for bit.
+    #[test]
+    fn a_cosine_proxy_does_not_see_a_rows_length() {
+        let (n, dim) = (40, 64);
+        let plain = unit_rows(n, dim);
+        let mut stretched = plain.clone();
+        for (i, row) in stretched.chunks_exact_mut(dim).enumerate() {
+            let by = [1.0f32 / 64.0, 1.0, 32.0][i % 3];
+            row.iter_mut().for_each(|x| *x *= by);
+        }
+        for kind in [
+            QuantKind::Int8,
+            QuantKind::Binary,
+            QuantKind::TurboQuant { bits: 1 },
+            QuantKind::TurboQuant { bits: 2 },
+            QuantKind::TurboQuant { bits: 4 },
+        ] {
+            let a = QuantizedVectors::build_cosine(&plain, dim, kind);
+            let b = QuantizedVectors::build_cosine(&stretched, dim, kind);
+            let (qa, qb) = (
+                a.quantize_query(&plain[..dim]),
+                b.quantize_query(&plain[..dim]),
+            );
+            for row in 0..n {
+                assert_eq!(a.proxy(row, &qa), b.proxy(row, &qb), "{kind:?} row {row}");
+            }
         }
     }
 

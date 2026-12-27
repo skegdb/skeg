@@ -9,6 +9,7 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
 use crc32c::crc32c;
 
@@ -114,7 +115,7 @@ pub(super) enum DeltaWalOp {
         id: u64,
         version: VectorVersion,
         payload_ref: PayloadRef,
-        vector: Vec<f32>,
+        vector: crate::source::SharedRow,
     },
     Delete {
         id: u64,
@@ -247,10 +248,12 @@ fn decode_wal_op(format: DeltaWalFormat, body: &[u8]) -> DeltaWalOp {
                 id,
                 version,
                 payload_ref,
-                vector: body[head + ref_len..]
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect(),
+                vector: Arc::new(
+                    body[head + ref_len..]
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect(),
+                ),
             }
         }
         1 => DeltaWalOp::Delete { id, version },
@@ -357,7 +360,7 @@ fn encode_wal_body(format: DeltaWalFormat, op: &DeltaWalOp) -> Vec<u8> {
                 body.extend_from_slice(&version.get().to_le_bytes());
                 payload_ref.encode(&mut body);
             }
-            for &x in vector {
+            for &x in vector.iter() {
                 body.extend_from_slice(&x.to_le_bytes());
             }
             body
@@ -440,7 +443,7 @@ mod tests {
                         id: 7,
                         version: VectorVersion::new(3),
                         payload_ref,
-                        vector: vec![0.5; dim],
+                        vector: Arc::new(vec![0.5; dim].into()),
                     };
                     let rec = encode_wal_record(format, &op);
                     assert_eq!(
@@ -518,7 +521,7 @@ mod tests {
             id,
             version: VectorVersion::new(id),
             payload_ref: PayloadRef::Blob(id),
-            vector: vec![x; 4],
+            vector: Arc::new(vec![x; 4].into()),
         }
     }
 
@@ -582,7 +585,7 @@ mod tests {
                         id: 3,
                         version: idx.version_of(3),
                         payload_ref: PayloadRef::Unchanged,
-                        vector: vec![3.0; 4],
+                        vector: Arc::new(vec![3.0; 4].into()),
                     };
                     let mut want = head.clone();
                     want.extend_from_slice(&encode_wal_record(format, &three));
@@ -644,7 +647,7 @@ mod tests {
                             id: 3,
                             version: idx.version_of(3),
                             payload_ref: PayloadRef::Unchanged,
-                            vector: vec![3.0; 4],
+                            vector: Arc::new(vec![3.0; 4].into()),
                         },
                     ));
                     assert_eq!(

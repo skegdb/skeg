@@ -1026,12 +1026,14 @@ impl Vindex {
             self.backend.approx_ram_bytes() as usize,
             self.backend.len(),
             memory_report::EngineMemory {
+                vectors_heap: engine.vectors_heap,
                 graph_heap: engine.graph_heap,
                 graph_mapped: engine.graph_mapped,
                 quant_heap: engine.quant_heap,
                 quant_mapped: engine.quant_mapped,
                 ids_versions_maps_heap: engine.ids_versions_maps_heap,
                 mutable_heap: engine.mutable_heap,
+                router_heap: engine.router_heap,
                 query_cache_heap: engine.query_cache_heap,
             },
             payload_directory_heap,
@@ -3158,8 +3160,8 @@ enum DropCredit {
 }
 
 impl VindexInfoRow {
-    /// The space results are scored in. A flat index has no contract and
-    /// scans in the default space.
+    /// The space results are scored in; the default where no contract says
+    /// otherwise.
     #[must_use]
     pub fn metric(&self) -> skeg_vector::Space {
         self.contract
@@ -3169,7 +3171,52 @@ impl VindexInfoRow {
     /// The graph and the space it is built in; `None` for a flat index.
     #[must_use]
     pub fn graph(&self) -> Option<(skeg_vector::contract::GraphKind, skeg_vector::Space)> {
-        self.contract.map(|c| (c.graph.kind, c.graph.space))
+        self.contract
+            .filter(|_| self.backend == 1)
+            .map(|c| (c.graph.kind, c.graph.space))
+    }
+}
+
+/// The parts of an index's `bytes_ram`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RamParts {
+    /// The f32 rows a flat index keeps; zero on disk.
+    pub vectors: u64,
+    pub graph: u64,
+    /// The codes and the tables that decode them.
+    pub codes: u64,
+    /// Ids, versions, tombstones and the maps from id to row.
+    pub ids: u64,
+    /// Rows written and not yet flushed to disk.
+    pub writes: u64,
+    /// What sends a search to a part of the index: cells and shards.
+    pub router: u64,
+    /// The payload index's directory and its unflushed postings.
+    pub payload: u64,
+}
+
+impl RamParts {
+    /// Name in `INFO` and bytes, in the order reported.
+    pub(crate) fn named(&self) -> [(&'static str, u64); 7] {
+        [
+            ("bytes_ram_vectors", self.vectors),
+            ("bytes_ram_graph", self.graph),
+            ("bytes_ram_codes", self.codes),
+            ("bytes_ram_ids", self.ids),
+            ("bytes_ram_writes", self.writes),
+            ("bytes_ram_router", self.router),
+            ("bytes_ram_payload", self.payload),
+        ]
+    }
+
+    pub(crate) fn add(&mut self, other: &Self) {
+        self.vectors = self.vectors.saturating_add(other.vectors);
+        self.graph = self.graph.saturating_add(other.graph);
+        self.codes = self.codes.saturating_add(other.codes);
+        self.ids = self.ids.saturating_add(other.ids);
+        self.writes = self.writes.saturating_add(other.writes);
+        self.router = self.router.saturating_add(other.router);
+        self.payload = self.payload.saturating_add(other.payload);
     }
 }
 
@@ -3212,6 +3259,8 @@ pub struct VindexInfoRow {
     /// otherwise count its full logical size here as if it were owned heap.
     /// What the kernel can reclaim is `bytes_mapped`, not this.
     pub bytes_ram: u64,
+    /// What `bytes_ram` is made of: its parts add up to it.
+    pub ram: RamParts,
     /// Mapped file bytes this fragment's graph and quantised tier occupy:
     /// not owned RAM, reclaimable by the kernel under pressure. Zero unless
     /// `--graph-mmap`/`--tier-mmap` promoted the backing.

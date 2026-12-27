@@ -404,6 +404,30 @@ async fn an_alter_of_l_keeps_the_rest() {
     s.shutdown().await.unwrap();
 }
 
+/// The rerank budget is only reachable through a template.
+#[tokio::test]
+async fn an_alter_of_the_rerank_alone_outlives_a_restart() {
+    let dir = TempDir::new().unwrap();
+    let s = filled(dir.path(), 2).await;
+    let mut want = cosine();
+    want.rerank.mult = 5;
+    want.rerank.floor = 90;
+    assert_ne!(want, cosine());
+    let template = ContractChange {
+        template: Some(want),
+        ..ContractChange::default()
+    };
+    s.vindex_alter_scoped(NAME, template).await.unwrap();
+    all_are(&s, dir.path(), want, "rerank altered").await;
+    scores_in(&s, Space::Cosine, "rerank altered").await;
+    s.shutdown().await.unwrap();
+
+    let s = ShardSet::open(dir.path(), 2).unwrap();
+    all_are(&s, dir.path(), want, "after a restart").await;
+    scores_in(&s, Space::Cosine, "after a restart").await;
+    s.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn what_an_alter_cannot_do_changes_nothing() {
     let dir = TempDir::new().unwrap();

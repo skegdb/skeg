@@ -9,8 +9,10 @@
 //! memory-mapped file ([`MmapVectorSource`]); the latter lets `skeg-tool`
 //! build an index without copying the whole dataset into the heap.
 
+use std::fs::File;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
 use skeg_platform::MappedFile;
 
@@ -72,6 +74,45 @@ impl VectorSource for InMemoryVectorSource {
     }
 }
 
+/// A row with several owners. The counts are an allocation of their own: beside
+/// the floats they would push a row of a power-of-two size, which most are,
+/// into the allocator's next size, a quarter larger.
+pub(crate) type SharedRow = Arc<Box<[f32]>>;
+
+/// What a [`SharedRow`] holds beside its floats: two counts and the box.
+pub(crate) const SHARED_ROW_BYTES: usize = 4 * std::mem::size_of::<usize>();
+
+/// A [`VectorSource`] over rows someone else holds too, each its own
+/// allocation: a job reads the rows of the write buffer without a copy.
+pub(crate) struct SharedVectorSource {
+    rows: Vec<SharedRow>,
+    dim: usize,
+}
+
+impl SharedVectorSource {
+    /// Every row must be `dim` long.
+    pub(crate) fn new(rows: Vec<SharedRow>, dim: usize) -> Self {
+        assert!(dim > 0, "dim must be positive");
+        assert!(rows.iter().all(|row| row.len() == dim), "row length");
+        Self { rows, dim }
+    }
+}
+
+impl VectorSource for SharedVectorSource {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+    fn row(&self, id: u32) -> &[f32] {
+        &self.rows[id as usize]
+    }
+    fn heap_bytes(&self) -> usize {
+        self.rows.len() * self.dim * std::mem::size_of::<f32>()
+    }
+}
+
 /// A [`VectorSource`] backed by a memory-mapped file. The f32 payload begins
 /// at `byte_offset` and holds `n * dim` little-endian values; the caller,
 /// which understands the file format, supplies those parameters.
@@ -96,6 +137,23 @@ impl MmapVectorSource {
     ///
     /// Panics if `dim == 0`.
     pub fn open(path: &Path, byte_offset: usize, n: usize, dim: usize) -> io::Result<Self> {
+        Self::view(MappedFile::open(path)?, byte_offset, n, dim)
+    }
+
+    /// [`open`](Self::open) on a file already open.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dim == 0`.
+    pub fn from_file(file: &File, byte_offset: usize, n: usize, dim: usize) -> io::Result<Self> {
+        Self::view(MappedFile::from_file(file)?, byte_offset, n, dim)
+    }
+
+    fn view(mapped: MappedFile, byte_offset: usize, n: usize, dim: usize) -> io::Result<Self> {
         assert!(dim > 0, "dim must be positive");
         let overflow =
             || io::Error::new(io::ErrorKind::InvalidInput, "vector payload size overflow");
@@ -105,7 +163,6 @@ impl MmapVectorSource {
             .ok_or_else(overflow)?;
         let need = byte_offset.checked_add(payload).ok_or_else(overflow)?;
 
-        let mapped = MappedFile::open(path)?;
         if mapped.len() < need {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
