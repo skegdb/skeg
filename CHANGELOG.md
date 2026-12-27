@@ -9,9 +9,23 @@ repository.
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-27
+
 ### Upgrade notes
 
 - Back up the store before upgrading. Creating, altering or dropping a disk index writes the index registry in a new format, and 0.8.1 refuses to open a store that has it.
+
+### Crates
+
+| crate | from | to | why |
+|---|---|---|---|
+| skeg-simd | 0.1.8 | 0.1.9 | additive (L2 kernels, one-pass tq1 scoring); 8-bit queries on x86 |
+| skeg-platform | 0.1.7 | 0.1.8 | additive (`MappedFile::from_file`) |
+| skeg-config | 0.1.0 | 0.1.1 | `maintenance.max_threads`; `dot` and `l2` in index settings |
+| skeg-resp3 | 0.3.0 | **0.4.0** | `Command` grew `SkegVindexAlter` and is not `non_exhaustive`; `VINDEX_CREATE_KEYWORDS` is longer |
+| skeg-core | 0.3.6 | 0.3.7 | test support only |
+| skeg-vector | 0.2.1 | **0.3.0** | metric per index: `IndexContract`, `Space`, `recode_begin` / `recode_finish`; `IvfRouter::build`, `IvfRouter::from_bytes` and `nearest_centroid` take the space |
+| skeg-server | 0.8.1 | 0.8.2 | the changes below |
 
 ### Added
 
@@ -20,7 +34,6 @@ repository.
 - `index_defaults` and `templates` in the config file set what a create starts from, and `TEMPLATE <name>` picks one. An index keeps the settings it was created with. ([#98](https://github.com/skegdb/skeg/pull/98), [@lupodevelop](https://github.com/lupodevelop))
 - `SKEG.VMSET <name> NOPAYLOAD <id> <vector> ...` inserts vectors without a payload field for each. The form with a payload per item is unchanged, and its argument error now says that an empty field means none. ([#57](https://github.com/skegdb/skeg/issues/57), [@lupodevelop](https://github.com/lupodevelop))
 - `SKEG.VINDEX.INFO` says what `bytes_ram` is made of: `bytes_ram_vectors`, `_graph`, `_codes`, `_ids`, `_writes`, `_router` and `_payload`. The total now includes the codes of `BACKEND flat` indexes and the router of disk indexes. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
-
 - `maintenance.max_threads` in the config file limits the threads that consolidates, merges, flushes and `ALTER` take together, for a machine shared with other work. The default is no limit. ([#111](https://github.com/skegdb/skeg/pull/111), [@lupodevelop](https://github.com/lupodevelop))
 
 ### Changed
