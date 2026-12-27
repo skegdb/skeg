@@ -41,6 +41,7 @@ repository.
 - `SKEG.VINDEX.INFO`, `CREATE ... IFNOTEXISTS`, `VSEARCH` and consolidate sent while another client creates or drops the same index wait for that to finish and answer from the result, instead of failing with `INDEX_FAULT`. ([#48](https://github.com/skegdb/skeg/issues/48), [@lupodevelop](https://github.com/lupodevelop))
 - An index opened as a library, with automatic flush on, keeps every row after a second flush, a delete patch or an idle compaction of its log. A reopen could lose the rows of an earlier automatic flush. The server was not affected. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
 - `maintenance.consolidate_threads` also limits the build of the search router of a large index, which took every core. ([@lupodevelop](https://github.com/lupodevelop))
+- The HAProxy example no longer closes a connection after 60 seconds without traffic, which cut off a client waiting for a long consolidate. ([@lupodevelop](https://github.com/lupodevelop))
 - Results with equal scores come back in id order when an index spans several shards. ([#103](https://github.com/skegdb/skeg/pull/103), [@lupodevelop](https://github.com/lupodevelop))
 
 ## [0.8.1] - 2026-12-10
