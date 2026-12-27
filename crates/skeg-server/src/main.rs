@@ -179,6 +179,8 @@ ENV:      SKEG_SHARDS=<N> overrides server.shards.count, the shard count of the 
           maintenance.fold_concurrency (SKEG_FOLD_CONCURRENCY, 2),
           maintenance.consolidate_threads (SKEG_CONSOLIDATE_THREADS, auto = a
           quarter of the cores while serving; 0 = no cap),
+          maintenance.max_threads (SKEG_MAINTENANCE__MAX_THREADS, auto = no
+          limit), the threads all maintenance takes together,
           maintenance.vacuum_garbage (SKEG_VACUUM_GARBAGE, 0 to 1, 0.25),
           server.max_fds (SKEG_MAX_FDS, 65536),
           server.shutdown_timeout_ms (SKEG_SHUTDOWN_TIMEOUT_MS, 30000),
@@ -1200,6 +1202,8 @@ struct ProcessSettings {
     fold_concurrency: u64,
     /// `maintenance.consolidate_threads`: `None` is `auto`.
     consolidate_threads: Option<u64>,
+    /// `maintenance.max_threads`: `None` is `auto`.
+    max_threads: Option<u64>,
     /// `maintenance.vacuum_garbage`.
     vacuum_garbage: f64,
     /// `server.max_fds`.
@@ -1220,6 +1224,16 @@ fn parse_threads(name: &str, v: &str) -> Result<Option<u64>, String> {
         .filter(|&n| n <= u64::from(u32::MAX))
         .map(Some)
         .ok_or_else(|| format!("{name}={v}: expected auto or a thread count, 0 for no cap"))
+}
+
+/// `maintenance.max_threads`: `auto`, or a count of one or more.
+fn parse_max_threads(name: &str, v: &str) -> Result<Option<u64>, String> {
+    match parse_threads(name, v) {
+        Ok(Some(0)) | Err(_) => Err(format!(
+            "{name}={v}: expected auto or a thread count of 1 or more"
+        )),
+        threads => threads,
+    }
 }
 
 /// `server.shards.count`: `auto`, or a count the engine can run.
@@ -1303,6 +1317,22 @@ impl ProcessSettings {
             None => match file.settings.get("maintenance.consolidate_threads") {
                 Some(serde_json::Value::String(s)) => {
                     parse_threads("maintenance.consolidate_threads", s)?
+                }
+                Some(v) => v.as_u64(),
+                None => None,
+            },
+        };
+        let max_threads = match env_layer("maintenance.max_threads", &[], |name, v| {
+            if v.is_empty() {
+                Ok(None)
+            } else {
+                parse_max_threads(name, &v).map(Some)
+            }
+        })? {
+            Some(threads) => threads,
+            None => match file.settings.get("maintenance.max_threads") {
+                Some(serde_json::Value::String(s)) => {
+                    parse_max_threads("maintenance.max_threads", s)?
                 }
                 Some(v) => v.as_u64(),
                 None => None,
@@ -1398,6 +1428,7 @@ impl ProcessSettings {
                 skeg_server::shard::DEFAULT_FOLD_CONCURRENCY as u64,
             )?,
             consolidate_threads,
+            max_threads,
             vacuum_garbage,
             max_fds: uint(
                 "server.max_fds",
@@ -1439,6 +1470,8 @@ impl ProcessSettings {
             .map_err(|h| held("maintenance.fold_concurrency", &h))?;
         skeg_vector::install_consolidate_threads(self.consolidate_threads.map(|n| n as usize))
             .map_err(|h| held("maintenance.consolidate_threads", &h))?;
+        skeg_vector::install_max_maintenance_threads(self.max_threads.map(|n| n as usize))
+            .map_err(|h| held("maintenance.max_threads", &h))?;
         skeg_vector::install_vacuum_garbage(self.vacuum_garbage as f32)
             .map_err(|h| held("maintenance.vacuum_garbage", &h))?;
         skeg_server::install_max_fds(self.max_fds).map_err(|h| held("server.max_fds", &h))?;
@@ -1446,12 +1479,13 @@ impl ProcessSettings {
             .map_err(|h| held("server.shutdown_timeout_ms", &h))?;
         Ok(format!(
             "search.deadline_ms={} search.speed_window={} maintenance.idle_interval_ms={} maintenance.fold_concurrency={} \
-             maintenance.consolidate_threads={} maintenance.vacuum_garbage={} server.max_fds={} server.shutdown_timeout_ms={}",
+             maintenance.consolidate_threads={} maintenance.max_threads={} maintenance.vacuum_garbage={} server.max_fds={} server.shutdown_timeout_ms={}",
             skeg_server::shard::vsearch_deadline().as_millis(),
             skeg_vector::speed_window(),
             skeg_server::shard::idle_maint_interval().as_millis(),
             skeg_server::shard::fold_concurrency(),
             skeg_vector::consolidate_threads().map_or("auto".to_owned(), |n| n.to_string()),
+            skeg_vector::max_maintenance_threads().map_or("auto".to_owned(), |n| n.to_string()),
             skeg_vector::run_vacuum_debt(),
             skeg_server::max_fds(),
             skeg_server::shutdown_timeout().as_millis(),
@@ -2347,6 +2381,7 @@ const FILE_APPLIED: &[&str] = &[
     "maintenance.idle_interval_ms",
     "maintenance.fold_concurrency",
     "maintenance.consolidate_threads",
+    "maintenance.max_threads",
     "maintenance.vacuum_garbage",
     "server.max_fds",
     "server.shutdown_timeout_ms",
@@ -2898,6 +2933,14 @@ fn origins(
             &["SKEG_CONSOLIDATE_THREADS"],
             true,
             p.consolidate_threads.map_or(json!("auto"), |n| json!(n)),
+        ),
+        (
+            "maintenance.max_threads",
+            "",
+            None,
+            &[],
+            true,
+            p.max_threads.map_or(json!("auto"), |n| json!(n)),
         ),
         (
             "maintenance.vacuum_garbage",

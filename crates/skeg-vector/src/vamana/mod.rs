@@ -2750,9 +2750,62 @@ fn assemble_fold_rows(
     ))
 }
 
-/// The pool a rebuild runs on: `cap` threads, or `None` for every core.
-fn rebuild_pool(cap: Option<usize>) -> Option<rayon::ThreadPool> {
-    let pool = cap.and_then(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().ok());
+/// The pool one rebuild runs on, with the threads it took of those all
+/// rebuilds share.
+struct RebuildPool {
+    pool: Option<rayon::ThreadPool>,
+    _taken: Option<TakenThreads>,
+}
+
+impl RebuildPool {
+    /// `None` is every core.
+    fn as_ref(&self) -> Option<&rayon::ThreadPool> {
+        self.pool.as_ref()
+    }
+}
+
+/// Threads taken out of a shared count, given back on drop.
+struct TakenThreads {
+    count: &'static std::sync::atomic::AtomicUsize,
+    threads: usize,
+}
+
+impl TakenThreads {
+    /// Up to `want` of the threads `max` leaves free. Never fewer than one,
+    /// even with none free: a flush that waited for a fold would hold up
+    /// writes.
+    fn take(count: &'static std::sync::atomic::AtomicUsize, max: usize, want: usize) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let grant = |taken: usize| want.min(max.saturating_sub(taken)).max(1);
+        let (Ok(taken) | Err(taken)) =
+            count.try_update(Relaxed, Relaxed, |taken| Some(taken + grant(taken)));
+        Self {
+            count,
+            threads: grant(taken),
+        }
+    }
+}
+
+impl Drop for TakenThreads {
+    fn drop(&mut self) {
+        self.count
+            .fetch_sub(self.threads, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The pool a rebuild runs on: `cap` threads, or `None` for every core, out
+/// of what [`max_maintenance_threads`] leaves free when it is set.
+fn rebuild_pool(cap: Option<usize>) -> RebuildPool {
+    static TAKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let taken = max_maintenance_threads().map(|max| {
+        let cores = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        TakenThreads::take(&TAKEN, max, cap.unwrap_or(cores))
+    });
+    let pool = taken
+        .as_ref()
+        .map(|t| t.threads)
+        .or(cap)
+        .and_then(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().ok());
     #[cfg(any(test, feature = "failpoints"))]
     if let Some(pool) = &pool {
         crate::failpoint::REBUILD_POOL_THREADS.store(
@@ -2760,7 +2813,10 @@ fn rebuild_pool(cap: Option<usize>) -> Option<rayon::ThreadPool> {
             std::sync::atomic::Ordering::SeqCst,
         );
     }
-    pool
+    RebuildPool {
+        pool,
+        _taken: taken,
+    }
 }
 
 /// Save a rebuilt graph in `dir` and open it, the one way every rebuild does.
@@ -2854,6 +2910,26 @@ pub fn install_consolidate_threads(threads: Option<usize>) -> Result<(), Option<
     }
 }
 
+/// The threads all rebuilds may take together, once installed.
+static MAX_MAINTENANCE_THREADS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+
+/// Set the threads the process's rebuilds may take together
+/// (`maintenance.max_threads`), once, before the first rebuild: `None` for no
+/// limit, as without it. A rebuild that finds none free takes one, so more
+/// rebuilds at once than `max` take one each. `Err` with the setting already
+/// installed when they differ.
+pub fn install_max_maintenance_threads(max: Option<usize>) -> Result<(), Option<usize>> {
+    match *MAX_MAINTENANCE_THREADS.get_or_init(|| max) {
+        held if held == max => Ok(()),
+        held => Err(held),
+    }
+}
+
+/// The threads all rebuilds may take together: `None` is no limit.
+pub fn max_maintenance_threads() -> Option<usize> {
+    MAX_MAINTENANCE_THREADS.get().copied().flatten()
+}
+
 /// The rebuild threads in force while serving: `None` is `auto`.
 pub fn consolidate_threads() -> Option<usize> {
     match CONSOLIDATE_THREADS.get() {
@@ -2905,6 +2981,28 @@ fn serving_thread_cap(threads: Option<usize>, avail: usize) -> Option<usize> {
 #[cfg(test)]
 mod thread_cap_tests {
     use super::serving_thread_cap as cap;
+
+    /// Rebuilds share the maximum: each takes what is free, up to what it
+    /// wants, one when nothing is, and gives it back when it ends.
+    #[test]
+    fn rebuilds_share_the_maximum_and_none_waits() {
+        use super::TakenThreads;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static TAKEN: AtomicUsize = AtomicUsize::new(0);
+        let take = |want| TakenThreads::take(&TAKEN, 6, want);
+        let first = take(4);
+        assert_eq!(first.threads, 4, "less than the maximum: what it wants");
+        let second = take(4);
+        assert_eq!(second.threads, 2, "what the first left");
+        let third = take(4);
+        assert_eq!(third.threads, 1, "none free: one, without waiting");
+        drop(first);
+        let fourth = take(16);
+        assert_eq!(fourth.threads, 3, "the third is still counted");
+        drop((second, third, fourth));
+        assert_eq!(TAKEN.load(Ordering::SeqCst), 0);
+        assert_eq!(take(16).threads, 6);
+    }
 
     /// Only a count from one to below the cores is the operator's cap: unset,
     /// 0 and every core or more cap nothing, `auto` included.
@@ -3341,7 +3439,10 @@ impl IvfJob {
         } else {
             n_cells
         };
-        let router = IvfRouter::build(&all, n, dim, n_cells, iters, space);
+        let pool = rebuild_pool(configured_thread_cap());
+        let router = on_pool(pool.as_ref(), || {
+            IvfRouter::build(&all, n, dim, n_cells, iters, space)
+        });
         Ok(IvfBuilt {
             router,
             base_file: seg_file,

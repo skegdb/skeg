@@ -21,6 +21,8 @@ repository.
 - `SKEG.VMSET <name> NOPAYLOAD <id> <vector> ...` inserts vectors without a payload field for each. The form with a payload per item is unchanged, and its argument error now says that an empty field means none. ([#57](https://github.com/skegdb/skeg/issues/57), [@lupodevelop](https://github.com/lupodevelop))
 - `SKEG.VINDEX.INFO` says what `bytes_ram` is made of: `bytes_ram_vectors`, `_graph`, `_codes`, `_ids`, `_writes`, `_router` and `_payload`. The total now includes the codes of `BACKEND flat` indexes and the router of disk indexes. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
 
+- `maintenance.max_threads` in the config file limits the threads that consolidates, merges, flushes and `ALTER` take together, for a machine shared with other work. The default is no limit. ([@lupodevelop](https://github.com/lupodevelop))
+
 ### Changed
 
 - tq1 bit-plane scoring, the default tq1 walk, is faster on NEON, AVX2 and AVX-512, and so are Hamming distances on short codes. ([#89](https://github.com/skegdb/skeg/pull/89), [@lupodevelop](https://github.com/lupodevelop))
@@ -38,6 +40,7 @@ repository.
 - `BACKEND flat` indexes with `KIND tq4` no longer let the last rows inserted, up to 31 of them, displace closer ones from the candidates. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
 - `SKEG.VINDEX.INFO`, `CREATE ... IFNOTEXISTS`, `VSEARCH` and consolidate sent while another client creates or drops the same index wait for that to finish and answer from the result, instead of failing with `INDEX_FAULT`. ([#48](https://github.com/skegdb/skeg/issues/48), [@lupodevelop](https://github.com/lupodevelop))
 - An index opened as a library, with automatic flush on, keeps every row after a second flush, a delete patch or an idle compaction of its log. A reopen could lose the rows of an earlier automatic flush. The server was not affected. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
+- `maintenance.consolidate_threads` also limits the build of the search router of a large index, which took every core. ([@lupodevelop](https://github.com/lupodevelop))
 - Results with equal scores come back in id order when an index spans several shards. ([#103](https://github.com/skegdb/skeg/pull/103), [@lupodevelop](https://github.com/lupodevelop))
 
 ## [0.8.1] - 2026-12-10
