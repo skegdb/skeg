@@ -1,6 +1,6 @@
 [package]
 name = "skeg-server"
-version = "0.8.1"
+version = "0.8.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -21,7 +21,7 @@ path = "src/main.rs"
 
 [dependencies]
 # The configuration file (`--config`), read and validated before any default.
-skeg-config = { path = "../skeg-config", version = "0.1" }
+skeg-config = { path = "../skeg-config", version = "0.1.1" }
 serde_json = "1"
 # The authenticated multi-tenant profile of the `skeg` binary. Optional so an
 # embedder that only wants the engine does not pull argon2 and friends; on
@@ -29,11 +29,11 @@ serde_json = "1"
 skeg-tenant = { path = "../skeg-tenant", version = "0.1.4", optional = true }
 ahash = { workspace = true }
 skeg-proto = { path = "../skeg-proto", version = "0.3" }
-skeg-core = { path = "../skeg-core", version = "0.3.6" }
-skeg-platform = { path = "../skeg-platform", version = "0.1.7" }
+skeg-core = { path = "../skeg-core", version = "0.3.7" }
+skeg-platform = { path = "../skeg-platform", version = "0.1.8" }
 crc32c = { workspace = true }
-skeg-vector = { path = "../skeg-vector", version = "0.2.1" }
-skeg-resp3 = { path = "../skeg-resp3", version = "0.3" }
+skeg-vector = { path = "../skeg-vector", version = "0.3" }
+skeg-resp3 = { path = "../skeg-resp3", version = "0.4" }
 skeg-telemetry = { path = "../skeg-telemetry", version = "0.4" }
 socket2 = "0.5"
 tokio = { workspace = true }
@@ -99,7 +99,7 @@ libc = "0.2"
 # The slowloris gate opens a thousand sockets of its own, so the TEST process
 # needs the descriptor headroom too - the default soft limit is 256 on macOS.
 # `testing`: the sync log a conversion's destination tests read.
-skeg-platform = { path = "../skeg-platform", version = "0.1.7", features = ["testing"] }
+skeg-platform = { path = "../skeg-platform", version = "0.1.8", features = ["testing"] }
 # The crate itself, with failpoints on. An integration test is its own crate
 # and links the library through this entry, so `cargo test -p skeg-server`
 # builds the tested library WITH the failpoints while `cargo build` does not.
