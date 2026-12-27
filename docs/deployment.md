@@ -83,18 +83,79 @@ The image allows 120 seconds before failed checks count towards its
 unhealthy status. A large store may take longer to recover, so give your
 supervisor a startup allowance based on your store.
 
-## TLS proxy example
+## TLS
 
-The [HAProxy configuration](examples/haproxy.cfg) terminates TLS on port 6380
-and forwards to `127.0.0.1:6379`. Install a certificate and private key in
-the PEM file named in the sample, restrict its permissions and arrange
-certificate renewal. Run HAProxy in the same network namespace as Skeg, or
-change the upstream to a private service address protected by firewall rules.
+Skeg speaks plain TCP. A proxy in front of it, such as HAProxy, adds TLS.
+Clients that support TLS connect to the proxy. The Skeg clients and
+`skeg-cli` do not support it yet: they connect to a second proxy on their own
+machine, which opens the TLS connection for them.
 
-Validate the configuration with `haproxy -c -f /etc/haproxy/haproxy.cfg`
-before reloading the proxy. Keep strict tenant authentication enabled in
-Skeg. The proxy's TCP check reports listener reachability. Use the
-[command reference](reference.md) for authenticated checks on an index.
+### On the server
+
+1. Get a certificate for the name clients connect to. Put the certificate, any
+   intermediate certificates and the private key in one PEM file, readable
+   only by the user that starts HAProxy.
+
+   ```sh
+   (umask 077; cat fullchain.pem privkey.pem > /etc/haproxy/tls/skeg.pem)
+   ```
+
+2. Copy the [server configuration](examples/haproxy.cfg) to
+   `/etc/haproxy/haproxy.cfg`. It accepts TLS 1.3 on port 6380 and forwards to
+   Skeg on `127.0.0.1:6379`. HAProxy must share Skeg's network namespace;
+   otherwise, set a private address that only the proxy can reach.
+
+3. Check the file, then reload HAProxy.
+
+   ```sh
+   haproxy -c -f /etc/haproxy/haproxy.cfg
+   ```
+
+Open port 6380 in the firewall and keep 6379 closed. Keep `--tenant-auth` and
+`--tenant-strict` on: TLS protects the connection and does not log anyone in.
+
+`timeout tunnel` is how long a connection may stay silent. A consolidate or an
+`ALTER` sends nothing until it ends, so keep the value above your longest one,
+or the proxy closes the connection before the answer comes.
+
+Renew the certificate before it expires. HAProxy reads it at start, so rebuild
+the PEM file and reload after each renewal.
+
+### From a client with TLS
+
+`redis-cli` built with TLS checks the server's certificate against `--cacert`.
+It does not check the name in the certificate, so give it a private CA that
+signs only your servers.
+
+```sh
+redis-cli --tls --cacert ca.pem --sni skeg.example.com \
+  -h skeg.example.com -p 6380 --user ana --askpass ping
+```
+
+### From a Skeg client
+
+Run HAProxy beside the application with the
+[client configuration](examples/haproxy-client.cfg). Replace
+`skeg.example.com` in both places and point `ca-file` at the CA that signed the
+server's certificate. HAProxy refuses a certificate from another CA or for
+another name. Then connect the client to `127.0.0.1:6379`, as in the
+[quickstart](quickstart.md#4-point-the-client-at-the-server).
+
+Any process on that machine can reach the local port, so the login still
+matters.
+
+### Post-quantum key exchange
+
+With OpenSSL 3.5 or later on both sides, HAProxy agrees on the
+`X25519MLKEM768` hybrid by default. A `curves` option that leaves it out turns
+it off. To see what a connection uses:
+
+```sh
+openssl s_client -connect skeg.example.com:6380 -servername skeg.example.com \
+  -brief </dev/null
+```
+
+Look for `Negotiated TLS1.3 group: X25519MLKEM768`.
 
 ## Durability and recovery
 
