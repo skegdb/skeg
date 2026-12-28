@@ -77,7 +77,7 @@ impl DiskVamanaIndex {
         let rebuilt = super::build_disk_graph(rows, ids, &self.build_config());
         // Opened in the staging, as every rebuild opens what it built; the
         // segment's files follow the publish's rename.
-        let run = super::save_and_open(
+        let mut run = super::save_and_open(
             None,
             &rebuilt,
             &staging.path,
@@ -88,6 +88,7 @@ impl DiskVamanaIndex {
         )?;
         self.check_incarnation()?;
         self.publish_run(&staging.path, seq)?;
+        self.take_into_cache(&mut run);
         self.runs.push(run);
         self.run_dirs.push(seq);
         self.unmarked_runs.push(seq);
@@ -1278,7 +1279,7 @@ impl DiskVamanaIndex {
         self.release_heavy_slot(&built.lease)?;
         self.check_incarnation()?;
         self.check_merge_sources(&built.sources)?;
-        let Some(merged) = built.merged else {
+        let Some(mut merged) = built.merged else {
             return Ok(self.take_out_dead_runs(&built.sources, built.vacuum_of));
         };
         self.publish_run(&built.staging.path, built.merged_seq)?;
@@ -1298,6 +1299,7 @@ impl DiskVamanaIndex {
             self.last_vacuum_seq = seq;
         }
         let at = self.run_dirs.partition_point(|&seq| seq < built.merged_seq);
+        self.take_into_cache(&mut merged);
         self.runs.insert(at, merged);
         self.run_dirs.insert(at, built.merged_seq);
         // POST-COMMIT. The sources leave the served set now; each is retired
@@ -1428,7 +1430,7 @@ impl DiskVamanaIndex {
     /// run cannot be named (a `run-{seq}` already exists) or made durable, or
     /// the WAL cannot be compacted. Nothing is spliced in, and the rows go
     /// back to the delta from here: the caller has nothing to undo.
-    pub fn flush_finish(&mut self, built: FlushBuilt) -> FinishResult {
+    pub fn flush_finish(&mut self, mut built: FlushBuilt) -> FinishResult {
         // Only the job holding the reservation may publish it or give its rows
         // back. Anything else - a result from before a reopen, from another
         // index - is refused without touching the buffer.
@@ -1470,6 +1472,7 @@ impl DiskVamanaIndex {
                 return self.flush_failed(e);
             }
         };
+        self.take_into_cache(&mut built.run);
         self.runs.push(built.run);
         self.run_dirs.push(seq);
         // The staging goes with its capacity: the next begin mostly takes the

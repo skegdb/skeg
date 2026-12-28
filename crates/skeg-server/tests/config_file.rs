@@ -223,31 +223,22 @@ fn an_explicit_admin_channel_beside_tenant_auth_is_refused_as_on_the_command_lin
 fn a_setting_this_build_does_not_apply_is_refused_before_anything_opens() {
     let d = tempfile::TempDir::new().unwrap();
     let data = d.path().join("data");
-    for (text, key) in [
-        (
-            "version: 1\nindex_defaults:\n  cache:\n    size_mib: 64\n",
-            "index_defaults.cache is not applied by this build",
-        ),
-        (
-            "version: 1\ntemplates:\n  small:\n    cache:\n      size_mib: 64\n",
-            "templates.small.cache is not applied by this build",
-        ),
-        (
-            "version: 1\nserver:\n  shards:\n    on_core_mismatch: refuse\n",
-            "server.shards.on_core_mismatch is not applied by this build",
-        ),
-    ] {
-        let config = file(d.path(), text);
-        let mut command = skeg();
-        command
-            .arg("--config")
-            .arg(&config)
-            .arg("--data-dir")
-            .arg(&data);
-        let err = refused(command);
-        assert!(err.contains(key), "{key}: {err}");
-        assert!(!data.exists(), "{key}: a store was made");
-    }
+    let config = file(
+        d.path(),
+        "version: 1\nserver:\n  shards:\n    on_core_mismatch: refuse\n",
+    );
+    let mut command = skeg();
+    command
+        .arg("--config")
+        .arg(&config)
+        .arg("--data-dir")
+        .arg(&data);
+    let err = refused(command);
+    assert!(
+        err.contains("server.shards.on_core_mismatch is not applied by this build"),
+        "{err}"
+    );
+    assert!(!data.exists(), "a store was made");
 }
 
 #[test]

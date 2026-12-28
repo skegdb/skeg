@@ -436,7 +436,8 @@ impl DiskVamanaIndex {
     /// a third one added later gets the invalidation by construction instead
     /// of having to remember it. `a_base_swap_always_invalidates_what_indexes_it`
     /// is the sentinel that says so.
-    pub(super) fn adopt_base(&mut self, base: Segment) {
+    pub(super) fn adopt_base(&mut self, mut base: Segment) {
+        self.take_into_cache(&mut base);
         // The entry cache carries over, its rows the old base's: each seed's
         // id looked up in the new base, an id it no longer holds or a deleted
         // one dropped, a slot left with none emptied; then it is the new

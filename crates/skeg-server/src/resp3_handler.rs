@@ -2502,6 +2502,12 @@ fn differing_tuning(mine: &IndexContract, theirs: &IndexContract) -> Option<Stri
     .into_iter()
     .find(|(_, wanted, found)| wanted != found)
     .map(|(field, wanted, found)| format!("{field}: expected {wanted}, found {found}"))
+    .or_else(|| {
+        let size = |c: &IndexContract| c.cache_mib.map_or("none".to_owned(), |n| n.to_string());
+        (mine.cache_mib != theirs.cache_mib).then(|| {
+            format!("cache size: expected {}, found {}", size(mine), size(theirs))
+        })
+    })
 }
 
 /// `SKEG.VINDEX.DROP name`. Name is scoped per tenant.
@@ -4136,6 +4142,10 @@ async fn skeg_vindex_info(name: &[u8], shards: &ShardSet, tenant: TenantId) -> F
                     (key("stop"), Frame::Boolean(r.stop)),
                 ])
             }),
+        ),
+        (
+            key("cache_size"),
+            row.cache_mib().map_or(Frame::Null, |mib| int(mib.into())),
         ),
         (key("r"), int(u64::from(row.r))),
         (key("l"), int(u64::from(row.l))),
@@ -8092,7 +8102,7 @@ mod tests {
         let shards = ShardSet::open(dir.path(), 2).unwrap();
         let templates: serde_json::Value = serde_json::from_str(
             r#"{"near":{"space":{"type":"l2"},"code":{"type":"tq4"},"search":{"l":60},
-                        "graph":{"l_build":70},"rerank":{"mult":5,"floor":90,"stop":true}},
+                        "graph":{"l_build":70},"rerank":{"mult":5,"floor":90,"stop":true},"cache":{"size":3}},
                 "mixed":{"space":{"type":"dot"},"graph":{"space":"cosine"}}}"#,
         )
         .unwrap();
@@ -8165,6 +8175,7 @@ mod tests {
                 assert_eq!((now.search.l, now.graph.l_build), (60, 70));
                 assert_eq!((now.rerank.mult, now.rerank.floor), (5, 90));
                 assert!(now.rerank.stop);
+                assert_eq!(now.cache_mib, Some(3));
                 assert_eq!(rerank("d").await, Some((5, 90, true)));
             } else if words == ["TEMPLATE", "mixed"] {
                 assert_eq!((now.space, now.graph.space), (Space::Dot, Space::Cosine));
