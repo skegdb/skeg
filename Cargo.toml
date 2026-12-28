@@ -23,7 +23,7 @@ resolver = "2"
 # `version` field; release.yml diffs each crate's tree against the
 # previous tag and skips `cargo publish` when nothing changed.
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 license = "Apache-2.0"
 repository = "https://github.com/skegdb/skeg"
 authors = ["skeg contributors"]
