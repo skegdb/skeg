@@ -183,6 +183,43 @@ fn reports_explicit_default_as_file_opinion() {
 }
 
 #[test]
+fn memory_sizes_without_a_unit_in_their_name_are_mib() {
+    let v = check(
+        "version: 1\nmemory: {limit: 4096, reserve: 512, ingress_budget: 64, query_cache: 256}",
+        Format::Yaml,
+    )
+    .unwrap();
+    for (key, mib) in [
+        ("limit", 4096u64),
+        ("reserve", 512),
+        ("ingress_budget", 64),
+        ("query_cache", 256),
+    ] {
+        let key = format!("memory.{key}_bytes");
+        assert_eq!(v["process"][&key], mib << 20, "{key}");
+        assert_eq!(v["sources"][&key], "file", "{key}");
+    }
+    let off = check("version = 1\n[memory]\nquery_cache = 0", Format::Toml).unwrap();
+    assert_eq!(off["process"]["memory.query_cache_bytes"], 0);
+    for (memory, named) in [
+        ("query_cache: 256MiB", "memory.query_cache"),
+        ("query_cache: 1.5", "memory.query_cache"),
+        ("query_cache: -1", "memory.query_cache"),
+        ("query_cache: 17592186044416", "memory.query_cache"),
+        ("ingress_budget: 0", "memory.ingress_budget"),
+        ("query_cache: 1, query_cache_bytes: 1048576", "not both"),
+        ("limit: 1, reserve: 1", "memory.reserve"),
+    ] {
+        let text = format!("version: 1\nmemory: {{{memory}}}");
+        let why = check(&text, Format::Yaml).unwrap_err().to_string();
+        assert!(
+            why.contains(named) && why.contains("line 2"),
+            "{memory}: {why}"
+        );
+    }
+}
+
+#[test]
 fn endpoints_and_memory_combinations_fail_closed() {
     for text in [
         "version: 1\nobservability: {trace_otlp_endpoint: 'http://?'}",
