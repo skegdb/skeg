@@ -279,39 +279,6 @@ macro_rules! fp {
     };
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{WriteFailpoint, arm, armed, disarm_all, fired};
-
-    fn guarded(fp: WriteFailpoint) -> std::io::Result<()> {
-        crate::fp!(
-            fp,
-            Err(std::io::Error::other("failpoint: sidecar write refused"))
-        );
-        Ok(())
-    }
-
-    /// One test, not two: the mask is per thread, so splitting this would
-    /// only produce two tests that cannot see each other.
-    #[test]
-    fn points_fire_only_while_armed_and_only_the_one_armed() {
-        disarm_all();
-        assert!(guarded(WriteFailpoint::VersionsSidecarWrite).is_ok());
-        arm(WriteFailpoint::VersionsSidecarWrite);
-        assert!(!fired(WriteFailpoint::VersionsSidecarWrite), "not yet");
-        assert!(guarded(WriteFailpoint::VersionsSidecarWrite).is_err());
-        assert!(
-            fired(WriteFailpoint::VersionsSidecarWrite),
-            "and now it has: an armed point that never fires makes its test \
-             pass for the wrong reason"
-        );
-        assert!(!armed(WriteFailpoint::DeltaWalAppend));
-        assert!(!fired(WriteFailpoint::DeltaWalAppend));
-        disarm_all();
-        assert!(guarded(WriteFailpoint::VersionsSidecarWrite).is_ok());
-    }
-}
-
 /// A point in a disk index's reopen where a test can look at what the reopen
 /// holds, and hold it there.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -372,3 +339,36 @@ pub static REBUILD_POOL_THREADS: std::sync::atomic::AtomicUsize =
 #[cfg(any(test, feature = "failpoints"))]
 pub static TQ_ENCODE_POOL_THREADS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+mod tests {
+    use super::{WriteFailpoint, arm, armed, disarm_all, fired};
+
+    fn guarded(fp: WriteFailpoint) -> std::io::Result<()> {
+        crate::fp!(
+            fp,
+            Err(std::io::Error::other("failpoint: sidecar write refused"))
+        );
+        Ok(())
+    }
+
+    /// One test, not two: the mask is per thread, so splitting this would
+    /// only produce two tests that cannot see each other.
+    #[test]
+    fn points_fire_only_while_armed_and_only_the_one_armed() {
+        disarm_all();
+        assert!(guarded(WriteFailpoint::VersionsSidecarWrite).is_ok());
+        arm(WriteFailpoint::VersionsSidecarWrite);
+        assert!(!fired(WriteFailpoint::VersionsSidecarWrite), "not yet");
+        assert!(guarded(WriteFailpoint::VersionsSidecarWrite).is_err());
+        assert!(
+            fired(WriteFailpoint::VersionsSidecarWrite),
+            "and now it has: an armed point that never fires makes its test \
+             pass for the wrong reason"
+        );
+        assert!(!armed(WriteFailpoint::DeltaWalAppend));
+        assert!(!fired(WriteFailpoint::DeltaWalAppend));
+        disarm_all();
+        assert!(guarded(WriteFailpoint::VersionsSidecarWrite).is_ok());
+    }
+}
