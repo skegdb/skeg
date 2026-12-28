@@ -438,30 +438,34 @@ fn emfile_child() {
         let srv = Running::start(&ingress, &[]).await;
         let key = srv.key();
         srv.wait_for_the_startup_snapshots().await;
-        // Fill the table, then give one descriptor back for the client.
+        // Fill the table, then give one descriptor back for the client. The
+        // server may close a file of its own in between and serve that
+        // client: fill again and try with another.
         let mut filler = Vec::new();
-        while let Ok(f) = std::fs::File::open("/dev/null") {
-            filler.push(f);
-        }
-        assert!(filler.len() > 8, "only {} descriptors to fill", filler.len());
-        filler.pop();
-        let before = accept_attempts(&key);
-        let mut client = within("connect", TcpStream::connect(srv.addr)).await.expect("connect with the one free descriptor");
-        // The accept fails with EMFILE and is retried, the run going on.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while accept_retries(&key).0 < RETRIES_OUT_OF_DESCRIPTORS {
-            if Instant::now() >= deadline {
-                let accepts = accept_attempts(&key) - before;
-                panic!(
-                    "the accept was not retried while out of descriptors: retries {:?}, {accepts} accepts since connect, \
-                     run ended {}, {} descriptors filled",
-                    accept_retries(&key),
-                    srv.task.is_finished(),
-                    filler.len()
-                );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut client = loop {
+            while let Ok(f) = std::fs::File::open("/dev/null") {
+                filler.push(f);
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+            assert!(filler.len() > 8, "only {} descriptors to fill", filler.len());
+            filler.pop();
+            let client = within("connect", TcpStream::connect(srv.addr)).await.expect("connect with the one free descriptor");
+            // The accept fails with EMFILE and is retried, the run going on.
+            let served = Instant::now() + Duration::from_secs(1);
+            while accept_retries(&key).0 < RETRIES_OUT_OF_DESCRIPTORS && Instant::now() < served {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if accept_retries(&key).0 >= RETRIES_OUT_OF_DESCRIPTORS {
+                break client;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the accept was not retried while out of descriptors: {} accepts, run ended {}, {} descriptors filled",
+                accept_attempts(&key),
+                srv.task.is_finished(),
+                filler.len()
+            );
+        };
         let (retried, last) = accept_retries(&key);
         assert_eq!(last, Some(libc::EMFILE), "the error retried");
         assert!(!srv.task.is_finished(), "the server stopped on EMFILE");
