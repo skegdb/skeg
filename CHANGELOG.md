@@ -42,6 +42,7 @@ repository.
 - On x86 with AVX2, and with AVX-512 VNNI in builds with the `avx512` feature, tq2 and tq4 indexes and the tq1 asymmetric mode score with an 8-bit query, as ARM already did: lower query latency, recall within 0.003 on the sets measured. `SKEG_TQ_QI8=0` restores the previous kernels. ([#89](https://github.com/skegdb/skeg/pull/89), [@lupodevelop](https://github.com/lupodevelop))
 - Rebuilding a disk index (consolidate, runs merge, delete patch, flush) no longer copies its vectors into memory: it reads them from the file it writes and from the rows already held, and reads only the new part of the write log at the end. On a set of 1.2 million rows peak memory fell by 16%, and a consolidate took about 5% longer. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
 - `BACKEND flat` indexes with `KIND tq4` hold their codes once instead of twice, and codes count towards the memory limit from the first write. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
+- `SKEG_TQ24_ADAPTIVE_RR=1`, still off by default, now ends the final reads of a tq2 or tq4 search by how precise the codes prove on that query; its fixed margin almost never did. On three 30,000-row sets, reads fell from 80 to between 25 and 55 with recall within 0.0004. `SKEG_ADAPTIVE_MARGIN` no longer applies to it. ([@lupodevelop](https://github.com/lupodevelop))
 
 ### Removed
 

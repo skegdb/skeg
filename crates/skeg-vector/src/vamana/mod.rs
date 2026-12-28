@@ -434,18 +434,15 @@ fn adaptive_rr() -> Option<f32> {
     })
 }
 
-/// Adaptive re-rank for the 2-/4-bit `TurboQuant` tiers, whose proxy is a
-/// cosine estimate: a candidate whose estimate plus this flat margin cannot
-/// reach the current k-th exact cosine stops the disk reads (best-first
-/// order, so neither can the rest). Unlike tq1 there is no per-vector
-/// reconstruction quality, so the margin is flat and conservative.
-/// OFF by default: A/B under a 12-user storm on the 441k demo measured it
-/// neutral (server p99 27,97 vs 28,24 ms) - the re-rank row cache and the
-/// page cache already absorb the reads it would skip. It stays as an opt-in
-/// (`SKEG_TQ24_ADAPTIVE_RR=1`) for regimes where re-rank reads actually
-/// miss: cold opens, indexes far beyond RAM. `SKEG_ADAPTIVE_MARGIN`
-/// overrides the margin (shared with the tq1 path); the toy sweep at 150k
-/// said 0,02 buys p50 -27% warm for -0,1pt recall, 0,05 is recall-safer.
+/// Adaptive re-rank for the 2-/4-bit `TurboQuant` tiers, as the number of
+/// standard deviations of the estimates' error to allow for: the disk reads
+/// stop at the first candidate that cannot reach the current k-th exact cosine
+/// even so. The error is measured on the rows the query itself has read, so
+/// nothing is calibrated or stored. At 4, replayed on seven embedding sets, it
+/// lost at most 0.0004 of recall@10 and read 18 to 80 rows of 80, fewest where
+/// the codes are most precise.
+/// Off by default (`SKEG_TQ24_ADAPTIVE_RR=1`): with the rows in the page cache
+/// a read costs too little for the saving to show.
 fn adaptive_rr_tq24() -> Option<f32> {
     static M: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     *M.get_or_init(|| {
@@ -453,12 +450,7 @@ fn adaptive_rr_tq24() -> Option<f32> {
             std::env::var("SKEG_TQ24_ADAPTIVE_RR").ok().as_deref(),
             Some("on" | "1" | "true")
         )
-        .then(|| {
-            std::env::var("SKEG_ADAPTIVE_MARGIN")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0.05f32)
-        })
+        .then_some(4.0)
     })
 }
 
