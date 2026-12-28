@@ -54,6 +54,12 @@ Cache and shard health gauges (`skeg_cache_bytes`, `skeg_cache_evictions_total`,
 grep '^# TYPE'` against a live binary to see the current set; the list
 is grep-stable across patch releases.
 
+The `skeg_vlog_*`, `skeg_vindex_*` and `skeg_query_cache_*` gauges cover the
+whole process, all shards together. They refresh every 5 seconds, and at once
+on `SKEG.STATS`. `skeg_vlog_live_bytes` is what the keys still point at;
+`skeg_vlog_total_bytes` also counts what a compaction or a reclaim can give
+back.
+
 `skeg_overlap_replicas_skipped_quota_total` belongs to the tenant quotas
 rather than to the cache: it counts boundary replicas `SKEG.VINDEX.OVERLAP`
 did NOT write because the second copy of the row's payload blob would have
