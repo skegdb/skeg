@@ -66,6 +66,21 @@ async fn shard_gauges_add_up_and_refresh_on_their_own() {
     shards.stats().await.unwrap();
     assert_eq!(gauge("skeg_vlog_live_bytes") - empty, three / 3 * 2);
 
+    // A reopened store has nothing in its value cache, and the same bytes on
+    // disk.
+    let before = gauge("skeg_vlog_live_bytes");
+    shards.shutdown().await.unwrap();
+    drop(shards);
+    let shards = ShardSet::open(dir.path(), 4).unwrap();
+    shards.stats().await.unwrap();
+    assert_eq!(gauge("skeg_vlog_live_bytes"), before);
+    shards.vindex_create("b", 4, 0, 0).await.unwrap();
+    for id in 0..ROWS {
+        let row = vec![1.0, id as f32, 0.0, 0.0];
+        shards.vset("b", id, row, 0, None, None).await.unwrap();
+    }
+
+    shards.stats().await.unwrap();
     // Asking again adds nothing, and a closed store leaves nothing behind.
     shards.stats().await.unwrap();
     assert_eq!(gauge("skeg_vindex_vectors"), ROWS);
