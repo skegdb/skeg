@@ -20,9 +20,9 @@ use crate::visited::VisitedBitset;
 
 use super::build::greedy_search;
 use super::{
-    DiskVamanaIndex, EarlyTerm, MAX_R, RUN_DEBT_FALLBACK, Segment, Tq1ProxyController,
-    Tq1ProxyMode, VecId, adaptive_rr, adaptive_rr_tq24, no_rerank, query_sketch, rerank_floor,
-    rerank_mult, speed_enabled, speed_window,
+    DiskVamanaIndex, EarlyTerm, MAX_R, RUN_DEBT_FALLBACK, STOP_SPREADS, Segment,
+    Tq1ProxyController, Tq1ProxyMode, VecId, adaptive_rr, adaptive_rr_tq24, no_rerank,
+    query_sketch, rerank_floor, rerank_mult, speed_enabled, speed_window,
 };
 
 /// Candidate budget the router narrows `s` down to before scoring.
@@ -624,8 +624,9 @@ impl DiskVamanaIndex {
         // wrong-scale estimate to the k-th cosine and skip every candidate.
         // tq1 asym family: per-vector reconstruction-quality bound (opt-in).
         // tq2/tq4: cosine-scaled proxy, its error measured on the rows read
-        // (opt-in). Other tiers report neither and never skip.
-        let adaptive = self.early_stop_margin(adaptive_rr(), adaptive_rr_tq24());
+        // (the index's `rerank.stop`). Other tiers report neither and never skip.
+        let stop = self.rerank.stop || adaptive_rr_tq24();
+        let adaptive = self.early_stop_margin(adaptive_rr(), stop.then_some(STOP_SPREADS));
         let mut estimate_error = EstimateError::default();
         let mut topk: std::collections::BinaryHeap<std::cmp::Reverse<OrderedFloat<f32>>> =
             std::collections::BinaryHeap::new();

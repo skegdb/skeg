@@ -86,6 +86,10 @@ pub struct SearchSpec {
 pub struct RerankSpec {
     pub mult: u32,
     pub floor: u32,
+    /// End the exact reads of a query once the rows it has read say that no
+    /// later one can enter its result. Acts on a cosine index with tq2 or tq4
+    /// codes; any other reads its whole budget.
+    pub stop: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +179,8 @@ const GRAPH_L_BUILD: u8 = 2;
 const SEARCH_L: u8 = 1;
 const RERANK_MULT: u8 = 1;
 const RERANK_FLOOR: u8 = 2;
+/// Written, as 1, only by an index that has it on.
+const RERANK_STOP: u8 = 3;
 
 /// The parameter ids a role accepts. Ids are small, so a decoded set is an
 /// array indexed by id.
@@ -182,7 +188,7 @@ const fn param_ids(role: u8) -> &'static [u8] {
     match role {
         ROLE_GRAPH => &[GRAPH_DEGREE, GRAPH_L_BUILD],
         ROLE_SEARCH => &[SEARCH_L],
-        ROLE_RERANK => &[RERANK_MULT, RERANK_FLOOR],
+        ROLE_RERANK => &[RERANK_MULT, RERANK_FLOOR, RERANK_STOP],
         _ => &[],
     }
 }
@@ -276,6 +282,11 @@ impl IndexContract {
             .code
             .to_wire()
             .ok_or(ContractError::NoCode(self.code))?;
+        let rerank = [
+            (RERANK_MULT, self.rerank.mult),
+            (RERANK_FLOOR, self.rerank.floor),
+            (RERANK_STOP, 1),
+        ];
         let entries: [(u8, u8, u8, &[(u8, u32)]); 5] = [
             (ROLE_SPACE, space_code(self.space), 0, &[]),
             (
@@ -295,10 +306,7 @@ impl IndexContract {
                 ROLE_RERANK,
                 EXACT,
                 0,
-                &[
-                    (RERANK_MULT, self.rerank.mult),
-                    (RERANK_FLOOR, self.rerank.floor),
-                ],
+                &rerank[..2 + usize::from(self.rerank.stop)],
             ),
         ];
         let mut out = vec![0, 0];
@@ -422,6 +430,7 @@ impl IndexContract {
                     rerank = Some(RerankSpec {
                         mult: params.get(RERANK_MULT)?,
                         floor: params.get(RERANK_FLOOR)?,
+                        stop: params.get_flag(RERANK_STOP)?,
                     });
                 }
                 _ => unreachable!("roles checked above"),
@@ -526,6 +535,16 @@ impl Params {
         let role = self.role;
         let value = self.values[usize::from(id)].ok_or(ContractError::MissingParam { role, id })?;
         u32::try_from(value).map_err(|_| ContractError::ParamOutOfRange { role, id, value })
+    }
+
+    /// A parameter that is 1 where it is set and absent otherwise.
+    fn get_flag(&self, id: u8) -> Result<bool, ContractError> {
+        let role = self.role;
+        match self.values[usize::from(id)] {
+            None => Ok(false),
+            Some(1) => Ok(true),
+            Some(value) => Err(ContractError::ParamOutOfRange { role, id, value }),
+        }
     }
 }
 
@@ -707,7 +726,14 @@ mod tests {
             assert_eq!(c.graph.l_build, 48);
             assert_eq!(c.code, code);
             assert_eq!(c.search.l, 137);
-            assert_eq!(c.rerank, RerankSpec { mult: 8, floor: 64 });
+            assert_eq!(
+                c.rerank,
+                RerankSpec {
+                    mult: 8,
+                    floor: 64,
+                    stop: false
+                }
+            );
             c.supported().unwrap();
         }
     }
@@ -721,6 +747,36 @@ mod tests {
             let mut record = bytes.clone();
             record.extend_from_slice(b"rest of the record");
             assert_eq!(IndexContract::decode(&record).unwrap(), (c, bytes.len()));
+        }
+    }
+
+    /// An index without the stop is written as one from before the setting
+    /// existed; one with it adds a parameter that is 1 and nothing else.
+    #[test]
+    fn the_rerank_stop_is_written_only_where_it_is_on() {
+        let off = base();
+        let on = IndexContract {
+            rerank: RerankSpec {
+                stop: true,
+                ..off.rerank
+            },
+            ..off
+        };
+        let bytes = on.encode().unwrap();
+        assert_eq!(bytes.len(), off.encode().unwrap().len() + 9);
+        assert_eq!(IndexContract::decode(&bytes).unwrap(), (on, bytes.len()));
+        for value in [0, 2] {
+            let mut m = base_entries();
+            let rerank = m.iter_mut().find(|e| e.0 == ROLE_RERANK).unwrap();
+            rerank.4.push((RERANK_STOP, value));
+            assert_eq!(
+                IndexContract::decode(&reseal(&m)),
+                Err(ContractError::ParamOutOfRange {
+                    role: ROLE_RERANK,
+                    id: RERANK_STOP,
+                    value
+                })
+            );
         }
     }
 
@@ -1006,11 +1062,19 @@ mod tests {
                 ..base()
             },
             IndexContract {
-                rerank: RerankSpec { mult: 0, floor: 64 },
+                rerank: RerankSpec {
+                    mult: 0,
+                    floor: 64,
+                    stop: false,
+                },
                 ..base()
             },
             IndexContract {
-                rerank: RerankSpec { mult: 8, floor: 0 },
+                rerank: RerankSpec {
+                    mult: 8,
+                    floor: 0,
+                    stop: false,
+                },
                 ..base()
             },
         ];
@@ -1044,7 +1108,11 @@ mod tests {
                 ..base()
             },
             IndexContract {
-                rerank: RerankSpec { mult: 1, floor: 1 },
+                rerank: RerankSpec {
+                    mult: 1,
+                    floor: 1,
+                    stop: false,
+                },
                 ..base()
             },
         ];
@@ -1063,11 +1131,27 @@ mod tests {
                 ..b
             },
             IndexContract {
-                rerank: RerankSpec { mult: 4, floor: 64 },
+                rerank: RerankSpec {
+                    mult: 4,
+                    floor: 64,
+                    stop: false,
+                },
                 ..b
             },
             IndexContract {
-                rerank: RerankSpec { mult: 8, floor: 32 },
+                rerank: RerankSpec {
+                    mult: 8,
+                    floor: 32,
+                    stop: false,
+                },
+                ..b
+            },
+            IndexContract {
+                rerank: RerankSpec {
+                    mult: 8,
+                    floor: 64,
+                    stop: true,
+                },
                 ..b
             },
         ];
@@ -1111,8 +1195,9 @@ mod tests {
             1..=L_SEARCH_MAX,
             1..=u32::MAX,
             1..=u32::MAX,
+            any::<bool>(),
         )
-            .prop_map(|(code, l_build, l, mult, floor)| IndexContract {
+            .prop_map(|(code, l_build, l, mult, floor, stop)| IndexContract {
                 space: Space::Cosine,
                 graph: GraphSpec {
                     kind: GraphKind::Vamana,
@@ -1122,7 +1207,7 @@ mod tests {
                 },
                 code: DISK_CODES[code],
                 search: SearchSpec { l },
-                rerank: RerankSpec { mult, floor },
+                rerank: RerankSpec { mult, floor, stop },
             })
     }
 

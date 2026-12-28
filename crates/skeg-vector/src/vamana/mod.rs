@@ -434,23 +434,24 @@ fn adaptive_rr() -> Option<f32> {
     })
 }
 
-/// Adaptive re-rank for the 2-/4-bit `TurboQuant` tiers, as the number of
-/// standard deviations of the estimates' error to allow for: the disk reads
-/// stop at the first candidate that cannot reach the current k-th exact cosine
-/// even so. The error is measured on the rows the query itself has read, so
-/// nothing is calibrated or stored. At 4, replayed on seven embedding sets, it
-/// lost at most 0.0004 of recall@10 and read 18 to 80 rows of 80, fewest where
-/// the codes are most precise.
-/// Off by default (`SKEG_TQ24_ADAPTIVE_RR=1`): with the rows in the page cache
-/// a read costs too little for the saving to show.
-fn adaptive_rr_tq24() -> Option<f32> {
-    static M: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+/// How far the re-rank stop of tq2 and tq4 goes: the exact reads end at the
+/// first candidate that cannot reach the current k-th exact cosine even this
+/// many standard deviations of the estimates' error above its own estimate.
+/// The error is measured on the rows the query itself has read, so nothing is
+/// calibrated or stored. Replayed on seven embedding sets, 4 lost at most
+/// 0.0004 of recall@10 and read 18 to 80 rows of 80, fewest where the codes
+/// are most precise.
+const STOP_SPREADS: f32 = 4.0;
+
+/// The re-rank stop on every tq2 and tq4 index, whatever its contract says
+/// (`SKEG_TQ24_ADAPTIVE_RR=1`), for a benchmark.
+fn adaptive_rr_tq24() -> bool {
+    static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *M.get_or_init(|| {
         matches!(
             std::env::var("SKEG_TQ24_ADAPTIVE_RR").ok().as_deref(),
             Some("on" | "1" | "true")
         )
-        .then_some(4.0)
     })
 }
 
@@ -1149,7 +1150,11 @@ pub(crate) const DEFAULT_L_BUILD: usize = 48;
 
 /// The rerank budget of a disk index whose contract names no other: `k * 8`
 /// f32 reads, never fewer than 64.
-pub(crate) const DEFAULT_RERANK: RerankSpec = RerankSpec { mult: 8, floor: 64 };
+pub(crate) const DEFAULT_RERANK: RerankSpec = RerankSpec {
+    mult: 8,
+    floor: 64,
+    stop: false,
+};
 
 /// A positive integer from the environment variable `name`, read once.
 fn env_override(cell: &'static std::sync::OnceLock<Option<usize>>, name: &str) -> Option<usize> {

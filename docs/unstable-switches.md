@@ -57,7 +57,7 @@ codes an index writes.
 |---|---|
 | `SKEG_TQ1_ANISO=1`, `SKEG_TQ1_SHIFT=1` | per-coordinate scale (and shift) of 1-bit codes, calibrated on a sample at encode and stored with the codes |
 | `SKEG_TQ1_CENTER=1` | subtracts the corpus mean before 1-bit encoding, stored with the codes |
-| `SKEG_TQ1_ADAPTIVE_RR=1`, `SKEG_TQ24_ADAPTIVE_RR=1`, `SKEG_ADAPTIVE_MARGIN=<x>` | skips re-rank reads a bound says cannot enter the top `k`. On tq2 and tq4 the bound follows the error of the codes on the rows each query reads; the margin sets the tq1 bound only. Counted in `skeg_rerank_adaptive_skips_total` and `EXPLAIN` |
+| `SKEG_TQ1_ADAPTIVE_RR=1`, `SKEG_TQ24_ADAPTIVE_RR=1`, `SKEG_ADAPTIVE_MARGIN=<x>` | skips re-rank reads a bound says cannot enter the top `k`. The tq2 and tq4 switch turns on [`rerank.stop`](configuration.md#index-defaults-and-templates) for every index; the margin sets the tq1 bound only. Counted in `skeg_rerank_adaptive_skips_total` and `EXPLAIN` |
 | `SKEG_TQ1_NO_RERANK=1` | ranks `tq1` candidates by the proxy alone, with no f32 re-rank |
 
 `SKEG_TQ1_NAV_F32` and `SKEG_TQ1_QUIVER`, two measurements of `tq1`

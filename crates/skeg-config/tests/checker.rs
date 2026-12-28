@@ -158,6 +158,7 @@ fn template_limits_versions_and_parameters_are_checked() {
         "version: 1\nindex_defaults: {cache: {size_mib: 17592186044416}}",
         "version: 1\nindex_defaults: {search: {l: 8193}}",
         "version: 1\nindex_defaults: {rerank: {floor: 0}}",
+        "version: 1\nindex_defaults: {rerank: {stop: 1}}",
         "version: 1\nindex_defaults: {space: {type: euclidean}}",
         "version: 1\nserver: {shards: {count: 2, placement: {type: semantic}}}",
     ] {

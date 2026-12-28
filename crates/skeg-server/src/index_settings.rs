@@ -158,6 +158,9 @@ fn base(path: &str, t: &Value) -> Result<IndexBase, String> {
         rerank: RerankSpec {
             mult: uint(&format!("{path}.rerank.mult"), &t["rerank"]["mult"])?,
             floor: uint(&format!("{path}.rerank.floor"), &t["rerank"]["floor"])?,
+            stop: t["rerank"]["stop"]
+                .as_bool()
+                .ok_or_else(|| format!("{path}.rerank.stop: expected true or false"))?,
         },
     })
 }
@@ -196,17 +199,19 @@ mod tests {
     #[test]
     fn a_template_starts_from_the_defaults_and_overrides_them() {
         let s = checked(
-            r#"{"code":{"type":"tq4"},"rerank":{"mult":3}}"#,
-            r#"{"small":{"code":{"type":"int8"},"search":{"l":33}}}"#,
+            r#"{"code":{"type":"tq4"},"rerank":{"mult":3,"stop":true}}"#,
+            r#"{"small":{"code":{"type":"int8"},"search":{"l":33}},"whole":{"rerank":{"stop":false}}}"#,
         )
         .unwrap();
         let d = s.base(None).unwrap();
         assert_eq!(
-            (d.code, d.rerank.mult),
-            (QuantKind::TurboQuant { bits: 4 }, 3)
+            (d.code, d.rerank.mult, d.rerank.stop),
+            (QuantKind::TurboQuant { bits: 4 }, 3, true)
         );
         let t = s.base(Some("small")).unwrap();
         assert_eq!((t.code, t.l, t.rerank.mult), (QuantKind::Int8, 33, 3));
+        assert!(t.rerank.stop);
+        assert!(!s.base(Some("whole")).unwrap().rerank.stop);
         let err = s.base(Some("large")).unwrap_err();
         assert!(err.contains("large") && err.contains("small"), "{err}");
     }
