@@ -312,6 +312,38 @@ pub fn validate_value(path: &str, value: &Value, kind: Kind) -> Result<(), Strin
     }
 }
 
+const MIB: u64 = 1 << 20;
+
+/// The memory settings whose name says no unit take MiB: each becomes its
+/// `_bytes` setting, and giving both is refused.
+pub fn sizes_to_bytes(root: &mut Value) -> Result<(), String> {
+    let Some(memory) = root.get_mut("memory").and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    for name in ["limit", "reserve", "ingress_budget", "query_cache"] {
+        let Some(mib) = memory.remove(name) else {
+            continue;
+        };
+        let path = format!("memory.{name}");
+        let in_bytes = format!("{name}_bytes");
+        let setting = SETTINGS
+            .iter()
+            .find(|s| s.path == format!("memory.{in_bytes}"))
+            .expect("every size has its setting in bytes");
+        let Uint(lo, hi) = setting.kind else {
+            unreachable!("sizes in bytes are integers")
+        };
+        validate_value(&path, &mib, Uint(lo.div_ceil(MIB), hi / MIB))
+            .map_err(|e| format!("{e}, in MiB"))?;
+        if memory.contains_key(&in_bytes) {
+            return Err(format!("{path}: give it or memory.{in_bytes}, not both"));
+        }
+        let bytes = mib.as_u64().expect("validated") * MIB;
+        memory.insert(in_bytes, bytes.into());
+    }
+    Ok(())
+}
+
 pub fn validate_process(value: &Value) -> Result<Map<String, Value>, String> {
     fn walk(v: &Value, path: &str, out: &mut Map<String, Value>) -> Result<(), String> {
         if let Some(setting) = SETTINGS.iter().find(|s| s.path == path) {

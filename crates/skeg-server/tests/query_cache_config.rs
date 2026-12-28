@@ -95,6 +95,8 @@ fn each_layer_gives_the_process_total() {
     std::fs::write(&file, "version: 1\nmemory:\n  query_cache_bytes: 11\n").unwrap();
     let config = ["--config", file.to_str().unwrap()];
     assert_eq!(resolved(&config, &[]).0, 11);
+    std::fs::write(&file, "version: 1\nmemory:\n  query_cache: 256\n").unwrap();
+    assert_eq!(resolved(&config, &[]).0, 256 << 20);
     assert_eq!(
         resolved(&config, &[("SKEG_QUERY_CACHE_BYTES", "13")]).0,
         13,

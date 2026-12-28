@@ -14,14 +14,13 @@ use serde_json::{Value, json};
 pub fn check(text: &str, format: Format) -> Result<Value, String> {
     let doc = document::decode(text, format)?;
     let validate = || {
-        let root = doc
-            .value
-            .as_object()
-            .ok_or("configuration must be a table")?;
+        let mut value = doc.value.clone();
+        schema::sizes_to_bytes(&mut value)?;
+        let root = value.as_object().ok_or("configuration must be a table")?;
         if root.get("version").and_then(Value::as_u64) != Some(1) {
             return Err("version: required integer 1".into());
         }
-        let process = schema::validate_process(&doc.value)?;
+        let process = schema::validate_process(&value)?;
         let defaults = schema::index_settings(root.get("index_defaults"), None, "index_defaults")?;
         let templates = schema::templates(root.get("templates"), &defaults)?;
         let mut ls = ListenerLayers::default();
@@ -34,26 +33,21 @@ pub fn check(text: &str, format: Format) -> Result<Value, String> {
                 ..Layers::default()
             }
         }
-        if let Some(protocol) = doc
-            .value
-            .pointer("/server/protocol")
-            .and_then(Value::as_str)
-        {
+        if let Some(protocol) = value.pointer("/server/protocol").and_then(Value::as_str) {
             ls.protocol = candidate(if protocol == "native" {
                 Protocol::Native
             } else {
                 Protocol::Resp3
             });
         }
-        if let Some(address) = doc.value.pointer("/server/addr").and_then(Value::as_str) {
+        if let Some(address) = value.pointer("/server/addr").and_then(Value::as_str) {
             ls.address = candidate(
                 address
                     .parse()
                     .map_err(|_| "server.addr: invalid socket address")?,
             );
         }
-        if let Some(port) = doc
-            .value
+        if let Some(port) = value
             .pointer("/observability/metrics_port")
             .and_then(Value::as_u64)
         {
@@ -74,7 +68,7 @@ pub fn check(text: &str, format: Format) -> Result<Value, String> {
             let pointer = format!("/{}", key.replace('.', "/"));
             sources.insert(
                 key.clone(),
-                if doc.value.pointer(&pointer).is_some() {
+                if value.pointer(&pointer).is_some() {
                     "file"
                 } else {
                     "design-default"

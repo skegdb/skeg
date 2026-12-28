@@ -229,7 +229,7 @@ templates:
 that already exists. It takes every setting of the template, not `rerank`
 alone.
 
-`memory.query_cache_bytes` is one budget for the whole server, 64 MiB by
+`memory.query_cache` is one budget for the whole server, 64 MiB by
 default. It holds vectors read for the final candidates, first come, first
 served: once it is full, rows read later are not kept, and an index opened
 after that may get no cache. Results do not change. With many indexes on
@@ -241,8 +241,13 @@ from the file each time and use more CPU:
 ```yaml
 version: 1
 memory:
-  query_cache_bytes: 268435456   # 256 MiB; 0 for no cache
+  query_cache: 256   # MiB; 0 for no cache
 ```
+
+In the file, `memory.limit`, `memory.reserve`, `memory.ingress_budget` and
+`memory.query_cache` are whole numbers of MiB. The same names ending in
+`_bytes` take bytes; give one or the other. Flags and environment variables
+take bytes.
 
 | key | flag | 0.8 environment name | described in, or what it sets, range, default |
 |---|---|---|---|
