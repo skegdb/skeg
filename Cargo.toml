@@ -85,6 +85,7 @@ bytemuck = { version = "1", features = ["derive"] }
 # on a decay timer, so streaming-insert consolidation churn does not stay
 # pinned in RSS the way it does with the system allocator.
 tikv-jemallocator = "0.6"
+tikv-jemalloc-sys = "0.6"
 
 # Random
 rand = "0.9"

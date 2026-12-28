@@ -83,6 +83,10 @@ tracing-otlp = [
     "dep:tracing-opentelemetry",
 ]
 
+# `purge_freed_pages` in main.rs.
+[target.'cfg(target_os = "macos")'.dependencies]
+tikv-jemalloc-sys = { workspace = true }
+
 [dev-dependencies]
 tokio = { workspace = true }
 # The offline inspection's digest and report (`shard/inspect.rs`).

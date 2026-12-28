@@ -13,6 +13,10 @@ repository.
 - Building from source needs Rust 1.101. ([@lupodevelop](https://github.com/lupodevelop))
 - Release binaries no longer contain paths of the machine that built them. ([@lupodevelop](https://github.com/lupodevelop))
 
+### Fixed
+- On macOS the server gives memory back after a consolidate or a dropped index
+  instead of keeping it. ([@lupodevelop](https://github.com/lupodevelop))
+
 ## [0.8.2] - 2026-12-28
 
 ### Upgrade notes

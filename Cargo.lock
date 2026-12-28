@@ -1698,6 +1698,7 @@ dependencies = [
  "socket2 0.5.10",
  "tempfile",
  "thiserror",
+ "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "tokio",
  "tracing",
