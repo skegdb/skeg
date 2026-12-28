@@ -235,6 +235,14 @@ served: once it is full, rows read later are not kept, and an index opened
 after that may get no cache. Results do not change. With many indexes on
 slow disks, raise it if `skeg_query_cache_skipped_rows` or
 `skeg_query_cache_skipped_tables` keeps growing; the extra cache is extra RAM.
+`0` turns it off and gives the RAM back; searches then read those vectors
+from the file each time and use more CPU:
+
+```yaml
+version: 1
+memory:
+  query_cache_bytes: 268435456   # 256 MiB; 0 for no cache
+```
 
 | key | flag | 0.8 environment name | described in, or what it sets, range, default |
 |---|---|---|---|
