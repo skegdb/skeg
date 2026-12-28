@@ -151,40 +151,6 @@ pub(in crate::shard) async fn on_stats(cx: WorkerCx<'_>) -> ShardResp {
     let WorkerCx { vlog, vindexes, .. } = cx;
 
     let (bytes, evictions, n_keys, budget) = vlog.cache_stats();
-    // Refresh telemetry gauges from live vlog + vindex state.
-    // Gauges use `store` semantics, so polling them via STATS
-    // does not double-count.
-    use skeg_telemetry::Gauge;
-    skeg_telemetry::set_gauge(Gauge::VlogLiveBytes, bytes);
-    skeg_telemetry::set_gauge(Gauge::VlogSegmentsLive, vlog.segment_count() as u64);
-    skeg_telemetry::set_gauge(Gauge::VlogTotalBytes, vlog.disk_bytes_total());
-    // Off each index's mirror, never through its lock: a search walk holds
-    // that lock for its whole duration, and a STATS scrape that waited on
-    // it here would park every request on the shard's runtime.
-    let report = {
-        let v = vindexes.read();
-        crate::shard::memory_report::aggregate(v.values().map(|entry| {
-            let snap = entry.snapshot();
-            crate::shard::memory_report::VindexMemoryReport {
-                legacy_resident_bytes: snap.resident_bytes,
-                bytes_ram: snap.bytes_ram,
-                bytes_mapped: snap.bytes_mapped,
-                query_cache_bytes: snap.query_cache_bytes,
-                query_cache_budget: snap.query_cache_budget,
-                vectors: snap.vectors,
-            }
-        }))
-    };
-    skeg_telemetry::set_gauge(Gauge::VindexVectors, report.vectors as u64);
-    skeg_telemetry::set_gauge(Gauge::VindexSizeBytes, report.legacy_resident_bytes as u64);
-    skeg_telemetry::set_gauge(Gauge::VindexHeapBytes, report.bytes_ram);
-    skeg_telemetry::set_gauge(Gauge::VindexMappedBytes, report.bytes_mapped);
-    skeg_telemetry::set_gauge(Gauge::VindexQueryCacheBytes, report.query_cache_bytes);
-    let caches = skeg_vector::process_query_cache().stats();
-    skeg_telemetry::set_gauge(Gauge::VindexQueryCacheBudgetBytes, caches.limit);
-    skeg_telemetry::set_gauge(Gauge::QueryCacheUsedBytes, caches.used);
-    skeg_telemetry::set_gauge(Gauge::QueryCacheSkippedTables, caches.skipped_tables);
-    skeg_telemetry::set_gauge(Gauge::QueryCacheSkippedRows, caches.skipped_rows);
-    skeg_telemetry::set_gauge(Gauge::QueryCacheOverwrites, caches.overwrites);
+    super::gauges::publish(vlog, vindexes);
     ShardResp::Stats(bytes, evictions, n_keys, budget)
 }

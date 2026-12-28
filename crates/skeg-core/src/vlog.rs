@@ -4237,6 +4237,15 @@ impl VLog {
         self.inner.read_segments.borrow().len()
     }
 
+    /// Bytes of the records the index points at, padding included: what is
+    /// left of [`disk_bytes_total`](Self::disk_bytes_total) without the
+    /// overwritten and deleted ones.
+    #[must_use]
+    pub fn live_bytes(&self) -> u64 {
+        let segs = self.inner.read_segments.borrow();
+        segs.iter().map(|s| s.live.get()).sum()
+    }
+
     /// Approximate total bytes the vlog owns on disk, including dead
     /// records pending compaction. Sealed segments are sized at their
     /// rotation cap (`max_seg_size`); the trailing active segment uses

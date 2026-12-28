@@ -26,6 +26,7 @@
 //! `process` remains the exhaustive dispatcher; handlers own the behavior for
 //! their request family and expose no surface outside the shard module.
 
+mod gauges;
 pub(super) mod kv;
 pub(super) mod tenant;
 pub(super) mod vector;
@@ -569,6 +570,22 @@ pub(super) fn run_shard(
                 // barriers below are allowed to run.
                 let (background_stop, background_stop_rx) = tokio::sync::watch::channel(false);
                 let mut background = tokio::task::JoinSet::new();
+
+                // A conversion's destination is not served, so nobody scrapes
+                // it.
+                if !converting {
+                    let (vlog, vindexes) = (vlog.clone(), vindexes.clone());
+                    let mut stop = background_stop_rx.clone();
+                    background.spawn_local(async move {
+                        loop {
+                            gauges::publish(&vlog, &vindexes);
+                            tokio::select! {
+                                () = tokio::time::sleep(gauges::INTERVAL) => {}
+                                _ = stop.changed() => break,
+                            }
+                        }
+                    });
+                }
 
                 // Background compaction and snapshots only earn their keep when
                 // the shard accepts writes; a serve-mode shard skips both.
