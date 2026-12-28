@@ -174,12 +174,11 @@ but this server refuses a file that sets them, naming the key.
 ## Index defaults and templates
 
 `index_defaults` sets what a `SKEG.VINDEX.CREATE` starts from: `space`,
-`code`, `graph` (`degree`, `l_build`, `space`), `search` (`l`) and `rerank` (`mult`,
-`floor`, `stop`). Each entry of `templates` starts from `index_defaults` and changes
+`code`, `graph` (`degree`, `l_build`, `space`), `search` (`l`), `rerank` (`mult`,
+`floor`, `stop`) and `cache` (`size`). Each entry of `templates` starts from `index_defaults` and changes
 what it names; a create picks one with `TEMPLATE <name>`. Keywords of the
 create replace both. An index keeps what it was created with: changing the
-file later does not change indexes that already exist. This build refuses a
-`cache` setting.
+file later does not change indexes that already exist.
 
 `space` is `cosine`, `dot` or `l2`. `graph.space` is the space the graph is
 built in; without it the graph follows the index's metric. It goes with the
@@ -242,6 +241,22 @@ from the file each time and use more CPU:
 version: 1
 memory:
   query_cache: 256   # MiB; 0 for no cache
+```
+
+`cache.size`, in `index_defaults` or a template, is the most one index may
+use of that budget, in MiB over all its shards. `0` gives the index no cache.
+Without it, an index uses what the others leave. It sets nothing aside: if the
+other indexes have filled the budget, this one still gets less.
+
+```yaml
+version: 1
+memory:
+  query_cache: 256
+templates:
+  main:
+    cache: { size: 192 }
+  archive:
+    cache: { size: 0 }
 ```
 
 In the file, `memory.limit`, `memory.reserve`, `memory.ingress_budget` and

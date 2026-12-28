@@ -168,3 +168,94 @@ fn a_base_swap_returns_the_old_segments_after_their_last_reader() {
         "a dropped index left credit behind"
     );
 }
+
+/// An index with a cache size of its own keeps to it through everything that
+/// installs a segment, gives it all back when it goes to none, and changes no
+/// answer.
+#[test]
+fn an_index_keeps_to_its_own_cache_size() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut idx = index(tmp.path(), None);
+    let whole = QueryCacheGovernor::new(u64::MAX);
+    // Too small for the rows below, so that it fills.
+    let part = QueryCacheGovernor::part_of(&whole, 24 << 10);
+    idx.cache_mib = Some(1);
+    idx.cache_budget = Arc::clone(&part);
+    let all_in_part = |idx: &DiskVamanaIndex, after: &str| {
+        for seg in std::iter::once(&idx.base).chain(&idx.runs) {
+            if let Some(cache) = &seg.row_cache {
+                let cache = cache.lock().unwrap();
+                assert!(Arc::ptr_eq(&cache.governor, &part), "{after}");
+            }
+        }
+        let held = part.stats();
+        assert!(held.used <= held.limit, "{after}: {held:?}");
+        assert_eq!(held.used, whole.stats().used, "{after}");
+    };
+    idx.consolidate().unwrap().expect_clean();
+    all_in_part(&idx, "consolidate");
+    assert!(idx.base.row_cache.is_some());
+    let cached = answers(&idx);
+    assert_eq!(answers(&idx), cached);
+    for turn in 0..3u64 {
+        for id in 0..150 {
+            let id = 2000 + turn * 150 + id;
+            idx.insert(id, &vector(id)).unwrap();
+        }
+        // Once here and otherwise off this thread, as the server does.
+        if turn == 0 {
+            idx.flush().unwrap();
+        } else {
+            let job = idx.flush_begin().unwrap().expect("rows to flush");
+            idx.flush_finish(job.build(tmp.path()).unwrap())
+                .unwrap()
+                .expect_clean();
+        }
+        answers(&idx);
+        all_in_part(&idx, "flush");
+    }
+    assert_eq!(idx.runs.len(), 3);
+    let job = idx.merge_runs_begin().unwrap().expect("three runs merge");
+    idx.merge_runs_finish(job.build(tmp.path()).unwrap())
+        .unwrap()
+        .expect_clean();
+    answers(&idx);
+    all_in_part(&idx, "merge");
+    assert!(part.stats().used > 0 && part.stats().skipped_rows > 0);
+    let cached = answers(&idx);
+    let mut none = idx.contract();
+    none.cache_mib = Some(0);
+    idx.apply_contract(&none).unwrap();
+    assert_eq!((part.stats().used, whole.stats().used), (0, 0));
+    assert!(idx.base.row_cache.is_none() && idx.runs.iter().all(|r| r.row_cache.is_none()));
+    assert_eq!(answers(&idx), cached, "the cache changed an answer");
+    idx.consolidate().unwrap().expect_clean();
+    assert!(idx.base.row_cache.is_none(), "none stays none");
+    assert_eq!(idx.contract().cache_mib, Some(0));
+}
+
+/// The part one shard gets, and that a reopened index takes its size again.
+#[test]
+fn an_index_size_is_divided_among_the_shards_and_survives_a_reopen() {
+    let g = QueryCacheGovernor::new(1 << 30);
+    assert_eq!(
+        QueryCacheGovernor::index_part(&g, 16).stats().limit,
+        16 << 20
+    );
+    g.set_shards(8);
+    assert_eq!(
+        QueryCacheGovernor::index_part(&g, 16).stats().limit,
+        2 << 20
+    );
+    let tmp = tempfile::TempDir::new().unwrap();
+    let idx = index(tmp.path(), None);
+    let mut contract = idx.contract();
+    drop(idx);
+    contract.cache_mib = Some(0);
+    let open = |c: &_| {
+        DiskVamanaIndex::open_with_contract(tmp.path(), c, Default::default(), false).unwrap()
+    };
+    assert!(open(&contract).base.row_cache.is_none());
+    contract.cache_mib = None;
+    assert!(open(&contract).base.row_cache.is_some());
+}

@@ -3183,6 +3183,15 @@ impl VindexInfoRow {
             .filter(|_| self.backend == 1)
             .map(|c| c.rerank)
     }
+
+    /// The size of a disk index's own row cache, in MiB; `None` for one that
+    /// shares the server's.
+    #[must_use]
+    pub fn cache_mib(&self) -> Option<u32> {
+        self.contract
+            .filter(|_| self.backend == 1)
+            .and_then(|c| c.cache_mib)
+    }
 }
 
 /// The parts of an index's `bytes_ram`.
@@ -7330,6 +7339,7 @@ impl ShardSet {
         let layout = crate::layout_manifest::LayoutManifest::open_or_migrate(base_dir, mode)?;
         let owner_prefixed_keys = layout.owner_prefixed_keys();
         let n_shards = layout.shard_count().get();
+        skeg_vector::process_query_cache().set_shards(n_shards);
         #[cfg(test)]
         open_probe(base_dir);
         let mut senders = Vec::with_capacity(n_shards);

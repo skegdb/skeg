@@ -100,6 +100,9 @@ pub struct IndexContract {
     pub code: QuantKind,
     pub search: SearchSpec,
     pub rerank: RerankSpec,
+    /// The most the row cache of this index takes over all its shards, in
+    /// MiB, within the server's; without it, whatever the server's has left.
+    pub cache_mib: Option<u32>,
 }
 
 /// What an ALTER from one contract to another has to do.
@@ -181,6 +184,8 @@ const RERANK_MULT: u8 = 1;
 const RERANK_FLOOR: u8 = 2;
 /// Written, as 1, only by an index that has it on.
 const RERANK_STOP: u8 = 3;
+/// Written only by an index that has a size of its own.
+const RERANK_CACHE_MIB: u8 = 4;
 
 /// The parameter ids a role accepts. Ids are small, so a decoded set is an
 /// array indexed by id.
@@ -188,7 +193,7 @@ const fn param_ids(role: u8) -> &'static [u8] {
     match role {
         ROLE_GRAPH => &[GRAPH_DEGREE, GRAPH_L_BUILD],
         ROLE_SEARCH => &[SEARCH_L],
-        ROLE_RERANK => &[RERANK_MULT, RERANK_FLOOR, RERANK_STOP],
+        ROLE_RERANK => &[RERANK_MULT, RERANK_FLOOR, RERANK_STOP, RERANK_CACHE_MIB],
         _ => &[],
     }
 }
@@ -272,6 +277,7 @@ impl IndexContract {
             code,
             search: SearchSpec { l },
             rerank: crate::vamana::DEFAULT_RERANK,
+            cache_mib: None,
         }
     }
 
@@ -282,11 +288,14 @@ impl IndexContract {
             .code
             .to_wire()
             .ok_or(ContractError::NoCode(self.code))?;
-        let rerank = [
+        let mut rerank = vec![
             (RERANK_MULT, self.rerank.mult),
             (RERANK_FLOOR, self.rerank.floor),
-            (RERANK_STOP, 1),
         ];
+        if self.rerank.stop {
+            rerank.push((RERANK_STOP, 1));
+        }
+        rerank.extend(self.cache_mib.map(|mib| (RERANK_CACHE_MIB, mib)));
         let entries: [(u8, u8, u8, &[(u8, u32)]); 5] = [
             (ROLE_SPACE, space_code(self.space), 0, &[]),
             (
@@ -302,12 +311,7 @@ impl IndexContract {
             ),
             (ROLE_CODE, code, 0, &[]),
             (ROLE_SEARCH, FIXED_L, 0, &[(SEARCH_L, self.search.l)]),
-            (
-                ROLE_RERANK,
-                EXACT,
-                0,
-                &rerank[..2 + usize::from(self.rerank.stop)],
-            ),
+            (ROLE_RERANK, EXACT, 0, &rerank),
         ];
         let mut out = vec![0, 0];
         for (role, ty, space, params) in entries {
@@ -353,6 +357,7 @@ impl IndexContract {
         let mut code = None;
         let mut search = None;
         let mut rerank = None;
+        let mut cache_mib = None;
         let mut seen = [false; 256];
         let mut body = &covered[2..];
         while !body.is_empty() {
@@ -432,6 +437,9 @@ impl IndexContract {
                         floor: params.get(RERANK_FLOOR)?,
                         stop: params.get_flag(RERANK_STOP)?,
                     });
+                    if params.values[usize::from(RERANK_CACHE_MIB)].is_some() {
+                        cache_mib = Some(params.get(RERANK_CACHE_MIB)?);
+                    }
                 }
                 _ => unreachable!("roles checked above"),
             }
@@ -442,6 +450,7 @@ impl IndexContract {
             code: code.ok_or(ContractError::MissingRole(ROLE_CODE))?,
             search: search.ok_or(ContractError::MissingRole(ROLE_SEARCH))?,
             rerank: rerank.ok_or(ContractError::MissingRole(ROLE_RERANK))?,
+            cache_mib,
         };
         Ok((contract, total))
     }
@@ -747,6 +756,23 @@ mod tests {
             let mut record = bytes.clone();
             record.extend_from_slice(b"rest of the record");
             assert_eq!(IndexContract::decode(&record).unwrap(), (c, bytes.len()));
+        }
+    }
+
+    /// An index with no size of its own is written as one from before the
+    /// setting existed; zero is a size.
+    #[test]
+    fn the_cache_size_is_written_only_where_it_is_given() {
+        let without = base();
+        for mib in [0, 128, u32::MAX] {
+            let with = IndexContract {
+                cache_mib: Some(mib),
+                ..without
+            };
+            let bytes = with.encode().unwrap();
+            assert_eq!(bytes.len(), without.encode().unwrap().len() + 9);
+            assert_eq!(IndexContract::decode(&bytes).unwrap(), (with, bytes.len()));
+            assert_eq!(plan_alter(&without, &with), AlterPlan::ContractOnly);
         }
     }
 
@@ -1196,19 +1222,23 @@ mod tests {
             1..=u32::MAX,
             1..=u32::MAX,
             any::<bool>(),
+            any::<Option<u32>>(),
         )
-            .prop_map(|(code, l_build, l, mult, floor, stop)| IndexContract {
-                space: Space::Cosine,
-                graph: GraphSpec {
-                    kind: GraphKind::Vamana,
+            .prop_map(
+                |(code, l_build, l, mult, floor, stop, cache_mib)| IndexContract {
                     space: Space::Cosine,
-                    degree: 64,
-                    l_build,
+                    graph: GraphSpec {
+                        kind: GraphKind::Vamana,
+                        space: Space::Cosine,
+                        degree: 64,
+                        l_build,
+                    },
+                    code: DISK_CODES[code],
+                    search: SearchSpec { l },
+                    rerank: RerankSpec { mult, floor, stop },
+                    cache_mib,
                 },
-                code: DISK_CODES[code],
-                search: SearchSpec { l },
-                rerank: RerankSpec { mult, floor, stop },
-            })
+            )
     }
 
     proptest! {

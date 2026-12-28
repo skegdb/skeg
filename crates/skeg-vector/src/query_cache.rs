@@ -29,10 +29,15 @@ pub const DEFAULT_QUERY_CACHE_BYTES: u64 = 64 << 20;
 #[derive(Debug)]
 pub struct QueryCacheGovernor {
     limit: u64,
+    /// The budget this one is a part of: what is reserved here is reserved
+    /// there too.
+    parent: Option<Arc<QueryCacheGovernor>>,
     used: AtomicU64,
     skipped_tables: AtomicU64,
     skipped_rows: AtomicU64,
     overwrites: AtomicU64,
+    /// How many shards the size an index has for itself is divided among.
+    shards: AtomicU64,
 }
 
 /// Bytes reserved from a governor, returned when this is dropped.
@@ -46,9 +51,16 @@ pub struct Credit {
 
 impl Drop for Credit {
     fn drop(&mut self) {
+        let governor = match &self.governor.parent {
+            Some(parent) => {
+                self.governor.used.fetch_sub(self.bytes, Ordering::AcqRel);
+                parent
+            }
+            None => &self.governor,
+        };
         #[cfg(all(any(test, feature = "failpoints"), not(loom)))]
-        if let Some(mut log) = probe::logging(&self.governor) {
-            let before = self.governor.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        if let Some(mut log) = probe::logging(governor) {
+            let before = governor.used.fetch_sub(self.bytes, Ordering::AcqRel);
             log.push(probe::Event::Release {
                 credit: self.id,
                 bytes: self.bytes,
@@ -57,7 +69,7 @@ impl Drop for Credit {
             return;
         }
         // Only reserved bytes are ever returned, so this cannot underflow.
-        self.governor.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        governor.used.fetch_sub(self.bytes, Ordering::AcqRel);
     }
 }
 
@@ -74,12 +86,26 @@ pub struct QueryCacheStats {
 impl QueryCacheGovernor {
     #[must_use]
     pub fn new(limit: u64) -> Arc<Self> {
+        Self::within(limit, None)
+    }
+
+    /// A part of `parent` of at most `limit` bytes. Nothing is set aside for
+    /// it: the parent may refuse what this limit would allow.
+    #[must_use]
+    pub fn part_of(parent: &Arc<Self>, limit: u64) -> Arc<Self> {
+        debug_assert!(parent.parent.is_none(), "one level of parts");
+        Self::within(limit, Some(Arc::clone(parent)))
+    }
+
+    fn within(limit: u64, parent: Option<Arc<Self>>) -> Arc<Self> {
         Arc::new(Self {
             limit,
+            parent,
             used: AtomicU64::new(0),
             skipped_tables: AtomicU64::new(0),
             skipped_rows: AtomicU64::new(0),
             overwrites: AtomicU64::new(0),
+            shards: AtomicU64::new(1),
         })
     }
 
@@ -88,9 +114,24 @@ impl QueryCacheGovernor {
     /// reserved. An associated function, as `Arc::clone` is: the credit keeps
     /// the `Arc`, and Loom's `Arc` is not a method receiver.
     pub fn try_reserve(governor: &Arc<Self>, bytes: u64) -> Option<Credit> {
+        let Some(parent) = &governor.parent else {
+            return Self::reserve_from(governor, governor, bytes);
+        };
+        if !governor.take(bytes) {
+            return None;
+        }
+        let credit = Self::reserve_from(parent, governor, bytes);
+        if credit.is_none() {
+            governor.used.fetch_sub(bytes, Ordering::AcqRel);
+        }
+        credit
+    }
+
+    /// Reserve from `root`, which is part of nothing, for a credit of `holder`.
+    fn reserve_from(root: &Arc<Self>, holder: &Arc<Self>, bytes: u64) -> Option<Credit> {
         #[cfg(all(any(test, feature = "failpoints"), not(loom)))]
-        if let Some(mut log) = probe::logging(governor) {
-            let this = &**governor;
+        if let Some(mut log) = probe::logging(root) {
+            let this = &**root;
             let used = this.used.load(Ordering::Acquire);
             let next = used.checked_add(bytes).filter(|&n| n <= this.limit);
             let id = probe::next_id();
@@ -104,42 +145,66 @@ impl QueryCacheGovernor {
             // governor while it is armed.
             this.used.store(next?, Ordering::Release);
             return Some(Credit {
-                governor: Arc::clone(governor),
+                governor: Arc::clone(holder),
                 bytes,
                 id,
             });
         }
-        let this = &**governor;
-        let mut used = this.used.load(Ordering::Acquire);
+        root.take(bytes).then(|| Credit {
+            governor: Arc::clone(holder),
+            bytes,
+            #[cfg(all(any(test, feature = "failpoints"), not(loom)))]
+            id: probe::next_id(),
+        })
+    }
+
+    /// Count `bytes` more as used, if they fit.
+    fn take(&self, bytes: u64) -> bool {
+        let mut used = self.used.load(Ordering::Acquire);
         loop {
-            let next = used.checked_add(bytes).filter(|&n| n <= this.limit)?;
-            match this
+            let Some(next) = used.checked_add(bytes).filter(|&n| n <= self.limit) else {
+                return false;
+            };
+            match self
                 .used
                 .compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Acquire)
             {
-                Ok(_) => {
-                    return Some(Credit {
-                        governor: Arc::clone(governor),
-                        bytes,
-                        #[cfg(all(any(test, feature = "failpoints"), not(loom)))]
-                        id: probe::next_id(),
-                    });
-                }
+                Ok(_) => return true,
                 Err(now) => used = now,
             }
         }
     }
 
+    /// Say how many shards serve each index, before any is opened.
+    pub fn set_shards(&self, shards: usize) {
+        self.shards.store(shards.max(1) as u64, Ordering::Relaxed);
+    }
+
+    /// One shard's part of an index that has `mib` MiB for itself.
+    pub(crate) fn index_part(this: &Arc<Self>, mib: u32) -> Arc<Self> {
+        let shards = this.shards.load(Ordering::Relaxed);
+        Self::part_of(this, (u64::from(mib) << 20) / shards)
+    }
+
     pub(crate) fn skipped_table(&self) {
         self.skipped_tables.fetch_add(1, Ordering::Relaxed);
+        if let Some(parent) = &self.parent {
+            parent.skipped_table();
+        }
     }
 
     pub(crate) fn skipped_row(&self) {
         self.skipped_rows.fetch_add(1, Ordering::Relaxed);
+        if let Some(parent) = &self.parent {
+            parent.skipped_row();
+        }
     }
 
     pub(crate) fn overwrite(&self) {
         self.overwrites.fetch_add(1, Ordering::Relaxed);
+        if let Some(parent) = &self.parent {
+            parent.overwrite();
+        }
     }
 
     #[must_use]
@@ -285,6 +350,28 @@ pub mod probe {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_counts_in_the_whole_and_neither_passes_its_limit() {
+        let whole = QueryCacheGovernor::new(100);
+        let part = QueryCacheGovernor::part_of(&whole, 60);
+        let used = || (part.stats().used, whole.stats().used);
+        let a = QueryCacheGovernor::try_reserve(&part, 50).expect("fits both");
+        assert_eq!(used(), (50, 50));
+        assert!(QueryCacheGovernor::try_reserve(&part, 11).is_none());
+        assert_eq!(used(), (50, 50), "refused by the part");
+        let other = QueryCacheGovernor::try_reserve(&whole, 45).expect("fits");
+        assert!(QueryCacheGovernor::try_reserve(&part, 6).is_none());
+        assert_eq!(
+            used(),
+            (50, 95),
+            "refused by the whole, returned to the part"
+        );
+        drop(a);
+        assert_eq!(used(), (0, 45));
+        drop(other);
+        assert_eq!(used(), (0, 0));
+    }
 
     #[test]
     fn credit_fits_the_limit_exactly_and_returns_on_drop() {

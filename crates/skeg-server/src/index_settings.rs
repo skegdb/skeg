@@ -30,6 +30,8 @@ pub struct IndexBase {
     pub l_build: u32,
     pub l: u32,
     pub rerank: RerankSpec,
+    /// The size of the index's own row cache, in MiB.
+    pub cache_mib: Option<u32>,
 }
 
 impl IndexBase {
@@ -42,6 +44,7 @@ impl IndexBase {
         c.graph.degree = self.degree;
         c.graph.l_build = self.l_build;
         c.rerank = self.rerank;
+        c.cache_mib = self.cache_mib;
         c
     }
 }
@@ -126,10 +129,6 @@ fn uint(path: &str, value: &Value) -> Result<u32, String> {
 }
 
 fn base(path: &str, t: &Value) -> Result<IndexBase, String> {
-    let builtin = skeg_config::schema::index_settings(None, None, path)?;
-    if t["cache"] != builtin["cache"] {
-        return Err(format!("{path}.cache is not applied by this build"));
-    }
     let space = Space::from_name(type_name(&format!("{path}.space"), &t["space"])?)
         .ok_or_else(|| format!("{path}.space: not served by this build"))?;
     let graph = GraphKind::from_name(type_name(&format!("{path}.graph"), &t["graph"])?)
@@ -161,6 +160,10 @@ fn base(path: &str, t: &Value) -> Result<IndexBase, String> {
             stop: t["rerank"]["stop"]
                 .as_bool()
                 .ok_or_else(|| format!("{path}.rerank.stop: expected true or false"))?,
+        },
+        cache_mib: match &t["cache"]["size"] {
+            Value::Null => None,
+            size => Some(uint(&format!("{path}.cache.size"), size)?),
         },
     })
 }
@@ -249,10 +252,19 @@ mod tests {
     }
 
     #[test]
-    fn a_cache_setting_is_refused_where_it_is_given() {
-        let err = checked(r#"{}"#, r#"{"big":{"cache":{"size_mib":64}}}"#).unwrap_err();
-        assert!(err.contains("templates.big.cache"), "{err}");
-        let err = checked(r#"{"cache":{"size_mib":64}}"#, r#"{}"#).unwrap_err();
-        assert!(err.contains("index_defaults.cache"), "{err}");
+    fn an_index_has_a_cache_of_its_own_only_where_a_size_is_given() {
+        let size = |defaults, template| {
+            let s = checked(defaults, &format!(r#"{{"t":{template}}}"#)).unwrap();
+            let of = |name| s.base(name).unwrap().contract().cache_mib;
+            (of(None), of(Some("t")))
+        };
+        assert_eq!(size("{}", "{}"), (None, None));
+        assert_eq!(size("{}", r#"{"cache":{"size":0}}"#), (None, Some(0)));
+        let defaults = r#"{"cache":{"size":64}}"#;
+        assert_eq!(size(defaults, "{}"), (Some(64), Some(64)));
+        assert_eq!(
+            size(defaults, r#"{"cache":{"size":8}}"#),
+            (Some(64), Some(8))
+        );
     }
 }

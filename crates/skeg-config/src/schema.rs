@@ -474,7 +474,7 @@ const COMPONENTS: &[(&str, &str, &str)] = &[
     (
         "cache",
         "direct_mapped",
-        r#"{"type":"direct_mapped@1","size_mib":8}"#,
+        r#"{"type":"direct_mapped@1","size":null}"#,
     ),
 ];
 
@@ -521,7 +521,7 @@ fn component(path: &str, kind: &str, input: &Value, lower: &Value) -> Result<Val
             ("graph", "l_build") | ("search", "l") => Uint(1, 8192),
             ("rerank", "mult" | "floor") => Uint(1, u64::from(u32::MAX)),
             ("rerank", "stop") => Bool,
-            ("cache", "size_mib") => Uint(0, u64::MAX / (1024 * 1024)),
+            ("cache", "size") => Uint(0, u64::from(u32::MAX)),
             _ => return Err(format!("{path}.{param}: unknown parameter for {name}")),
         };
         validate_value(&format!("{path}.{param}"), value, rule)?;

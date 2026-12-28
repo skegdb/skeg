@@ -136,6 +136,7 @@ impl DiskVamanaIndex {
                 l: self.l_search as u32,
             },
             rerank: self.rerank,
+            cache_mib: self.cache_mib,
         }
     }
 

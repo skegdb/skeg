@@ -3685,6 +3685,11 @@ pub struct DiskVamanaIndex {
     l_build: usize,
     /// The f32 rerank budget of a search, from its contract.
     rerank: RerankSpec,
+    /// The size its row caches have for themselves, from its contract.
+    cache_mib: Option<u32>,
+    /// What its row caches reserve from: the process budget, or the part of
+    /// it that `cache_mib` gives.
+    cache_budget: Arc<QueryCacheGovernor>,
     /// The immutable base segment. Future LSM runs join it as more segments.
     base: Segment,
     /// Semantic entry cache of the base: query sketch -> the base rows where
@@ -4459,6 +4464,8 @@ impl DiskVamanaIndex {
             graph_space,
             l_build: DEFAULT_L_BUILD,
             rerank: DEFAULT_RERANK,
+            cache_mib: None,
+            cache_budget: Arc::clone(crate::query_cache::process_query_cache()),
             base,
             entry_cache: new_entry_cache(),
             base_epoch: 0,
@@ -4836,7 +4843,30 @@ impl DiskVamanaIndex {
         self.l_search = contract.search.l as usize;
         self.l_build = contract.graph.l_build as usize;
         self.rerank = contract.rerank;
+        if self.cache_mib != contract.cache_mib {
+            self.cache_mib = contract.cache_mib;
+            let process = crate::query_cache::process_query_cache();
+            self.cache_budget = match self.cache_mib {
+                Some(mib) => QueryCacheGovernor::index_part(process, mib),
+                None => Arc::clone(process),
+            };
+            let (dim, budget) = (self.dim, &self.cache_budget);
+            for seg in std::iter::once(&mut self.base).chain(self.runs.iter_mut()) {
+                // The old table goes first, so its bytes can pay for the new.
+                seg.row_cache = None;
+                seg.row_cache = new_row_cache(dim, seg.ids.len(), budget);
+            }
+        }
         Ok(())
+    }
+
+    /// Move the cache of a segment about to be served, opened on the process
+    /// budget, to the part this index has.
+    fn take_into_cache(&self, seg: &mut Segment) {
+        if self.cache_mib.is_some() {
+            seg.row_cache = None;
+            seg.row_cache = new_row_cache(self.dim, seg.ids.len(), &self.cache_budget);
+        }
     }
 
     /// The list length a search walks the base segment with: the request's

@@ -137,15 +137,15 @@ fn bounds_depth_entries_and_alias_expansion() {
 
 #[test]
 fn template_merge_is_type_aware() {
-    let v = check("version: 1\nindex_defaults: {code: {type: tq4}, cache: {size_mib: 16}}\ntemplates: {small: {code: {type: int8}, cache: {size_mib: 0}}}", Format::Yaml).unwrap();
+    let v = check("version: 1\nindex_defaults: {code: {type: tq4}, cache: {size: 16}}\ntemplates: {small: {code: {type: int8}, cache: {size: 0}}}", Format::Yaml).unwrap();
     assert_eq!(v["templates"]["small"]["code"]["type"], "int8@1");
-    assert_eq!(v["templates"]["small"]["cache"]["size_mib"], 0);
+    assert_eq!(v["templates"]["small"]["cache"]["size"], 0);
 }
 
 #[test]
 fn aliases_are_bounded_but_small_anchors_work() {
-    let v=check("version: 1\nindex_defaults: {cache: &cache {size_mib: 16}}\ntemplates: {same: {cache: *cache}}",Format::Yaml).unwrap();
-    assert_eq!(v["templates"]["same"]["cache"]["size_mib"], 16);
+    let v=check("version: 1\nindex_defaults: {cache: &cache {size: 16}}\ntemplates: {same: {cache: *cache}}",Format::Yaml).unwrap();
+    assert_eq!(v["templates"]["same"]["cache"]["size"], 16);
     assert!(check("version: 1\nserver: {workers: &r [*r]}", Format::Yaml).is_err());
 }
 
@@ -155,7 +155,7 @@ fn template_limits_versions_and_parameters_are_checked() {
         "version: 1\ntemplates: {Upper: {}}",
         "version: 1\nindex_defaults: {code: {}}",
         "version: 1\nindex_defaults: {code: {type: tq2@2}}",
-        "version: 1\nindex_defaults: {cache: {size_mib: 17592186044416}}",
+        "version: 1\nindex_defaults: {cache: {size: 4294967296}}",
         "version: 1\nindex_defaults: {search: {l: 8193}}",
         "version: 1\nindex_defaults: {rerank: {floor: 0}}",
         "version: 1\nindex_defaults: {rerank: {stop: 1}}",
