@@ -9,7 +9,7 @@ repository.
 
 ## [Unreleased]
 
-## [0.8.2] - 2026-12-27
+## [0.8.2] - 2026-12-28
 
 ### Upgrade notes
 
@@ -40,7 +40,7 @@ repository.
 
 - tq1 bit-plane scoring, the default tq1 walk, is faster on NEON, AVX2 and AVX-512, and so are Hamming distances on short codes. ([#89](https://github.com/skegdb/skeg/pull/89), [@lupodevelop](https://github.com/lupodevelop))
 - On x86 with AVX2, and with AVX-512 VNNI in builds with the `avx512` feature, tq2 and tq4 indexes and the tq1 asymmetric mode score with an 8-bit query, as ARM already did: lower query latency, recall within 0.003 on the sets measured. `SKEG_TQ_QI8=0` restores the previous kernels. ([#89](https://github.com/skegdb/skeg/pull/89), [@lupodevelop](https://github.com/lupodevelop))
-- Rebuilding a disk index (consolidate, runs merge, delete patch, flush) no longer copies its vectors into memory: it reads them from the file it writes and from the rows already held, and reads only the new part of the write log at the end. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
+- Rebuilding a disk index (consolidate, runs merge, delete patch, flush) no longer copies its vectors into memory: it reads them from the file it writes and from the rows already held, and reads only the new part of the write log at the end. On a set of 1.2 million rows peak memory fell by 16%, and a consolidate took about 5% longer. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
 - `BACKEND flat` indexes with `KIND tq4` hold their codes once instead of twice, and codes count towards the memory limit from the first write. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
 
 ### Removed
