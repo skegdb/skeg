@@ -51,6 +51,39 @@ pub(super) fn shortlist() -> usize {
     })
 }
 
+/// How far the codes' estimates are from the exact scores, over the rows one
+/// query has read so far: a running mean and spread of `exact - estimate`.
+#[derive(Default)]
+struct EstimateError {
+    n: u32,
+    mean: f64,
+    /// Sum of squared deviations from `mean`.
+    m2: f64,
+}
+
+impl EstimateError {
+    /// Fewer reads than this say too little about the spread.
+    const MIN_READS: u32 = 16;
+
+    fn add(&mut self, estimate: f32, exact: f32) {
+        let error = f64::from(exact) - f64::from(estimate);
+        self.n += 1;
+        let from_mean = error - self.mean;
+        self.mean += from_mean / f64::from(self.n);
+        self.m2 += from_mean * (error - self.mean);
+    }
+
+    /// Whether a row estimated at `estimate` stays below `kth`, the k-th best
+    /// exact score, even `spreads` standard deviations above its likely score.
+    fn stays_below(&self, estimate: f32, kth: f32, spreads: f32) -> bool {
+        if self.n < Self::MIN_READS {
+            return false;
+        }
+        let spread = (self.m2 / f64::from(self.n - 1)).sqrt();
+        f64::from(estimate) + self.mean + f64::from(spreads) * spread < f64::from(kth)
+    }
+}
+
 impl DiskVamanaIndex {
     /// The margin the rerank may stop early by, out of the settings for tq1
     /// and for tq2/tq4. The stop compares a cosine estimate from the code
@@ -590,9 +623,10 @@ impl DiskVamanaIndex {
         // tq2/tq4 report no tq1 mode - for those the bound would compare a
         // wrong-scale estimate to the k-th cosine and skip every candidate.
         // tq1 asym family: per-vector reconstruction-quality bound (opt-in).
-        // tq2/tq4: cosine-scaled proxy with a flat conservative margin
+        // tq2/tq4: cosine-scaled proxy, its error measured on the rows read
         // (opt-in). Other tiers report neither and never skip.
         let adaptive = self.early_stop_margin(adaptive_rr(), adaptive_rr_tq24());
+        let mut estimate_error = EstimateError::default();
         let mut topk: std::collections::BinaryHeap<std::cmp::Reverse<OrderedFloat<f32>>> =
             std::collections::BinaryHeap::new();
         for (pscore, seg_idx, row) in all_cand {
@@ -652,12 +686,6 @@ impl DiskVamanaIndex {
                 // reconstruction quality (1/scale). Good code => tight => stop
                 // sooner; poor code => loose => keep reading. pscore = -(proxy i32).
                 let cos_est = -pscore / 1.0e7;
-                // tq1 asym: per-vector bound from the code's reconstruction
-                // quality. tq2/tq4 (no g): flat margin normalised by
-                // sqrt(1024/dim) - the ADC estimate's noise scales like
-                // 1/sqrt(dim), so one margin value holds across dimensions
-                // (calibrated at dim 1024; at dim 16 it widens 8x and the
-                // skip goes quiet instead of eating recall).
                 let tau = topk.peek().map_or(f32::MIN, |r| r.0.0);
                 match seg.quant.tq1_recon_g(row as usize) {
                     // Per-vector bound: a poor code further down may still
@@ -669,13 +697,11 @@ impl DiskVamanaIndex {
                             continue;
                         }
                     }
-                    // Flat margin (tq2/tq4), normalised by sqrt(1024/dim):
-                    // candidates arrive best-proxy-first, so once one fails
-                    // the bound every later one fails it too - stop, don't
-                    // wander the rest of the pool.
+                    // tq2/tq4: the bound comes from the rows this query has
+                    // read. Candidates arrive best estimate first, so once
+                    // one fails it every later one does too.
                     None => {
-                        let margin = c * (1024.0 / self.dim as f32).sqrt();
-                        if cos_est + margin < tau {
+                        if estimate_error.stays_below(cos_est, tau, c) {
                             stats.adaptive_skips += 1;
                             break;
                         }
@@ -686,6 +712,7 @@ impl DiskVamanaIndex {
             disk_reads += 1;
             let c = self.space.similarity_normed(query, q_norm, &v);
             if adaptive.is_some() {
+                estimate_error.add(-pscore / 1.0e7, c);
                 topk.push(std::cmp::Reverse(OrderedFloat(c)));
                 if topk.len() > k {
                     topk.pop();
@@ -1168,6 +1195,31 @@ mod tests {
 
     use crate::vamana::tests::brute_force;
     use crate::vamana::{VamanaConfig, VamanaIndex, entry_cache_enabled};
+
+    fn errors(of: impl Iterator<Item = f32>) -> EstimateError {
+        let mut e = EstimateError::default();
+        of.for_each(|error| e.add(0.5, 0.5 + error));
+        e
+    }
+
+    /// The bound moves with the estimates' own bias, and widens with their
+    /// spread: one drawn from the estimate alone would drop the first row here.
+    #[test]
+    fn the_rerank_bound_follows_the_bias_and_the_spread_of_the_estimates() {
+        let low = errors((0..16).map(|_| 0.1));
+        assert!(!low.stays_below(0.5, 0.59, 4.0), "likely score 0.6");
+        assert!(low.stays_below(0.5, 0.61, 4.0));
+        // Spread of +-0.01 around zero over 16 reads: 0.01 * sqrt(16 / 15).
+        let noisy = errors((0..16).map(|i| if i % 2 == 0 { 0.01 } else { -0.01 }));
+        assert!(!noisy.stays_below(0.5, 0.541, 4.0), "bound 0.5413");
+        assert!(noisy.stays_below(0.5, 0.5416, 4.0));
+    }
+
+    #[test]
+    fn the_rerank_bound_waits_for_enough_reads() {
+        assert!(!errors((0..15).map(|_| 0.0)).stays_below(0.0, 1.0, 4.0));
+        assert!(errors((0..16).map(|_| 0.0)).stays_below(0.0, 1.0, 4.0));
+    }
 
     #[test]
     fn search_recall_at_10() {
