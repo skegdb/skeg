@@ -229,6 +229,13 @@ templates:
 that already exists. It takes every setting of the template, not `rerank`
 alone.
 
+`memory.query_cache_bytes` is one budget for the whole server, 64 MiB by
+default. It holds vectors read for the final candidates, first come, first
+served: once it is full, rows read later are not kept, and an index opened
+after that may get no cache. Results do not change. With many indexes on
+slow disks, raise it if `skeg_query_cache_skipped_rows` or
+`skeg_query_cache_skipped_tables` keeps growing; the extra cache is extra RAM.
+
 | key | flag | 0.8 environment name | described in, or what it sets, range, default |
 |---|---|---|---|
 | `server.protocol` | `--protocol` | `SKEG_PROTOCOL` | `skeg --help` |
