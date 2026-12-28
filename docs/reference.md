@@ -516,7 +516,9 @@ version 1 create means disk and durable and nothing else.
 
 `SKEG.VINDEX.INFO` reports `backend` and `persistence` separately, so a
 client never infers durability from the backend. It reports `metric`, and for
-a disk index `graph` and `graph_space`; both are null for a flat index.
+a disk index `graph`, `graph_space` and `rerank`; the three are null for a
+flat index. `rerank` holds the index's `mult`, `floor` and `stop` (see
+[configuration](configuration.md#index-defaults-and-templates)).
 
 It also reports `incarnation`, 32 lowercase hex digits. Compare it; do not
 parse it. It tells "the index I cached against" from "a new index with the

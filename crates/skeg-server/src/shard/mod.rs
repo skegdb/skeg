@@ -3175,6 +3175,14 @@ impl VindexInfoRow {
             .filter(|_| self.backend == 1)
             .map(|c| (c.graph.kind, c.graph.space))
     }
+
+    /// How a search ends on the disk rows; `None` for a flat index.
+    #[must_use]
+    pub fn rerank(&self) -> Option<skeg_vector::contract::RerankSpec> {
+        self.contract
+            .filter(|_| self.backend == 1)
+            .map(|c| c.rerank)
+    }
 }
 
 /// The parts of an index's `bytes_ram`.

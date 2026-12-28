@@ -4127,6 +4127,16 @@ async fn skeg_vindex_info(name: &[u8], shards: &ShardSet, tenant: TenantId) -> F
             key("graph_space"),
             row.graph().map_or(Frame::Null, |g| key(g.1.name())),
         ),
+        (
+            key("rerank"),
+            row.rerank().map_or(Frame::Null, |r| {
+                Frame::Map(vec![
+                    (key("mult"), int(u64::from(r.mult))),
+                    (key("floor"), int(u64::from(r.floor))),
+                    (key("stop"), Frame::Boolean(r.stop)),
+                ])
+            }),
+        ),
         (key("r"), int(u64::from(row.r))),
         (key("l"), int(u64::from(row.l))),
         (key("count"), int(row.count)),
@@ -8103,6 +8113,32 @@ mod tests {
         )
         .await;
         assert!(matches!(made, Frame::Simple(_)), "{made:?}");
+        let rerank = async |name: &str| {
+            let info = info_map(&skeg_vindex_info(name.as_bytes(), &shards, tenant).await);
+            let Frame::Map(rows) = &info["rerank"] else {
+                return None;
+            };
+            let of = |want: &str| {
+                rows.iter()
+                    .find(|(k, _)| text(k) == want)
+                    .unwrap()
+                    .1
+                    .clone()
+            };
+            let Frame::Boolean(stop) = of("stop") else {
+                panic!("stop is not a boolean");
+            };
+            Some((int(&of("mult")), int(&of("floor")), stop))
+        };
+        let made_with = contract("d").await.rerank;
+        assert_eq!(
+            rerank("d").await,
+            Some((i64::from(made_with.mult), i64::from(made_with.floor), false))
+        );
+        let flat = &["f", "8", "BACKEND", "flat", "PERSISTENCE", "ephemeral"];
+        let made = skeg_vindex_create(&args(flat), &shards, tenant).await;
+        assert!(matches!(made, Frame::Simple(_)), "{made:?}");
+        assert_eq!(rerank("f").await, None);
         for (i, words) in [
             &["TEMPLATE", "near"][..],
             &["TEMPLATE", "mixed"],
@@ -8129,6 +8165,7 @@ mod tests {
                 assert_eq!((now.search.l, now.graph.l_build), (60, 70));
                 assert_eq!((now.rerank.mult, now.rerank.floor), (5, 90));
                 assert!(now.rerank.stop);
+                assert_eq!(rerank("d").await, Some((5, 90, true)));
             } else if words == ["TEMPLATE", "mixed"] {
                 assert_eq!((now.space, now.graph.space), (Space::Dot, Space::Cosine));
             }
