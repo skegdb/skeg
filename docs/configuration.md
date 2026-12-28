@@ -207,6 +207,16 @@ the codes are precise and rows come from disk; where they are not, a search
 still reads almost every row and pays a little for the check. It acts on
 cosine indexes with `tq2` or `tq4` codes, and changes nothing on the others.
 
+Where to start depends on the embedding model, so measure on your own data:
+
+- Try `stop: true` first on vectors of 768 dimensions or more. On six such
+  models, 100,000 rows each, it gave 6 to 28% more searches per second at
+  `l` 100 with the same recall.
+- On short vectors, or where recall is low even with a large `l`, it saves
+  little. Raise `mult` to 16 there, and see whether recall moves.
+- With `mult: 16`, set `stop: true` too: the extra rows are then read only by
+  the searches that need them.
+
 ```yaml
 templates:
   fewer_reads:
