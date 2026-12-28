@@ -48,6 +48,7 @@ libc = "0.2"
 memmap2 = "0.9"
 bytemuck = { version = "1", features = ["derive"] }
 tikv-jemallocator = "0.6"
+tikv-jemalloc-sys = "0.6"
 rand = "0.9"
 thiserror = "2"
 tracing = "0.1"

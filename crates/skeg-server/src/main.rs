@@ -34,9 +34,8 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// idle (default is 10 s), keeping streaming-insert consolidation churn from
 /// piling up in RSS; `muzzy_decay_ms:0` purges the intermediate state at once.
 /// jemalloc supports `background_thread` only with pthreads, so macOS leaves
-/// it out: there it would do nothing but print a warning at every start.
-/// Known limitation: without it, macOS purges only when the allocator runs,
-/// so an idle server keeps its decayed pages until the next allocation.
+/// it out: there it would do nothing but print a warning at every start, and
+/// `spawn_purge` does its work.
 ///
 /// jemalloc reads `malloc_conf` as a C `const char *`, so the exported symbol
 /// must be a thin pointer to a NUL-terminated string (`Option<&c_char>` has
@@ -58,6 +57,42 @@ pub static malloc_conf: Option<&'static core::ffi::c_char> = Some(
         .as_ptr()
     },
 );
+
+/// Return every arena's freed pages to the system; false if jemalloc refuses.
+#[cfg(target_os = "macos")]
+fn purge_freed_pages() -> bool {
+    // 4096 is `MALLCTL_ARENAS_ALL`. `arena.<i>.decay` leaves most pages there.
+    const PURGE_ALL: &std::ffi::CStr = c"arena.4096.purge";
+    // SAFETY: the name is NUL-terminated, and this control reads and writes
+    // nothing, which null pointers and a zero length say.
+    #[allow(unsafe_code)]
+    let refused = unsafe {
+        tikv_jemalloc_sys::mallctl(
+            PURGE_ALL.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    refused == 0
+}
+
+/// Purge once a second. An arena purges by itself only while its own threads
+/// allocate, so on macOS, which has no `background_thread`, the memory of a
+/// consolidate or of a dropped index stayed with the process.
+#[cfg(target_os = "macos")]
+fn spawn_purge() -> std::io::Result<()> {
+    let every_second = || {
+        while purge_freed_pages() {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    };
+    std::thread::Builder::new()
+        .name("skeg-purge".into())
+        .spawn(every_second)
+        .map(drop)
+}
 
 const HELP: &str = concat!(
     "\
@@ -587,6 +622,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     init_tracing(&cfg.process.otlp)?;
+    #[cfg(target_os = "macos")]
+    spawn_purge()?;
     tracing::info!(
         "data_dir {} ({}){}{}",
         cfg.data_dir,
@@ -3483,5 +3520,13 @@ fn value_of(args: &[String], i: usize) -> Result<&str, String> {
     match args.get(i + 1).map(String::as_str) {
         Some(v) if !v.starts_with("--") => Ok(v),
         _ => Err(format!("{} needs a value", args[i])),
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod purge_tests {
+    #[test]
+    fn jemalloc_accepts_the_purge_of_every_arena() {
+        assert!(super::purge_freed_pages());
     }
 }
