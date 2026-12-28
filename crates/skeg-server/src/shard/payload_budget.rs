@@ -305,7 +305,7 @@ mod tests {
                 let hits = [(910072, 1.0, 1)];
                 let mut out = Vec::new();
                 let mut overhead = g.try_reserve(0).unwrap();
-                let mut work = Box::pin(attach_overlapped(
+                let mut work = std::pin::pin!(attach_overlapped(
                     &vlog,
                     scope,
                     &hits,

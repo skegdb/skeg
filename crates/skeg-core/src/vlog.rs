@@ -6892,7 +6892,7 @@ mod tests {
         let entered = crate::failpoint::rotation_gate::entered();
         let gate = crate::failpoint::rotation_gate::close();
         {
-            let mut rotating = Box::pin(v.set(b"abandoned", &value, Durability::Relaxed));
+            let mut rotating = std::pin::pin!(v.set(b"abandoned", &value, Durability::Relaxed));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             let mut spins = 0;
             while crate::failpoint::rotation_gate::entered() == entered {
@@ -7369,7 +7369,7 @@ mod tests {
         let entered = crate::failpoint::rotation_gate::entered();
         let gate = crate::failpoint::rotation_gate::close();
         {
-            let mut rotating = Box::pin(v.set(b"abandoned", &value, Durability::Relaxed));
+            let mut rotating = std::pin::pin!(v.set(b"abandoned", &value, Durability::Relaxed));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             let mut spins = 0;
             while crate::failpoint::rotation_gate::entered() == entered {
@@ -7622,7 +7622,7 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Acquire)
         };
         {
-            let mut compaction = Box::pin(v.compact_segment(target));
+            let mut compaction = std::pin::pin!(v.compact_segment(target));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             let mut polls = 0;
             while std::future::Future::poll(compaction.as_mut(), &mut cx).is_pending() {
