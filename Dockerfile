@@ -1,9 +1,29 @@
 # syntax=docker/dockerfile:1.7
 
 # ---------- builder ----------------------------------------------------------
-# RUST_VERSION defaults to the toolchain the release builds with.
-ARG RUST_VERSION=1.100.1
-FROM rust:${RUST_VERSION}-bookworm AS builder
+FROM debian:bookworm-slim AS builder
+
+# RUST_VERSION defaults to the toolchain the release builds with. rustup
+# installs it, so a new release needs no `rust` image of its own.
+ARG RUST_VERSION=1.101.0
+ARG RUSTUP_VERSION=1.29.4
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        ca-certificates curl gcc libc6-dev make && \
+    rm -rf /var/lib/apt/lists/* && \
+    case "$(uname -m)" in \
+        x86_64) sha=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13 ;; \
+        aarch64) sha=62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125 ;; \
+        *) echo "no pinned rustup for $(uname -m)" >&2; exit 1 ;; \
+    esac && \
+    curl -fsSLo /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/$(uname -m)-unknown-linux-gnu/rustup-init" && \
+    echo "$sha  /tmp/rustup-init" | sha256sum -c - && \
+    chmod +x /tmp/rustup-init && \
+    /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION" && \
+    rm /tmp/rustup-init
 WORKDIR /src
 
 # Empty for the default image. Set to `avx512` to compile the AVX-512 kernels

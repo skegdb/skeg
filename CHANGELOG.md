@@ -9,6 +9,9 @@ repository.
 
 ## [Unreleased]
 
+### Changed
+- Building from source needs Rust 1.101. ([@lupodevelop](https://github.com/lupodevelop))
+
 ## [0.8.2] - 2026-12-28
 
 ### Upgrade notes
