@@ -175,7 +175,7 @@ but this server refuses a file that sets them, naming the key.
 
 `index_defaults` sets what a `SKEG.VINDEX.CREATE` starts from: `space`,
 `code`, `graph` (`degree`, `l_build`, `space`), `search` (`l`) and `rerank` (`mult`,
-`floor`). Each entry of `templates` starts from `index_defaults` and changes
+`floor`, `stop`). Each entry of `templates` starts from `index_defaults` and changes
 what it names; a create picks one with `TEMPLATE <name>`. Keywords of the
 create replace both. An index keeps what it was created with: changing the
 file later does not change indexes that already exist. This build refuses a
@@ -195,6 +195,29 @@ templates:
     code: { type: int8 }
     search: { l: 64 }
 ```
+
+`rerank` sets how many full vectors a search reads from disk to order its final
+candidates: on each shard, `mult` times the results asked for and never fewer
+than `floor`. The defaults, 8 and 64, read 80 rows for 10 results. More rows
+raise recall where the codes are imprecise, and cost reads.
+
+`rerank.stop: true` ends those reads early, once the rows already read show
+that no later one can enter the result. It is off by default. It helps where
+the codes are precise and rows come from disk; where they are not, a search
+still reads almost every row and pays a little for the check. It acts on
+cosine indexes with `tq2` or `tq4` codes, and changes nothing on the others.
+
+```yaml
+templates:
+  fewer_reads:
+    rerank: { stop: true }
+  more_recall:
+    rerank: { mult: 16, stop: true }
+```
+
+`SKEG.VINDEX.ALTER <name> TEMPLATE <template>` applies a template to an index
+that already exists. It takes every setting of the template, not `rerank`
+alone.
 
 | key | flag | 0.8 environment name | described in, or what it sets, range, default |
 |---|---|---|---|

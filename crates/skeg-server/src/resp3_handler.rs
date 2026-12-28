@@ -2493,6 +2493,11 @@ fn differing_tuning(mine: &IndexContract, theirs: &IndexContract) -> Option<Stri
         ("graph l_build", mine.graph.l_build, theirs.graph.l_build),
         ("rerank mult", mine.rerank.mult, theirs.rerank.mult),
         ("rerank floor", mine.rerank.floor, theirs.rerank.floor),
+        (
+            "rerank stop",
+            mine.rerank.stop.into(),
+            theirs.rerank.stop.into(),
+        ),
     ]
     .into_iter()
     .find(|(_, wanted, found)| wanted != found)
@@ -8077,7 +8082,7 @@ mod tests {
         let shards = ShardSet::open(dir.path(), 2).unwrap();
         let templates: serde_json::Value = serde_json::from_str(
             r#"{"near":{"space":{"type":"l2"},"code":{"type":"tq4"},"search":{"l":60},
-                        "graph":{"l_build":70},"rerank":{"mult":5,"floor":90}},
+                        "graph":{"l_build":70},"rerank":{"mult":5,"floor":90,"stop":true}},
                 "mixed":{"space":{"type":"dot"},"graph":{"space":"cosine"}}}"#,
         )
         .unwrap();
@@ -8123,6 +8128,7 @@ mod tests {
                 assert_eq!((now.space, now.graph.space), (Space::L2, Space::L2));
                 assert_eq!((now.search.l, now.graph.l_build), (60, 70));
                 assert_eq!((now.rerank.mult, now.rerank.floor), (5, 90));
+                assert!(now.rerank.stop);
             } else if words == ["TEMPLATE", "mixed"] {
                 assert_eq!((now.space, now.graph.space), (Space::Dot, Space::Cosine));
             }
