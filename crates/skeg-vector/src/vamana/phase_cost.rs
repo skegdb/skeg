@@ -856,7 +856,7 @@ fn replay_gated_walk(
         -(seg.quant.proxy(id as usize, &code) as f32)
     };
     let nbrs = |id: VecId| -> SmallVec<[VecId; MAX_R]> {
-        seg.nodes[id as usize].slice().iter().copied().collect()
+        SmallVec::from_slice(seg.nodes.neighbors(id as usize))
     };
     let live = |id: u64| {
         !disk.tombstones.contains_key(&id)
