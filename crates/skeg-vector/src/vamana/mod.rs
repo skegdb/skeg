@@ -978,15 +978,78 @@ fn read_u32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-/// Storage backing for the Vamana graph's `Node` array. `Owned` is the
-/// default (a heap `Vec<Node>`, parsed at open from `graph.vmn`). `Mapped`
-/// is the opt-in `--graph-mmap` path: hold the `graph.vmn` mmap and
-/// reinterpret the on-disk Node region as `&[Node]` via `bytemuck::cast_slice`
-/// (Node is `#[repr(C)]` + `Pod`, with file layout = in-memory layout). The
-/// OS page cache can then reclaim graph pages under memory pressure.
+/// Rows in one [`NodeBlock`]. Their links number at most `NODE_BLOCK * MAX_R`,
+/// which a `u16` holds.
+const NODE_BLOCK: usize = 256;
+const _: () = assert!(NODE_BLOCK * MAX_R <= u16::MAX as usize);
+
+/// The out-edges of up to [`NODE_BLOCK`] consecutive rows, end to end.
+#[derive(Debug)]
+struct NodeBlock {
+    /// Where each row's links end in `links`; they start where the previous
+    /// row's end.
+    ends: [u16; NODE_BLOCK],
+    links: Box<[VecId]>,
+}
+
+/// A graph on the heap with every out-edge list at its own length, where the
+/// file gives each row room for `MAX_R` links.
+#[derive(Debug)]
+struct CompactNodes {
+    blocks: Vec<NodeBlock>,
+    /// Counted once, so that reading it does not walk the blocks.
+    heap_bytes: u64,
+}
+
+impl CompactNodes {
+    /// The graph of `n` rows; `fill` hands every row's links over, in row
+    /// order. A block is allocated at its exact size once its rows are known.
+    fn build(
+        n: usize,
+        fill: impl FnOnce(&mut dyn FnMut(&[VecId])) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let mut blocks = Vec::with_capacity(n.div_ceil(NODE_BLOCK));
+        let mut ends = [0u16; NODE_BLOCK];
+        let mut links: Vec<VecId> = Vec::with_capacity(NODE_BLOCK * MAX_R);
+        let mut rows = 0;
+        fill(&mut |row| {
+            links.extend_from_slice(row);
+            #[allow(clippy::cast_possible_truncation)] // asserted at NODE_BLOCK
+            {
+                ends[rows % NODE_BLOCK] = links.len() as u16;
+            }
+            rows += 1;
+            if rows % NODE_BLOCK == 0 || rows == n {
+                blocks.push(NodeBlock {
+                    ends,
+                    links: Box::from(links.as_slice()),
+                });
+                links.clear();
+            }
+        })?;
+        debug_assert_eq!(rows, n);
+        let link_count: usize = blocks.iter().map(|b: &NodeBlock| b.links.len()).sum();
+        let heap_bytes = (blocks.capacity() * std::mem::size_of::<NodeBlock>()
+            + link_count * std::mem::size_of::<VecId>()) as u64;
+        Ok(Self { blocks, heap_bytes })
+    }
+
+    #[inline]
+    fn neighbors(&self, row: usize) -> &[VecId] {
+        let block = &self.blocks[row / NODE_BLOCK];
+        let at = row % NODE_BLOCK;
+        let start = if at == 0 { 0 } else { block.ends[at - 1] };
+        &block.links[start as usize..block.ends[at] as usize]
+    }
+}
+
+/// Where a segment's graph lives. `Owned` is the default: read from
+/// `graph.vmn` at open and kept compact on the heap. `Mapped` is the
+/// `--graph-mmap` path: the file's own fixed-size records, read in place, whose
+/// pages the kernel can reclaim under memory pressure.
 #[derive(Debug)]
 enum NodeBacking {
-    Owned(Vec<Node>),
+    Owned(CompactNodes),
     Mapped {
         file: skeg_platform::MappedFile,
         /// Byte offset into the mmap where the Node array starts (= header
@@ -997,12 +1060,12 @@ enum NodeBacking {
     },
 }
 
-impl std::ops::Deref for NodeBacking {
-    type Target = [Node];
-
-    fn deref(&self) -> &[Node] {
+impl NodeBacking {
+    /// The out-edges of `row`.
+    #[inline]
+    fn neighbors(&self, row: usize) -> &[VecId] {
         match self {
-            Self::Owned(v) => v.as_slice(),
+            Self::Owned(nodes) => nodes.neighbors(row),
             Self::Mapped {
                 file,
                 offset,
@@ -1010,22 +1073,24 @@ impl std::ops::Deref for NodeBacking {
             } => {
                 let n_bytes = *count * std::mem::size_of::<Node>();
                 let bytes = &file.as_bytes()[*offset..*offset + n_bytes];
-                bytemuck::cast_slice(bytes)
+                bytemuck::cast_slice::<u8, Node>(bytes)[row].slice()
             }
         }
     }
-}
 
-impl NodeBacking {
-    /// The graph's bytes, split by where they actually live: heap for
-    /// `Owned`, mapped for a `MappedFile` view the kernel can reclaim. The
-    /// logical size (`len() * size_of::<Node>()`) is the same number either
-    /// way - only which COLUMN it lands in changes with the backing.
+    /// A copy of `row` with room for more links, as a build edits it.
+    fn node(&self, row: usize) -> Node {
+        let mut node = Node::new();
+        node.set(self.neighbors(row));
+        node
+    }
+
+    /// The graph's bytes, split by where they live: heap for `Owned`, mapped
+    /// for a file view the kernel can reclaim.
     fn heap_mapped_bytes(&self) -> (u64, u64) {
-        let bytes = (self.len() * std::mem::size_of::<Node>()) as u64;
         match self {
-            Self::Owned(_) => (bytes, 0),
-            Self::Mapped { .. } => (0, bytes),
+            Self::Owned(nodes) => (nodes.heap_bytes, 0),
+            Self::Mapped { count, .. } => (0, (*count * std::mem::size_of::<Node>()) as u64),
         }
     }
 }
@@ -1991,27 +2056,25 @@ fn open_segment(
             }
         }
         GraphFile::Owned(f) => {
-            let mut v = Vec::with_capacity(n as usize);
-            for_each_record(&f, nodes_offset as u64, n as usize, node_len, |r| {
-                let degree = read_u32(r, 0);
-                // `degree` indexes `neighbors[..degree]` (a `[u32; MAX_R]`)
-                // on every walk; a disk value > MAX_R is an out-of-range
-                // slice.
-                if degree as usize > MAX_R {
-                    return Err(bad());
-                }
-                let mut neighbors = [0u32; MAX_R];
-                for (k, slot) in neighbors.iter_mut().enumerate() {
-                    *slot = read_u32(r, 4 + k * 4);
-                }
-                // Neighbor ids index `nodes[id]` / `ids[id]` during a walk.
-                if neighbors[..degree as usize].iter().any(|&nb| nb >= n) {
-                    return Err(bad());
-                }
-                v.push(Node { degree, neighbors });
-                Ok(())
-            })?;
-            NodeBacking::Owned(v)
+            NodeBacking::Owned(CompactNodes::build(n as usize, |push| {
+                for_each_record(&f, nodes_offset as u64, n as usize, node_len, |r| {
+                    let degree = read_u32(r, 0) as usize;
+                    // A corrupt degree would read past the record.
+                    if degree > MAX_R {
+                        return Err(bad());
+                    }
+                    let mut links = [0u32; MAX_R];
+                    for (k, link) in links[..degree].iter_mut().enumerate() {
+                        *link = read_u32(r, 4 + k * 4);
+                    }
+                    // A walk indexes the graph and the ids by these.
+                    if links[..degree].iter().any(|&nb| nb >= n) {
+                        return Err(bad());
+                    }
+                    push(&links[..degree]);
+                    Ok(())
+                })
+            })?)
         }
     };
 
@@ -5058,7 +5121,7 @@ impl DiskVamanaIndex {
     /// Panics if `id` is out of range.
     #[must_use]
     pub fn neighbors(&self, id: VecId) -> &[VecId] {
-        self.base.nodes[id as usize].slice()
+        self.base.nodes.neighbors(id as usize)
     }
 
     /// Bytes held in RAM: graph + ids + int8 tier + the (small) f32 delta.
@@ -6669,10 +6732,9 @@ mod tests {
             "mapped open reported no quant mapped"
         );
 
-        assert_eq!(
-            heap.graph_heap + heap.graph_mapped,
-            mapped.graph_heap + mapped.graph_mapped,
-            "the graph's logical size moved, not just its column"
+        assert!(
+            heap.graph_heap < mapped.graph_mapped,
+            "a graph on the heap still pays for the links its rows do not have"
         );
         assert_eq!(
             heap.quant_heap + heap.quant_mapped,
@@ -6966,13 +7028,51 @@ mod tests {
         assert_eq!(disk.dim(), dim);
         assert_eq!(disk.base.medoid, index.medoid);
         assert_eq!(disk.base.ids, ids);
-        for (a, b) in disk.base.nodes.iter().zip(index.nodes.iter()) {
-            assert_eq!(a.degree, b.degree, "node degree must survive the roundtrip");
+        for (row, node) in index.nodes.iter().enumerate() {
             assert_eq!(
-                a.slice(),
-                b.slice(),
-                "node edges must survive the roundtrip"
+                disk.base.nodes.neighbors(row),
+                node.slice(),
+                "row {row}'s edges must survive the roundtrip"
             );
+        }
+    }
+
+    /// Around every block edge, lists from empty to full come back as given,
+    /// and the graph is charged for them and no more.
+    #[test]
+    fn a_compact_graph_keeps_every_list_and_no_spare_room() {
+        for n in [
+            0,
+            1,
+            NODE_BLOCK - 1,
+            NODE_BLOCK,
+            NODE_BLOCK + 1,
+            3 * NODE_BLOCK,
+        ] {
+            for degree in [
+                (|_| MAX_R) as fn(usize) -> usize,
+                |_| 0,
+                |row| row * 7 % (MAX_R + 1),
+            ] {
+                let lists: Vec<Vec<VecId>> = (0..n)
+                    .map(|row| {
+                        (0..degree(row))
+                            .map(|k| (row * MAX_R + k) as VecId)
+                            .collect()
+                    })
+                    .collect();
+                let graph = CompactNodes::build(n, |push| {
+                    lists.iter().for_each(|list| push(list));
+                    Ok(())
+                })
+                .unwrap();
+                for (row, list) in lists.iter().enumerate() {
+                    assert_eq!(graph.neighbors(row), list, "row {row} of {n}");
+                }
+                let links: usize = lists.iter().map(Vec::len).sum();
+                let blocks = n.div_ceil(NODE_BLOCK) * std::mem::size_of::<NodeBlock>();
+                assert_eq!(graph.heap_bytes, (links * 4 + blocks) as u64, "{n} rows");
+            }
         }
     }
 

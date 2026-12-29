@@ -424,7 +424,7 @@ impl DiskVamanaIndex {
         {
             let n = self.base.main_n as usize;
             Some(PatchBase {
-                adj: (0..n).map(|r| self.base.nodes[r]).collect(),
+                adj: (0..n).map(|r| self.base.nodes.node(r)).collect(),
                 medoid: self.base.medoid,
             })
         } else {
@@ -843,7 +843,7 @@ impl DiskVamanaIndex {
             }
             let mut dangling = 0usize;
             for row in 0..n {
-                for &nb in seg.nodes[row].slice() {
+                for &nb in seg.nodes.neighbors(row) {
                     if nb as usize >= n {
                         dangling += 1;
                     }
@@ -1223,7 +1223,9 @@ impl DiskVamanaIndex {
         {
             let donor = &self.runs[taken[donor_seg]];
             Some(PatchBase {
-                adj: (0..donor.main_n as usize).map(|r| donor.nodes[r]).collect(),
+                adj: (0..donor.main_n as usize)
+                    .map(|r| donor.nodes.node(r))
+                    .collect(),
                 medoid: donor.medoid,
             })
         } else {
@@ -1973,7 +1975,7 @@ impl DiskVamanaIndex {
         }
         // Copy the adjacency (fast memcpy of the Node array) but DEFER the
         // O(live) vector reads to build via a duped fd.
-        let adj: Vec<Node> = (0..n).map(|r| self.base.nodes[r]).collect();
+        let adj: Vec<Node> = (0..n).map(|r| self.base.nodes.node(r)).collect();
         let seg_file = self.base.vectors_file.try_clone()?;
         let staging = BuildDirGuard::create(&self.dir, "patching")?;
         Ok(Some(DeletePatchJob {

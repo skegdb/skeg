@@ -515,8 +515,8 @@ fn same_segment(a: (&Segment, usize, usize), b: (&Segment, usize, usize), what: 
     assert_eq!(a.id, b.id, "{what}: base identity");
     for r in 0..a.main_n as usize {
         assert_eq!(
-            a.nodes[r].slice(),
-            b.nodes[r].slice(),
+            a.nodes.neighbors(r),
+            b.nodes.neighbors(r),
             "{what}: neighbours of row {r}"
         );
         assert_eq!(

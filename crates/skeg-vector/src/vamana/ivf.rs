@@ -848,8 +848,11 @@ mod tests {
             "the member lists are not in the accounting: {} bytes",
             with.router_heap
         );
+        // Two builds need not link the same rows, and a graph is charged by
+        // its links.
+        let but_graph = |m: &super::super::IndexMemory| m.estimated_heap_bytes() - m.graph_heap;
         assert_eq!(
-            with.estimated_heap_bytes() - bare.estimated_heap_bytes(),
+            but_graph(&with) - but_graph(&bare),
             with.router_heap,
             "counted in the breakdown and dropped from the total an admission              decision actually reads"
         );

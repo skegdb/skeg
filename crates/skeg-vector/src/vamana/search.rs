@@ -505,7 +505,7 @@ impl DiskVamanaIndex {
             }
             let dist = |id: VecId| -> f32 { -(seg.quant.proxy(id as usize, &code) as f32) };
             let nbrs = |id: VecId| -> SmallVec<[VecId; MAX_R]> {
-                seg.nodes[id as usize].slice().iter().copied().collect()
+                SmallVec::from_slice(seg.nodes.neighbors(id as usize))
             };
             let mut cand: Vec<(f32, VecId)> = Vec::new();
             // Once the runs hold a large SHARE of the live set, a graphed run
@@ -805,7 +805,7 @@ impl DiskVamanaIndex {
             if rows.len() + queue.len() >= count {
                 continue; // drain what is queued, expand no further
             }
-            for &nb in self.base.nodes[r as usize].slice() {
+            for &nb in self.base.nodes.neighbors(r as usize) {
                 if in_sample.insert(nb) {
                     queue.push_back(nb);
                 }
@@ -814,7 +814,7 @@ impl DiskVamanaIndex {
         rows.extend(queue);
         let mut edges: Vec<(u64, u64)> = Vec::new();
         for &r in &rows {
-            for &nb in self.base.nodes[r as usize].slice() {
+            for &nb in self.base.nodes.neighbors(r as usize) {
                 if in_sample.contains(&nb) {
                     edges.push((self.base.ids[r as usize], self.base.ids[nb as usize]));
                 }
@@ -825,7 +825,8 @@ impl DiskVamanaIndex {
             .map(|r| {
                 (
                     self.base.ids[r as usize],
-                    self.base.nodes[r as usize].degree,
+                    u32::try_from(self.base.nodes.neighbors(r as usize).len())
+                        .expect("at most MAX_R links"),
                 )
             })
             .collect();
