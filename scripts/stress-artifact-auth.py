@@ -25,6 +25,18 @@ counters = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(counters)
 
 
+def cgroup(container, script):
+    """Run `script` in the container's cgroup directory, from a helper: the
+    server image has no shell. The directory is found by the container's ID,
+    which its name carries under every cgroup driver."""
+    ident = smoke.run("docker", "inspect", "--format", "{{.Id}}", container)
+    return smoke.run("docker", "run", "--rm", "--network", "none", "--read-only",
+                     "--mount", "type=bind,src=/sys/fs/cgroup,dst=/cgroup,readonly",
+                     smoke.HELPER_IMAGE, "sh", "-ec",
+                     'dir=$(find /cgroup -type d -name "*$1*" | head -n 1); test -n "$dir"; cd "$dir"; '
+                     + script, "sh", ident)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True)
@@ -121,9 +133,8 @@ def main():
                 assert state["HostConfig"]["Memory"] == args.memory * 1024 * 1024
                 assert state["HostConfig"]["MemorySwap"] == args.memory * 1024 * 1024
                 assert not state["State"]["OOMKilled"]
-                kernel = smoke.run("docker", "exec", server.container, "sh", "-c",
-                                   'for f in memory.current memory.max memory.peak memory.events; do '
-                                   'echo "$f:"; cat "/sys/fs/cgroup/$f"; done')
+                kernel = cgroup(server.container, 'for f in memory.current memory.max memory.peak memory.events; do '
+                                                 'echo "$f:"; cat "$f"; done')
                 proof.update(counters.validate(kernel, args.memory))
                 server.stop()
                 proof["phase"] = "restart"
@@ -144,10 +155,8 @@ def main():
                         state = json.loads(smoke.run("docker", "inspect", server.container))[0]
                         proof["container_state"] = state["State"]
                         proof["container_logs"] = smoke.container_logs(server.container)
-                        proof["memory_events"] = smoke.run("docker", "exec", server.container,
-                                                          "cat", "/sys/fs/cgroup/memory.events")
-                        proof["memory_peak_bytes"] = int(smoke.run("docker", "exec", server.container,
-                                                                  "cat", "/sys/fs/cgroup/memory.peak"))
+                        proof["memory_events"] = cgroup(server.container, "cat memory.events")
+                        proof["memory_peak_bytes"] = int(cgroup(server.container, "cat memory.peak"))
                     except Exception as diagnostic_error:
                         proof["diagnostic_error"] = str(diagnostic_error)
                 raise
