@@ -75,6 +75,8 @@ image_steps = dp.dig('jobs', 'build', 'steps')
 image_smoke = image_steps.index { |s| s['run'].to_s.include?('smoke-resp3-artifact.sh --image') }
 export = image_steps.index { |s| s['name'] == 'export digest' }
 fails << 'image digest exported before stateful smoke' unless image_smoke && export && image_smoke < export
+scan = image_steps.index { |s| s['uses'].to_s.start_with?('anchore/scan-action@') }
+fails << 'image digest exported before the vulnerability scan' unless scan && export && scan < export
 
 Dir[File.join(root, '.github/workflows/*.yml')].each do |path|
   workflow = YAML.load_file(path)

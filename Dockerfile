@@ -48,7 +48,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     strip /usr/local/bin/skeg
 
 # ---------- runtime ----------------------------------------------------------
-FROM debian:bookworm-slim AS runtime
+# glibc, libgcc and nothing else: no shell and no package manager. The tag moves
+# with Debian's security fixes, so each build takes the current ones.
+FROM gcr.io/distroless/cc-debian13:latest AS runtime
 
 # The commit this image was built from, as a label, so a receipt can bind the
 # image it ran to a source tree instead of to a tag that anything can move:
@@ -59,17 +61,11 @@ ARG SOURCE_SHA=unknown
 LABEL org.skegdb.source.sha=$SOURCE_SHA \
       org.opencontainers.image.revision=$SOURCE_SHA
 
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates && \
-    rm -rf /var/lib/apt/lists/* && \
-    groupadd --system --gid 1000 skeg && \
-    useradd  --system --uid 1000 --gid 1000 --create-home --home /var/lib/skeg skeg && \
-    mkdir -p /var/lib/skeg && \
-    chown -R skeg:skeg /var/lib/skeg
-
 COPY --from=builder /usr/local/bin/skeg  /usr/local/bin/skeg
+# The builder's /srv is empty: the image has no shell to create a directory.
+COPY --from=builder --chown=1000:1000 /srv /var/lib/skeg
 
-USER skeg
+USER 1000:1000
 WORKDIR /var/lib/skeg
 VOLUME ["/var/lib/skeg"]
 
@@ -91,21 +87,18 @@ ENV SKEG_ADDR=0.0.0.0:6379 \
 
 # A connection accepted is a store recovered: both bind paths open and recover
 # every shard BEFORE the listener binds, so this answers "ready", not just
-# "the process exists". A connect needs no client in the image (there is no
-# redis-cli, curl or nc in debian:bookworm-slim) and is wire-agnostic, so it
-# holds under --protocol native too.
+# "the process exists". A connect is wire-agnostic, so it holds under
+# --protocol native too.
 #
 # The endpoint is the one the listener actually bound: the server writes it to
 # SKEG_LISTEN_FILE after the bind, which is the only place it is known -
 # `--addr` overrides SKEG_ADDR, and `--protocol` changes its default. SKEG_ADDR
-# is the fallback for a container whose entrypoint was replaced. Either way the
-# address is normalised the way bash needs it: no brackets, and a wildcard bind
-# probed on the loopback of its family.
+# is the fallback for a container whose entrypoint was replaced.
 #
 # start-period covers recovery of a large store: until it ends a failing check
 # does not count against retries.
 ENV SKEG_LISTEN_FILE=/tmp/skeg.listen
 HEALTHCHECK --interval=10s --timeout=3s --start-period=120s --retries=3 \
-    CMD bash -c 'h=""; p=""; if [ -n "${SKEG_LISTEN_FILE:-}" ] && [ -r "${SKEG_LISTEN_FILE}" ]; then read -r h p < "${SKEG_LISTEN_FILE}"; fi; if [ -z "$h" ] || [ -z "$p" ]; then h=${SKEG_ADDR%:*}; p=${SKEG_ADDR##*:}; fi; h=${h#[}; h=${h%]}; case "$h" in ""|0.0.0.0) h=127.0.0.1;; ::|0:0:0:0:0:0:0:0) h=::1;; esac; exec 3<>/dev/tcp/$h/$p'
+    CMD ["/usr/local/bin/skeg", "healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/skeg"]

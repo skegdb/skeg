@@ -77,8 +77,9 @@ Skeg binds after opening and recovering the shards. A successful check
 indicates listener readiness. Before routing traffic, authenticate and read
 a known key or query a known index to verify application readiness.
 
-The check reads the bound address from `SKEG_LISTEN_FILE`
-(`/tmp/skeg.listen` in the image) and falls back to `SKEG_ADDR`.
+The check is `skeg healthcheck`. It reads the bound address from
+`SKEG_LISTEN_FILE` (`/tmp/skeg.listen` in the image) and falls back to
+`SKEG_ADDR`. The image has no shell, so `docker exec` runs only `skeg`.
 The image allows 120 seconds before failed checks count towards its
 unhealthy status. A large store may take longer to recover, so give your
 supervisor a startup allowance based on your store.
