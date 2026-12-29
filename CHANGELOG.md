@@ -9,6 +9,10 @@ repository.
 
 ## [Unreleased]
 
+### Changed
+
+- Disk indexes use 13 to 33% less memory under the default `latency` profile: a graph kept on the heap takes room only for the links it has. Results and files are unchanged. ([@lupodevelop](https://github.com/lupodevelop))
+
 ## [0.8.2] - 2026-12-28
 
 ### Upgrade notes
