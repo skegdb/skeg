@@ -22,6 +22,8 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
+# The server image has no shell and no chown.
+HELPER_IMAGE = "busybox:stable"
 
 
 def run(*args):
@@ -32,6 +34,18 @@ def container_logs(name):
     result = subprocess.run(["docker", "logs", name], check=True,
                             capture_output=True, text=True, timeout=30)
     return result.stdout + result.stderr
+
+
+def image_executable_sha(image):
+    """The digest of the server in `image`, which has no tool to compute it."""
+    container = run("docker", "create", "--network", "none", image)
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            copy = Path(folder) / "skeg"
+            run("docker", "cp", f"{container}:/usr/local/bin/skeg", str(copy))
+            return sha(copy)
+    finally:
+        run("docker", "rm", container)
 
 
 def sha(path):
@@ -222,7 +236,7 @@ class Server:
         for directory in ("data", "auth"):
             args += ["--mount", f"type=bind,src={self.root / directory},dst=/{directory}"]
         # -h and the default recursive -P do not follow fixture symlinks.
-        run(*args, self.image, "-hR", f"{os.getuid()}:{os.getgid()}", "/data", "/auth")
+        run(*args, HELPER_IMAGE, "-hR", f"{os.getuid()}:{os.getgid()}", "/data", "/auth")
 
 
 def exercise(server):
@@ -340,8 +354,7 @@ def main():
                         f"expected {args.source_sha}, got {revision!r}"
                     )
                 evidence.update(image_id=image, oci_digests=metadata.get("RepoDigests", []))
-                evidence["executable_sha256"] = run("docker", "run", "--rm", "--entrypoint",
-                    "sha256sum", image, "/usr/local/bin/skeg").split()[0]
+                evidence["executable_sha256"] = image_executable_sha(image)
             else:
                 executable = executable.resolve()
                 evidence["executable_sha256"] = sha(executable)

@@ -57,8 +57,9 @@ class EvidenceTests(unittest.TestCase):
         image = "sha256:" + "b" * 64
         def run(*args, **kwargs):
             commands.append(args)
-            if args[:2] == ("docker", "run"):
-                output = "c" * 64 + "  /usr/local/bin/skeg\n"
+            if args[:2] == ("docker", "cp"):
+                Path(args[-1]).write_bytes(b"skeg")
+                output = ""
             elif any(".Config.Labels" in str(a) for a in args):
                 output = "a" * 40
             else:

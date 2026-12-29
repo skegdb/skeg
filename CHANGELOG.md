@@ -13,6 +13,7 @@ repository.
 - `skeg healthcheck` exits 0 when the server accepts connections. ([@lupodevelop](https://github.com/lupodevelop))
 
 ### Changed
+- The Docker image is smaller and contains only skeg and the system libraries it needs. It has no shell: a custom health check that calls `bash` must call `skeg healthcheck`. ([@lupodevelop](https://github.com/lupodevelop))
 - Building from source needs Rust 1.101. ([@lupodevelop](https://github.com/lupodevelop))
 - Release binaries no longer contain paths of the machine that built them. ([@lupodevelop](https://github.com/lupodevelop))
 

@@ -33,6 +33,7 @@ executable, so the executable's digest is recorded beside it for a rebuild to
 be compared against.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -85,7 +86,9 @@ COMPOSE = """services:
       RUST_LOG: info
   dependent:
     image: {image}
-    entrypoint: ["/bin/bash", "-c", "exec 3<>/dev/tcp/skeg/{knock_port}"]
+    entrypoint: ["/usr/local/bin/skeg", "healthcheck"]
+    environment:
+      SKEG_ADDR: skeg:{knock_port}
     depends_on:
       skeg:
         condition: service_healthy
@@ -158,29 +161,34 @@ def containers_of(compose, project, service, timeout=60):
 def executable_digest(image, timeout=120):
     """`(digest, why)` for the server executable inside `image`.
 
-    A digest is 64 hex digits from a container that exited 0; anything less is
+    The file is copied out and hashed here; a copy that failed is
     `None` with the reason, because an empty field would certify nothing while
     looking like evidence.
     """
-    probe = run(
-        "docker",
-        "run",
-        "--rm",
-        "--network",
-        "none",
-        "--entrypoint",
-        "sha256sum",
-        image,
-        "/usr/local/bin/skeg",
-        check=False,
-        timeout=timeout,
-    )
-    if probe.returncode != 0:
-        return None, f"sha256sum exited {probe.returncode}: {probe.stderr.strip()[-200:]}"
-    first = probe.stdout.split()[:1]
-    if not first or not re.fullmatch(r"[0-9a-f]{64}", first[0]):
-        return None, f"unexpected sha256sum output {probe.stdout.strip()[:120]!r}"
-    return first[0], None
+    made = run("docker", "create", "--network", "none", image, check=False, timeout=timeout)
+    if made.returncode != 0:
+        return None, f"docker create exited {made.returncode}: {made.stderr.strip()[-200:]}"
+    container = made.stdout.strip()
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            copy = Path(folder) / "skeg"
+            got = run("docker", "cp", f"{container}:/usr/local/bin/skeg", str(copy),
+                      check=False, timeout=timeout)
+            if got.returncode != 0:
+                return None, f"docker cp exited {got.returncode}: {got.stderr.strip()[-200:]}"
+            return hashlib.sha256(copy.read_bytes()).hexdigest(), None
+    finally:
+        run("docker", "rm", container, check=False, timeout=timeout)
+
+
+def busybox_into(work, timeout=120):
+    """A static busybox in `work`: the image itself has nothing that idles."""
+    container = run("docker", "create", "busybox:stable-musl", timeout=timeout).stdout.strip()
+    try:
+        run("docker", "cp", f"{container}:/bin/busybox", str(work / "busybox"), timeout=timeout)
+    finally:
+        run("docker", "rm", container, check=False, timeout=timeout)
+    return (work / "busybox").resolve()
 
 
 def up_while_watching(argv, compose, project, budget, tail_seconds):
@@ -243,7 +251,10 @@ def case(
     if idle:
         # Same image, same health check, nothing listening: the container stays
         # up so the check runs and is seen to fail.
-        command = '    entrypoint: ["/bin/bash", "-c", "sleep 600"]\n'
+        command = (
+            '    entrypoint: ["/busybox", "sleep", "600"]\n'
+            f'    volumes: ["{busybox_into(work)}:/busybox:ro"]\n'
+        )
     elif listen_flag:
         command = f'    command: ["--addr", "0.0.0.0:{listen_flag}"]\n'
     else:
