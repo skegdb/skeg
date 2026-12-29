@@ -1155,3 +1155,59 @@ fn the_next_command_logs_in_on_the_connection_it_then_uses() {
     let port = port_of(&lines);
     assert!(next.contains(&port.to_string()), "{next}");
 }
+
+/// `skeg healthcheck` with only `env` set: whether it passed, and its stderr.
+fn healthcheck(env: &[(&str, &str)]) -> (bool, String) {
+    let out = Command::new(BIN)
+        .arg("healthcheck")
+        .env_remove("SKEG_LISTEN_FILE")
+        .env_remove("SKEG_ADDR")
+        .envs(env.iter().copied())
+        .output()
+        .expect("run skeg healthcheck");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn the_health_check_follows_the_server_and_fails_once_it_is_gone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("listen");
+    let file = file.to_str().expect("utf-8 path");
+    // A port nothing listens on: bound, read and released.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("a free port")
+        .to_string();
+    let (guard, lines) = summary_at(dir.path(), &[], &[("SKEG_LISTEN_FILE", file)]);
+
+    // The recorded endpoint wins over the address the environment names.
+    let (ok, err) = healthcheck(&[("SKEG_LISTEN_FILE", file), ("SKEG_ADDR", &closed)]);
+    assert!(ok, "the server is up: {err}");
+
+    // Without the file the environment's address is probed: a wildcard on its
+    // loopback, and a name resolved.
+    let missing = dir.path().join("missing");
+    for host in ["0.0.0.0", "", "localhost"] {
+        let addr = format!("{host}:{}", port_of(&lines));
+        let (ok, err) = healthcheck(&[
+            ("SKEG_LISTEN_FILE", missing.to_str().expect("utf-8 path")),
+            ("SKEG_ADDR", &addr),
+        ]);
+        assert!(ok, "{addr}: {err}");
+    }
+    let (ok, err) = healthcheck(&[("SKEG_ADDR", &closed)]);
+    assert!(!ok, "nothing listens on {closed}");
+    assert!(
+        err.contains(&closed),
+        "the failure names the address: {err}"
+    );
+    let (ok, _) = healthcheck(&[]);
+    assert!(!ok, "no address to probe is not a healthy server");
+
+    drop(guard);
+    let (ok, _) = healthcheck(&[("SKEG_LISTEN_FILE", file)]);
+    assert!(!ok, "the file outlives the server and must not pass for it");
+}

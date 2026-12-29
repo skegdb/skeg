@@ -103,6 +103,8 @@ skeg ",
 USAGE:
     skeg [OPTIONS]
     skeg config <check|show> ...   the configuration, resolved offline (skeg config --help)
+    skeg healthcheck               exit 0 when the server accepts connections, at the
+                             address in SKEG_LISTEN_FILE or else SKEG_ADDR
 
 OPTIONS:
     --config <FILE>        A .yaml/.yml/.toml configuration file, below flags and
@@ -603,6 +605,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.first().is_some_and(|a| a == "config") {
         std::process::exit(config_main(&args[1..]));
     }
+    if args == ["healthcheck"] {
+        if let Err(why) = healthcheck() {
+            eprintln!("skeg healthcheck: {why}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{}", HELP);
         return Ok(());
@@ -883,7 +892,7 @@ fn parse_tier(arg: Option<&str>) -> Result<QuantKind, String> {
 /// `::` becomes `::1`, each the loopback of the family that was bound. Any
 /// other address is already a destination and is passed through. The host
 /// carries no brackets, because every consumer of this - `redis-cli -h`,
-/// bash's `/dev/tcp/HOST/PORT` - wants the bare literal.
+/// [`healthcheck`] - wants the bare literal.
 fn probe_endpoint(addr: std::net::SocketAddr) -> (String, u16) {
     let host = if addr.ip().is_unspecified() {
         match addr {
@@ -918,6 +927,53 @@ fn record_listen_endpoint(host: &str, port: u16) {
             std::path::Path::new(&path).display()
         );
     }
+}
+
+/// Connect to the server this host or container runs and hang up. The shards
+/// are open before the listener binds, so a connection means ready.
+///
+/// The endpoint is the one [`record_listen_endpoint`] wrote. `SKEG_ADDR` is
+/// the fallback when there is no such file; a wildcard there is probed on the
+/// loopback of its family.
+fn healthcheck() -> Result<(), String> {
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    let recorded = std::env::var_os("SKEG_LISTEN_FILE")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|line| {
+            let (host, port) = line.trim_end().split_once(' ')?;
+            Some((host.to_owned(), port.parse::<u16>().ok()?))
+        });
+    let (host, port) = match recorded {
+        Some(endpoint) => endpoint,
+        None => {
+            let addr = std::env::var("SKEG_ADDR")
+                .map_err(|_| "neither SKEG_LISTEN_FILE nor SKEG_ADDR gives an address")?;
+            let (host, port) = addr
+                .rsplit_once(':')
+                .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
+                .ok_or_else(|| format!("SKEG_ADDR {addr:?} is not HOST:PORT"))?;
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            (
+                if host.is_empty() { "0.0.0.0" } else { host }.to_owned(),
+                port,
+            )
+        }
+    };
+    let mut last = "no address".to_owned();
+    for addr in (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("{host}:{port}: {e}"))?
+    {
+        let (host, port) = probe_endpoint(addr);
+        let ip = host.parse().expect("an address literal");
+        let addr = std::net::SocketAddr::new(ip, port);
+        match TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(1)) {
+            Ok(_) => return Ok(()),
+            Err(e) => last = format!("{addr}: {e}"),
+        }
+    }
+    Err(last)
 }
 
 /// Three lines on stdout, for the operator who started the process: what is
