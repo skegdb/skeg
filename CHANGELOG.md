@@ -9,18 +9,6 @@ repository.
 
 ## [Unreleased]
 
-### Added
-- `skeg healthcheck` exits 0 when the server accepts connections. ([@lupodevelop](https://github.com/lupodevelop))
-
-### Changed
-- The Docker image is smaller and contains only skeg and the system libraries it needs. It has no shell: a custom health check that calls `bash` must call `skeg healthcheck`. ([@lupodevelop](https://github.com/lupodevelop))
-- Building from source needs Rust 1.101. ([@lupodevelop](https://github.com/lupodevelop))
-- Release binaries no longer contain paths of the machine that built them. ([@lupodevelop](https://github.com/lupodevelop))
-
-### Fixed
-- On macOS the server gives memory back after a consolidate or a dropped index
-  instead of keeping it. ([@lupodevelop](https://github.com/lupodevelop))
-
 ## [0.8.2] - 2026-12-28
 
 ### Upgrade notes
@@ -51,6 +39,7 @@ repository.
 - `SKEG.VINDEX.INFO` says what `bytes_ram` is made of: `bytes_ram_vectors`, `_graph`, `_codes`, `_ids`, `_writes`, `_router` and `_payload`. The total now includes the codes of `BACKEND flat` indexes and the router of disk indexes. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
 - `memory.limit`, `memory.reserve`, `memory.ingress_budget` and `memory.query_cache` in the config file take MiB; the `_bytes` keys still work. ([@lupodevelop](https://github.com/lupodevelop))
 - `maintenance.max_threads` in the config file limits the threads that consolidates, merges, flushes and `ALTER` take together, for a machine shared with other work. The default is no limit. ([#111](https://github.com/skegdb/skeg/pull/111), [@lupodevelop](https://github.com/lupodevelop))
+- `skeg healthcheck` exits 0 when the server accepts connections. ([@lupodevelop](https://github.com/lupodevelop))
 
 ### Changed
 
@@ -58,6 +47,9 @@ repository.
 - On x86 with AVX2, and with AVX-512 VNNI in builds with the `avx512` feature, tq2 and tq4 indexes and the tq1 asymmetric mode score with an 8-bit query, as ARM already did: lower query latency, recall within 0.003 on the sets measured. `SKEG_TQ_QI8=0` restores the previous kernels. ([#89](https://github.com/skegdb/skeg/pull/89), [@lupodevelop](https://github.com/lupodevelop))
 - Rebuilding a disk index (consolidate, runs merge, delete patch, flush) no longer copies its vectors into memory: it reads them from the file it writes and from the rows already held, and reads only the new part of the write log at the end. On a set of 1.2 million rows peak memory fell by 16%, and a consolidate took about 5% longer. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
 - `BACKEND flat` indexes with `KIND tq4` hold their codes once instead of twice, and codes count towards the memory limit from the first write. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
+- The Docker image is smaller and contains only skeg and the system libraries it needs. It has no shell: a custom health check that calls `bash` must call `skeg healthcheck`. ([@lupodevelop](https://github.com/lupodevelop))
+- Building from source needs Rust 1.101 (was 1.100); the published binaries and images are unaffected. ([@lupodevelop](https://github.com/lupodevelop))
+- Release binaries no longer contain paths of the machine that built them. ([@lupodevelop](https://github.com/lupodevelop))
 
 ### Removed
 
@@ -66,6 +58,7 @@ repository.
 ### Fixed
 
 - A disk index keeps its query cache when a consolidate or a runs merge finds the cache full. It could be left without one until the next rebuild or a restart, and read those vectors from the file each time. ([@lupodevelop](https://github.com/lupodevelop))
+- On macOS the server gives memory back after a consolidate or a dropped index instead of keeping it. ([@lupodevelop](https://github.com/lupodevelop))
 - The `skeg_vlog_*`, `skeg_vindex_*` and `skeg_query_cache_*` gauges on `/metrics` stay current without `SKEG.STATS`, and add up all shards instead of showing the last one. `skeg_vlog_live_bytes` now reports live bytes on disk; it reported the value cache. ([@lupodevelop](https://github.com/lupodevelop))
 - `BACKEND flat` indexes with `KIND int8`, `tq1`, `tq2` or `tq4` find the closest rows by cosine when vector lengths differ. They favoured long vectors and could miss most of the best rows. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
 - `BACKEND flat` indexes with `KIND tq4` no longer let the last rows inserted, up to 31 of them, displace closer ones from the candidates. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
