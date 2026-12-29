@@ -21,7 +21,7 @@ repository.
 |---|---|---|---|
 | skeg-simd | 0.1.8 | 0.1.9 | additive (L2 kernels, one-pass tq1 scoring); 8-bit queries on x86 |
 | skeg-platform | 0.1.7 | 0.1.8 | additive (`MappedFile::from_file`) |
-| skeg-config | 0.1.0 | 0.1.1 | `maintenance.max_threads`; memory sizes in MiB; `dot` and `l2` in index settings |
+| skeg-config | 0.1.0 | 0.1.1 | `maintenance.max_threads`; memory sizes in MiB; `dot`, `l2`, `rerank.stop` and `cache.size` in index settings |
 | skeg-resp3 | 0.3.0 | **0.4.0** | `Command` grew `SkegVindexAlter` and is not `non_exhaustive`; `VINDEX_CREATE_KEYWORDS` is longer |
 | skeg-core | 0.3.6 | 0.3.7 | additive (`VLog::live_bytes`) |
 | skeg-vector | 0.2.1 | **0.3.0** | metric per index: `IndexContract`, `Space`, `recode_begin` / `recode_finish`; `IvfRouter::build`, `IvfRouter::from_bytes` and `nearest_centroid` take the space |
@@ -53,6 +53,7 @@ repository.
 
 ### Fixed
 
+- A disk index keeps its query cache when a consolidate or a runs merge finds the cache full. It could be left without one until the next rebuild or a restart, and read those vectors from the file each time. ([@lupodevelop](https://github.com/lupodevelop))
 - The `skeg_vlog_*`, `skeg_vindex_*` and `skeg_query_cache_*` gauges on `/metrics` stay current without `SKEG.STATS`, and add up all shards instead of showing the last one. `skeg_vlog_live_bytes` now reports live bytes on disk; it reported the value cache. ([@lupodevelop](https://github.com/lupodevelop))
 - `BACKEND flat` indexes with `KIND int8`, `tq1`, `tq2` or `tq4` find the closest rows by cosine when vector lengths differ. They favoured long vectors and could miss most of the best rows. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
 - `BACKEND flat` indexes with `KIND tq4` no longer let the last rows inserted, up to 31 of them, displace closer ones from the candidates. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))

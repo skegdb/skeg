@@ -4860,10 +4860,11 @@ impl DiskVamanaIndex {
         Ok(())
     }
 
-    /// Move the cache of a segment about to be served, opened on the process
-    /// budget, to the part this index has.
+    /// Give a segment about to be served its cache: from the part this index
+    /// has, or from the process budget if that had no room when the segment
+    /// was opened. The segments it replaces give theirs back first.
     fn take_into_cache(&self, seg: &mut Segment) {
-        if self.cache_mib.is_some() {
+        if self.cache_mib.is_some() || seg.row_cache.is_none() {
             seg.row_cache = None;
             seg.row_cache = new_row_cache(self.dim, seg.ids.len(), &self.cache_budget);
         }

@@ -259,3 +259,35 @@ fn an_index_size_is_divided_among_the_shards_and_survives_a_reopen() {
     contract.cache_mib = None;
     assert!(open(&contract).base.row_cache.is_some());
 }
+
+/// A base or a merged run takes the place of segments whose rows filled the
+/// budget: their bytes pay for its cache, whether the budget is the index's
+/// own or the one it shares.
+#[test]
+fn a_segment_that_replaces_a_full_cache_has_one_too() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut idx = index(tmp.path(), None);
+    let limit = 24 * row_cache_admission::per_row(DIM) as u64;
+    let part = QueryCacheGovernor::part_of(&QueryCacheGovernor::new(u64::MAX), limit);
+    idx.cache_mib = Some(1);
+    idx.cache_budget = Arc::clone(&part);
+    idx.consolidate().unwrap().expect_clean();
+    for turn in 0..3 {
+        answers(&idx);
+        assert!(part.stats().skipped_rows > turn, "the budget never filled");
+        idx.insert(5000 + turn, &vector(5000 + turn)).unwrap();
+        idx.consolidate().unwrap().expect_clean();
+        assert!(idx.base.row_cache.is_some(), "consolidate {turn}");
+    }
+
+    for id in 6000..6200 {
+        idx.insert(id, &vector(id)).unwrap();
+    }
+    idx.flush().unwrap();
+    idx.cache_mib = None;
+    let mut run = idx.runs.pop().unwrap();
+    // Opened while the shared budget was full.
+    run.row_cache = None;
+    idx.take_into_cache(&mut run);
+    assert!(run.row_cache.is_some(), "the shared budget has room again");
+}
