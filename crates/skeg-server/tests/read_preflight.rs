@@ -670,7 +670,9 @@ async fn a_native_vget_is_reserved_before_the_shard_call() {
 /// and any value written in the window is therefore refused with certainty.
 ///
 /// A budget is allowed to refuse a request that does not fit. It is not
-/// allowed to refuse one that does, because somebody else was writing.
+/// allowed to refuse one that does, because somebody else was writing. The one
+/// exception is a key rewritten again under the second measurement: the server
+/// stops there and answers `[CHANGED]`, which asks for the same request again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_value_rewritten_under_a_read_is_still_answered() {
     // Four thousand reads of real values move `KvReadBytesFetched`, which
@@ -767,6 +769,7 @@ async fn a_value_rewritten_under_a_read_is_still_answered() {
 
     let mut reader = TcpStream::connect(addr).await.expect("connect");
     let mut spurious: Vec<String> = Vec::new();
+    let mut changed_twice = 0;
     for i in 0..READS {
         let key: &[u8] = if i % 2 == 0 { b"churn" } else { b"cycle" };
         reader
@@ -776,6 +779,10 @@ async fn a_value_rewritten_under_a_read_is_still_answered() {
         let reply = read_reply(&mut reader, Duration::from_secs(30)).await;
         if reply.first() == Some(&b'-') {
             let text = String::from_utf8_lossy(&reply).into_owned();
+            if text.starts_with("-BACKPRESSURE [CHANGED]") {
+                changed_twice += 1;
+                continue;
+            }
             if spurious.len() < 4 {
                 spurious.push(text);
             } else {
@@ -800,6 +807,10 @@ async fn a_value_rewritten_under_a_read_is_still_answered() {
         "a read that fits the class must not be refused because another \
          client was writing: {n} of {READS} were, first few: {:?}",
         &spurious[..n.min(4)]
+    );
+    assert!(
+        changed_twice <= READS / 100,
+        "two rewrites under one read are rare: {changed_twice} of {READS}"
     );
 
     fx.stop().await;
