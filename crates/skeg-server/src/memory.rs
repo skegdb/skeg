@@ -436,6 +436,11 @@ impl MemoryGovernor {
         self.peak.fetch_max(bytes, Ordering::AcqRel);
     }
 
+    /// Read the headroom again now, not when the kept reading expires.
+    pub(crate) fn refresh(&self) {
+        self.source.refresh();
+    }
+
     /// Start a window: the peak follows what is promised from now.
     pub fn reset_peak(&self) {
         self.peak

@@ -17,6 +17,7 @@ repository.
 - Under a memory limit, a consolidate, a run merge or a cleanup of deleted rows no longer gets `BACKPRESSURE` for memory it would not use: what it reserves before it starts no longer counts copies of the vectors, which it reads from their files. ([@lupodevelop](https://github.com/lupodevelop))
 - Under a container memory limit, the memory an index already uses is no longer counted twice, so more writes and maintenance fit in the same limit. A limit set with `memory.limit_bytes` counts as before. ([@lupodevelop](https://github.com/lupodevelop))
 - Under a tight memory limit, rows loaded faster than maintenance takes them no longer stay in memory for good with every consolidate refused: they move to disk a part at a time. ([@lupodevelop](https://github.com/lupodevelop))
+- In a container, maintenance is no longer refused because of the write log's file cache: it is given back to the system when a job lacks memory, and the job is tried again at once. ([@lupodevelop](https://github.com/lupodevelop))
 - Moving new rows to disk no longer builds a copy of the write log in memory, as large as the rows still waiting. ([@lupodevelop](https://github.com/lupodevelop))
 
 ## [0.8.2] - 2026-12-28
