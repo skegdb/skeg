@@ -18,6 +18,7 @@ repository.
 - Under a container memory limit, the memory an index already uses is no longer counted twice, so more writes and maintenance fit in the same limit. A limit set with `memory.limit_bytes` counts as before. ([@lupodevelop](https://github.com/lupodevelop))
 - Under a tight memory limit, rows loaded faster than maintenance takes them no longer stay in memory for good with every consolidate refused: they move to disk a part at a time. ([@lupodevelop](https://github.com/lupodevelop))
 - In a container, maintenance is no longer refused because of the write log's file cache: it is given back to the system when a job lacks memory, and the job is tried again at once. ([@lupodevelop](https://github.com/lupodevelop))
+- Flushes and consolidates ask for much less memory: they no longer reserve a second copy of rows already in RAM, so they start sooner under a tight limit. Rows deleted or rewritten while a job still holds them stay counted until it ends. ([@lupodevelop](https://github.com/lupodevelop))
 - Moving new rows to disk no longer builds a copy of the write log in memory, as large as the rows still waiting. ([@lupodevelop](https://github.com/lupodevelop))
 
 ## [0.8.2] - 2026-12-28

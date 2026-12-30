@@ -135,6 +135,126 @@ fn a_part_flush_copies_none_of_the_rows_it_leaves() {
     assert_eq!(idx.delta_len(), rows as usize - part);
 }
 
+/// The rows a flush or a fold takes are the delta's own, counted there: one
+/// more of them costs its links and its code, never a second vector.
+#[test]
+fn a_job_reserves_no_vector_of_the_rows_it_shares() {
+    let _turn = TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Past the rows a tier encodes at once and the writes a fold's finish
+    // expects: neither grows further.
+    let (dim, few) = (512, 8192_u64);
+    let tmp = tempfile::tempdir().unwrap();
+    let tier = QuantKind::TurboQuant { bits: 2 };
+    let mut idx =
+        DiskVamanaIndex::create_empty_with_tier(&tmp.path().join("v"), dim, 64, tier).unwrap();
+    idx.set_auto_flush(false);
+    let kinds = [MaintenanceKind::Flush, MaintenanceKind::Consolidate];
+    put(&mut idx, dim, 0..few);
+    let before = kinds.map(|k| idx.maintenance_working_set_bytes(k));
+    put(&mut idx, dim, few..2 * few);
+    for (kind, before) in kinds.into_iter().zip(before) {
+        let row = (idx.maintenance_working_set_bytes(kind) - before) / few;
+        assert!(row < dim as u64 * 4, "{kind:?}: {row} bytes for each row");
+    }
+}
+
+/// A row deleted or written again while a job holds it stays in memory, and
+/// in what the index says it holds, until the job ends.
+#[test]
+fn rows_kept_alive_by_a_job_stay_counted_until_it_ends() {
+    let _turn = TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (dim, rows) = (1024, 400_u64);
+    let vectors = rows as usize * dim * 4;
+    let tier = QuantKind::TurboQuant { bits: 2 };
+    let open = |dir: &std::path::Path| {
+        let mut idx = DiskVamanaIndex::create_empty_with_tier(dir, dim, 64, tier).unwrap();
+        idx.set_auto_flush(false);
+        put(&mut idx, dim, 0..rows);
+        idx
+    };
+    let holds = |idx: &DiskVamanaIndex, vectors: usize, what: &str| {
+        let counted = idx.resident_bytes();
+        assert!(counted >= vectors, "{what}: {counted} of {vectors}");
+    };
+    let freed = |idx: &DiskVamanaIndex, vectors: usize, what: &str| {
+        let counted = idx.resident_bytes();
+        assert!(counted < vectors + vectors / 4, "{what}: {counted} left");
+    };
+    for again in [false, true] {
+        let write = |idx: &mut DiskVamanaIndex| {
+            if again {
+                put(idx, dim, 0..rows);
+            } else {
+                for id in 0..rows {
+                    idx.delete(id).unwrap();
+                }
+            }
+        };
+        let live = if again { vectors } else { 0 };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut idx = open(&tmp.path().join("v"));
+        let job = idx.flush_begin().unwrap().unwrap();
+        write(&mut idx);
+        holds(&idx, live + vectors, "flush");
+        drop(job);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut idx = open(&tmp.path().join("v"));
+        let job = idx.consolidate_begin().unwrap().unwrap();
+        write(&mut idx);
+        holds(&idx, live + vectors, "fold");
+        drop(job);
+        freed(&idx, live.max(vectors / 4), "fold");
+    }
+
+    // A flush whose rows a fold publishes meanwhile, then stopped.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let mut idx = open(&dir);
+    let flush = idx.flush_begin().unwrap().unwrap();
+    let fold = idx.consolidate_begin().unwrap().unwrap();
+    idx.consolidate_finish(fold.build(&dir).unwrap())
+        .unwrap()
+        .expect_clean();
+    holds(&idx, vectors, "flush after a fold");
+    drop(flush);
+    freed(&idx, vectors / 2, "flush after a fold");
+
+    // A fold whose rows a flush begun earlier publishes meanwhile.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let mut idx = open(&dir);
+    let flush = idx.flush_begin().unwrap().unwrap();
+    let fold = idx.consolidate_begin().unwrap().unwrap();
+    idx.flush_finish(flush.build(&dir).unwrap())
+        .unwrap()
+        .expect_clean();
+    holds(&idx, vectors, "fold after a flush");
+    drop(fold);
+    freed(&idx, vectors / 2, "fold after a flush");
+    // The next job starts its own count.
+    put(&mut idx, dim, 0..1);
+    let next = idx.flush_begin().unwrap().unwrap();
+    freed(&idx, vectors / 2, "the next flush");
+    drop(next);
+
+    // A flush dropped, its rows written again while a fold holds them.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut idx = open(&tmp.path().join("v"));
+    let flush = idx.flush_begin().unwrap().unwrap();
+    let fold = idx.consolidate_begin().unwrap().unwrap();
+    put(&mut idx, dim, 0..rows);
+    drop(flush);
+    let next = idx.flush_begin().unwrap().unwrap();
+    holds(&idx, 2 * vectors, "fold after a dropped flush");
+    drop((fold, next));
+}
+
 #[test]
 fn a_rebuild_reserves_what_it_holds_and_no_vectors() {
     let _turn = TURN
