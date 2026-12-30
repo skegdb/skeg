@@ -21,7 +21,16 @@ peak transient heap before its snapshot is materialised. The job holds both a
 byte reservation and, for graph-heavy work, a concurrency permit through its
 finish phase. An automatic job that cannot reserve returns its ladder turn and
 lets cheaper work run; an explicit consolidate returns retryable
-`BACKPRESSURE`. Watch:
+`BACKPRESSURE`.
+
+Writes stop short of the limit: once an index holds enough new rows for a
+flush, a write that would take the memory a flush of part of them needs is refused
+with `BACKPRESSURE`, and the refusal starts that flush without waiting for the
+next maintenance round. Send the refused rows again after a short pause; in a
+`SKEG.VMSET` reply, look at each item. With a limit too small for even one such
+flush, writes go on until the memory ends.
+
+Watch:
 
 - `skeg_memory_headroom_bytes` and `skeg_memory_reserved_bytes`;
 - `skeg_maintenance_budget_skips_total` for deferred jobs;

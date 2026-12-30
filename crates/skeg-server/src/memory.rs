@@ -447,6 +447,38 @@ impl MemoryGovernor {
             .store(self.outstanding.load(Ordering::Acquire), Ordering::Release);
     }
 
+    /// What reserving `bytes` would answer, promising nothing.
+    pub(crate) fn has_room(&self, bytes: u64) -> Result<(), MemoryRejected> {
+        let usable = match self.usable() {
+            Ok(Some(usable)) => usable,
+            Ok(None) => return Ok(()),
+            Err(()) => return Err(MemoryRejected::Unknown),
+        };
+        let held = self.outstanding.load(Ordering::Acquire);
+        let (excess, counted, usable) = self.past(held.saturating_add(bytes), usable);
+        if excess == 0 {
+            return Ok(());
+        }
+        Err(MemoryRejected::NoHeadroom {
+            reserved: counted.saturating_sub(bytes),
+            requested: bytes,
+            usable,
+        })
+    }
+
+    /// How far `bytes` more would be past the budget.
+    pub(crate) fn excess(&self, bytes: u64) -> Result<u64, MemoryRejected> {
+        match self.has_room(bytes) {
+            Ok(()) => Ok(0),
+            Err(MemoryRejected::NoHeadroom {
+                reserved,
+                requested,
+                usable,
+            }) => Ok(reserved.saturating_add(requested).saturating_sub(usable)),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Reserve `bytes`, or say why not.
     ///
     /// The compare-exchange loop is the whole point: two callers that both

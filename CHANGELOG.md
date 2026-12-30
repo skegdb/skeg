@@ -19,6 +19,7 @@ repository.
 - Under a tight memory limit, rows loaded faster than maintenance takes them no longer stay in memory for good with every consolidate refused: they move to disk a part at a time. ([@lupodevelop](https://github.com/lupodevelop))
 - In a container, maintenance is no longer refused because of the write log's file cache: it is given back to the system when a job lacks memory, and the job is tried again at once. ([@lupodevelop](https://github.com/lupodevelop))
 - Flushes and consolidates ask for much less memory: they no longer reserve a second copy of rows already in RAM, so they start sooner under a tight limit. Rows deleted or rewritten while a job still holds them stay counted until it ends. ([@lupodevelop](https://github.com/lupodevelop))
+- Writes close to the memory limit no longer fill it until nothing can be moved to disk: they get `BACKPRESSURE` a little earlier, a flush starts at once, and the same rows are accepted when sent again. ([@lupodevelop](https://github.com/lupodevelop))
 - Moving new rows to disk asks for less memory with large vectors: about 23 MB instead of 66 MB for 4096 rows of 1024 dimensions. ([@lupodevelop](https://github.com/lupodevelop))
 - Moving new rows to disk no longer builds a copy of the write log in memory, as large as the rows still waiting. ([@lupodevelop](https://github.com/lupodevelop))
 
