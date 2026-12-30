@@ -38,6 +38,20 @@ impl Running {
         self.log.lock().unwrap().clone()
     }
 
+    /// The log once a line of it holds every one of `parts`, or as it is
+    /// after ten seconds: a thread copies it here, behind the replies.
+    fn log_with(&self, parts: &[&str]) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let log = self.log();
+            let there = log.lines().any(|l| parts.iter().all(|p| l.contains(p)));
+            if there || std::time::Instant::now() > deadline {
+                return log;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn stream(&self) -> TcpStream {
         TcpStream::connect(("127.0.0.1", self.port)).unwrap()
     }
@@ -559,9 +573,10 @@ fn a_serving_fallback_is_mixed_warned_and_answers_the_same() {
             "{damage}\n{}",
             info(&mut s, "docs")
         );
-        let log = server.log();
+        let log = server.log_with(&["tier cache", "docs"]);
         assert!(
-            log.contains("tier cache") && log.contains("docs"),
+            log.lines()
+                .any(|l| l.contains("tier cache") && l.contains("docs")),
             "{damage}: no warning naming the index\n{log}"
         );
         assert_eq!(
@@ -655,9 +670,10 @@ fn a_cache_write_failing_in_maintenance_is_reported_and_answers_the_same() {
             "{}",
             info(&mut s, "docs")
         );
-        let log = server.log();
+        let log = server.log_with(&["tier cache", "docs"]);
         assert!(
-            log.contains("tier cache") && log.contains("docs"),
+            log.lines()
+                .any(|l| l.contains("tier cache") && l.contains("docs")),
             "no warning naming the index\n{log}"
         );
         let during = resp(&mut s, &ask);
