@@ -15,6 +15,7 @@ repository.
 - A consolidate, a run merge and a cleanup of deleted rows hold less memory while they run: they share the graph being served instead of copying it, and free the new one, returning its memory to the system, before reading it back. They also no longer copy the graph while the index is locked. ([@lupodevelop](https://github.com/lupodevelop))
 - Preparing filtered search after a consolidate, on a shard of 50,000 rows or more, no longer copies every vector into memory: it reads them from their file. The result is the same. ([@lupodevelop](https://github.com/lupodevelop))
 - Under a memory limit, a consolidate, a run merge or a cleanup of deleted rows no longer gets `BACKPRESSURE` for memory it would not use: what it reserves before it starts no longer counts copies of the vectors, which it reads from their files. ([@lupodevelop](https://github.com/lupodevelop))
+- Under a container memory limit, the memory an index already uses is no longer counted twice, so more writes and maintenance fit in the same limit. A limit set with `memory.limit_bytes` counts as before. ([@lupodevelop](https://github.com/lupodevelop))
 
 ## [0.8.2] - 2026-12-28
 

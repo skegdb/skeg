@@ -478,16 +478,10 @@ struct Vindex {
     /// delta is holding. Resized as the delta grows, and released when the
     /// `Vindex` is dropped.
     ///
-    /// Held for as long as the memory is, which double-counts against a LIVE
-    /// source: the cgroup already subtracts the delta's allocation from its own
-    /// headroom, and this promises it again. The effect is conservative - the
-    /// delta is admitted up to about half the usable budget instead of all of
-    /// it - and it is the price of a bound that does not depend on how quickly
-    /// `memory.current` catches up. The transient alternative (reserve, insert,
-    /// release) bounds nothing on its own: it leans entirely on the cgroup
-    /// shrinking in time, which under fast ingest is exactly what it does not
-    /// do. Upgrade path, if the halving ever costs: subtract what is
-    /// outstanding from the observed headroom inside the source.
+    /// Held for as long as the memory is. The part in use is marked as landed
+    /// ([`Vindex::settle_memory`]) once a new reading of the headroom has it,
+    /// so a live source does not count it twice and the bound does not depend
+    /// on how quickly `memory.current` catches up.
     memory: Option<crate::memory::MemoryReservation>,
     /// What the shard keeps for this index beside its engine (its resident
     /// and catalogue entries), and for a disk index its engine's fixed
@@ -705,6 +699,9 @@ impl Vindex {
         } else if held > Self::chunked_memory(resident) {
             let _shrink_cannot_refuse =
                 Self::set_reservation(&mut self.memory, &self.governor, resident);
+        }
+        if let Some(promise) = self.memory.as_mut() {
+            promise.land(resident);
         }
     }
 

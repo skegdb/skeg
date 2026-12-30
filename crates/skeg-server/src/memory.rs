@@ -73,6 +73,15 @@ pub trait MemorySource: std::fmt::Debug + Send + Sync + 'static {
     /// silently switch the governor off - the placebo it exists to prevent,
     /// coming back through a different door.
     fn headroom(&self) -> Headroom;
+
+    /// Whether [`Self::headroom`] falls as this process's heap grows, so that
+    /// heap already in use is out of it. `false` for a fixed figure.
+    fn sees_usage(&self) -> bool {
+        false
+    }
+
+    /// Read again now, dropping any answer kept from before.
+    fn refresh(&self) {}
 }
 
 /// The real one: whatever the platform can actually observe.
@@ -82,6 +91,10 @@ pub struct PlatformMemory;
 impl MemorySource for PlatformMemory {
     fn headroom(&self) -> Headroom {
         skeg_platform::memory_status().available
+    }
+
+    fn sees_usage(&self) -> bool {
+        true
     }
 }
 
@@ -127,6 +140,15 @@ impl MemorySource for CachedMemory {
             *guard = (Instant::now(), self.inner.headroom());
         }
         guard.1
+    }
+
+    fn sees_usage(&self) -> bool {
+        self.inner.sees_usage()
+    }
+
+    fn refresh(&self) {
+        let mut guard = self.last.lock();
+        *guard = (Instant::now(), self.inner.headroom());
     }
 }
 
@@ -237,6 +259,9 @@ pub fn effective_reserve(explicit: Option<u64>, known: Option<u64>) -> u64 {
 /// the margin held back for exactly this.
 pub const MEMORY_CACHE_TTL: Duration = Duration::from_millis(100);
 
+/// The smallest rise in heap in use worth reading the headroom again for.
+const LAND_STEP: u64 = 1 << 20;
+
 /// What the governor has to offer, in the same three states the platform
 /// reports and for the same reason: `Unlimited` and `Unreadable` are opposites,
 /// and an `Option` that collapses them lets an unreadable ceiling look like no
@@ -269,6 +294,10 @@ pub struct MemoryGovernor {
     /// concurrent reservations all read the same figure and all succeed - the
     /// classic overbooking race.
     outstanding: AtomicU64,
+    /// The part of `outstanding` that is heap in use and already out of the
+    /// source's headroom. Raised after `outstanding` and lowered before it, so
+    /// it never exceeds what it is part of.
+    landed: AtomicU64,
     /// The most `outstanding` ever reached: what a bounded job is judged by.
     peak: AtomicU64,
     /// What a subsystem keeps on this governor for the governor's life; see
@@ -339,6 +368,7 @@ impl MemoryGovernor {
             explicit,
             reserve,
             outstanding: AtomicU64::new(0),
+            landed: AtomicU64::new(0),
             peak: AtomicU64::new(0),
             scope: parking_lot::Mutex::new(Scope::default()),
         })
@@ -423,6 +453,7 @@ impl MemoryGovernor {
         Ok(MemoryReservation {
             governor: Arc::clone(self),
             bytes,
+            landed: 0,
         })
     }
 
@@ -452,6 +483,7 @@ impl MemoryGovernor {
         let mut held = MemoryReservation {
             governor: Arc::clone(self),
             bytes: 0,
+            landed: 0,
         };
         held.reconcile_resident(bytes);
         held
@@ -472,6 +504,28 @@ impl MemoryGovernor {
         );
         #[cfg(not(test))]
         let _ = (bytes, sign);
+    }
+
+    /// How far `held` in all is past the budget, and the figures that say so:
+    /// `(excess, held, usable)`.
+    ///
+    /// Headroom that falls with usage is compared with what is promised and
+    /// not in use yet; an operator's ceiling, which does not fall, with all
+    /// that is held.
+    fn past(&self, held: u64, usable: u64) -> (u64, u64, u64) {
+        if !self.source.sees_usage() {
+            return (held.saturating_sub(usable), held, usable);
+        }
+        let measured = match self.source.headroom() {
+            Headroom::Known(k) => k.saturating_sub(self.reserve),
+            Headroom::Unlimited | Headroom::Unknown => u64::MAX,
+        };
+        let ceiling = self
+            .explicit
+            .map_or(u64::MAX, |e| e.saturating_sub(self.reserve));
+        let promised = held.saturating_sub(self.landed.load(Ordering::Acquire));
+        let by_measure = (promised.saturating_sub(measured), promised, measured);
+        by_measure.max((held.saturating_sub(ceiling), held, ceiling))
     }
 
     fn try_claim(&self, bytes: u64) -> Result<(), MemoryRejected> {
@@ -502,17 +556,15 @@ impl MemoryGovernor {
             }
             Err(()) => return Err(MemoryRejected::Unknown),
         };
-        // `usable` is HEADROOM: current usage is already subtracted, on the
-        // tightest cgroup of the chain. What must fit inside it is what is
-        // promised but not yet allocated, plus this request.
         let mut held = self.outstanding.load(Ordering::Acquire);
         loop {
             let wanted = held
                 .checked_add(bytes)
                 .ok_or(MemoryRejected::ArithmeticOverflow { requested: bytes })?;
-            if wanted > usable {
+            let (excess, counted, usable) = self.past(wanted, usable);
+            if excess > 0 {
                 return Err(MemoryRejected::NoHeadroom {
-                    reserved: held,
+                    reserved: counted.saturating_sub(bytes),
                     requested: bytes,
                     usable,
                 });
@@ -597,6 +649,8 @@ impl MemoryGovernor {
 pub struct MemoryReservation {
     governor: Arc<MemoryGovernor>,
     bytes: u64,
+    /// How much of `bytes` this promise put in the governor's `landed`.
+    landed: u64,
 }
 
 impl MemoryReservation {
@@ -625,6 +679,7 @@ impl MemoryReservation {
     /// accounting only after that claim succeeds.
     pub fn resize(&mut self, bytes: u64) -> Result<(), MemoryRejected> {
         if bytes <= self.bytes {
+            self.unland_past(bytes);
             self.governor
                 .outstanding
                 .fetch_sub(self.bytes - bytes, Ordering::AcqRel);
@@ -652,6 +707,7 @@ impl MemoryReservation {
     pub(crate) fn reconcile_resident(&mut self, bytes: u64) {
         if bytes <= self.bytes {
             let _shrink_cannot_refuse = self.resize(bytes);
+            self.land(bytes);
             return;
         }
         let grow = bytes - self.bytes;
@@ -659,10 +715,11 @@ impl MemoryReservation {
         self.governor.peak.fetch_max(held, Ordering::AcqRel);
         self.governor.watched(grow, 1);
         self.bytes = bytes;
+        self.land(bytes);
         if let Ok(Some(usable)) = self.governor.usable()
-            && held > usable
+            && let (excess @ 1.., held, usable) = self.governor.past(held, usable)
         {
-            let excess = (held - usable).min(grow);
+            let excess = excess.min(grow);
             skeg_telemetry::tick_counter(skeg_telemetry::Counter::MemoryResidentOverBudget);
             skeg_telemetry::add_counter(
                 skeg_telemetry::Counter::MemoryResidentOverBudgetBytes,
@@ -678,6 +735,32 @@ impl MemoryReservation {
         }
     }
 
+    /// Say that `in_use` bytes of this promise are heap already in use.
+    ///
+    /// The headroom is read again first, so memory leaves the promises only
+    /// once a reading has it: how late the kernel's figure is cannot admit
+    /// the same bytes twice. A rise below [`LAND_STEP`] waits for the next
+    /// one, since each costs that reading; a fall is applied at once.
+    pub(crate) fn land(&mut self, in_use: u64) {
+        let in_use = in_use.min(self.bytes);
+        self.unland_past(in_use);
+        if in_use - self.landed < LAND_STEP {
+            return;
+        }
+        self.governor.source.refresh();
+        self.governor
+            .landed
+            .fetch_add(in_use - self.landed, Ordering::AcqRel);
+        self.landed = in_use;
+    }
+
+    /// Lower what this promise has landed to at most `bytes`.
+    fn unland_past(&mut self, bytes: u64) {
+        let over = self.landed.saturating_sub(bytes);
+        self.governor.landed.fetch_sub(over, Ordering::AcqRel);
+        self.landed -= over;
+    }
+
     /// Take `other`'s promise into this one, without a release/reacquire
     /// window: the total promised does not change. `Err` hands `other` back
     /// when it is another governor's.
@@ -686,6 +769,7 @@ impl MemoryReservation {
             return Err(other);
         }
         self.bytes += std::mem::take(&mut other.bytes);
+        self.landed += std::mem::take(&mut other.landed);
         Ok(())
     }
 
@@ -694,16 +778,19 @@ impl MemoryReservation {
     #[must_use]
     pub fn split(&mut self, bytes: u64) -> Option<Self> {
         let left = self.bytes.checked_sub(bytes)?;
+        self.unland_past(left);
         self.bytes = left;
         Some(Self {
             governor: Arc::clone(&self.governor),
             bytes,
+            landed: 0,
         })
     }
 }
 
 impl Drop for MemoryReservation {
     fn drop(&mut self) {
+        self.unland_past(0);
         self.governor
             .outstanding
             .fetch_sub(self.bytes, Ordering::AcqRel);
@@ -951,6 +1038,123 @@ mod tests {
             g.try_reserve(1).is_err(),
             "800 promised against 100 of headroom must refuse"
         );
+    }
+
+    /// A cgroup: headroom is the limit less what is in use.
+    #[derive(Debug)]
+    struct Cgroup {
+        limit: u64,
+        used: AtomicU64,
+    }
+
+    impl MemorySource for Cgroup {
+        fn headroom(&self) -> Headroom {
+            let used = self.used.load(Ordering::Acquire);
+            Headroom::Known(self.limit.saturating_sub(used))
+        }
+
+        fn sees_usage(&self) -> bool {
+            true
+        }
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    fn cgroup(limit: u64, explicit: Option<u64>) -> (Arc<Cgroup>, Arc<MemoryGovernor>) {
+        let src = Arc::new(Cgroup {
+            limit,
+            used: AtomicU64::new(0),
+        });
+        // Never refreshed by time alone.
+        let cached = CachedMemory::new(src.clone(), Duration::from_secs(3600));
+        let g = MemoryGovernor::new(Arc::new(cached), explicit, Some(0)).unwrap();
+        (src, Arc::new(g))
+    }
+
+    #[test]
+    fn heap_in_use_is_not_taken_from_the_headroom_twice() {
+        let (src, g) = cgroup(100 * MIB, None);
+        src.used.store(60 * MIB, Ordering::Release);
+        let mut index = g.charge_resident(60 * MIB);
+        assert!(g.try_reserve(40 * MIB + 1).is_err(), "past the limit");
+        let job = g
+            .try_reserve(40 * MIB)
+            .expect("the room the cgroup has left was refused");
+        assert!(g.try_reserve(1).is_err(), "a promise not in use yet counts");
+        drop(job);
+
+        // The index gives heap back: until the kernel's figure is read again,
+        // nothing it freed is on offer, and the rest is still counted once.
+        src.used.store(20 * MIB, Ordering::Release);
+        index.reconcile_resident(20 * MIB);
+        assert!(g.try_reserve(40 * MIB + 1).is_err());
+        assert!(g.try_reserve(40 * MIB).is_ok());
+        drop(index);
+        assert_eq!(
+            (g.reserved_bytes(), g.landed.load(Ordering::Acquire)),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn heap_in_use_leaves_the_promises_only_once_a_reading_has_it() {
+        let (src, g) = cgroup(100 * MIB, None);
+        let mut delta = g.try_reserve(60 * MIB).unwrap();
+        src.used.store(60 * MIB, Ordering::Release);
+        assert!(
+            g.try_reserve(41 * MIB).is_err(),
+            "the reading is from before the memory was used"
+        );
+        delta.land(60 * MIB);
+        assert!(
+            g.try_reserve(41 * MIB).is_err(),
+            "landed on a stale reading"
+        );
+        assert!(g.try_reserve(40 * MIB).is_ok());
+    }
+
+    #[test]
+    fn an_operators_ceiling_counts_heap_in_use() {
+        // It does not fall as the heap grows, so what is held counts in full.
+        let (src, g) = cgroup(1000 * MIB, Some(100 * MIB));
+        src.used.store(60 * MIB, Ordering::Release);
+        let _index = g.charge_resident(60 * MIB);
+        assert!(g.try_reserve(40 * MIB + 1).is_err());
+        assert!(g.try_reserve(40 * MIB).is_ok());
+    }
+
+    #[test]
+    fn the_reserve_is_held_back_from_both_limits() {
+        for explicit in [None, Some(100 * MIB)] {
+            let limit = explicit.map_or(100 * MIB, |_| 1000 * MIB);
+            let src = Arc::new(Cgroup {
+                limit,
+                used: AtomicU64::new(60 * MIB),
+            });
+            let g = Arc::new(MemoryGovernor::new(src, explicit, Some(10 * MIB)).unwrap());
+            let _index = g.charge_resident(60 * MIB);
+            assert!(g.try_reserve(30 * MIB + 1).is_err(), "{explicit:?}");
+            assert!(g.try_reserve(30 * MIB).is_ok(), "{explicit:?}");
+        }
+    }
+
+    #[test]
+    fn moving_a_promise_keeps_what_has_landed_within_it() {
+        let (src, g) = cgroup(100 * MIB, None);
+        src.used.store(50 * MIB, Ordering::Release);
+        let mut a = g.charge_resident(50 * MIB);
+        let landed = || g.landed.load(Ordering::Acquire);
+        let b = a.split(30 * MIB).unwrap();
+        assert_eq!(landed(), 20 * MIB, "landed more than the promise holds");
+        a.merge(b).unwrap();
+        a.land(50 * MIB);
+        assert_eq!((landed(), g.reserved_bytes()), (50 * MIB, 50 * MIB));
+        a.merge(g.charge_resident(5 * MIB)).unwrap();
+        assert_eq!((landed(), g.reserved_bytes()), (55 * MIB, 55 * MIB));
+        a.resize(10 * MIB).unwrap();
+        assert_eq!((landed(), g.reserved_bytes()), (10 * MIB, 10 * MIB));
+        drop(a);
+        assert_eq!((landed(), g.reserved_bytes()), (0, 0));
     }
 
     #[test]
