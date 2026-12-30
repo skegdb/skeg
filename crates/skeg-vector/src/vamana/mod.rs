@@ -1727,6 +1727,9 @@ fn reopen_runs(dir: &Path, read_only: bool, floor: u64) -> io::Result<Vec<u64>> 
     Ok(seqs)
 }
 
+/// The buffers of the writers of a segment's graph and rows files.
+const SAVE_BUFFERS: u64 = (8 << 10) + (1 << 20);
+
 /// Each thread of a pool a build or an open runs on: its crossbeam-epoch
 /// participant and the bags of frees it defers (4.5 KiB and up to 6 KiB
 /// seen), the epoch's shared state once, and its random number generator;
@@ -4078,48 +4081,96 @@ impl DiskVamanaIndex {
     /// delta search never grows large.
     pub(crate) const FLUSH: usize = 4096;
 
-    /// Conservative upper bound for the additional heap of one rewrite of
-    /// `rows` rows into a segment, its begin's snapshot and survivor map, the
-    /// build, the save and the reopen of the result included (the terms are
-    /// those of [`Self::maintenance_working_set_bytes`]). Zero for no rows.
+    /// Upper bound on the additional heap of one rewrite of `rows` rows into a
+    /// segment: its begin, the build, the save, the reopen of the result and
+    /// the finish. Zero for no rows.
+    ///
+    /// The rows themselves are never counted: a rewrite copies them from file
+    /// to file and reads them mapped. The largest of six phases:
+    /// - the begin: the newest copy of each id in hash tables grown by
+    ///   doubling, and the list made of them;
+    /// - the copy: that list, the one sorted by id, and the columns;
+    /// - the build: the columns, the editable graph, the row maps, the pass
+    ///   order, connectivity repair, each row's norm, and per worker two
+    ///   visited sets with a candidate list (a walk can expand every row);
+    /// - the save: the editable graph, the versions and the writers' buffers;
+    /// - the reopen, the editable graph gone: the segment and the scratch of
+    ///   its codes;
+    /// - the finish, the segment kept: the writes made meanwhile, read back
+    ///   from the WAL and written to the new one.
     #[must_use]
     pub fn rewrite_working_set_bytes(&self, rows: usize) -> u64 {
+        // The allocator's own slack.
         const FIXED: u64 = 8 * 1024 * 1024;
-        const META_PER_ROW: u64 = 512;
         if rows == 0 {
             return 0;
         }
-        let dim = self.dim as u64;
-        let node = std::mem::size_of::<Node>() as u64;
-        let per_row = dim
-            .saturating_mul(12)
-            .saturating_add(node.saturating_mul(4))
-            .saturating_add(META_PER_ROW);
-        let worker_count =
-            std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get) as u64;
-        // Two bitsets per build worker, rounded conservatively to a byte
-        // per row each. Real storage is one bit per row.
-        let scratch = (rows as u64).saturating_mul(2).saturating_mul(worker_count);
-        FIXED
-            .saturating_add((rows as u64).saturating_mul(per_row))
-            .saturating_add(scratch)
+        let n = rows as u64;
+        let d = self.dim as u64;
+        let locked = std::mem::size_of::<parking_lot::Mutex<Node>>() as u64;
+        let survivor = std::mem::size_of::<(u64, usize, u32, u64)>() as u64;
+        let workers = open_workers();
+        let mul = |a: u64, b: u64| a.saturating_mul(b);
+
+        let tables = hash_table_bytes(n, 8).saturating_add(hash_table_bytes(
+            n,
+            std::mem::size_of::<(u64, (usize, u32, u64))>(),
+        ));
+        let begin = tables
+            .saturating_add(tables / 2)
+            .saturating_add(mul(n, 3 * survivor));
+        // Ids, versions, and the row each came from.
+        let columns = mul(n, 24);
+        let copy = columns.saturating_add(mul(n, 2 * survivor + 40));
+        let build = columns
+            .saturating_add(mul(n, locked + 4 + 4 + 22 + 8))
+            .saturating_add(mul(
+                workers,
+                (n / 2)
+                    .saturating_add(mul(8, n.saturating_add(MAX_R as u64 + 1)))
+                    .saturating_add(64),
+            ));
+        let save = columns
+            .saturating_add(mul(n, locked + 8))
+            .saturating_add(SAVE_BUFFERS);
+        let reopen = columns
+            .saturating_add(segment_open_bytes(
+                n,
+                self.dim,
+                self.tier,
+                2 * GRAPH_READ_BLOCK as u64,
+                workers,
+            ))
+            .saturating_add(entry_cache_bytes() as u64);
+        // Past two flushes' worth of writes the WAL has been rewritten to what
+        // the delta holds.
+        let written = n.min(2 * Self::FLUSH as u64);
+        let op = std::mem::size_of::<wal::DeltaWalOp>() as u64;
+        let record = wal::insert_record_bytes(self.dim).map_or(u64::MAX, |r| r as u64);
+        let finish = segment_kept_bytes(n, self.dim, self.tier).saturating_add(mul(
+            written,
+            op.saturating_add(mul(4, d)).saturating_add(mul(2, record)),
+        ));
+
+        begin
+            .max(copy)
+            .max(build)
+            .max(save)
+            .max(reopen)
+            .max(finish)
+            .saturating_add(mul(workers, POOL_THREAD))
+            .saturating_add(FIXED)
     }
 
-    /// Conservative upper bound for the additional heap used by one
-    /// maintenance job of `kind`, including its `begin` snapshot.
-    ///
-    /// This deliberately over-counts. At the peak a graph rewrite can retain
-    /// the snapshot, contiguous f32 rows, mutable graph, saved graph reopened
-    /// for serving, quantised tier and per-worker visited bitsets at once.
-    /// `12 * dim` covers three full f32 copies; four `Node` copies cover snapshot/mutable/result/reopen; the
-    /// metadata allowance covers ids, versions, origins and hash tables. The
-    /// fixed allowance covers bounded I/O buffers and allocator/rayon slack.
-    /// Saturating arithmetic turns an unrepresentable shape into an
-    /// unreservable `u64::MAX`, never a small estimate.
+    /// Upper bound for the additional heap used by one maintenance job of
+    /// `kind`, including its `begin` snapshot. Saturating arithmetic turns an
+    /// unrepresentable shape into an unreservable `u64::MAX`, never a small
+    /// estimate.
     #[must_use]
     pub fn maintenance_working_set_bytes(&self, kind: MaintenanceKind) -> u64 {
         const FIXED: u64 = 8 * 1024 * 1024;
         let rewrite = |rows: usize| self.rewrite_working_set_bytes(rows);
+        let unflushed = self.delta.len().saturating_add(self.flushing.len());
 
         match kind {
             // Counted whether or not a flush is in flight: the job holding
@@ -4128,19 +4179,29 @@ impl DiskVamanaIndex {
             // the delta. The estimate is taken before that begin, so it has to
             // cover them; while the flush really is in flight the begin
             // returns nothing and the credit goes back unused.
-            MaintenanceKind::Flush => rewrite(self.delta.len() + self.flushing.len()),
+            MaintenanceKind::Flush if unflushed == 0 => 0,
+            MaintenanceKind::Flush => self
+                .flush_working_set_bytes(unflushed, unflushed, 0)
+                .saturating_add(FIXED),
             MaintenanceKind::RunsMerge => rewrite(self.run_rows()),
             // Both prune tombstones at their finish, against a set of the
             // pending runs' ids built for it: ~32 bytes per id of hash table.
             MaintenanceKind::DeletePatch => {
-                rewrite(self.main_len()).saturating_add(self.pending_prune_bytes())
+                // The ids newer layers hold, in a table grown by doubling.
+                let newer = hash_table_bytes(self.run_rows().saturating_add(unflushed) as u64, 8);
+                rewrite(self.main_len())
+                    .saturating_add(newer.saturating_add(newer / 2))
+                    .saturating_add(self.pending_prune_bytes())
             }
+            // The fold shares the delta's rows: one overwritten while it reads
+            // them stays alive for it. It also keeps the set of their ids.
             MaintenanceKind::Consolidate => rewrite(
                 self.main_len()
                     .saturating_add(self.run_rows())
-                    .saturating_add(self.delta.len())
-                    .saturating_add(self.flushing.len()),
+                    .saturating_add(unflushed),
             )
+            .saturating_add((unflushed as u64).saturating_mul(self.dim as u64 * 4))
+            .saturating_add(hash_table_bytes(unflushed as u64, 8))
             .saturating_add(self.pending_prune_bytes()),
             MaintenanceKind::Ivf => {
                 let rows = self.main_len();
@@ -4258,7 +4319,7 @@ impl DiskVamanaIndex {
         // The graph file's and the rows file's writers, and the version
         // column's bytes.
         let save = mul(n, locked)
-            .saturating_add((8u64 << 10) + (1 << 20))
+            .saturating_add(SAVE_BUFFERS)
             .saturating_add(mul(n, 8));
 
         // What the run keeps past its reopen.
@@ -7762,14 +7823,14 @@ mod tests {
             "flush estimate missed its contiguous f32 copy"
         );
         assert!(
-            fold >= flush,
-            "a full fold cannot be estimated below a flush"
+            fold >= row_f32,
+            "the fold estimate missed the delta rows it shares"
         );
 
         idx.consolidate().unwrap().expect_clean();
         let patch = idx.maintenance_working_set_bytes(MaintenanceKind::DeletePatch);
         let ivf = idx.maintenance_working_set_bytes(MaintenanceKind::Ivf);
-        assert!(patch >= row_f32, "delete-patch reads every base vector");
+        assert!(patch > 0, "the patched graph is counted");
         assert!(ivf > 0, "the router's tables are counted");
     }
 

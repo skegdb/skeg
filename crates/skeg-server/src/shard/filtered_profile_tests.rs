@@ -81,6 +81,12 @@ struct Profile {
     left: u64,
 }
 
+/// What a flush of `rows` rows may hold: a rewrite's heap, and the rows and
+/// their int8 proxy, which only a flush copies.
+fn flush_bound(idx: &DiskVamanaIndex, rows: usize) -> u64 {
+    idx.rewrite_working_set_bytes(rows) + (rows * DIM * 5) as u64
+}
+
 impl Profile {
     /// The largest `R`, a multiple of `F` (or `r_at_most` if smaller), with
     /// `resident + rw(F) + rw(R)` within the budget left at `p_max`, `t_max`
@@ -96,8 +102,7 @@ impl Profile {
             let k = s + b;
             let resident = resident_bound(p_max, t_max, k);
             if resident <= RESIDENT_CAP
-                && resident + idx.rewrite_working_set_bytes(F) + idx.rewrite_working_set_bytes(r)
-                    <= left
+                && resident + flush_bound(idx, F) + idx.rewrite_working_set_bytes(r) <= left
             {
                 return Self {
                     r,
@@ -250,9 +255,7 @@ impl Driver<'_> {
         };
         let (served, runs) = (self.idx.physical_rows().served, self.idx.run_count());
         let before = self.window();
-        if self.heap() as u64 + self.idx.rewrite_working_set_bytes(F) + plan.bytes()
-            > self.prof.left
-        {
+        if self.heap() as u64 + flush_bound(&self.idx, F) + plan.bytes() > self.prof.left {
             self.s.reservations_over += 1;
         }
         let Some(job) = self.idx.merge_runs_begin_planned(&plan).unwrap() else {
@@ -395,7 +398,7 @@ impl Driver<'_> {
         self.idx.flush_finish(built).unwrap().expect_clean();
         let peak = (process_peak_bytes() - before) as i64;
         self.s.flush_peak_max = self.s.flush_peak_max.max(peak);
-        if peak > self.idx.rewrite_working_set_bytes(rows) as i64 {
+        if peak > flush_bound(&self.idx, rows) as i64 {
             self.s.flushes_over_bound += 1;
         }
         self.s.flushes += 1;
@@ -524,7 +527,7 @@ fn filtered_profile() {
     let prof = Profile::choose(&idx, p_max, t_max, r_at_most);
     let (h, rw_f, rw_r) = (
         prof.r / 2,
-        idx.rewrite_working_set_bytes(F),
+        flush_bound(&idx, F),
         idx.rewrite_working_set_bytes(prof.r),
     );
     let at_cap = resident_bound(p_max, t_max, prof.k);
