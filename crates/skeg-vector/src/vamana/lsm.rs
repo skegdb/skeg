@@ -430,6 +430,7 @@ impl DiskVamanaIndex {
         };
         let staging = BuildDirGuard::create(&self.dir, "consolidating")?;
         let lease = self.claim_heavy_slot();
+        self.share_rows(&lease);
         // What a flush begun while this fold builds must leave alone: the
         // fold publishes these rows, as it took them, in its base.
         self.fold_covered = Some((
@@ -1376,6 +1377,7 @@ impl DiskVamanaIndex {
         let staging = BuildDirGuard::create(&self.dir, "flushing")?;
         let lease = super::JobLease::new();
         self.flush_slot = Some((lease.id, std::sync::Arc::downgrade(&lease)));
+        self.share_rows(&lease);
         match moving {
             None => {
                 self.flushing = std::mem::take(&mut self.delta);
@@ -1476,7 +1478,8 @@ impl DiskVamanaIndex {
         self.run_dirs.push(seq);
         // The staging goes with its capacity: the next begin mostly takes the
         // delta whole rather than refilling these.
-        self.flushing = SizedTable::new();
+        let flushed = std::mem::take(&mut self.flushing);
+        self.shed(flushed.into_iter().map(|(_, row)| row));
         self.flushing_ver = SizedTable::new();
         // A payload reference is for the WAL record of a row in the delta;
         // the flushed rows' records were compacted away above. Those written
@@ -1527,7 +1530,9 @@ impl DiskVamanaIndex {
                 // why the two maps move together rather than through
                 // `entry().or_insert()` on one of them.
                 let version = staged_ver.remove(&id).unwrap_or(0);
-                if !self.delta.contains_key(&id) {
+                if self.delta.contains_key(&id) {
+                    self.shed([vector]);
+                } else {
                     self.delta.insert(id, vector);
                     self.delta_ver.insert(id, version);
                 }
@@ -1673,7 +1678,8 @@ impl DiskVamanaIndex {
                     .store(true, std::sync::atomic::Ordering::Relaxed);
             }
             self.flush_slot = None;
-            self.flushing.clear();
+            let folded = std::mem::take(&mut self.flushing);
+            self.shed(folded.into_iter().map(|(_, row)| row));
             self.flushing_ver.clear();
         }
     }

@@ -2911,6 +2911,7 @@ fn save_and_open(
 ) -> io::Result<Segment> {
     save_segment(&graph, dir, versions)?;
     drop(graph);
+    return_freed_memory();
     open_built(pool, dir, space, tier, placement)
 }
 
@@ -2918,12 +2919,18 @@ fn save_and_open(
 static RETURN_FREED: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
 /// Give the engine the allocator's way to return freed memory to the system,
-/// once. A consolidate, a merge and a delete patch call it on their own thread
-/// between freeing the graph they built and loading the new one: an allocator
-/// that keeps freed pages for a while would hold both. `Err` when one is
-/// already installed.
+/// once. A flush, a consolidate, a merge and a delete patch call it on their
+/// own thread between freeing the graph they built and loading the new one: an
+/// allocator that keeps freed pages for a while would hold both. `Err` when
+/// one is already installed.
 pub fn install_return_freed_memory(f: fn()) -> Result<(), fn()> {
     RETURN_FREED.set(f)
+}
+
+fn return_freed_memory() {
+    if let Some(return_freed) = RETURN_FREED.get() {
+        return_freed();
+    }
 }
 
 /// [`save_and_open`] for a graph built from the `vectors.bin` already in
@@ -2939,9 +2946,7 @@ fn save_over_vectors_and_open(
 ) -> io::Result<Segment> {
     format::save_segment_over_vectors(&graph, dir, versions)?;
     drop(graph);
-    if let Some(return_freed) = RETURN_FREED.get() {
-        return_freed();
-    }
+    return_freed_memory();
     open_built(pool, dir, space, tier, placement)
 }
 
@@ -3948,6 +3953,11 @@ pub struct DiskVamanaIndex {
     /// the lease is gone: a failed or dropped fold publishes nothing, and
     /// the rows are flushed as any others.
     fold_covered: Option<(std::sync::Weak<JobLease>, AHashSet<u64>)>,
+    /// The leases of the jobs that share rows of the delta or the staging.
+    row_jobs: Vec<std::sync::Weak<JobLease>>,
+    /// Rows that left the delta or the staging while such a job still held
+    /// them: in memory until it ends, and counted until none lives.
+    shed: usize,
     /// Runs a recovery could bring back although they are not served: out
     /// of the served set with their retirement not certified, or published
     /// by a finish that failed before adopting them. Their ids keep the
@@ -4193,14 +4203,16 @@ impl DiskVamanaIndex {
                     .saturating_add(newer.saturating_add(newer / 2))
                     .saturating_add(self.pending_prune_bytes())
             }
-            // The fold shares the delta's rows: one overwritten while it reads
-            // them stays alive for it. It also keeps the set of their ids.
+            // The fold shares the delta's rows, which the index counts while
+            // it lives. It also keeps the set of their ids.
             MaintenanceKind::Consolidate => rewrite(
                 self.main_len()
                     .saturating_add(self.run_rows())
                     .saturating_add(unflushed),
             )
-            .saturating_add((unflushed as u64).saturating_mul(self.dim as u64 * 4))
+            .saturating_add(
+                (unflushed as u64).saturating_mul(std::mem::size_of::<SharedRow>() as u64),
+            )
             .saturating_add(hash_table_bytes(unflushed as u64, 8))
             .saturating_add(self.pending_prune_bytes()),
             MaintenanceKind::Ivf => {
@@ -4229,20 +4241,18 @@ impl DiskVamanaIndex {
     /// are already resident and are not counted again.
     ///
     /// The largest of four phases:
-    /// - the build: the job's rows, ids and versions (and, when the begin
-    ///   takes part of the delta, the list of their ids and the staging
-    ///   tables, grown by doubling), with the graph twice while it is made
-    ///   (a locked copy beside the plain one), the int8 walk proxy, the pass
+    /// - the build: the job's references to its rows, ids and versions (and,
+    ///   when the begin takes part of the delta, the list of their ids and
+    ///   the staging tables, grown by doubling), with the graph, the pass
     ///   order, connectivity repair, and per worker two visited sets with
     ///   their dirty lists and a candidate list (a walk can expand every
     ///   row);
-    /// - the save: the job's rows and versions, the built graph, the
-    ///   writers' buffers and the version column's bytes;
-    /// - the reopen, the job's rows, ids, versions and built graph still
-    ///   alive: the graph file read whole, the ids, the graph again, the id
-    ///   map, the versions read and kept, the live-id set, the entry-slot
-    ///   cache, the read chunk, and the tier's codes
-    ///   and their scratch (int8: codes; `TurboQuant`: encode chunk, per-row
+    /// - the save: the same references, the built graph, the writers' buffers
+    ///   and the version column's bytes;
+    /// - the reopen, the built graph gone: the graph file read by blocks, the
+    ///   ids, the graph, the id map, the versions read and kept, the live-id
+    ///   set, the entry-slot cache, the read chunk, and the tier's codes and
+    ///   their scratch (int8: codes; `TurboQuant`: encode chunk, per-row
     ///   outputs and per-worker vectors, codes and scales three times while
     ///   the tier cache is written; the 1-bit opt-ins' sample and f32 copy);
     /// - the finish, the run kept (its ids, graph, codes, id map and
@@ -4261,14 +4271,12 @@ impl DiskVamanaIndex {
         if n == 0 {
             return 0;
         }
-        let d = self.dim as u64;
-        let node = std::mem::size_of::<Node>() as u64;
         let locked = std::mem::size_of::<parking_lot::Mutex<Node>>() as u64;
         let workers = open_workers();
         let table = hash_table_bytes;
         let mul = |a: u64, b: u64| a.saturating_mul(b);
 
-        let mut held = mul(n, mul(4, d).saturating_add(16));
+        let mut held = mul(n, 16 + 16);
         if total > limit || self.fold_covered.is_some() {
             let tables =
                 table(n, std::mem::size_of::<(u64, Vec<f32>)>()).saturating_add(table(n, 16));
@@ -4277,27 +4285,19 @@ impl DiskVamanaIndex {
                 .saturating_add(tables.saturating_add(tables / 2));
         }
 
-        let build = mul(n, node.saturating_add(locked).saturating_add(4))
-            .saturating_add(mul(n, d.saturating_add(4)))
-            .saturating_add(mul(n, 4))
-            .saturating_add(mul(n, 22))
-            .saturating_add(mul(
-                workers,
-                (n / 2)
-                    .saturating_add(mul(8, n.saturating_add(MAX_R as u64 + 1)))
-                    .saturating_add(64),
-            ));
+        let build = mul(n, locked + 4 + 4 + 22 + 8).saturating_add(mul(
+            workers,
+            (n / 2)
+                .saturating_add(mul(8, n.saturating_add(MAX_R as u64 + 1)))
+                .saturating_add(64),
+        ));
 
-        // The reopen, with the built graph still alive: a segment's open,
-        // its graph file at the size the save writes, and the live-id set
-        // and the entry-slot cache an index's open adds.
-        let graph_file = mul(n, node.saturating_add(8)).saturating_add(HEADER_LEN as u64);
-        let reopen = mul(n, node)
-            .saturating_add(segment_open_bytes(
-                n, self.dim, self.tier, graph_file, workers,
-            ))
-            .saturating_add(table(n, 8))
-            .saturating_add(entry_cache_bytes() as u64);
+        // The reopen, the built graph gone: a segment's open, and the live-id
+        // set and the entry-slot cache an index's open adds.
+        let reopen =
+            segment_open_bytes(n, self.dim, self.tier, 2 * GRAPH_READ_BLOCK as u64, workers)
+                .saturating_add(table(n, 8))
+                .saturating_add(entry_cache_bytes() as u64);
 
         let left = (total.saturating_sub(n as usize)).max(written) as u64;
         // The WAL's records: an op each, sharing its vector with the delta,
@@ -4649,6 +4649,8 @@ impl DiskVamanaIndex {
             flush_slot: None,
             heavy_slot: None,
             fold_covered: None,
+            row_jobs: Vec::new(),
+            shed: 0,
             retiring: Vec::new(),
             base_uncertified: false,
             attr: None,
@@ -4732,7 +4734,8 @@ impl DiskVamanaIndex {
         }
         let was_live = self.is_live(id);
         self.tombstones.remove(&id);
-        self.delta.insert(id, vector);
+        let old = self.delta.insert(id, vector);
+        self.shed(old);
         self.delta_ver.insert(id, version.get());
         // A DROPPED write must not leave its claim behind, which is why this
         // sits after the staleness guard and not beside the append.
@@ -4742,6 +4745,33 @@ impl DiskVamanaIndex {
         };
         if !was_live {
             self.live_count += 1;
+        }
+    }
+
+    /// Note rows taken out of the delta or the staging: the ones a job still
+    /// shares stay in memory.
+    fn shed(&mut self, rows: impl IntoIterator<Item = SharedRow>) {
+        self.shed += rows
+            .into_iter()
+            .filter(|r| Arc::strong_count(r) > 1)
+            .count();
+    }
+
+    /// A job whose lease is `lease` begins to share rows of this index.
+    fn share_rows(&mut self, lease: &Arc<JobLease>) {
+        self.row_jobs.retain(|job| job.strong_count() > 0);
+        if self.row_jobs.is_empty() {
+            self.shed = 0;
+        }
+        self.row_jobs.push(Arc::downgrade(lease));
+    }
+
+    /// Rows no table holds any more and a job in flight may.
+    fn shed_rows(&self) -> usize {
+        if self.row_jobs.iter().any(|job| job.strong_count() > 0) {
+            self.shed
+        } else {
+            0
         }
     }
 
@@ -4755,12 +4785,14 @@ impl DiskVamanaIndex {
             return false;
         }
         let was_live = self.is_live(id);
-        self.delta.remove(&id);
+        let old = self.delta.remove(&id);
+        self.shed(old);
         self.delta_ver.remove(&id);
         self.payload_refs.remove(&id);
         // Drop from the flush staging too, so a deleted id in an in-flight flush
         // is not flat-scanned as live (the run copy is tombstone-masked).
-        self.flushing.remove(&id);
+        let old = self.flushing.remove(&id);
+        self.shed(old);
         self.flushing_ver.remove(&id);
         self.tombstones.insert(id, version.get());
         if was_live {
@@ -5255,12 +5287,12 @@ impl DiskVamanaIndex {
             })
     }
 
-    /// The mutable rows' heap: the delta's and the staging's vectors, and
-    /// their tables, versions and payload references at the buckets each
-    /// holds, deleted slots included.
+    /// The mutable rows' heap: the delta's and the staging's vectors, the
+    /// ones a job keeps after they left either, and the tables, versions and
+    /// payload references at the buckets each holds, deleted slots included.
     fn mutable_heap(&self) -> usize {
         let row = self.dim * std::mem::size_of::<f32>() + SHARED_ROW_BYTES;
-        let vectors = (self.delta.len() + self.flushing.len()) * row;
+        let vectors = (self.delta.len() + self.flushing.len() + self.shed_rows()) * row;
         vectors
             + self.delta.heap_bytes()
             + self.flushing.heap_bytes()
