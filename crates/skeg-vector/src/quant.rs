@@ -866,6 +866,21 @@ const TQ1_C_STD: f32 = 0.797_884_6;
 const TQ1_P_LO: f32 = 0.212_47; // Phi(-C_STD)
 const TQ1_P_HI: f32 = 0.787_53; // Phi(+C_STD)
 const TQ1_CALIB_SAMPLE: usize = 8192;
+
+/// Rows the 1-bit calibration opt-ins sample, of `n`: none with both off.
+pub(crate) fn tq1_sample_rows(n: usize) -> usize {
+    if tq1_aniso_enabled() || tq1_center_enabled() {
+        n.min(TQ1_CALIB_SAMPLE)
+    } else {
+        0
+    }
+}
+
+/// Rows of `dim` floats encoded together, of `n`: at most 8192, and at most
+/// 4 MiB of them whatever the dimension, a row at least.
+pub(crate) fn tq_chunk_rows(n: usize, dim: usize) -> usize {
+    8192.min((1_usize << 20).div_ceil(dim)).min(n.max(1))
+}
 const TQ1_CALIB_MIN: usize = 256; // below -> identity (too few to calibrate)
 const TQ1_INV_MIN: f32 = 0.125;
 const TQ1_INV_MAX: f32 = 8.0;
@@ -1716,13 +1731,7 @@ impl QuantizedVectors {
             // dominant cost. Buffer rows into a chunk and encode the chunk across
             // all cores; output stays in row order. Bounded extra RAM = one chunk
             // of f32 rows. This is the serve-open hot path at 500k+.
-            const TQ_PAR_CHUNK_ROWS: usize = 8192;
-            // And at most this much, whatever the dimension.
-            const TQ_PAR_CHUNK_FLOATS: usize = 1 << 20;
-            let chunk = TQ_PAR_CHUNK_ROWS
-                .min(TQ_PAR_CHUNK_FLOATS.div_ceil(dim))
-                .min(n.max(1))
-                * dim;
+            let chunk = tq_chunk_rows(n, dim) * dim;
             let identity = seed;
             let mut buf: Vec<f32> = Vec::with_capacity(chunk);
             let flush = |buf: &[f32], codes_buf: &mut Vec<u8>, scales: &mut Vec<f32>| {

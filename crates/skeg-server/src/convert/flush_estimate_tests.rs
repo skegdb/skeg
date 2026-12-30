@@ -230,3 +230,30 @@ fn a_small_flush_finishing_over_many_tombstones_holds_no_more_than_its_estimate(
         assert_eq!(idx.tombstone_count(), RUN as usize, "{tier:?}");
     }
 }
+
+/// At a flush's rows and at large dimensions, where the blocks the codes are
+/// made from are cut by bytes and not by rows.
+#[test]
+#[ignore = "process peaks: cargo test -p skeg-server --lib convert::flush_estimate_tests -- --include-ignored --test-threads=1"]
+fn a_flush_at_large_dimensions_holds_no_more_than_its_estimate_and_near_it() {
+    for (dim, tier) in [
+        (1024, QuantKind::TurboQuant { bits: 2 }),
+        (3072, QuantKind::TurboQuant { bits: 4 }),
+        (3072, QuantKind::TurboQuant { bits: 1 }),
+        (3072, QuantKind::Int8),
+    ] {
+        let d = tempfile::TempDir::new().unwrap();
+        let dir = d.path().join("vindex-docs");
+        let mut idx = index(&dir, dim, tier, PLACEMENTS[0], 0..4096);
+        let (peak, estimate) = flush(&mut idx, &dir, usize::MAX, 0..0, 0..0);
+        check(&format!("large dim={dim} tier={tier:?}"), peak, estimate);
+        assert!(
+            peak < (4096 * dim * 4) as u64,
+            "{dim} {tier:?}: {peak} held, as much as the vectors"
+        );
+        assert!(
+            estimate < 2 * peak,
+            "{dim} {tier:?}: {estimate} asked for a peak of {peak}"
+        );
+    }
+}
