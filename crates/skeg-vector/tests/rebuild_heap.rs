@@ -1,0 +1,117 @@
+// Copyright 2026 skeg contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a rebuild holds on the heap above the index it rebuilds, at its
+//! highest: one editable graph, never a second one beside it.
+//!
+//! The heap is counted for the whole process, so this file is its own binary
+//! with one test.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use skeg_vector::{DiskVamanaIndex, QuantKind};
+
+struct Counting;
+
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+fn add(bytes: usize) {
+    let now = LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    PEAK.fetch_max(now, Ordering::Relaxed);
+}
+
+// SAFETY: every call goes to `System` unchanged; only counters are added.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        add(layout.size());
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // A resize is counted by its difference: the system resizes a large
+        // block in place.
+        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        add(new_size);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static HEAP: Counting = Counting;
+
+const DIM: usize = 8;
+const ROWS: u64 = 6000;
+/// One row of a graph being edited: its degree and room for 64 links.
+const EDITABLE: usize = 260;
+
+fn put(idx: &mut DiskVamanaIndex, ids: std::ops::Range<u64>) {
+    for id in ids {
+        let mut x = id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let v: Vec<f32> = (0..DIM)
+            .map(|_| {
+                x ^= x >> 29;
+                x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                (x >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+            })
+            .collect();
+        idx.insert(id, &v).unwrap();
+    }
+}
+
+/// Run `f` and return what it held at its highest above what was live before
+/// it, in bytes per row.
+fn above<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = LIVE.load(Ordering::SeqCst);
+    PEAK.store(before, Ordering::SeqCst);
+    let out = f();
+    let held = PEAK.load(Ordering::SeqCst) - before;
+    (out, held / ROWS as usize)
+}
+
+#[test]
+fn a_rebuild_holds_one_editable_graph() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let mut idx =
+        DiskVamanaIndex::create_empty_with_tier(&dir, DIM, 64, QuantKind::TurboQuant { bits: 2 })
+            .unwrap();
+    idx.set_auto_flush(false);
+
+    put(&mut idx, 0..ROWS);
+    let job = idx.consolidate_begin().unwrap().unwrap();
+    let (built, full) = above(|| job.build(&dir).unwrap());
+    idx.consolidate_finish(built).unwrap().expect_clean();
+
+    put(&mut idx, ROWS..ROWS + 200);
+    let (job, fold_begin) = above(|| idx.consolidate_begin().unwrap().unwrap());
+    let (built, fold) = above(|| job.build(&dir).unwrap());
+    idx.consolidate_finish(built).unwrap().expect_clean();
+
+    for id in 0..200 {
+        idx.delete(id).unwrap();
+    }
+    let (job, patch_begin) = above(|| idx.delete_patch_begin().unwrap().unwrap());
+    let (built, patch) = above(|| job.build(&dir).unwrap());
+    idx.delete_patch_finish(built).unwrap().expect_clean();
+
+    let seen = format!(
+        "bytes per row: full {full}, fold {fold_begin} + {fold}, delete patch {patch_begin} + {patch}"
+    );
+    println!("{seen}");
+    for begin in [fold_begin, patch_begin] {
+        assert!(begin < EDITABLE / 2, "a begin copied the graph; {seen}");
+    }
+    for build in [full, fold, patch] {
+        assert!(
+            build < EDITABLE * 5 / 4,
+            "a second graph at the peak; {seen}"
+        );
+    }
+}

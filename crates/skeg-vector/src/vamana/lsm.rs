@@ -37,7 +37,7 @@ use super::wal::{
 use super::{
     BuildDirGuard, ConsolidateBuilt, ConsolidateJob, DeletePatchBuilt, DeletePatchJob,
     DiskVamanaIndex, FinishOutcome, FinishResult, FlushBuilt, FlushJob, Installed, MergeBlocked,
-    Node, PatchBase, PhysicalRows, RUN_OK_FILE, RunMergeBuilt, RunMergeJob, RunsMergePlan, Segment,
+    PatchBase, PhysicalRows, RUN_OK_FILE, RunMergeBuilt, RunMergeJob, RunsMergePlan, Segment,
     VACUUM_MIN_ROWS, current_slot, install_base_generation, patch_fold_route, run_vacuum_debt,
 };
 
@@ -79,7 +79,7 @@ impl DiskVamanaIndex {
         // segment's files follow the publish's rename.
         let mut run = super::save_and_open(
             None,
-            &rebuilt,
+            rebuilt,
             &staging.path,
             &versions,
             self.graph_space,
@@ -414,17 +414,15 @@ impl DiskVamanaIndex {
         // Route: keep the base edges when most of the work would be redoing
         // them. `base_live` are rows whose edges survive verbatim or bridged;
         // everything else has to be inserted fresh either way, so it is the
-        // honest measure of what reuse can save. Capturing the adjacency is a
-        // memcpy of the Node array (~260 B/row) under this short lock; it is
-        // taken only when the patched route will actually run.
+        // honest measure of what reuse can save.
         let base_live = survivors.iter().filter(|s| s.1 == 0).count();
         let new_rows = delta_ids.len() + (survivors.len() - base_live);
         let patch = if self.base.edges == self.graph_space
             && patch_fold_route(new_rows, base_live, self.base.main_n as usize)
         {
-            let n = self.base.main_n as usize;
             Some(PatchBase {
-                adj: (0..n).map(|r| self.base.nodes.node(r)).collect(),
+                adj: Arc::clone(&self.base.nodes),
+                rows: self.base.main_n as usize,
                 medoid: self.base.medoid,
             })
         } else {
@@ -1223,9 +1221,8 @@ impl DiskVamanaIndex {
         {
             let donor = &self.runs[taken[donor_seg]];
             Some(PatchBase {
-                adj: (0..donor.main_n as usize)
-                    .map(|r| donor.nodes.node(r))
-                    .collect(),
+                adj: Arc::clone(&donor.nodes),
+                rows: donor.main_n as usize,
                 medoid: donor.medoid,
             })
         } else {
@@ -1973,9 +1970,7 @@ impl DiskVamanaIndex {
         if dead_count == 0 || n - dead_count == 0 {
             return Ok(None);
         }
-        // Copy the adjacency (fast memcpy of the Node array) but DEFER the
-        // O(live) vector reads to build via a duped fd.
-        let adj: Vec<Node> = (0..n).map(|r| self.base.nodes.node(r)).collect();
+        // DEFER the O(live) vector reads to build via a duped fd.
         let seg_file = self.base.vectors_file.try_clone()?;
         let staging = BuildDirGuard::create(&self.dir, "patching")?;
         Ok(Some(DeletePatchJob {
@@ -1985,7 +1980,7 @@ impl DiskVamanaIndex {
             n_rows: n,
             ids: self.base.ids.clone(),
             versions: self.base.versions.clone(),
-            adj,
+            adj: Arc::clone(&self.base.nodes),
             dead,
             medoid: self.base.medoid,
             dim: self.dim,
