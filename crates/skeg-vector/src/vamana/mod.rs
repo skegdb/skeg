@@ -4239,6 +4239,22 @@ impl DiskVamanaIndex {
             }
         }
     }
+    /// Heap of the vectors not flushed yet and not being flushed.
+    #[must_use]
+    pub fn delta_vector_bytes(&self) -> u64 {
+        (self.delta.len() as u64).saturating_mul(self.dim as u64 * 4)
+    }
+
+    /// Whether a flush, a merge, a patch or a fold of this index is running.
+    #[must_use]
+    pub fn job_in_flight(&self) -> bool {
+        self.flush_in_flight()
+            || self
+                .heavy_slot
+                .as_ref()
+                .is_some_and(|(_, lease)| lease.strong_count() > 0)
+    }
+
     /// Upper bound on the heap one flush of at most `limit` rows
     /// ([`Self::flush_begin_at_most`]) adds, from what it allocates and how
     /// long each lives, the delta holding at most `written` rows at its

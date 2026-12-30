@@ -723,3 +723,70 @@ fn a_cache_write_failing_where_codes_are_not_mapped_is_not_warned() {
         server.log()
     );
 }
+
+/// Writes refused for memory have rows moved to disk at once, so a client
+/// that sends the refused ones again stores more than the limit holds. The
+/// periodic maintenance never runs here.
+#[test]
+fn refused_writes_make_room_for_themselves() {
+    const D: usize = 512;
+    const ROWS: u64 = 20_000;
+    let dir = tempfile::tempdir().unwrap();
+    let s = start(
+        dir.path(),
+        &[],
+        &[
+            ("SKEG_MEMORY_LIMIT_BYTES", "36000000"),
+            ("SKEG_MEMORY_RESERVE_BYTES", "4000000"),
+            ("SKEG_IDLE_MAINT_MS", "600000"),
+        ],
+    );
+    assert!(ROWS * D as u64 * 4 > 36_000_000, "the rows fit the limit");
+    let mut c = s.stream();
+    let dim = D.to_string();
+    let made = resp(
+        &mut c,
+        &[b"SKEG.VINDEX.CREATE", b"x", dim.as_bytes(), b"tq2", b"disk"],
+    );
+    assert_eq!(text(&made.frame).as_deref(), Some("OK"), "{made:?}");
+    let row = |id: u64| -> Vec<u8> { vector(id).repeat(D / DIM) };
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut refused = 0;
+    for from in (0..ROWS).step_by(64) {
+        let mut left: Vec<u64> = (from..(from + 64).min(ROWS)).collect();
+        while !left.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "stuck at row {from}, {refused} refused\n{}",
+                s.log()
+            );
+            let mut parts = vec![b"SKEG.VMSET".to_vec(), b"x".to_vec(), b"NOPAYLOAD".to_vec()];
+            for id in &left {
+                parts.push(id.to_string().into_bytes());
+                parts.push(row(*id));
+            }
+            let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+            let reply = resp(&mut c, &parts);
+            let Frame::Array(items) = &reply.frame else {
+                panic!("{reply:?}")
+            };
+            assert_eq!(items.len(), left.len());
+            let mut outcomes = items.iter();
+            left.retain(|_| match outcomes.next().unwrap() {
+                Frame::Error(e) => {
+                    assert!(e.starts_with("BACKPRESSURE"), "not to be sent again: {e}");
+                    true
+                }
+                _ => false,
+            });
+            if !left.is_empty() {
+                refused += left.len();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    assert!(refused > 0, "the limit was never met");
+    let shown = format!("{:?}", info(&mut c, "x").frame);
+    let count = format!("Integer({ROWS})");
+    assert!(shown.contains(&count), "rows are missing: {shown}");
+}

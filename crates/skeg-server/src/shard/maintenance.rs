@@ -299,7 +299,8 @@ pub(super) async fn maintenance_tick_waiting(
 }
 
 /// Flush at most `rows` rows of the delta. `label` names the estimate
-/// reserved: `flush` for the whole delta, `part-flush` for a part of it.
+/// reserved: `flush` for the whole delta, one of [`PART_FLUSHES`](super::PART_FLUSHES)
+/// for a part of it.
 async fn serving_flush(
     arc: &VectorEntry,
     vdir: &Path,
@@ -385,15 +386,20 @@ async fn maintenance_tick_admitted(
                 // rows it takes leave the heap, so the rest soon fits. Asked
                 // for whole at every tick, a delta loaded under a tight limit
                 // would be refused at every tick and never leave. At most as
-                // many parts as a merge takes, which then gets its turn.
+                // many parts as a merge takes, which then gets its turn. A
+                // smaller part when that is all there is room for.
                 let mut ran = false;
                 for _ in 0..RUNS_MERGE_TRIGGER {
-                    if outcome != MaintenanceOutcome::BudgetBusy
-                        || arc.with_read(|idx| idx.backend.delta_len()).await <= super::FLUSH_ROWS
-                        || serving_flush(arc, &d, shard_id, wait, "part-flush", super::FLUSH_ROWS)
-                            .await
-                            != MaintenanceOutcome::Ran
-                    {
+                    if outcome != MaintenanceOutcome::BudgetBusy {
+                        break;
+                    }
+                    let held = arc.with_read(|idx| idx.backend.delta_len()).await;
+                    for (label, rows) in super::PART_FLUSHES {
+                        if outcome == MaintenanceOutcome::BudgetBusy && held > rows {
+                            outcome = serving_flush(arc, &d, shard_id, wait, label, rows).await;
+                        }
+                    }
+                    if outcome != MaintenanceOutcome::Ran {
                         break;
                     }
                     ran = true;
@@ -1212,7 +1218,9 @@ where
 fn maintenance_counter(label: &str) -> Option<skeg_telemetry::Counter> {
     use skeg_telemetry::Counter;
     match label {
-        "flush" | "part-flush" | "converted-flush" => Some(Counter::MaintenanceFlush),
+        "flush" | "part-flush" | "small-flush" | "converted-flush" => {
+            Some(Counter::MaintenanceFlush)
+        }
         "consolidate" => Some(Counter::MaintenanceConsolidate),
         "runs-merge" => Some(Counter::MaintenanceRunsMerge),
         "delete-patch" => Some(Counter::MaintenanceDeletePatch),

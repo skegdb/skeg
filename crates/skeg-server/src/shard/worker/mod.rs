@@ -78,6 +78,55 @@ pub(super) struct WorkerCx<'a> {
     /// tier cache and removes incomplete runs under a server that promised
     /// to write nothing .
     pub(super) read_only: bool,
+    /// Where a write refused for memory asks for a flush. `None` on a store a
+    /// conversion writes, which has its own.
+    pub(super) pressure: Option<&'a Pressure>,
+}
+
+/// The indexes whose writes are refused for memory, waiting for a
+/// maintenance turn before the next sweep.
+#[derive(Default)]
+pub(super) struct Pressure {
+    names: parking_lot::Mutex<HashSet<String>>,
+    wake: tokio::sync::Notify,
+}
+
+impl Pressure {
+    pub(super) fn press(&self, name: &str) {
+        let mut names = self.names.lock();
+        if !names.contains(name) {
+            names.insert(name.to_owned());
+            self.wake.notify_one();
+        }
+    }
+
+    /// One maintenance turn for each index waiting, its delta flushed from the
+    /// smallest part up. False when none that had a part to flush could: asking
+    /// again before the next sweep would not help.
+    pub(super) async fn relieve(
+        &self,
+        vindexes: &RwLock<VindexSet>,
+        dir: &Path,
+        shard_id: usize,
+    ) -> bool {
+        let names = std::mem::take(&mut *self.names.lock());
+        let (mut due, mut ran) = (false, false);
+        for name in names {
+            let Some(arc) = vindexes.read().get(&name).cloned() else {
+                continue;
+            };
+            if arc.with_read(|idx| idx.backend.delta_len()).await <= super::SMALL_FLUSH_ROWS {
+                continue;
+            }
+            due = true;
+            let vdir = dir.join(format!("vindex-{name}"));
+            let rows = super::SMALL_FLUSH_ROWS + 1;
+            ran |= super::maintenance_tick_of(&arc, &vdir, shard_id, false, rows, false)
+                .await
+                .is_some();
+        }
+        ran || !due
+    }
 }
 
 /// One pass of the idle maintenance loop over the resident indexes.
@@ -569,6 +618,7 @@ pub(super) fn run_shard(
                 // already inside an operation finishes before the final file
                 // barriers below are allowed to run.
                 let (background_stop, background_stop_rx) = tokio::sync::watch::channel(false);
+                let pressure = std::rc::Rc::new(Pressure::default());
                 let mut background = tokio::task::JoinSet::new();
 
                 // A conversion's destination is not served, so nobody scrapes
@@ -760,6 +810,7 @@ pub(super) fn run_shard(
                     // snapshot and the final swap, both short.
                     let kvindexes = vindexes.clone();
                     let kdir = dir.clone();
+                    let kpressure = pressure.clone();
                     let mut stop = background_stop_rx.clone();
                     background.spawn_local(async move {
                         // Phase-shift shards so their idle folds (each a graph
@@ -775,9 +826,17 @@ pub(super) fn run_shard(
                             }
                         }
                         let mut prev: HashMap<String, u64> = HashMap::new();
+                        let mut next = tokio::time::Instant::now() + idle_maint_interval();
+                        // Writes refused for memory are heard between sweeps
+                        // as long as answering them does some work.
+                        let mut listen = !converting;
                         loop {
                             tokio::select! {
-                                () = tokio::time::sleep(idle_maint_interval()) => {}
+                                () = tokio::time::sleep_until(next) => {}
+                                () = kpressure.wake.notified(), if listen => {
+                                    listen = kpressure.relieve(&kvindexes, &kdir, shard_id).await;
+                                    continue;
+                                }
                                 changed = stop.changed() => {
                                     let _ = changed;
                                     break;
@@ -787,6 +846,8 @@ pub(super) fn run_shard(
                                 &kvindexes, &kdir, shard_id, &mut prev, converting,
                             )
                             .await;
+                            next = tokio::time::Instant::now() + idle_maint_interval();
+                            listen = !converting;
                         }
                     });
                 }
@@ -802,6 +863,7 @@ pub(super) fn run_shard(
                     let quota = quota.clone();
                     let memory_task = memory.clone();
                     let vsearch_pool = vsearch_pool.clone();
+                    let pressure = pressure.clone();
                     let shard_id_u16 = shard_id as u16;
                     async move {
                         // Telemetry: classify the op, time the work, record.
@@ -861,6 +923,7 @@ pub(super) fn run_shard(
                                     mmap_tier,
                                     mmap_graph,
                                     read_only,
+                                    pressure: (!converting).then_some(&*pressure),
                                 },
                                 req,
                                 read_only,

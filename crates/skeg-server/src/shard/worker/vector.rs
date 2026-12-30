@@ -80,6 +80,7 @@ pub(in crate::shard) async fn on_vset(
         mmap_tier,
         mmap_graph,
         read_only,
+        pressure,
         ..
     } = cx;
 
@@ -222,9 +223,18 @@ pub(in crate::shard) async fn on_vset(
                     .payload_heap_bytes()
                     .saturating_add(crate::payload::PayloadIndex::estimate_upsert_bytes(fs))
             });
-            if let Some(rejected) =
-                forced.or_else(|| idx.reserve_write_memory(memory, want, payload_want).err())
-            {
+            let rejected = forced
+                .or_else(|| {
+                    pressure?;
+                    idx.leaves_room_to_flush(memory, want, payload_want).err()
+                })
+                .or_else(|| idx.reserve_write_memory(memory, want, payload_want).err());
+            if let Some(rejected) = rejected {
+                if let Some(pressure) = pressure
+                    && idx.backend.delta_len() > crate::shard::SMALL_FLUSH_ROWS
+                {
+                    pressure.press(&name);
+                }
                 if was_new {
                     quota.sub(tenant, 1);
                 }

@@ -426,6 +426,7 @@ async fn vdel_of_folded_row_does_not_publish_unadmitted_shadow_heap() {
             mmap_tier: false,
             mmap_graph: false,
             read_only: false,
+            pressure: None,
         },
         "delete-admission-check".into(),
         victim,
