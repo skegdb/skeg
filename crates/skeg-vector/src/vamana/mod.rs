@@ -987,13 +987,14 @@ fn read_u32(b: &[u8], at: usize) -> u32 {
 const NODE_BLOCK: usize = 256;
 const _: () = assert!(NODE_BLOCK * MAX_R <= u16::MAX as usize);
 
-/// The out-edges of up to [`NODE_BLOCK`] consecutive rows, end to end.
+/// Where up to [`NODE_BLOCK`] consecutive rows have their out-edges.
 #[derive(Debug)]
 struct NodeBlock {
-    /// Where each row's links end in `links`; they start where the previous
-    /// row's end.
+    /// Where the block's first row starts in the graph's links.
+    start: usize,
+    /// Where each row's links end, counted from `start`; they begin where the
+    /// previous row's end.
     ends: [u16; NODE_BLOCK],
-    links: Box<[VecId]>,
 }
 
 /// A graph on the heap with every out-edge list at its own length, where the
@@ -1001,41 +1002,41 @@ struct NodeBlock {
 #[derive(Debug)]
 struct CompactNodes {
     blocks: Vec<NodeBlock>,
-    /// Counted once, so that reading it does not walk the blocks.
-    heap_bytes: u64,
+    /// Every row's links in one allocation. jemalloc returns a large one to
+    /// the system as soon as it is freed, and keeps small ones for a while:
+    /// with one per block, a replaced graph stayed resident beside the new.
+    links: Vec<VecId>,
 }
 
 impl CompactNodes {
-    /// The graph of `n` rows; `fill` hands every row's links over, in row
-    /// order. A block is allocated at its exact size once its rows are known.
+    /// The graph of `n` rows with `link_count` links in all; `fill` hands every
+    /// row's links over, in row order.
     fn build(
         n: usize,
+        link_count: usize,
         fill: impl FnOnce(&mut dyn FnMut(&[VecId])) -> io::Result<()>,
     ) -> io::Result<Self> {
-        let mut blocks = Vec::with_capacity(n.div_ceil(NODE_BLOCK));
-        let mut ends = [0u16; NODE_BLOCK];
-        let mut links: Vec<VecId> = Vec::with_capacity(NODE_BLOCK * MAX_R);
+        let mut blocks: Vec<NodeBlock> = Vec::with_capacity(n.div_ceil(NODE_BLOCK));
+        let mut links: Vec<VecId> = Vec::with_capacity(link_count);
         let mut rows = 0;
         fill(&mut |row| {
+            let at = rows % NODE_BLOCK;
+            if at == 0 {
+                blocks.push(NodeBlock {
+                    start: links.len(),
+                    ends: [0; NODE_BLOCK],
+                });
+            }
             links.extend_from_slice(row);
+            let block = blocks.last_mut().expect("pushed at the block's first row");
             #[allow(clippy::cast_possible_truncation)] // asserted at NODE_BLOCK
             {
-                ends[rows % NODE_BLOCK] = links.len() as u16;
+                block.ends[at] = (links.len() - block.start) as u16;
             }
             rows += 1;
-            if rows % NODE_BLOCK == 0 || rows == n {
-                blocks.push(NodeBlock {
-                    ends,
-                    links: Box::from(links.as_slice()),
-                });
-                links.clear();
-            }
         })?;
-        debug_assert_eq!(rows, n);
-        let link_count: usize = blocks.iter().map(|b: &NodeBlock| b.links.len()).sum();
-        let heap_bytes = (blocks.capacity() * std::mem::size_of::<NodeBlock>()
-            + link_count * std::mem::size_of::<VecId>()) as u64;
-        Ok(Self { blocks, heap_bytes })
+        debug_assert_eq!((rows, links.len()), (n, link_count));
+        Ok(Self { blocks, links })
     }
 
     #[inline]
@@ -1043,7 +1044,12 @@ impl CompactNodes {
         let block = &self.blocks[row / NODE_BLOCK];
         let at = row % NODE_BLOCK;
         let start = if at == 0 { 0 } else { block.ends[at - 1] };
-        &block.links[start as usize..block.ends[at] as usize]
+        &self.links[block.start + start as usize..block.start + block.ends[at] as usize]
+    }
+
+    fn heap_bytes(&self) -> u64 {
+        (self.blocks.capacity() * std::mem::size_of::<NodeBlock>()
+            + self.links.capacity() * std::mem::size_of::<VecId>()) as u64
     }
 }
 
@@ -1086,7 +1092,7 @@ impl NodeBacking {
     /// for a file view the kernel can reclaim.
     fn heap_mapped_bytes(&self) -> (u64, u64) {
         match self {
-            Self::Owned(nodes) => (nodes.heap_bytes, 0),
+            Self::Owned(nodes) => (nodes.heap_bytes(), 0),
             Self::Mapped { count, .. } => (0, (*count * std::mem::size_of::<Node>()) as u64),
         }
     }
@@ -2053,13 +2059,21 @@ fn open_segment(
             }
         }
         GraphFile::Owned(f) => {
-            NodeBacking::Owned(CompactNodes::build(n as usize, |push| {
+            // A first pass for the room the links take, so that they are
+            // allocated once.
+            let mut link_count = 0;
+            for_each_record(&f, nodes_offset as u64, n as usize, node_len, |r| {
+                let degree = read_u32(r, 0) as usize;
+                // A corrupt degree would read past the record.
+                if degree > MAX_R {
+                    return Err(bad());
+                }
+                link_count += degree;
+                Ok(())
+            })?;
+            NodeBacking::Owned(CompactNodes::build(n as usize, link_count, |push| {
                 for_each_record(&f, nodes_offset as u64, n as usize, node_len, |r| {
-                    let degree = read_u32(r, 0) as usize;
-                    // A corrupt degree would read past the record.
-                    if degree > MAX_R {
-                        return Err(bad());
-                    }
+                    let degree = (read_u32(r, 0) as usize).min(MAX_R);
                     let mut links = [0u32; MAX_R];
                     for (k, link) in links[..degree].iter_mut().enumerate() {
                         *link = read_u32(r, 4 + k * 4);
@@ -7062,7 +7076,8 @@ mod tests {
                             .collect()
                     })
                     .collect();
-                let graph = CompactNodes::build(n, |push| {
+                let links: usize = lists.iter().map(Vec::len).sum();
+                let graph = CompactNodes::build(n, links, |push| {
                     lists.iter().for_each(|list| push(list));
                     Ok(())
                 })
@@ -7070,9 +7085,8 @@ mod tests {
                 for (row, list) in lists.iter().enumerate() {
                     assert_eq!(graph.neighbors(row), list, "row {row} of {n}");
                 }
-                let links: usize = lists.iter().map(Vec::len).sum();
                 let blocks = n.div_ceil(NODE_BLOCK) * std::mem::size_of::<NodeBlock>();
-                assert_eq!(graph.heap_bytes, (links * 4 + blocks) as u64, "{n} rows");
+                assert_eq!(graph.heap_bytes(), (links * 4 + blocks) as u64, "{n} rows");
             }
         }
     }
