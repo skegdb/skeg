@@ -1766,6 +1766,13 @@ fn split_row_bytes(bits: u8) -> u64 {
     if matches!(bits, 2 | 4) { 8 } else { 0 }
 }
 
+/// Rows of `vectors.bin` read at a time to make a segment's codes, of `n`.
+fn tier_chunk_rows(n: usize, dim: usize) -> usize {
+    TIER_CHUNK_ROWS
+        .min(TIER_CHUNK_BYTES.div_ceil(dim.max(1) * 4))
+        .min(n.max(1))
+}
+
 /// What the tier of a segment of `n` rows at `dim` holds while the segment
 /// opens: its codes, and the scratch of building them from `vectors.bin`
 /// (the read chunk; `TurboQuant`'s encode chunk, per-row outputs and
@@ -1775,7 +1782,8 @@ fn split_row_bytes(bits: u8) -> u64 {
 fn tier_open_bytes(n: u64, dim: usize, tier: QuantKind, workers: u64) -> u64 {
     let d = dim as u64;
     let mul = |a: u64, b: u64| a.saturating_mul(b);
-    let chunk = mul(n.min(4096), mul(4, d)).saturating_add(mul(8, d));
+    let all = usize::try_from(n).unwrap_or(usize::MAX);
+    let chunk = mul(tier_chunk_rows(all, dim) as u64, mul(4, d)).saturating_add(mul(8, d));
     match tier {
         QuantKind::Pq { m, k } => {
             let (m, k) = (m as u64, k as u64);
@@ -1796,8 +1804,8 @@ fn tier_open_bytes(n: u64, dim: usize, tier: QuantKind, workers: u64) -> u64 {
             let rot = crate::quant::tq_code_dim(dim, bits) as u64;
             let padded = rot.checked_next_power_of_two().unwrap_or(u64::MAX);
             let code = mul(rot, u64::from(bits)) / 8;
-            let rows = n.min(8192);
-            let mut t = mul(8192, mul(4, d))
+            let rows = crate::quant::tq_chunk_rows(all, dim) as u64;
+            let mut t = mul(rows, mul(4, d))
                 .saturating_add(mul(rows, code.saturating_add(32)))
                 .saturating_add(
                     mul(3, mul(n, code.saturating_add(4 + split_row_bytes(bits))))
@@ -1812,9 +1820,10 @@ fn tier_open_bytes(n: u64, dim: usize, tier: QuantKind, workers: u64) -> u64 {
                 .saturating_add(chunk);
             // The 1-bit calibration opt-ins: a sample and a buffer of rows,
             // and a full f32 copy.
-            if bits == 1 {
+            let sample = crate::quant::tq1_sample_rows(all) as u64;
+            if bits == 1 && sample > 0 {
                 t = t
-                    .saturating_add(mul(2, mul(rows, mul(4, d))))
+                    .saturating_add(mul(2, mul(sample, mul(4, d))))
                     .saturating_add(mul(n, mul(4, d)));
             }
             t
@@ -2116,9 +2125,7 @@ fn open_segment(
     // long after the buffers were freed).
     let n_usize = n as usize;
     let read_rows = |emit: &mut dyn FnMut(&[f32])| -> io::Result<()> {
-        let chunk = TIER_CHUNK_ROWS
-            .min(TIER_CHUNK_BYTES.div_ceil(dim * 4))
-            .min(n_usize.max(1));
+        let chunk = tier_chunk_rows(n_usize, dim);
         let mut buf = vec![0u8; chunk * dim * 4];
         let mut row = vec![0f32; dim];
         let mut done = 0usize;
