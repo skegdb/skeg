@@ -1171,7 +1171,8 @@ mod tests {
             .filter(|&(_, &d)| !d)
             .flat_map(|(row, _)| row.to_vec())
             .collect();
-        let adj = super::super::CompactNodes::build(adj.len(), |push| {
+        let links = adj.iter().map(|node| node.slice().len()).sum();
+        let adj = super::super::CompactNodes::build(adj.len(), links, |push| {
             adj.iter().for_each(|node| push(node.slice()));
             Ok(())
         })
