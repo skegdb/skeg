@@ -59,7 +59,6 @@ pub static malloc_conf: Option<&'static core::ffi::c_char> = Some(
 );
 
 /// Return every arena's freed pages to the system; false if jemalloc refuses.
-#[cfg(target_os = "macos")]
 fn purge_freed_pages() -> bool {
     // 4096 is `MALLCTL_ARENAS_ALL`. `arena.<i>.decay` leaves most pages there.
     const PURGE_ALL: &std::ffi::CStr = c"arena.4096.purge";
@@ -631,6 +630,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     init_tracing(&cfg.process.otlp)?;
+    let _ = skeg_vector::install_return_freed_memory(|| {
+        purge_freed_pages();
+    });
     #[cfg(target_os = "macos")]
     spawn_purge()?;
     tracing::info!(
@@ -3579,7 +3581,7 @@ fn value_of(args: &[String], i: usize) -> Result<&str, String> {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod purge_tests {
     #[test]
     fn jemalloc_accepts_the_purge_of_every_arena() {

@@ -65,6 +65,9 @@ fn put(idx: &mut DiskVamanaIndex, ids: std::ops::Range<u64>) {
     }
 }
 
+/// What was live each time the engine asked for freed memory to be returned.
+static RETURNED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
 /// Run `f` and return what it held at its highest above what was live before
 /// it, in bytes per row.
 fn above<T>(f: impl FnOnce() -> T) -> (T, usize) {
@@ -83,14 +86,22 @@ fn a_rebuild_holds_one_editable_graph() {
         DiskVamanaIndex::create_empty_with_tier(&dir, DIM, 64, QuantKind::TurboQuant { bits: 2 })
             .unwrap();
     idx.set_auto_flush(false);
+    skeg_vector::install_return_freed_memory(|| {
+        let live = LIVE.load(Ordering::SeqCst);
+        RETURNED.lock().unwrap().push(live);
+    })
+    .unwrap();
+    let mut before = Vec::new();
 
     put(&mut idx, 0..ROWS);
     let job = idx.consolidate_begin().unwrap().unwrap();
+    before.push(LIVE.load(Ordering::SeqCst));
     let (built, full) = above(|| job.build(&dir).unwrap());
     idx.consolidate_finish(built).unwrap().expect_clean();
 
     put(&mut idx, ROWS..ROWS + 200);
     let (job, fold_begin) = above(|| idx.consolidate_begin().unwrap().unwrap());
+    before.push(LIVE.load(Ordering::SeqCst));
     let (built, fold) = above(|| job.build(&dir).unwrap());
     idx.consolidate_finish(built).unwrap().expect_clean();
 
@@ -98,6 +109,7 @@ fn a_rebuild_holds_one_editable_graph() {
         idx.delete(id).unwrap();
     }
     let (job, patch_begin) = above(|| idx.delete_patch_begin().unwrap().unwrap());
+    before.push(LIVE.load(Ordering::SeqCst));
     let (built, patch) = above(|| job.build(&dir).unwrap());
     idx.delete_patch_finish(built).unwrap().expect_clean();
 
@@ -113,5 +125,13 @@ fn a_rebuild_holds_one_editable_graph() {
             build < EDITABLE * 5 / 4,
             "a second graph at the peak; {seen}"
         );
+    }
+
+    // Once per rebuild, and only when the graph it built is gone.
+    let returned = RETURNED.lock().unwrap();
+    assert_eq!(returned.len(), before.len());
+    for (at, was) in returned.iter().zip(before) {
+        let held = at.saturating_sub(was) / ROWS as usize;
+        assert!(held < EDITABLE / 2, "{held} bytes per row still live");
     }
 }

@@ -45,6 +45,8 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tikv-jemallocator = { workspace = true }
+# `purge_freed_pages` in main.rs.
+tikv-jemalloc-sys = { workspace = true }
 parking_lot = { workspace = true }
 opentelemetry = { version = "0.32", optional = true }
 opentelemetry_sdk = { version = "0.32", features = ["rt-tokio"], optional = true }
@@ -82,10 +84,6 @@ tracing-otlp = [
     "dep:opentelemetry-otlp",
     "dep:tracing-opentelemetry",
 ]
-
-# `purge_freed_pages` in main.rs.
-[target.'cfg(target_os = "macos")'.dependencies]
-tikv-jemalloc-sys = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
