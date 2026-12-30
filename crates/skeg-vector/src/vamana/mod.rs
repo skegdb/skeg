@@ -4247,7 +4247,7 @@ impl DiskVamanaIndex {
     ///   the tier cache is written; the 1-bit opt-ins' sample and f32 copy);
     /// - the finish, the run kept (its ids, graph, codes, id map and
     ///   versions): the WAL rewritten from the delta left and
-    ///   the tombstones (an op and a record each), the payload
+    ///   the tombstones (an op each, through a buffer), the payload
     ///   references' table rebuilt, the ids kept on a failed mark.
     ///
     /// And, through all of them, the build pool's threads' own state.
@@ -4300,17 +4300,14 @@ impl DiskVamanaIndex {
             .saturating_add(entry_cache_bytes() as u64);
 
         let left = (total.saturating_sub(n as usize)).max(written) as u64;
-        // The WAL's records: an op each (an insert's vector cloned into it),
-        // the file's bytes at their bound, and one record being encoded.
+        // The WAL's records: an op each, sharing its vector with the delta,
+        // the buffer they are written through, and one being encoded.
         let op = std::mem::size_of::<wal::DeltaWalOp>() as u64;
         let record = wal::insert_record_bytes(self.dim).map_or(u64::MAX, |r| r as u64);
-        let empty = wal::insert_record_bytes(0).map_or(u64::MAX, |r| r as u64);
-        let finish = mul(left, op.saturating_add(mul(4, d)).saturating_add(record))
-            .saturating_add(mul(
-                self.tombstones.len().saturating_add(past) as u64,
-                op.saturating_add(empty),
-            ))
-            .saturating_add(record)
+        let finish = mul(left, op)
+            .saturating_add(mul(self.tombstones.len().saturating_add(past) as u64, op))
+            .saturating_add(wal::WAL_WRITE_BUFFER as u64)
+            .saturating_add(record.saturating_mul(2))
             .saturating_add((self.payload_refs.heap_bytes() as u64).max(table(
                 self.payload_refs.len().saturating_add(past) as u64,
                 std::mem::size_of::<(u64, PayloadRef)>(),

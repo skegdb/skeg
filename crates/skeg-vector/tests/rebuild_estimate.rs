@@ -5,7 +5,7 @@
 //! and does not count vectors it reads from disk.
 //!
 //! The heap is counted for the whole process, so this file is its own binary
-//! with one test.
+//! whose tests run in turn, under one lock.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -46,6 +46,8 @@ unsafe impl GlobalAlloc for Counting {
 static HEAP: Counting = Counting;
 
 const ROWS: u64 = 900;
+
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn put(idx: &mut DiskVamanaIndex, dim: usize, ids: std::ops::Range<u64>) {
     for id in ids {
@@ -89,7 +91,55 @@ fn covered(
 }
 
 #[test]
+fn a_part_flush_copies_none_of_the_rows_it_leaves() {
+    let _turn = TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (dim, rows, part) = (1024, 8000_u64, 64_usize);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let mut idx =
+        DiskVamanaIndex::create_empty_with_tier(&dir, dim, 64, QuantKind::TurboQuant { bits: 2 })
+            .unwrap();
+    idx.set_auto_flush(false);
+    put(&mut idx, dim, 0..rows);
+    let left = (rows as usize - part) * dim * 4;
+
+    let reserved = idx.flush_working_set_bytes(part, rows as usize, 0) as usize;
+    let before = LIVE.load(Ordering::SeqCst);
+    PEAK.store(before, Ordering::SeqCst);
+    let job = idx.flush_begin_at_most(part).unwrap().unwrap();
+    let built = job.build(&dir).unwrap();
+    // The end alone: it writes the log again with every row left.
+    let end = LIVE.load(Ordering::SeqCst);
+    PEAK.store(end, Ordering::SeqCst);
+    idx.flush_finish(built).unwrap().expect_clean();
+    let finish = PEAK.load(Ordering::SeqCst) - end;
+    assert!(
+        finish < left / 8,
+        "the end held {finish}, the rows left {left}"
+    );
+    assert!(end - before + finish <= reserved, "reserved {reserved}");
+    // Nor is any of them asked for: more rows left cost their record alone.
+    let more = idx.flush_working_set_bytes(part, 1 << 20, 0);
+    let most = idx.flush_working_set_bytes(part, 1 << 21, 0);
+    assert!(
+        most - more < (dim as u64 * 4 / 8) << 20,
+        "{more} then {most}"
+    );
+
+    // Every row left is in the log that was written.
+    drop(idx);
+    let idx = DiskVamanaIndex::open(&dir).unwrap();
+    assert_eq!(idx.live_ids().len(), rows as usize);
+    assert_eq!(idx.delta_len(), rows as usize - part);
+}
+
+#[test]
 fn a_rebuild_reserves_what_it_holds_and_no_vectors() {
+    let _turn = TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // What one more row adds: its links and its code, never its vector.
     let dim = 1024;
     let tmp = tempfile::tempdir().unwrap();
