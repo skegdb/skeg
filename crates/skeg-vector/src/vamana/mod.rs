@@ -696,8 +696,15 @@ impl VamanaIndex {
         // Edge selection reads `metric_src`; the index keeps `vectors` for rerank.
         let metric_src: &dyn VectorSource = metric.as_deref().unwrap_or(&*vectors);
 
-        let mut plain = vec![Node::new(); n as usize];
-        init_random_graph(&mut plain, n, config.r, config.seed);
+        // Both passes run in parallel across the rayon pool; the graph is a
+        // Vec<Mutex<Node>> for the duration of the build, then unwrapped.
+        let mut graph: Vec<Mutex<Node>> = (0..n).map(|_| Mutex::new(Node::new())).collect();
+        init_random_graph(
+            graph.iter_mut().map(Mutex::get_mut),
+            n,
+            config.r,
+            config.seed,
+        );
         let space = config.space;
         let build_metric = &space.build_metric(metric_src, n);
         let medoid = approximate_medoid(
@@ -708,9 +715,6 @@ impl VamanaIndex {
             build_metric,
         );
 
-        // Both passes run in parallel across the rayon pool; the graph is a
-        // Vec<Mutex<Node>> for the duration of the build, then unwrapped.
-        let graph: Vec<Mutex<Node>> = plain.into_iter().map(Mutex::new).collect();
         // The int8 walk ranks by the cosine order; a dot build walks in f32.
         let proxy = (build_int8_walk_enabled() && space == Space::Cosine)
             .then(|| Int8WalkProxy::build(metric_src, n, metric_src.dim(), space));
@@ -1078,13 +1082,6 @@ impl NodeBacking {
         }
     }
 
-    /// A copy of `row` with room for more links, as a build edits it.
-    fn node(&self, row: usize) -> Node {
-        let mut node = Node::new();
-        node.set(self.neighbors(row));
-        node
-    }
-
     /// The graph's bytes, split by where they live: heap for `Owned`, mapped
     /// for a file view the kernel can reclaim.
     fn heap_mapped_bytes(&self) -> (u64, u64) {
@@ -1106,7 +1103,7 @@ impl NodeBacking {
 /// into additional segments (runs) without ever mutating an existing one.
 struct Segment {
     main_n: u32,
-    nodes: NodeBacking,
+    nodes: Arc<NodeBacking>,
     ids: Vec<u64>,
     /// [`VectorVersion`] per row, parallel to `ids`. All zeros for a segment
     /// written before the column existed.
@@ -2246,7 +2243,7 @@ fn open_segment(
     Ok((
         Segment {
             main_n: n,
-            nodes,
+            nodes: Arc::new(nodes),
             versions: read_versions(&bdir, n as usize)?,
             ids,
             id_to_main_row,
@@ -2492,12 +2489,13 @@ impl Drop for BuildDirGuard {
 /// Owns everything it needs: the surviving vectors, ids, and the WAL offset
 /// separating pre-snapshot records (folded) from post-snapshot ones (replayed).
 /// The base graph as it stood at `begin`, captured only when the fold will
-/// reuse it instead of rebuilding from scratch: the adjacency (a memcpy of the
-/// Node array, ~260 B per row) and the old medoid, both in the OLD base row
+/// reuse it instead of rebuilding from scratch: the served graph itself, shared
+/// because a segment never changes, and the old medoid, both in the OLD base row
 /// space. Liveness per old row is not captured here; `build` derives it from
 /// the survivor list it already holds.
 struct PatchBase {
-    adj: Vec<Node>,
+    adj: Arc<NodeBacking>,
+    rows: usize,
     medoid: VecId,
 }
 
@@ -2718,7 +2716,7 @@ impl ConsolidateJob {
         // moves into place.
         let base = save_over_vectors_and_open(
             pool.as_ref(),
-            &rebuilt,
+            rebuilt,
             &tmp,
             &versions,
             space,
@@ -2884,17 +2882,19 @@ fn rebuild_pool(cap: Option<usize>) -> RebuildPool {
 /// On the rebuild's pool: opening encodes the segment's tier, and that encode
 /// fans out like the graph build. As a segment, never as an index: opening the
 /// directory as one would start a write-ahead log in it, published with the
-/// segment.
+/// segment. The built graph is freed before the open reads it back, so the
+/// two are never held together.
 fn save_and_open(
     pool: Option<&rayon::ThreadPool>,
-    graph: &VamanaIndex,
+    graph: VamanaIndex,
     dir: &Path,
     versions: &[u64],
     space: Space,
     tier: QuantKind,
     placement: Placement,
 ) -> io::Result<Segment> {
-    save_segment(graph, dir, versions)?;
+    save_segment(&graph, dir, versions)?;
+    drop(graph);
     open_built(pool, dir, space, tier, placement)
 }
 
@@ -2902,14 +2902,15 @@ fn save_and_open(
 /// `dir`.
 fn save_over_vectors_and_open(
     pool: Option<&rayon::ThreadPool>,
-    graph: &VamanaIndex,
+    graph: VamanaIndex,
     dir: &Path,
     versions: &[u64],
     space: Space,
     tier: QuantKind,
     placement: Placement,
 ) -> io::Result<Segment> {
-    format::save_segment_over_vectors(graph, dir, versions)?;
+    format::save_segment_over_vectors(&graph, dir, versions)?;
+    drop(graph);
     open_built(pool, dir, space, tier, placement)
 }
 
@@ -3317,7 +3318,7 @@ impl RunMergeJob {
         // happens now, not on the shard thread in finish.
         let merged = save_over_vectors_and_open(
             pool.as_ref(),
-            &rebuilt,
+            rebuilt,
             &dir,
             &versions,
             space,
@@ -3551,7 +3552,7 @@ impl FlushJob {
         };
         let run = save_and_open(
             pool.as_ref(),
-            &rebuilt,
+            rebuilt,
             &dir,
             &versions,
             space,
@@ -3587,8 +3588,8 @@ pub struct DeletePatchJob {
     ids: Vec<u64>,
     /// Base version by old row; the survivors keep theirs through the patch.
     versions: Vec<u64>,
-    /// Base adjacency by old row (owned copy of the served graph).
-    adj: Vec<Node>,
+    /// Base adjacency by old row: the served graph, shared.
+    adj: Arc<NodeBacking>,
     /// old row -> removed at this patch.
     dead: Vec<bool>,
     /// Old-row medoid.
@@ -3673,7 +3674,7 @@ impl DeletePatchJob {
         // shard thread, not in finish.
         let base = save_over_vectors_and_open(
             pool.as_ref(),
-            &patched,
+            patched,
             &tmp,
             &kept,
             space,

@@ -8,6 +8,7 @@
 //! the parent on purpose: with 61, 35 and 24 uses across the module they are
 //! its vocabulary, not this algorithm's private business.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -23,8 +24,8 @@ use crate::source::VectorSource;
 use crate::visited::VisitedBitset;
 
 use super::{
-    EarlyTerm, Int8WalkProxy, MAX_R, Node, PatchBase, VamanaConfig, VamanaIndex, VecId,
-    top_k_signature,
+    EarlyTerm, Int8WalkProxy, MAX_R, Node, NodeBacking, PatchBase, VamanaConfig, VamanaIndex,
+    VecId, top_k_signature,
 };
 use crate::{BuildMetric, Space};
 
@@ -265,7 +266,7 @@ pub(super) fn build_patched_graph(
     let metric = &cfg.space.build_metric(rows, n_new);
 
     // Old base row -> new row (u32::MAX = did not survive).
-    let mut remap = vec![u32::MAX; patch.adj.len()];
+    let mut remap = vec![u32::MAX; patch.rows];
     for (new_row, &orow) in base_origin.iter().enumerate() {
         if orow != u32::MAX {
             remap[orow as usize] = new_row as u32;
@@ -288,7 +289,7 @@ pub(super) fn build_patched_graph(
             if orow == u32::MAX {
                 return (Node::new(), false);
             }
-            let out = patch.adj[orow as usize].slice();
+            let out = patch.adj.neighbors(orow as usize);
             let all_live = out.iter().all(|&w| remap[w as usize] != u32::MAX);
             let mut node = Node::new();
             if all_live {
@@ -302,7 +303,7 @@ pub(super) fn build_patched_graph(
                 if remap[w as usize] != u32::MAX {
                     cand.insert(remap[w as usize]);
                 } else {
-                    for &x in patch.adj[w as usize].slice() {
+                    for &x in patch.adj.neighbors(w as usize) {
                         if x != orow && remap[x as usize] != u32::MAX {
                             cand.insert(remap[x as usize]);
                         }
@@ -393,10 +394,15 @@ pub(super) fn disk_build_config(l_search: usize, space: Space, l_build: usize) -
 }
 
 /// Random `R`-regular directed graph - the build's starting point.
-pub(super) fn init_random_graph(nodes: &mut [Node], n: u32, r: usize, seed: u64) {
+pub(super) fn init_random_graph<'a>(
+    nodes: impl Iterator<Item = &'a mut Node>,
+    n: u32,
+    r: usize,
+    seed: u64,
+) {
     let mut rng = StdRng::seed_from_u64(seed);
     let target = r.min(n.saturating_sub(1) as usize);
-    for i in 0..n {
+    for (i, node) in (0..n).zip(nodes) {
         let mut chosen: SmallVec<[VecId; MAX_R]> = SmallVec::new();
         while chosen.len() < target {
             let c = rng.random_range(0..n);
@@ -404,7 +410,7 @@ pub(super) fn init_random_graph(nodes: &mut [Node], n: u32, r: usize, seed: u64)
                 chosen.push(c);
             }
         }
-        nodes[i as usize].set(&chosen);
+        node.set(&chosen);
     }
 }
 
@@ -811,7 +817,7 @@ pub(super) fn patch_graph(
     old: Box<dyn VectorSource>,
     new: Box<dyn VectorSource>,
     ids: Vec<u64>,
-    adj: Vec<Node>,
+    adj: Arc<NodeBacking>,
     dead: &[bool],
     old_medoid: VecId,
     l_search: usize,
@@ -840,7 +846,7 @@ pub(super) fn patch_graph(
     let mut new_nodes: Vec<Node> = survivors
         .par_iter()
         .map(|&p| {
-            let out = adj[p as usize].slice();
+            let out = adj.neighbors(p as usize);
             let touches_dead = out.iter().any(|&w| dead[w as usize]);
             let mut node = Node::new();
             if !touches_dead {
@@ -856,7 +862,7 @@ pub(super) fn patch_graph(
                 if !dead[w as usize] {
                     cand.insert(w);
                 } else {
-                    for &x in adj[w as usize].slice() {
+                    for &x in adj.neighbors(w as usize) {
                         if x != p && !dead[x as usize] {
                             cand.insert(x);
                         }
@@ -874,7 +880,7 @@ pub(super) fn patch_graph(
             node
         })
         .collect();
-    drop(old);
+    drop((old, adj));
 
     let new_src = &*new;
     let metric = &cfg.space.build_metric(new_src, n_new as u32);
@@ -987,7 +993,7 @@ mod tests {
         let n = 300u32;
         let src = crate::source::InMemoryVectorSource::new(random_vectors(n as usize, 8, 7), 8);
         let mut plain = vec![Node::new(); n as usize];
-        init_random_graph(&mut plain, n, 16, 7);
+        init_random_graph(plain.iter_mut(), n, 16, 7);
         let before: Vec<Vec<VecId>> = plain.iter().map(|x| x.slice().to_vec()).collect();
         let graph: Vec<Mutex<Node>> = plain.into_iter().map(Mutex::new).collect();
         let stop = std::sync::atomic::AtomicBool::new(true);
@@ -1012,7 +1018,7 @@ mod tests {
 
         // The control: the same pass, not stopped, does change the graph.
         let mut plain = vec![Node::new(); n as usize];
-        init_random_graph(&mut plain, n, 16, 7);
+        init_random_graph(plain.iter_mut(), n, 16, 7);
         let graph: Vec<Mutex<Node>> = plain.into_iter().map(Mutex::new).collect();
         let go = std::sync::atomic::AtomicBool::new(false);
         run_pass_parallel(
@@ -1165,11 +1171,16 @@ mod tests {
             .filter(|&(_, &d)| !d)
             .flat_map(|(row, _)| row.to_vec())
             .collect();
+        let adj = super::super::CompactNodes::build(adj.len(), |push| {
+            adj.iter().for_each(|node| push(node.slice()));
+            Ok(())
+        })
+        .unwrap();
         patch_graph(
             Box::new(InMemoryVectorSource::new(rows, 2)),
             Box::new(InMemoryVectorSource::new(kept, 2)),
             ids,
-            adj,
+            Arc::new(NodeBacking::Owned(adj)),
             dead,
             medoid,
             l_search,
@@ -1350,7 +1361,7 @@ mod tests {
         let n = 80;
         let vectors = random_vectors(n, dim, 5);
         let mut nodes = vec![Node::new(); n];
-        init_random_graph(&mut nodes, n as u32, 12, 99);
+        init_random_graph(nodes.iter_mut(), n as u32, 12, 99);
         let query = vec![0.3f32; dim];
         let mut visited = VisitedBitset::new(n);
         let mut seen = VisitedBitset::new(n);
