@@ -8,14 +8,12 @@
 //! Extracted from `vamana.rs` unchanged. What lives here is the on-disk
 //! contract: a change to any constant below is a format change.
 
-use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use crate::{QuantKind, Space};
 
-use super::{VamanaIndex, advise_sequential_file, base_dir, read_u32};
+use super::{VamanaIndex, base_dir, read_u32};
 
 pub(super) const GRAPH_FILE: &str = "graph.vmn";
 
@@ -303,98 +301,6 @@ pub(super) const TIER_CHUNK_BYTES: usize = 1 << 22;
 /// Buffered sequential write size for `vectors.bin`. This bounds save-path
 /// staging while avoiding the 8 KiB default buffer on large persistent volumes.
 pub(super) const VECTOR_WRITE_BUFFER_BYTES: usize = 1 << 20;
-
-/// Upper bound for one positioned read during a sequential maintenance scan.
-/// The output vectors are retained by the caller, but this staging buffer stays
-/// bounded so a large index does not transiently double its f32 footprint.
-const SEQUENTIAL_VECTOR_READ_BYTES: usize = 1 << 20;
-
-/// Read contiguous f32 rows from `vectors.bin` in bounded positioned-read
-/// blocks. Used only by maintenance jobs that consume a full row range in order.
-pub(super) fn read_f32_rows_sequential(
-    file: &File,
-    start_row: usize,
-    rows: usize,
-    dim: usize,
-) -> io::Result<Vec<f32>> {
-    if rows == 0 {
-        return Ok(Vec::new());
-    }
-    if dim == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "vector dimension must be positive",
-        ));
-    }
-    let row_bytes = dim
-        .checked_mul(4)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "vector row size overflow"))?;
-    let value_count = rows
-        .checked_mul(dim)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "vector range size overflow"))?;
-    let start_bytes = start_row
-        .checked_mul(row_bytes)
-        .and_then(|n| n.checked_add(HEADER_LEN))
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "vector range offset overflow")
-        })?;
-    let total_bytes = rows
-        .checked_mul(row_bytes)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "vector range size overflow"))?;
-    let start_bytes = u64::try_from(start_bytes).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "vector range offset is too large",
-        )
-    })?;
-    let total_bytes_u64 = u64::try_from(total_bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "vector range is too large"))?;
-    advise_sequential_file(file, start_bytes, total_bytes_u64)?;
-
-    let rows_per_read = (SEQUENTIAL_VECTOR_READ_BYTES / row_bytes).max(1);
-    let mut vectors = vec![0.0f32; value_count];
-    let mut read_rows = 0usize;
-    #[cfg(target_endian = "little")]
-    // `f32` is Pod, so the initialized result allocation can safely receive
-    // the little-endian bytes written by `write_vectors_bin` without decoding
-    // every element into a second buffer.
-    let bytes = bytemuck::cast_slice_mut(&mut vectors);
-    #[cfg(target_endian = "big")]
-    let mut raw = Vec::with_capacity(SEQUENTIAL_VECTOR_READ_BYTES);
-    while read_rows < rows {
-        let chunk_rows = (rows - read_rows).min(rows_per_read);
-        let chunk_bytes = chunk_rows.checked_mul(row_bytes).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "vector chunk size overflow")
-        })?;
-        let chunk_offset = read_rows.checked_mul(row_bytes).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "vector range offset overflow")
-        })?;
-        let offset = start_bytes
-            + u64::try_from(chunk_offset).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "vector range offset is too large",
-                )
-            })?;
-        #[cfg(target_endian = "little")]
-        file.read_exact_at(&mut bytes[chunk_offset..chunk_offset + chunk_bytes], offset)?;
-        #[cfg(target_endian = "big")]
-        {
-            raw.resize(chunk_bytes, 0);
-            file.read_exact_at(&mut raw, offset)?;
-            let output_offset = read_rows.checked_mul(dim).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "vector output offset overflow")
-            })?;
-            vectors[output_offset..output_offset + chunk_rows * dim].copy_from_slice(
-                &raw.chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect::<Vec<_>>(),
-            );
-        }
-        read_rows += chunk_rows;
-    }
-    Ok(vectors)
-}
 
 /// Under `failpoints`: a tier cache write under the directory named by
 /// `SKEG_TEST_FAIL_TIER_CACHE_UNDER` is refused, as a full disk or a

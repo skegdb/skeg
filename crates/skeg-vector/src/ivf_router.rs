@@ -176,7 +176,7 @@ fn bound_centroid(centroid: &mut [f32]) {
 
 /// The parts k-means sums its sample in, whatever the pool: one partial sum
 /// of every centroid each.
-const KMEANS_PARTS: usize = 16;
+pub(crate) const KMEANS_PARTS: usize = 16;
 
 impl IvfRouter {
     /// The space cells are ranked in.
@@ -208,8 +208,20 @@ impl IvfRouter {
     ) -> Self {
         assert!(n > 0 && dim > 0, "ivf build needs vectors");
         assert_eq!(data.len(), n as usize * dim, "data/n/dim mismatch");
+        let row = |r: usize| &data[r * dim..r * dim + dim];
+        Self::build_from(row, n, dim, n_cells, iters, space)
+    }
+
+    /// [`build`](Self::build) over rows read in place.
+    pub(crate) fn build_from<'a>(
+        vec_at: impl Fn(usize) -> &'a [f32] + Sync,
+        n: u32,
+        dim: usize,
+        n_cells: usize,
+        iters: usize,
+        space: Space,
+    ) -> Self {
         let n_cells = n_cells.min(n as usize).max(1);
-        let vec_at = |r: usize| &data[r * dim..r * dim + dim];
         // k-means on a bounded SAMPLE (Lloyd iters); a full-corpus refit adds
         // little for coarse routing and would dominate the build. The final
         // assignment (below) still covers every vector.
