@@ -12,7 +12,7 @@ repository.
 ### Changed
 
 - Disk indexes use 13 to 33% less memory under the default `latency` profile: a graph kept on the heap takes room only for the links it has. Results and files are unchanged. ([@lupodevelop](https://github.com/lupodevelop))
-- A consolidate, a run merge and a cleanup of deleted rows hold less memory while they run: they share the graph being served instead of copying it, and free the new one before reading it back. They also no longer copy the graph while the index is locked. ([@lupodevelop](https://github.com/lupodevelop))
+- A consolidate, a run merge and a cleanup of deleted rows hold less memory while they run: they share the graph being served instead of copying it, and free the new one, returning its memory to the system, before reading it back. They also no longer copy the graph while the index is locked. ([@lupodevelop](https://github.com/lupodevelop))
 
 ## [0.8.2] - 2026-12-28
 

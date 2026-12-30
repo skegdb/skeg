@@ -2912,6 +2912,18 @@ fn save_and_open(
     open_built(pool, dir, space, tier, placement)
 }
 
+/// Returns freed memory to the system, see [`install_return_freed_memory`].
+static RETURN_FREED: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Give the engine the allocator's way to return freed memory to the system,
+/// once. A consolidate, a merge and a delete patch call it on their own thread
+/// between freeing the graph they built and loading the new one: an allocator
+/// that keeps freed pages for a while would hold both. `Err` when one is
+/// already installed.
+pub fn install_return_freed_memory(f: fn()) -> Result<(), fn()> {
+    RETURN_FREED.set(f)
+}
+
 /// [`save_and_open`] for a graph built from the `vectors.bin` already in
 /// `dir`.
 fn save_over_vectors_and_open(
@@ -2925,6 +2937,9 @@ fn save_over_vectors_and_open(
 ) -> io::Result<Segment> {
     format::save_segment_over_vectors(&graph, dir, versions)?;
     drop(graph);
+    if let Some(return_freed) = RETURN_FREED.get() {
+        return_freed();
+    }
     open_built(pool, dir, space, tier, placement)
 }
 
