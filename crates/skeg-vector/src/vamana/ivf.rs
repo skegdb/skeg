@@ -300,25 +300,12 @@ impl DiskVamanaIndex {
     /// is live for this process, and the error says which window failed and
     /// so what the next open finds (see `SidecarPublish`).
     pub fn build_ivf(&mut self, n_cells: usize, iters: usize) -> FinishResult {
-        let n = self.base.main_n;
-        if n == 0 {
+        let Some(job) = self.ivf_begin(n_cells, iters)? else {
             // Nothing to route: no router, and nothing left behind either.
             self.ivf = None;
             return Ok(FinishOutcome::Committed);
-        }
-        let dim = self.dim;
-        let mut all = vec![0.0f32; n as usize * dim];
-        for r in 0..n {
-            let v = self.read_vector(&self.base, r)?;
-            all[r as usize * dim..r as usize * dim + dim].copy_from_slice(&v);
-        }
-        let n_cells = if n_cells == 0 {
-            IvfRouter::cells_for(n as usize)
-        } else {
-            n_cells
         };
-        let router = IvfRouter::build(&all, n, dim, n_cells, iters, self.graph_space);
-        Ok(self.persist_and_install(router))
+        Ok(self.persist_and_install(job.build()?.router))
     }
 
     /// Publish the router's sidecar, bound to the live base's generation,

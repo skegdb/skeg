@@ -80,8 +80,8 @@ use build::{
 use format::{
     BASE_ID_FILE, FORMAT_VERSION, GRAPH_FILE, GRAPH_MAGIC, HEADER_LEN, TIER_CACHE_FILE,
     TIER_CACHE_HEADER, TIER_CHUNK_BYTES, TIER_CHUNK_ROWS, TIER_FILE, VEC_MAGIC,
-    VECTOR_WRITE_BUFFER_BYTES, VECTORS_FILE, read_f32_rows_sequential, read_tier, read_tier_cache,
-    read_versions, save_segment, write_tier, write_tier_cache,
+    VECTOR_WRITE_BUFFER_BYTES, VECTORS_FILE, read_tier, read_tier_cache, read_versions,
+    save_segment, write_tier, write_tier_cache,
 };
 
 use crate::contract::{IndexContract, RerankSpec};
@@ -102,13 +102,12 @@ pub use wal::{PayloadRef, delta_log_records_versions, insert_record_bytes};
 use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
 use rayon::prelude::*;
-use skeg_platform::advise_sequential_file;
 use skeg_simd::dot_int8;
 use smallvec::SmallVec;
 
 use crate::Space;
 use crate::VectorVersion;
-use crate::ivf_router::IvfRouter;
+use crate::ivf_router::{IvfRouter, KMEANS_PARTS};
 use crate::quant::{MAX_VECTOR_DIM, QuantKind, QuantizedVectors, Tq1ProxyMode};
 use crate::query_cache::{Credit, QueryCacheGovernor};
 use crate::source::{
@@ -3509,11 +3508,12 @@ pub struct IvfBuilt {
 }
 
 impl IvfJob {
-    /// Read the base vectors and run k-means - off the caller.
+    /// Run k-means over the base vectors, read where they are in their file:
+    /// none of them is copied to the heap. Off the caller.
     ///
     /// # Errors
     ///
-    /// I/O error if a base-vector read fails.
+    /// I/O error if the base vectors cannot be mapped.
     pub fn build(self) -> io::Result<IvfBuilt> {
         let Self {
             seg_file,
@@ -3523,7 +3523,7 @@ impl IvfJob {
             iters,
             space,
         } = self;
-        let all = read_f32_rows_sequential(&seg_file, 0, n as usize, dim)?;
+        let rows = MmapVectorSource::from_file(&seg_file, HEADER_LEN, n as usize, dim)?;
         let n_cells = if n_cells == 0 {
             IvfRouter::cells_for(n as usize)
         } else {
@@ -3531,7 +3531,7 @@ impl IvfJob {
         };
         let pool = rebuild_pool(configured_thread_cap());
         let router = on_pool(pool.as_ref(), || {
-            IvfRouter::build(&all, n, dim, n_cells, iters, space)
+            IvfRouter::build_from(|r| rows.row(r as u32), n, dim, n_cells, iters, space)
         });
         Ok(IvfBuilt {
             router,
@@ -4148,21 +4148,14 @@ impl DiskVamanaIndex {
                     return 0;
                 }
                 let cells = IvfRouter::cells_for(rows).min(rows) as u64;
-                let dim = self.dim as u64;
-                let workers = std::thread::available_parallelism()
-                    .map_or(4, std::num::NonZeroUsize::get) as u64;
-                // Full f32 input + final assignments + one centroid
-                // accumulator per rayon worker and two reduce generations.
+                // One accumulator per part, their sum, the centroids and two
+                // copies of them in the sidecar; per row, its cell in each of
+                // those and the member lists made at the install.
+                let tables = KMEANS_PARTS as u64 + 4;
+                let table = cells.saturating_mul(self.dim as u64 + 1).saturating_mul(4);
                 FIXED
-                    .saturating_add((rows as u64).saturating_mul(dim).saturating_mul(4))
-                    .saturating_add((rows as u64).saturating_mul(4))
-                    .saturating_add(
-                        cells
-                            .saturating_mul(dim)
-                            .saturating_mul(4)
-                            .saturating_mul(workers.saturating_add(3)),
-                    )
-                    .saturating_add(cells.saturating_mul(4).saturating_mul(workers))
+                    .saturating_add(table.saturating_mul(tables))
+                    .saturating_add((rows as u64).saturating_mul(32))
             }
         }
     }
@@ -7015,34 +7008,6 @@ mod tests {
     }
 
     #[test]
-    fn sequential_row_reader_preserves_a_multi_block_range() {
-        let dim = 7;
-        let n = 80_000;
-        let values: Vec<f32> = (0..n * dim).map(|i| i as f32 * 0.25).collect();
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("vectors.bin");
-        let source = InMemoryVectorSource::new(values.clone(), dim);
-        write_vectors_bin(&path, &source).unwrap();
-        let file = File::open(path).unwrap();
-
-        let start = 123usize;
-        let rows = 60_000usize;
-        let got = read_f32_rows_sequential(&file, start, rows, dim).unwrap();
-        assert_eq!(got, values[start * dim..(start + rows) * dim]);
-    }
-
-    #[test]
-    fn sequential_row_reader_rejects_a_zero_dimension() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let path = temp.path().join("vectors.bin");
-        std::fs::write(&path, []).unwrap();
-        let file = File::open(path).unwrap();
-
-        let error = read_f32_rows_sequential(&file, 0, 1, 0).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    }
-
-    #[test]
     fn graph_file_roundtrip() {
         let dim = 16;
         let n = 300;
@@ -7805,7 +7770,7 @@ mod tests {
         let patch = idx.maintenance_working_set_bytes(MaintenanceKind::DeletePatch);
         let ivf = idx.maintenance_working_set_bytes(MaintenanceKind::Ivf);
         assert!(patch >= row_f32, "delete-patch reads every base vector");
-        assert!(ivf >= row_f32, "IVF reads every base vector");
+        assert!(ivf > 0, "the router's tables are counted");
     }
 
     /// The write path: insert, delete, versions, overwrite semantics.

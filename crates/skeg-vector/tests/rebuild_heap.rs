@@ -10,7 +10,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use skeg_vector::{DiskVamanaIndex, QuantKind};
+use skeg_vector::{DiskVamanaIndex, MaintenanceKind, QuantKind};
 
 struct Counting;
 
@@ -113,8 +113,15 @@ fn a_rebuild_holds_one_editable_graph() {
     let (built, patch) = above(|| job.build(&dir).unwrap());
     idx.delete_patch_finish(built).unwrap().expect_clean();
 
+    let reserved = idx.maintenance_working_set_bytes(MaintenanceKind::Ivf) as usize;
+    let job = idx.ivf_begin(0, 8).unwrap().unwrap();
+    let (_, router) = above(|| {
+        let built = job.build().unwrap();
+        idx.ivf_finish(built).unwrap().expect_clean();
+    });
+
     let seen = format!(
-        "bytes per row: full {full}, fold {fold_begin} + {fold}, delete patch {patch_begin} + {patch}"
+        "bytes per row: full {full}, fold {fold_begin} + {fold}, delete patch {patch_begin} + {patch}, router {router}"
     );
     println!("{seen}");
     for begin in [fold_begin, patch_begin] {
@@ -127,6 +134,14 @@ fn a_rebuild_holds_one_editable_graph() {
         );
     }
 
+    assert!(
+        router < DIM * 4,
+        "the router read the rows onto the heap; {seen}"
+    );
+    assert!(
+        router * ROWS as usize <= reserved,
+        "{reserved} reserved; {seen}"
+    );
     // Once per rebuild, and only when the graph it built is gone.
     let returned = RETURNED.lock().unwrap();
     assert_eq!(returned.len(), before.len());
