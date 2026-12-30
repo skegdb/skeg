@@ -174,9 +174,9 @@ previous state showing on a dashboard until its series went stale.
 `skeg_memory_headroom_bytes` is what is left when the state is `known`.
 It is **absent** in the other two states, deliberately: publishing 0 for
 a headroom nobody could read says "no room left", which is a different
-fact and the one you would page on. `skeg_memory_reserved_bytes` is what
-is promised and not yet allocated, and `skeg_memory_reserve_bytes` the
-margin deliberately held back.
+fact and the one you would page on. `skeg_memory_reserved_bytes` is all
+that is reserved, including the memory indexes already use, and
+`skeg_memory_reserve_bytes` the margin deliberately held back.
 
 `skeg_ingress_state{state="known"|"default"|"unreadable"}` is the share
 of that budget the network may hold - a state set too, same rule - with `skeg_ingress_cap_bytes`,
