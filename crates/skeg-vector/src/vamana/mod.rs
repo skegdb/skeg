@@ -6279,6 +6279,18 @@ impl DiskVamanaIndex {
         Ok(())
     }
 
+    /// Ask the kernel to drop the delta log's pages from its cache, where a
+    /// container's limit counts them. The log is read again only by a reopen
+    /// or the end of a fold. Pages not yet on disk are only sent there, and
+    /// go at a later call.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the log cannot be opened.
+    pub fn release_log_cache(&self) -> io::Result<()> {
+        skeg_platform::release_page_cache(&self.dir.join(DELTA_LOG_FILE))
+    }
+
     /// Tombstone `id`. Returns `true` if it was live.
     ///
     /// # This delete can be DROPPED without saying so

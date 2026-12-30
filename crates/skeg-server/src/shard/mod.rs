@@ -1898,6 +1898,15 @@ impl VectorBackend {
         }
     }
 
+    /// Give the delta log's page cache back to the system: see
+    /// [`DiskVamanaIndex::release_log_cache`].
+    fn release_log_cache(&self) -> std::io::Result<()> {
+        match self {
+            Self::Flat(_) => Ok(()),
+            Self::Disk(i) => i.release_log_cache(),
+        }
+    }
+
     /// Top-`k` for a payload filter whose matching id set is `s` (SORTED, from
     /// `Filter::evaluate`, already per-shard). Flat is brute-force. On disk, the
     /// hybrid planner ([`search_filtered_hybrid`]): a tiny filter is an exact
@@ -14320,6 +14329,65 @@ mod tests {
                 MaintenanceOutcome::Ran,
                 "the waiting consolidate must complete once a permit frees"
             );
+        }
+
+        /// Room that a new reading finds is taken at once, and a job refused
+        /// asks for one reading, not more.
+        #[tokio::test]
+        async fn a_job_refused_for_memory_is_judged_again_on_a_new_reading() {
+            #[derive(Debug, Default)]
+            struct Cached {
+                readings: std::sync::atomic::AtomicU64,
+                freed: bool,
+            }
+            impl crate::memory::MemorySource for Cached {
+                fn headroom(&self) -> crate::memory::Headroom {
+                    let read = self.readings.load(Ordering::Acquire) > 0;
+                    crate::memory::Headroom::Known(if read && self.freed { 1 << 40 } else { 1024 })
+                }
+                fn refresh(&self) {
+                    self.readings.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+
+            for freed in [true, false] {
+                let source = Arc::new(Cached {
+                    freed,
+                    ..Cached::default()
+                });
+                let governor = Arc::new(
+                    crate::memory::MemoryGovernor::new(Arc::clone(&source) as _, None, Some(0))
+                        .unwrap(),
+                );
+                let dir = TempDir::new().unwrap();
+                let mut idx = DiskVamanaIndex::create_empty(dir.path(), 4, 64).unwrap();
+                idx.set_auto_flush(false);
+                idx.insert(1, &[1.0; 4]).unwrap();
+                let backend = VectorBackend::Disk(Box::new(idx));
+                let arc: VectorEntry = Arc::new(index_lock::IndexLock::new(
+                    "t",
+                    Vindex::new_with_governor(backend, 1, governor),
+                ));
+                let before = source.readings.load(Ordering::Acquire);
+                let outcome = off_thread_maintenance(
+                    &arc,
+                    "consolidate",
+                    0,
+                    |_| Ok(Some(())),
+                    |()| Ok(()),
+                    |_, ()| Ok(skeg_vector::FinishOutcome::Committed),
+                )
+                .await;
+                let want = if freed {
+                    MaintenanceOutcome::Ran
+                } else {
+                    MaintenanceOutcome::BudgetBusy
+                };
+                assert_eq!(outcome, want);
+                if !freed {
+                    assert_eq!(source.readings.load(Ordering::Acquire) - before, 1);
+                }
+            }
         }
 
         #[tokio::test]

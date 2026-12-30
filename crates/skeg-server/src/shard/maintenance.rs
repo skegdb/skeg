@@ -1049,7 +1049,16 @@ where
         let memory_permit = if bytes == 0 {
             None
         } else {
-            match g.governor.try_reserve(bytes) {
+            // Refused, once more without the log's page cache: a container's
+            // limit counts it, and after a load it is as large as the rows.
+            let admitted = g.governor.try_reserve(bytes).or_else(|_| {
+                if let Err(e) = g.backend.release_log_cache() {
+                    tracing::warn!(job = label, error = %e, "the delta log's cache was not released");
+                }
+                g.governor.refresh();
+                g.governor.try_reserve(bytes)
+            });
+            match admitted {
                 Ok(p) => Some(p),
                 Err(e) => {
                     skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
