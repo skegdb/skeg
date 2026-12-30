@@ -7,7 +7,7 @@
 //! Extracted from `vamana.rs` unchanged. It owns its own format versions,
 //! which is why it went first: a mistake here is visible immediately.
 
-use std::io;
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -394,27 +394,21 @@ pub(super) fn encode_wal_record(format: DeltaWalFormat, op: &DeltaWalOp) -> Vec<
     record
 }
 
+/// The buffer a whole WAL is written through.
+pub(super) const WAL_WRITE_BUFFER: usize = 256 << 10;
+
 /// Write a whole WAL from scratch. This is the ONE place a fresh file is
 /// created, so it is also where the format a store writes in is decided:
 /// everything written from now on is V3. Not synced: each caller makes the
 /// file and its name durable at the point its own protocol needs.
 pub(super) fn write_framed_wal(path: &Path, ops: &[DeltaWalOp]) -> io::Result<()> {
     const FORMAT: DeltaWalFormat = DeltaWalFormat::V3Versioned;
-    // Allocated once at the records' bound (a delete's is below an empty
-    // insert's), rather than doubled as it fills.
-    let bound = ops.iter().try_fold(FORMAT.magic().len(), |at, op| {
-        let record = match op {
-            DeltaWalOp::Insert { vector, .. } => insert_record_bytes(vector.len())?,
-            DeltaWalOp::Delete { .. } => insert_record_bytes(0)?,
-        };
-        at.checked_add(record)
-    });
-    let mut bytes = Vec::with_capacity(bound.unwrap_or(0));
-    bytes.extend_from_slice(FORMAT.magic());
+    let mut file = BufWriter::with_capacity(WAL_WRITE_BUFFER, super::fsx::create(path)?);
+    file.write_all(FORMAT.magic())?;
     for op in ops {
-        bytes.extend_from_slice(&encode_wal_record(FORMAT, op));
+        file.write_all(&encode_wal_record(FORMAT, op))?;
     }
-    super::fsx::write(path, &bytes)
+    file.flush()
 }
 
 #[cfg(test)]
