@@ -632,7 +632,7 @@ pub use on::{JobTrace, SearchTrace, TaskTrace, drain, now, record, with_shard};
 /// A maintenance label as a static name for the record.
 pub fn job_kind(label: &str) -> &'static str {
     match label {
-        "flush" | "converted-flush" => "flush",
+        "flush" | "part-flush" | "converted-flush" => "flush",
         "runs-merge" => "runs-merge",
         "delete-patch" => "delete-patch",
         "consolidate" => "consolidate",

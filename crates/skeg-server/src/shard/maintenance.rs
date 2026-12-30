@@ -298,6 +298,29 @@ pub(super) async fn maintenance_tick_waiting(
     maintenance_tick_admitted(arc, vdir, shard_id, idle, flush_rows, false, true).await
 }
 
+/// Flush at most `rows` rows of the delta. `label` names the estimate
+/// reserved: `flush` for the whole delta, `part-flush` for a part of it.
+async fn serving_flush(
+    arc: &VectorEntry,
+    vdir: &Path,
+    shard_id: usize,
+    wait: bool,
+    label: &str,
+    rows: usize,
+) -> MaintenanceOutcome {
+    let d = vdir.to_path_buf();
+    off_thread_maintenance_admitted(
+        arc,
+        label,
+        shard_id,
+        wait,
+        move |b| b.flush_begin_at_most(rows),
+        move |job| job.build(&d),
+        super::VectorBackend::flush_finish,
+    )
+    .await
+}
+
 async fn maintenance_tick_admitted(
     arc: &VectorEntry,
     vdir: &Path,
@@ -357,23 +380,32 @@ async fn maintenance_tick_admitted(
                 // No abort: the engine gives a failed flush's rows back itself
                 // - from its finish before the commit, or at the next begin
                 // when the job was dropped (failed build, cancelled caller).
-                let outcome = off_thread_maintenance_admitted(
-                    arc,
-                    "flush",
-                    shard_id,
-                    wait,
-                    |b| b.flush_begin_at_most(usize::MAX),
-                    move |job| job.build(&d),
-                    super::VectorBackend::flush_finish,
-                )
-                .await;
+                let mut outcome = serving_flush(arc, &d, shard_id, wait, "flush", usize::MAX).await;
+                // With no memory to flush the whole delta, a part of it: the
+                // rows it takes leave the heap, so the rest soon fits. Asked
+                // for whole at every tick, a delta loaded under a tight limit
+                // would be refused at every tick and never leave. At most as
+                // many parts as a merge takes, which then gets its turn.
+                let mut ran = false;
+                for _ in 0..RUNS_MERGE_TRIGGER {
+                    if outcome != MaintenanceOutcome::BudgetBusy
+                        || arc.with_read(|idx| idx.backend.delta_len()).await <= super::FLUSH_ROWS
+                        || serving_flush(arc, &d, shard_id, wait, "part-flush", super::FLUSH_ROWS)
+                            .await
+                            != MaintenanceOutcome::Ran
+                    {
+                        break;
+                    }
+                    ran = true;
+                    outcome = serving_flush(arc, &d, shard_id, wait, "flush", usize::MAX).await;
+                }
                 if merge_due {
                     arc.read_async()
                         .await
                         .flush_streak
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                return (outcome == MaintenanceOutcome::Ran).then_some(Rung::Flush);
+                return (ran || outcome == MaintenanceOutcome::Ran).then_some(Rung::Flush);
             }
             Rung::DeletePatch => {
                 let outcome = off_thread_maintenance_admitted(
@@ -1171,7 +1203,7 @@ where
 fn maintenance_counter(label: &str) -> Option<skeg_telemetry::Counter> {
     use skeg_telemetry::Counter;
     match label {
-        "flush" | "converted-flush" => Some(Counter::MaintenanceFlush),
+        "flush" | "part-flush" | "converted-flush" => Some(Counter::MaintenanceFlush),
         "consolidate" => Some(Counter::MaintenanceConsolidate),
         "runs-merge" => Some(Counter::MaintenanceRunsMerge),
         "delete-patch" => Some(Counter::MaintenanceDeletePatch),

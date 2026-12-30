@@ -1865,6 +1865,15 @@ impl VectorBackend {
                 ),
             };
         }
+        if label == "part-flush" {
+            return match self {
+                Self::Flat(_) => 0,
+                // The margin is for what is written while the part is built.
+                Self::Disk(i) => i
+                    .flush_working_set_bytes(FLUSH_ROWS, i.delta_len(), 0)
+                    .saturating_add(8 << 20),
+            };
+        }
         let kind = match label {
             "flush" => MaintenanceKind::Flush,
             "runs-merge" => MaintenanceKind::RunsMerge,
@@ -14518,6 +14527,77 @@ mod tests {
             );
             assert_eq!(g.backend.run_count(), RUNS_MERGE_TRIGGER + 1);
             assert_eq!(governor.reserved_bytes(), vector_share(&g));
+        }
+
+        /// Rows whose flush does not fit whole leave a part at a time, and the
+        /// round stops at the runs a merge takes.
+        #[tokio::test]
+        async fn a_flush_too_big_for_the_budget_goes_in_parts() {
+            #[derive(Debug)]
+            struct FixedMemory(u64);
+            impl crate::memory::MemorySource for FixedMemory {
+                fn headroom(&self) -> crate::memory::Headroom {
+                    crate::memory::Headroom::Known(self.0)
+                }
+            }
+
+            const ROWS: usize = 6 * FLUSH_ROWS;
+            const DIM: usize = 64;
+            let index = |vdir: &std::path::Path| {
+                let mut idx = DiskVamanaIndex::create_empty(vdir, DIM, 64).unwrap();
+                idx.set_auto_flush(false);
+                for id in 0..ROWS as u64 {
+                    let x = id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    let v: Vec<f32> = (0..DIM)
+                        .map(|d| (x.rotate_left(d as u32) >> 40) as f32 - 8e6)
+                        .collect();
+                    idx.insert(id, &v).unwrap();
+                }
+                idx
+            };
+            let entry = |idx: DiskVamanaIndex, room: u64| -> VectorEntry {
+                let resident = idx.resident_bytes() as u64;
+                let memory = Arc::new(FixedMemory(resident + room));
+                let governor =
+                    Arc::new(crate::memory::MemoryGovernor::new(memory, None, Some(0)).unwrap());
+                let backend = VectorBackend::Disk(Box::new(idx));
+                Arc::new(index_lock::IndexLock::new(
+                    "t",
+                    Vindex::new_with_governor(backend, 1, governor),
+                ))
+            };
+
+            let dir = TempDir::new().unwrap();
+            let vdir = dir.path().join("vindex-parts");
+            let idx = index(&vdir);
+            let backend = VectorBackend::Disk(Box::new(idx));
+            let part = backend.maintenance_working_set_bytes("part-flush");
+            let whole = backend.maintenance_working_set_bytes("flush");
+            assert!(part < whole, "test shape must separate the two estimates");
+            let VectorBackend::Disk(idx) = backend else {
+                unreachable!()
+            };
+            let holds = idx.flush_working_set_bytes(FLUSH_ROWS, ROWS, 0);
+            assert!(part >= holds + (8 << 20), "{part} for {holds}");
+
+            // One byte short of a part: nothing moves.
+            let arc = entry(*idx, part - 1);
+            assert_eq!(maintenance_tick(&arc, &vdir, 0, false).await, None);
+            assert_eq!(arc.read().backend.delta_len(), ROWS);
+            drop(arc);
+
+            // Room for a part and never for more: a merge's worth of parts.
+            let mut idx = DiskVamanaIndex::open(&vdir).unwrap();
+            idx.set_auto_flush(false);
+            let arc = entry(idx, part + part / 8);
+            assert_eq!(
+                maintenance_tick(&arc, &vdir, 0, false).await,
+                Some(Rung::Flush)
+            );
+            let g = arc.read();
+            assert_eq!(g.backend.run_count(), RUNS_MERGE_TRIGGER);
+            assert_eq!(g.backend.run_rows(), RUNS_MERGE_TRIGGER * FLUSH_ROWS);
+            assert_eq!(g.backend.run_rows() + g.backend.delta_len(), ROWS);
         }
 
         #[tokio::test]
