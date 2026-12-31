@@ -1892,13 +1892,22 @@ impl VectorBackend {
         }
     }
 
-    /// Bytes of vector files the graph build of job `label` reads at random.
-    fn maintenance_random_read_bytes(&self, label: &str) -> u64 {
-        match (self, label) {
-            (Self::Disk(i), "consolidate") => i.rebuild_read_bytes(i.len()),
-            (Self::Disk(i), "runs-merge") => i.rebuild_read_bytes(i.run_rows()),
-            _ => 0,
+    /// Heap job `label` reserves, its way to read rows chosen first: from
+    /// their files where `keeps_cached` says that this heap leaves them room
+    /// in the file cache, and from codes of them, counted then, where not.
+    fn plan_maintenance(&mut self, label: &str, keeps_cached: impl Fn(u64, u64) -> bool) -> u64 {
+        if let (Self::Disk(i), "consolidate") = (&mut *self, label) {
+            i.set_rows_stay_cached(true);
+            let files = i.consolidate_read_bytes();
+            let heap = self.maintenance_working_set_bytes(label);
+            if files == 0 || keeps_cached(heap, files) {
+                return heap;
+            }
+            if let Self::Disk(i) = self {
+                i.set_rows_stay_cached(false);
+            }
         }
+        self.maintenance_working_set_bytes(label)
     }
 
     /// Additional heap a maintenance operation can hold at its peak,
@@ -14538,12 +14547,11 @@ mod tests {
             }
         }
 
-        /// A rebuild starts only where its heap and the rows it reads at random
-        /// both fit; a flush, which reads none, starts anyway. A flush of a part
-        /// may take half of the reserve, a whole one none of it, and one that
-        /// could go in parts needs its room twice.
+        /// A consolidate whose rows cannot stay cached starts too, with codes of
+        /// them. A flush of a part may take half of the reserve, a whole one
+        /// none of it, and one that could go in parts needs its room twice.
         #[tokio::test]
-        async fn a_rebuild_whose_rows_cannot_stay_cached_is_refused() {
+        async fn a_job_starts_only_where_its_heap_fits() {
             #[derive(Debug)]
             struct Container {
                 headroom: u64,
@@ -14573,8 +14581,6 @@ mod tests {
                 VectorBackend::Disk(Box::new(idx))
             };
             let heap = open("sized", ROWS).maintenance_working_set_bytes("consolidate");
-            // All but an eighth of them.
-            let rows = (ROWS * 4 * 4 / 8 * 7) as u64;
             let part = open("part", ROWS).maintenance_working_set_bytes("part-flush");
             let whole = open("whole", ROWS).maintenance_working_set_bytes("flush");
             const LONG: usize = FLUSH_ROWS + 1;
@@ -14583,8 +14589,8 @@ mod tests {
             const AMPLE: u64 = 1 << 40;
             use MaintenanceOutcome::{BudgetBusy, Ran};
             for (n, (held, headroom, file_room, label, want)) in [
-                (ROWS, AMPLE, heap + rows, "consolidate", Ran),
-                (ROWS, AMPLE, heap + rows - 1, "consolidate", BudgetBusy),
+                (ROWS, heap + RESERVE, 0, "consolidate", Ran),
+                (ROWS, heap + RESERVE - 1, 0, "consolidate", BudgetBusy),
                 (ROWS, AMPLE, 0, "flush", Ran),
                 (ROWS, part + RESERVE / 2, 0, "part-flush", Ran),
                 (ROWS, part + RESERVE / 2 - 1, 0, "part-flush", BudgetBusy),
@@ -14624,6 +14630,50 @@ mod tests {
                 .await;
                 assert_eq!(outcome, want, "case {n}: {label}");
             }
+        }
+
+        /// A consolidate that keeps the base's edges reads its rows while they
+        /// stay cached beside its heap; without that room it takes codes of
+        /// them and reserves those. The next one is judged afresh.
+        #[test]
+        fn a_consolidate_whose_rows_cannot_stay_cached_reserves_their_codes() {
+            const DIM: usize = 2048;
+            const ROWS: usize = 64;
+            let dir = TempDir::new().unwrap();
+            let mut idx = DiskVamanaIndex::create_empty(&dir.path().join("t"), DIM, 64).unwrap();
+            idx.set_auto_flush(false);
+            for id in 0..ROWS {
+                let mut v = vec![0.0; DIM];
+                v[id] = 1.0;
+                idx.insert(id as u64, &v).unwrap();
+            }
+            let mut backend = VectorBackend::Disk(Box::new(idx));
+            // The heap planned, what was asked about it, and the rows read.
+            let plan = |backend: &mut VectorBackend, label: &str, room: bool| {
+                let asked = std::cell::RefCell::new(Vec::new());
+                let heap = backend.plan_maintenance(label, |heap, files| {
+                    asked.borrow_mut().push((heap, files));
+                    room
+                });
+                let VectorBackend::Disk(i) = backend else {
+                    unreachable!()
+                };
+                (heap, asked.into_inner(), i.consolidate_read_bytes())
+            };
+            let all = (ROWS * DIM * 4) as u64;
+            // Nothing to keep yet: a graph from nothing, always from codes.
+            assert_eq!(plan(&mut backend, "consolidate", false).1, []);
+            let VectorBackend::Disk(i) = &mut backend else {
+                unreachable!()
+            };
+            i.consolidate().unwrap().expect_clean();
+            let (cached, question, read) = plan(&mut backend, "consolidate", true);
+            assert_eq!((question, read), (vec![(cached, all)], all));
+            let (coded, question, read) = plan(&mut backend, "consolidate", false);
+            assert_eq!((question, read), (vec![(cached, all)], 0));
+            assert!(coded >= cached);
+            assert_eq!(plan(&mut backend, "consolidate", true).2, all);
+            assert_eq!(plan(&mut backend, "flush", false).1, []);
         }
 
         /// Room that a new reading finds is taken at once, and a job refused

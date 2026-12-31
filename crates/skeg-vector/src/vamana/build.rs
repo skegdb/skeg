@@ -24,8 +24,8 @@ use crate::source::VectorSource;
 use crate::visited::VisitedBitset;
 
 use super::{
-    EarlyTerm, Int8WalkProxy, MAX_R, Node, NodeBacking, PatchBase, VamanaConfig, VamanaIndex,
-    VecId, top_k_signature,
+    EarlyTerm, MAX_R, Node, NodeBacking, PatchBase, VamanaConfig, VamanaIndex, VecId,
+    top_k_signature,
 };
 use crate::{BuildMetric, Space};
 
@@ -208,7 +208,7 @@ fn robust_prune(
     result
 }
 
-/// The graph of a disk rebuild: the exact-f32 build.
+/// The graph of a disk rebuild, from nothing.
 pub(super) fn build_disk_graph(
     rows: Box<dyn VectorSource>,
     ids: Vec<u64>,
@@ -263,7 +263,11 @@ pub(super) fn build_patched_graph(
     let n_new = ids.len() as u32;
     let dim = src.dim();
     let rows = &*src;
-    let metric = &cfg.space.build_metric(rows, n_new);
+    let metric = &if patch.coded {
+        cfg.space.coded_build_metric(rows, n_new)
+    } else {
+        cfg.space.build_metric(rows, n_new)
+    };
 
     // Old base row -> new row (u32::MAX = did not survive).
     let mut remap = vec![u32::MAX; patch.rows];
@@ -346,7 +350,6 @@ pub(super) fn build_patched_graph(
                 cfg.r,
                 cfg.l_build,
                 scratch,
-                None,
                 metric,
             );
         },
@@ -530,37 +533,20 @@ fn insert_point_concurrent(
     r: usize,
     l_build: usize,
     scratch: &mut BuildScratch,
-    proxy: Option<&Int8WalkProxy>,
     metric: &BuildMetric,
 ) {
     let t_walk = Instant::now();
-    // The walk only steers which candidates reach the prune; with the proxy
-    // it ranks by the int8 dot, and the prune below re-scores in f32 either
-    // way, so edge quality is decided on exact distances.
-    match proxy {
-        Some(px) => greedy_search(
-            entry,
-            l_build,
-            None, // build: never early-terminate (full candidate pool for prune)
-            |id| px.dist(p, id),
-            |id| locked_neighbors(graph, id),
-            None, // build: no filter admission
-            &mut scratch.visited,
-            &mut scratch.seen,
-            None,
-        ),
-        None => greedy_search(
-            entry,
-            l_build,
-            None, // build: never early-terminate (full candidate pool for prune)
-            |id| metric.distance(source, p, id),
-            |id| locked_neighbors(graph, id),
-            None, // build: no filter admission
-            &mut scratch.visited,
-            &mut scratch.seen,
-            None,
-        ),
-    };
+    greedy_search(
+        entry,
+        l_build,
+        None, // build: never early-terminate (full candidate pool for prune)
+        |id| metric.distance(source, p, id),
+        |id| locked_neighbors(graph, id),
+        None, // build: no filter admission
+        &mut scratch.visited,
+        &mut scratch.seen,
+        None,
+    );
     scratch.walk_ns += t_walk.elapsed().as_nanos() as u64;
 
     let t_prune = Instant::now();
@@ -615,7 +601,6 @@ pub(super) fn run_pass_parallel(
     r: usize,
     l_build: usize,
     seed: u64,
-    proxy: Option<&Int8WalkProxy>,
     metric: &BuildMetric,
     stop: &std::sync::atomic::AtomicBool,
 ) {
@@ -643,7 +628,6 @@ pub(super) fn run_pass_parallel(
                 r,
                 l_build,
                 scratch,
-                proxy,
                 metric,
             );
         },
@@ -1006,7 +990,6 @@ mod tests {
             16,
             32,
             7,
-            None,
             &Space::Cosine.build_metric(&src, n),
             &stop,
         );
@@ -1030,7 +1013,6 @@ mod tests {
             16,
             32,
             7,
-            None,
             &Space::Cosine.build_metric(&src, n),
             &go,
         );

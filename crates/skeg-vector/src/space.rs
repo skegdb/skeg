@@ -21,7 +21,10 @@
 //! distance that is never negative. [`BuildMetric`] gives it one for every
 //! space.
 
-use skeg_simd::{cosine_f32, cosine_f32_normed, dot_f32, l2_f32, l2_squared_f32, norm_f32};
+use rayon::prelude::*;
+use skeg_simd::{
+    cosine_f32, cosine_f32_normed, dot_f32, dot_int8, l2_f32, l2_squared_f32, norm_f32,
+};
 
 /// The metric of an index.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -126,7 +129,7 @@ impl Space {
         }
     }
 
-    /// `v` as the compact proxies (int8 walk, quantised codes, IVF probe)
+    /// `v` as the compact proxies (build codes, quantised codes, IVF probe)
     /// compare it. Their scores are dot products, which follow the cosine
     /// order only between unit vectors, so cosine scales `v` to unit length.
     /// Dot and L2 keep `v` as it is, and so does cosine for a zero vector.
@@ -200,7 +203,121 @@ impl Space {
             space: self,
             max_norm2,
             lifts,
+            codes: None,
         }
+    }
+
+    /// [`build_metric`](Self::build_metric) that measures between 8-bit codes
+    /// of the rows, read once here, and never goes back to `source`. It keeps
+    /// [`CODED_ROW_BYTES`] and a byte per dimension for each row.
+    #[must_use]
+    pub fn coded_build_metric(self, source: &dyn crate::VectorSource, n: u32) -> BuildMetric {
+        BuildMetric {
+            space: self,
+            max_norm2: 0.0,
+            lifts: Vec::new(),
+            codes: Some(RowCodes::new(self, source, n)),
+        }
+    }
+}
+
+/// What [`Space::coded_build_metric`] keeps for each row beside its codes.
+pub(crate) const CODED_ROW_BYTES: usize = std::mem::size_of::<CodedRow>();
+
+/// Rows sampled for the mean the codes are taken around.
+const MEAN_SAMPLE: usize = 1024;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CodedRow {
+    /// One step of the row's codes.
+    scale: f32,
+    /// The inner product of the codes with themselves.
+    own: i32,
+    /// The coordinate the dot lift adds; zero in the other spaces.
+    lift: f32,
+}
+
+/// Rows as 8-bit codes, each with a scale of its own, taken around their
+/// sampled mean. Every build distance is a squared L2 distance or half of one,
+/// which moving all rows together does not change; what the rows share would
+/// otherwise use up the codes' steps and leave none for what tells them apart.
+#[derive(Clone, Debug)]
+struct RowCodes {
+    dim: usize,
+    codes: Vec<i8>,
+    rows: Vec<CodedRow>,
+}
+
+impl RowCodes {
+    #[allow(clippy::cast_possible_truncation)]
+    fn new(space: Space, source: &dyn crate::VectorSource, n: u32) -> Self {
+        let (dim, len) = (source.dim(), n as usize);
+        let read = |id: u32, out: &mut [f32]| {
+            out.copy_from_slice(source.row(id));
+            space.prepare_in_place(out);
+        };
+        let mut row = vec![0.0f32; dim];
+        let mut sum = vec![0.0f64; dim];
+        let sample = len.clamp(1, MEAN_SAMPLE);
+        for i in 0..sample.min(len) {
+            read((i * len / sample) as u32, &mut row);
+            for (s, x) in sum.iter_mut().zip(&row) {
+                *s += f64::from(*x);
+            }
+        }
+        let mean: Vec<f32> = sum.iter().map(|s| (s / sample as f64) as f32).collect();
+
+        let mut codes = vec![0i8; len * dim];
+        let mut rows = vec![CodedRow::default(); len];
+        codes
+            .par_chunks_mut(dim)
+            .zip(rows.par_iter_mut())
+            .enumerate()
+            .for_each_init(
+                || vec![0.0f32; dim],
+                |row, (id, (codes, coded))| {
+                    read(id as u32, row);
+                    if space == Space::Dot {
+                        coded.lift = dot_f32(row, row);
+                    }
+                    let mut top = 0.0f32;
+                    for (x, m) in row.iter_mut().zip(&mean) {
+                        *x = (*x - m).clamp(f32::MIN, f32::MAX);
+                        top = top.max(x.abs());
+                    }
+                    coded.scale = top / 127.0;
+                    if coded.scale == 0.0 {
+                        return;
+                    }
+                    for (c, x) in codes.iter_mut().zip(row.iter()) {
+                        *c = (x / coded.scale).round() as i8;
+                    }
+                    coded.own = dot_int8(codes, codes);
+                },
+            );
+        if space == Space::Dot {
+            let max_norm2 = rows.iter().map(|r| r.lift).fold(0.0, f32::max);
+            for r in &mut rows {
+                r.lift = (max_norm2 - r.lift).max(0.0).sqrt();
+            }
+        }
+        Self { dim, codes, rows }
+    }
+
+    /// The squared L2 distance between two rows, their lifts included.
+    #[inline]
+    fn squared(&self, a: u32, b: u32) -> f64 {
+        let (a, b) = (a as usize, b as usize);
+        let (ra, rb) = (&self.rows[a], &self.rows[b]);
+        let dot = dot_int8(
+            &self.codes[a * self.dim..(a + 1) * self.dim],
+            &self.codes[b * self.dim..(b + 1) * self.dim],
+        );
+        let (sa, sb) = (f64::from(ra.scale), f64::from(rb.scale));
+        let lift = f64::from(ra.lift) - f64::from(rb.lift);
+        let rows = sa * sa * f64::from(ra.own) + sb * sb * f64::from(rb.own)
+            - 2.0 * sa * sb * f64::from(dot);
+        rows.max(0.0) + lift * lift
     }
 }
 
@@ -221,6 +338,8 @@ pub struct BuildMetric {
     max_norm2: f32,
     /// Each row's added coordinate, for dot; empty for the other spaces.
     lifts: Vec<f32>,
+    /// The rows' codes, when the distance is measured between them.
+    codes: Option<RowCodes>,
 }
 
 impl BuildMetric {
@@ -228,7 +347,18 @@ impl BuildMetric {
     /// the source the metric was made from: smaller is closer, never negative.
     #[inline]
     #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
     pub fn distance(&self, source: &dyn crate::VectorSource, a: u32, b: u32) -> f32 {
+        if let Some(codes) = &self.codes {
+            let d = codes.squared(a, b);
+            // Between unit rows the square is twice `1 - cos`.
+            let d = if self.space == Space::Cosine {
+                d / 2.0
+            } else {
+                d
+            };
+            return d.min(f64::from(f32::MAX)) as f32;
+        }
         let (va, vb) = (source.row(a), source.row(b));
         match self.space {
             Space::Cosine => self.space.distance(va, vb),
@@ -500,6 +630,92 @@ mod tests {
                 let want: f32 = la.iter().zip(&lb).map(|(x, y)| (x - y) * (x - y)).sum();
                 assert!((d - want).abs() <= 1e-3 * m2, "{d} vs {want}");
             }
+        }
+    }
+
+    /// The coded distance is the exact one up to the codes' step, in every
+    /// space: never negative, zero from a row to itself, and finite.
+    #[test]
+    fn the_coded_build_metric_is_the_exact_one_up_to_its_steps() {
+        let r = rows(15, 64, 96);
+        let src = crate::source::InMemoryVectorSource::new(r.concat(), 96);
+        for &space in Space::ALL {
+            let (exact, coded) = (
+                space.build_metric(&src, 64),
+                space.coded_build_metric(&src, 64),
+            );
+            let far = (0..64)
+                .map(|j| exact.distance(&src, 0, j))
+                .fold(0.0, f32::max);
+            for i in 0..64 {
+                assert_eq!(coded.distance(&src, i, i), 0.0, "{space:?}");
+                for j in 0..64 {
+                    let (d, want) = (coded.distance(&src, i, j), exact.distance(&src, i, j));
+                    assert!(d >= 0.0);
+                    assert!((d - want).abs() <= 0.02 * far, "{space:?}: {d} vs {want}");
+                }
+            }
+        }
+        let far = crate::source::InMemoryVectorSource::new(vec![f32::MAX, f32::MIN], 1);
+        assert_eq!(
+            Space::L2.coded_build_metric(&far, 2).distance(&far, 0, 1),
+            f32::MAX
+        );
+        let zero = crate::source::InMemoryVectorSource::new(vec![0.0; 8], 4);
+        for &space in Space::ALL {
+            assert_eq!(
+                space.coded_build_metric(&zero, 2).distance(&zero, 0, 1),
+                0.0
+            );
+        }
+    }
+
+    /// What a rebuild reserves for the codes is what they take.
+    #[test]
+    fn the_codes_take_a_byte_per_dimension_and_a_few_per_row() {
+        let src = crate::source::InMemoryVectorSource::new(rows(17, 9, 40).concat(), 40);
+        for &space in Space::ALL {
+            let m = space.coded_build_metric(&src, 9);
+            let codes = m.codes.as_ref().unwrap();
+            let held = codes.codes.capacity() + codes.rows.capacity() * super::CODED_ROW_BYTES;
+            assert_eq!(held, 9 * (40 + super::CODED_ROW_BYTES));
+            assert_eq!(m.lifts.capacity(), 0);
+        }
+    }
+
+    /// One coordinate that every row shares, hundreds of times the others, does
+    /// not hide which rows are near.
+    #[test]
+    fn the_codes_keep_the_order_of_rows_that_share_a_large_coordinate() {
+        let mut r = rows(16, 64, 32);
+        for v in &mut r {
+            v[5] += 2000.0;
+        }
+        let src = crate::source::InMemoryVectorSource::new(r.concat(), 32);
+        for space in [Space::Cosine, Space::L2] {
+            let coded = space.coded_build_metric(&src, 64);
+            // In f64: near rows this far from the origin differ in the last
+            // digits of an f32 cosine.
+            let exact = |i: usize, j: usize| -> f64 {
+                let unit = |v: &[f32]| -> Vec<f64> {
+                    let n: f64 = v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+                    let n = if space == Space::Cosine { n } else { 1.0 };
+                    v.iter().map(|x| f64::from(*x) / n).collect()
+                };
+                let (a, b) = (unit(&r[i]), unit(&r[j]));
+                a.iter().zip(&b).map(|(x, y)| (x - y) * (x - y)).sum()
+            };
+            let mut found = 0;
+            for i in 0..64u32 {
+                let nearest = |d: &dyn Fn(u32) -> f64| {
+                    (0..64)
+                        .filter(|&j| j != i)
+                        .min_by(|&a, &b| d(a).total_cmp(&d(b)))
+                };
+                let want = nearest(&|j| exact(i as usize, j as usize));
+                found += u32::from(nearest(&|j| f64::from(coded.distance(&src, i, j))) == want);
+            }
+            assert!(found >= 58, "{space:?}: {found} of 64 nearest rows kept");
         }
     }
 

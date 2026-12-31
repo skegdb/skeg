@@ -424,6 +424,7 @@ impl DiskVamanaIndex {
                 adj: Arc::clone(&self.base.nodes),
                 rows: self.base.main_n as usize,
                 medoid: self.base.medoid,
+                coded: self.consolidate_is_coded(),
             })
         } else {
             None
@@ -1225,6 +1226,7 @@ impl DiskVamanaIndex {
                 adj: Arc::clone(&donor.nodes),
                 rows: donor.main_n as usize,
                 medoid: donor.medoid,
+                coded: true,
             })
         } else {
             donor_seg = usize::MAX;

@@ -101,8 +101,6 @@ pub use wal::{PayloadRef, delta_log_records_versions, insert_record_bytes};
 
 use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
-use rayon::prelude::*;
-use skeg_simd::dot_int8;
 use smallvec::SmallVec;
 
 use crate::Space;
@@ -479,63 +477,27 @@ impl Drop for BuildScratch {
     }
 }
 
-/// One build pass over a random permutation of all points, run in parallel
-/// across the rayon thread pool. Inserts touch disjoint locks most of the
-/// time, so contention is low.
-/// Per-row int8 proxy for the build walk, behind `SKEG_BUILD_INT8_WALK=1`.
-///
-/// The walk only needs the cosine *ordering*, so each row is quantized to i8
-/// with a symmetric per-row scale, and the scale is folded together with the
-/// row's inverse norm into one factor: `-(dot_i8) * factor[v]` ranks rows the
-/// way `1 - cosine` does. The query side's own factor is constant across one
-/// walk and positive, so it drops out of the ordering. Only the walk uses
-/// this; the prune re-scores every candidate in f32, which is mandatory (an
-/// int8 prune measured recall 0,31 against 1,00 for f32).
-struct Int8WalkProxy {
-    data: Vec<i8>,
-    factor: Vec<f32>,
-    dim: usize,
-}
-
-impl Int8WalkProxy {
-    fn build(source: &dyn VectorSource, n: u32, dim: usize, space: Space) -> Self {
-        let mut data = vec![0i8; n as usize * dim];
-        let mut factor = vec![0f32; n as usize];
-        data.par_chunks_mut(dim)
-            .zip(factor.par_iter_mut())
-            .enumerate()
-            .for_each(|(v, (row_q, f))| {
-                let row = source.row(v as u32);
-                let max_abs = row.iter().fold(0f32, |m, x| m.max(x.abs()));
-                let norm = space.proxy_divisor(row);
-                if max_abs == 0.0 || norm == 0.0 {
-                    return;
-                }
-                let scale = max_abs / 127.0;
-                for (q, x) in row_q.iter_mut().zip(row) {
-                    *q = (x / scale).round() as i8;
-                }
-                *f = scale / norm;
-            });
-        Self { data, factor, dim }
-    }
-
-    #[inline]
-    fn dist(&self, p: VecId, v: VecId) -> f32 {
-        let pr = &self.data[p as usize * self.dim..(p as usize + 1) * self.dim];
-        let vr = &self.data[v as usize * self.dim..(v as usize + 1) * self.dim];
-        -(dot_int8(pr, vr) as f32) * self.factor[v as usize]
-    }
-}
-
-/// The int8 build walk is the default: gated at 150k real mxbai rows, fold
-/// 28,3s -> 14,9s (1,90x) with recall 0,9878 -> 0,9880. (An earlier "1,09x"
-/// verdict was measured on a binary that lacked the flag entirely - two
-/// identical runs and their noise.) `SKEG_BUILD_INT8_WALK=0` restores the
-/// f32 walk.
-fn build_int8_walk_enabled() -> bool {
+/// Whether a build from nothing compares 8-bit codes of its rows, held in
+/// memory, instead of the rows. Same recall on seven embedding models and in
+/// every space, and no vector read again once the codes are made.
+/// `SKEG_BUILD_INT8_WALK=0` goes back to the rows.
+fn build_codes_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("SKEG_BUILD_INT8_WALK").is_ok_and(|v| v == "0"))
+}
+
+/// Heap of a graph build over `n` rows: the editable graph, the row maps, the
+/// pass order, connectivity repair and each row's norm, per worker two visited
+/// sets with a candidate list (a walk can expand every row), and the rows'
+/// codes when it compares those, for rows of dimension `coded`.
+fn build_bytes(n: u64, coded: Option<usize>) -> u64 {
+    let locked = std::mem::size_of::<Mutex<Node>>() as u64;
+    let codes = coded.map_or(0, |dim| (dim + crate::space::CODED_ROW_BYTES) as u64);
+    let worker = (n / 2)
+        .saturating_add(n.saturating_add(MAX_R as u64 + 1).saturating_mul(8))
+        .saturating_add(64);
+    n.saturating_mul(locked + 4 + 4 + 22 + 8 + codes)
+        .saturating_add(open_workers().saturating_mul(worker))
 }
 
 // -- public index --------------------------------------------------------------
@@ -705,7 +667,11 @@ impl VamanaIndex {
             config.seed,
         );
         let space = config.space;
-        let build_metric = &space.build_metric(metric_src, n);
+        let build_metric = &if build_codes_enabled() {
+            space.coded_build_metric(metric_src, n)
+        } else {
+            space.build_metric(metric_src, n)
+        };
         let medoid = approximate_medoid(
             metric_src,
             n,
@@ -714,9 +680,6 @@ impl VamanaIndex {
             build_metric,
         );
 
-        // The int8 walk ranks by the cosine order; a dot build walks in f32.
-        let proxy = (build_int8_walk_enabled() && space == Space::Cosine)
-            .then(|| Int8WalkProxy::build(metric_src, n, metric_src.dim(), space));
         run_pass_parallel(
             &graph,
             metric_src,
@@ -726,7 +689,6 @@ impl VamanaIndex {
             config.r,
             config.l_build,
             config.seed,
-            proxy.as_ref(),
             build_metric,
             stop,
         );
@@ -739,7 +701,6 @@ impl VamanaIndex {
             config.r,
             config.l_build,
             config.seed.wrapping_add(1),
-            proxy.as_ref(),
             build_metric,
             stop,
         );
@@ -2520,6 +2481,9 @@ struct PatchBase {
     adj: Arc<NodeBacking>,
     rows: usize,
     medoid: VecId,
+    /// Compare codes of the rows, as a build from nothing does, instead of
+    /// reading the rows at random.
+    coded: bool,
 }
 
 /// Which route `consolidate_begin` picks for the coming fold.
@@ -2723,9 +2687,7 @@ impl ConsolidateJob {
             #[cfg(any(test, feature = "failpoints"))]
             crate::build_stage!(crate::failpoint::BuildStage::GraphBuilding, &staged);
             match patch {
-                // Keep the surviving base edges, insert only what is new. Edge
-                // repair stays on f32, the choice the recall measurements forced
-                // (int8 pruning scored 0.31 on real data).
+                // Keep the surviving base edges, insert only what is new.
                 Some(pb) => build_patched_graph(pb, rows, ids, &base_origin, &cfg),
                 None => build_disk_graph(rows, ids, &cfg),
             }
@@ -3350,8 +3312,6 @@ impl RunMergeJob {
         // Always cautious: these two are O(runs) and short, and the window
         // they would open by taking the machine is not worth the seconds saved.
         let build = move || match patch {
-            // Edge repair on the patched route stays on f32 (int8 pruning
-            // scored 0.31 recall on real data - the standing constraint).
             Some(pb) => build_patched_graph(pb, rows, ids, &base_origin, &cfg),
             None => build_disk_graph(rows, ids, &cfg),
         };
@@ -3789,6 +3749,8 @@ pub struct DiskVamanaIndex {
     /// The space the graph and the codes on disk are built in, and the walk
     /// selects candidates in: `space`, unless the contract names another.
     graph_space: Space,
+    /// Whether a consolidate's rows can stay in the file cache.
+    rows_stay_cached: bool,
     /// The width the graph builds of this index use, from its contract.
     l_build: usize,
     /// The f32 rerank budget of a search, from its contract.
@@ -4103,7 +4065,8 @@ impl DiskVamanaIndex {
     /// the finish. Zero for no rows.
     ///
     /// The rows themselves are never counted: a rewrite copies them from file
-    /// to file and reads them mapped. The largest of six phases:
+    /// to file and reads them mapped. Their codes are, which a build from
+    /// nothing compares them by. The largest of six phases:
     /// - the begin: the newest copy of each id in hash tables grown by
     ///   doubling, and the list made of them;
     /// - the copy: that list, the one sorted by id, and the columns;
@@ -4117,6 +4080,12 @@ impl DiskVamanaIndex {
     ///   from the WAL and written to the new one.
     #[must_use]
     pub fn rewrite_working_set_bytes(&self, rows: usize) -> u64 {
+        self.rewrite_bytes(rows, true)
+    }
+
+    /// [`rewrite_working_set_bytes`](Self::rewrite_working_set_bytes) of a
+    /// build that holds codes of its rows, or of one that reads the rows.
+    pub(super) fn rewrite_bytes(&self, rows: usize, coded: bool) -> u64 {
         // The allocator's own slack.
         const FIXED: u64 = 8 * 1024 * 1024;
         if rows == 0 {
@@ -4139,14 +4108,7 @@ impl DiskVamanaIndex {
         // Ids, versions, and the row each came from.
         let columns = mul(n, 24);
         let copy = columns.saturating_add(mul(n, 2 * survivor + 40));
-        let build = columns
-            .saturating_add(mul(n, locked + 4 + 4 + 22 + 8))
-            .saturating_add(mul(
-                workers,
-                (n / 2)
-                    .saturating_add(mul(8, n.saturating_add(MAX_R as u64 + 1)))
-                    .saturating_add(64),
-            ));
+        let build = columns.saturating_add(build_bytes(n, coded.then_some(self.dim)));
         let save = columns
             .saturating_add(mul(n, locked + 8))
             .saturating_add(SAVE_BUFFERS);
@@ -4179,10 +4141,47 @@ impl DiskVamanaIndex {
             .saturating_add(FIXED)
     }
 
-    /// Bytes of vectors a graph build over `rows` rows reads from their file.
+    /// Bytes of vectors the next consolidate reads at random, over and over:
+    /// none when it compares codes of its rows.
     #[must_use]
-    pub fn rebuild_read_bytes(&self, rows: usize) -> u64 {
-        (rows as u64).saturating_mul(4 * self.dim as u64)
+    pub fn consolidate_read_bytes(&self) -> u64 {
+        if self.consolidate_is_coded() {
+            return 0;
+        }
+        (self.len() as u64).saturating_mul(4 * self.dim as u64)
+    }
+
+    /// Whether the rows of a consolidate can stay in the file cache while it
+    /// runs; `true` until told otherwise. Without that room it holds codes of
+    /// them instead, which its estimate then counts. Set before the estimate
+    /// and the begin, under one lock.
+    pub fn set_rows_stay_cached(&mut self, stay: bool) {
+        self.rows_stay_cached = stay;
+    }
+
+    /// Whether the next consolidate compares codes of its rows: one that may
+    /// build its graph from nothing, and one whose rows cannot stay cached.
+    /// Only one sure to keep the base's edges, which compares few rows, reads
+    /// them from their file.
+    pub(super) fn consolidate_is_coded(&self) -> bool {
+        if !self.rows_stay_cached || self.base.edges != self.graph_space {
+            return true;
+        }
+        // The begin's route on counts no better than its own: an id in two
+        // layers counts twice, as a new row and as a dead one of the base.
+        let newer = (self.runs.iter().flat_map(|run| &run.ids))
+            .chain(self.delta.keys())
+            .chain(self.flushing.keys());
+        let (mut new_rows, mut dead) = (0, 0);
+        for id in newer {
+            new_rows += 1;
+            dead += usize::from(self.base.id_to_main_row.contains_key(id));
+        }
+        dead += (self.tombstones.keys())
+            .filter(|id| self.base.id_to_main_row.contains_key(id))
+            .count();
+        let live = self.main_len().saturating_sub(dead);
+        !patch_fold_route(new_rows, live, self.main_len())
     }
 
     /// Upper bound for the additional heap used by one maintenance job of
@@ -4192,7 +4191,6 @@ impl DiskVamanaIndex {
     #[must_use]
     pub fn maintenance_working_set_bytes(&self, kind: MaintenanceKind) -> u64 {
         const FIXED: u64 = 8 * 1024 * 1024;
-        let rewrite = |rows: usize| self.rewrite_working_set_bytes(rows);
         let unflushed = self.delta.len().saturating_add(self.flushing.len());
 
         match kind {
@@ -4206,28 +4204,30 @@ impl DiskVamanaIndex {
             MaintenanceKind::Flush => self
                 .flush_working_set_bytes(unflushed, unflushed, 0)
                 .saturating_add(FIXED),
-            MaintenanceKind::RunsMerge => rewrite(self.run_rows()),
+            MaintenanceKind::RunsMerge => self.rewrite_working_set_bytes(self.run_rows()),
             // Both prune tombstones at their finish, against a set of the
             // pending runs' ids built for it: ~32 bytes per id of hash table.
             MaintenanceKind::DeletePatch => {
                 // The ids newer layers hold, in a table grown by doubling.
                 let newer = hash_table_bytes(self.run_rows().saturating_add(unflushed) as u64, 8);
-                rewrite(self.main_len())
+                self.rewrite_bytes(self.main_len(), false)
                     .saturating_add(newer.saturating_add(newer / 2))
                     .saturating_add(self.pending_prune_bytes())
             }
             // The fold shares the delta's rows, which the index counts while
             // it lives. It also keeps the set of their ids.
-            MaintenanceKind::Consolidate => rewrite(
-                self.main_len()
-                    .saturating_add(self.run_rows())
-                    .saturating_add(unflushed),
-            )
-            .saturating_add(
-                (unflushed as u64).saturating_mul(std::mem::size_of::<SharedRow>() as u64),
-            )
-            .saturating_add(hash_table_bytes(unflushed as u64, 8))
-            .saturating_add(self.pending_prune_bytes()),
+            MaintenanceKind::Consolidate => self
+                .rewrite_bytes(
+                    self.main_len()
+                        .saturating_add(self.run_rows())
+                        .saturating_add(unflushed),
+                    self.consolidate_is_coded(),
+                )
+                .saturating_add(
+                    (unflushed as u64).saturating_mul(std::mem::size_of::<SharedRow>() as u64),
+                )
+                .saturating_add(hash_table_bytes(unflushed as u64, 8))
+                .saturating_add(self.pending_prune_bytes()),
             MaintenanceKind::Ivf => {
                 let rows = self.main_len();
                 if rows == 0 {
@@ -4314,12 +4314,7 @@ impl DiskVamanaIndex {
                 .saturating_add(tables.saturating_add(tables / 2));
         }
 
-        let build = mul(n, locked + 4 + 4 + 22 + 8).saturating_add(mul(
-            workers,
-            (n / 2)
-                .saturating_add(mul(8, n.saturating_add(MAX_R as u64 + 1)))
-                .saturating_add(64),
-        ));
+        let build = build_bytes(n, Some(self.dim));
 
         // The reopen, the built graph gone: a segment's open, and the live-id
         // set and the entry-slot cache an index's open adds.
@@ -4635,6 +4630,7 @@ impl DiskVamanaIndex {
             l_search,
             space: graph_space,
             graph_space,
+            rows_stay_cached: true,
             l_build: DEFAULT_L_BUILD,
             rerank: DEFAULT_RERANK,
             cache_mib: None,
@@ -7018,6 +7014,49 @@ mod tests {
     /// a 39%-dead base took the patched route and lost to the rebuild, exactly
     /// where the delete-patch verdict said the bridge+re-prune regime loses
     /// (crossover 20-25%). 20% is inside the winning region, not on the edge.
+    /// Only a consolidate sure to keep the base's edges reads its rows at
+    /// random, and only where they can stay cached. Both ways find every row.
+    #[test]
+    fn a_consolidate_reads_rows_or_holds_codes_of_them() {
+        const DIM: usize = 16;
+        // A fifth of the base may be dead, and half of the result new.
+        for (new, replaced, deleted, stay, coded) in [
+            (0, 0, 0, true, false),
+            (0, 0, 0, false, true),
+            (400, 0, 0, true, false),
+            (401, 0, 0, true, true),
+            (40, 40, 40, true, false),
+            (40, 40, 41, true, true),
+        ] {
+            let case = format!("{new} new, {replaced} replaced, {deleted} deleted, cached {stay}");
+            let tmp = tempfile::tempdir().unwrap();
+            let mut idx = DiskVamanaIndex::create_empty(&tmp.path().join("v"), DIM, 64).unwrap();
+            idx.set_auto_flush(false);
+            let rows = random_vectors(801, DIM, 5);
+            assert!(idx.consolidate_is_coded(), "{case}: an empty base");
+            for id in 0..400 {
+                idx.insert(id as u64, row(&rows, id as u32, DIM)).unwrap();
+            }
+            assert_eq!(idx.consolidate_read_bytes(), 0, "{case}");
+            idx.consolidate().unwrap().expect_clean();
+            for id in 400 - replaced..400 + new {
+                idx.insert(id as u64, row(&rows, id as u32, DIM)).unwrap();
+            }
+            for id in 0..deleted as u64 {
+                idx.delete(id).unwrap();
+            }
+            idx.set_rows_stay_cached(stay);
+            assert_eq!(idx.consolidate_is_coded(), coded, "{case}");
+            let read = if coded { 0 } else { idx.len() * DIM * 4 };
+            assert_eq!(idx.consolidate_read_bytes(), read as u64, "{case}");
+            idx.consolidate().unwrap().expect_clean();
+            for id in deleted..400 + new {
+                let found = idx.search(row(&rows, id as u32, DIM), 1).unwrap();
+                assert_eq!(found[0].0, id as u64, "{case}");
+            }
+        }
+    }
+
     #[test]
     fn fold_route_honours_the_measured_boundaries() {
         // Empty base: nothing to reuse.

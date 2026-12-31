@@ -18,11 +18,12 @@ is `max(64 MiB, limit/10)`. File cache the kernel can drop at once counts as
 free. A flush of part of an index may use up to half of the margin, because it
 ends with less memory in use.
 
-A consolidate or a runs merge also needs room for the file cache of the vectors
-it reads: 4 bytes per dimension for each row, and an eighth may be missing. In
-a container with less it is refused, because it would read the same pages from
-disk over and over. Rows still move to disk and searches still answer; give the
-container more memory to consolidate.
+A flush, a consolidate and a runs merge compare rows through 8-bit copies held
+in memory while they run, about 1 byte per dimension for each row, and count
+them in what they reserve. A consolidate that only adds to an existing graph
+reads the vectors from their file instead, while the container has room to keep
+them cached: 4 bytes per dimension for each row, and an eighth may be missing.
+Without that room it uses the copies too.
 
 Every flush, runs merge, delete patch, full fold, and IVF rebuild estimates its
 peak transient heap before its snapshot is materialised. The job holds both a

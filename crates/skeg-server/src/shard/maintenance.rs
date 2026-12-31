@@ -1051,21 +1051,11 @@ where
             trace.end("not needed");
             return Ok(MaintenanceOutcome::NotNeeded);
         }
-        let bytes = g.backend.maintenance_working_set_bytes(label);
-        // A graph build reads its rows at random, over and over: with no room
-        // to keep them cached, a container reads the same pages again and again.
-        let files = g.backend.maintenance_random_read_bytes(label);
-        if files > 0 && !g.governor.keeps_cached(bytes, files) {
-            skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
-            tracing::warn!(
-                job = label,
-                bytes,
-                files,
-                "no room to keep the rows of a rebuild cached"
-            );
-            trace.end("refused: file cache");
-            return Ok(MaintenanceOutcome::BudgetBusy);
-        }
+        let super::Vindex {
+            backend, governor, ..
+        } = &mut *g;
+        let bytes =
+            backend.plan_maintenance(label, |heap, files| governor.keeps_cached(heap, files));
         let memory_permit = if bytes == 0 {
             None
         } else {
