@@ -750,13 +750,13 @@ fn refused_writes_make_room_for_themselves() {
     );
     assert_eq!(text(&made.frame).as_deref(), Some("OK"), "{made:?}");
     let row = |id: u64| -> Vec<u8> { vector(id).repeat(D / DIM) };
-    let deadline = Instant::now() + Duration::from_secs(120);
     let mut refused = 0;
+    let mut stored_at = Instant::now();
     for from in (0..ROWS).step_by(64) {
         let mut left: Vec<u64> = (from..(from + 64).min(ROWS)).collect();
         while !left.is_empty() {
             assert!(
-                Instant::now() < deadline,
+                stored_at.elapsed() < Duration::from_secs(60),
                 "stuck at row {from}, {refused} refused\n{}",
                 s.log()
             );
@@ -767,10 +767,20 @@ fn refused_writes_make_room_for_themselves() {
             }
             let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
             let reply = resp(&mut c, &parts);
-            let Frame::Array(items) = &reply.frame else {
-                panic!("{reply:?}")
+            let items = match &reply.frame {
+                Frame::Array(items) => items,
+                // No room to read the request, while a flush holds it: none of
+                // it was applied, and the connection is closed.
+                Frame::Error(e) if e.starts_with("BACKPRESSURE") => {
+                    refused += left.len();
+                    std::thread::sleep(Duration::from_millis(20));
+                    c = s.stream();
+                    continue;
+                }
+                _ => panic!("{reply:?}"),
             };
             assert_eq!(items.len(), left.len());
+            let sent = left.len();
             let mut outcomes = items.iter();
             left.retain(|_| match outcomes.next().unwrap() {
                 Frame::Error(e) => {
@@ -779,6 +789,9 @@ fn refused_writes_make_room_for_themselves() {
                 }
                 _ => false,
             });
+            if left.len() < sent {
+                stored_at = Instant::now();
+            }
             if !left.is_empty() {
                 refused += left.len();
                 std::thread::sleep(Duration::from_millis(20));
