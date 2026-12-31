@@ -14954,7 +14954,7 @@ mod tests {
                 }
             }
 
-            const ROWS: usize = 6 * FLUSH_ROWS;
+            const ROWS: usize = 8 * FLUSH_ROWS;
             const DIM: usize = 64;
             let index = |vdir: &std::path::Path| {
                 let mut idx = DiskVamanaIndex::create_empty(vdir, DIM, 64).unwrap();
@@ -15024,12 +15024,15 @@ mod tests {
             // Room for a part and never for more: a merge's worth of parts.
             let mut idx = DiskVamanaIndex::open(&vdir).unwrap();
             idx.set_auto_flush(false);
-            let arc = entry(idx, part + part / 8);
+            let room = part + part / 8;
+            let arc = entry(idx, room);
             assert_eq!(
                 maintenance_tick(&arc, &vdir, 0, false).await,
                 Some(Rung::Flush)
             );
             let g = arc.read();
+            let rest = g.backend.maintenance_working_set_bytes("flush");
+            assert!(rest > room, "the rest fits whole: {rest} in {room}");
             assert_eq!(g.backend.run_count(), RUNS_MERGE_TRIGGER);
             assert_eq!(g.backend.run_rows(), RUNS_MERGE_TRIGGER * FLUSH_ROWS);
             assert_eq!(g.backend.run_rows() + g.backend.delta_len(), ROWS);
