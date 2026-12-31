@@ -1102,15 +1102,12 @@ pub fn sync_dir_fd(d: &File) -> io::Result<()> {
 ///
 /// # Why a payload index asks for this
 ///
-/// A cgroup's `memory.current` counts page cache and anonymous memory
-/// alike, because both can drive it into reclaim or OOM, so the memory
-/// governor sized against it does too - deliberately, since nothing
-/// guarantees the kernel will reclaim a given page before the allocation
-/// that needs it. The consequence is that a snapshot which has just
-/// written tens of megabytes leaves the governor seeing that much less
-/// room, exactly when the fold that follows asks to admit its candidate.
-/// Returning those bytes to the kernel is the honest way out: the governor
-/// stays conservative, the pages stop being charged to the workload.
+/// A cgroup's `memory.current` counts page cache and anonymous memory alike.
+/// The memory governor takes only the idle, already written part of that cache
+/// for room (see [`crate::Headroom`]); the rest leaves it seeing less, exactly
+/// when a job that has just written tens of megabytes is followed by another
+/// that asks to be admitted. Returning those bytes to the kernel is the honest
+/// way out: the pages stop being charged to the workload.
 ///
 /// # Not a guarantee
 ///

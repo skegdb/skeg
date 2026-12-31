@@ -80,6 +80,12 @@ pub trait MemorySource: std::fmt::Debug + Send + Sync + 'static {
         false
     }
 
+    /// The most file cache that fits beside what is in use, read now; `None`
+    /// when nothing limits it.
+    fn file_room(&self) -> Option<u64> {
+        None
+    }
+
     /// Read again now, dropping any answer kept from before.
     fn refresh(&self) {}
 }
@@ -91,6 +97,10 @@ pub struct PlatformMemory;
 impl MemorySource for PlatformMemory {
     fn headroom(&self) -> Headroom {
         skeg_platform::memory_status().available
+    }
+
+    fn file_room(&self) -> Option<u64> {
+        skeg_platform::memory_status().file_room
     }
 
     fn sees_usage(&self) -> bool {
@@ -144,6 +154,10 @@ impl MemorySource for CachedMemory {
 
     fn sees_usage(&self) -> bool {
         self.inner.sees_usage()
+    }
+
+    fn file_room(&self) -> Option<u64> {
+        self.inner.file_room()
     }
 
     fn refresh(&self) {
@@ -455,7 +469,7 @@ impl MemoryGovernor {
             Err(()) => return Err(MemoryRejected::Unknown),
         };
         let held = self.outstanding.load(Ordering::Acquire);
-        let (excess, counted, usable) = self.past(held.saturating_add(bytes), usable);
+        let (excess, counted, usable) = self.past(held.saturating_add(bytes), usable, self.reserve);
         if excess == 0 {
             return Ok(());
         }
@@ -464,6 +478,16 @@ impl MemoryGovernor {
             requested: bytes,
             usable,
         })
+    }
+
+    /// Whether a job that takes `heap` can keep `files` bytes of file cache
+    /// beside it, or all but an eighth: a graph build over 90,000 rows ended
+    /// with that much missing, and with a quarter missing it did not. The
+    /// reserve is not held back: cache gives way to heap.
+    pub(crate) fn keeps_cached(&self, heap: u64, files: u64) -> bool {
+        self.source
+            .file_room()
+            .is_none_or(|room| room >= heap.saturating_add(files - files / 8))
     }
 
     /// How far `bytes` more would be past the budget.
@@ -486,7 +510,52 @@ impl MemoryGovernor {
     /// the SUM of their allocations is what kills the process. Only one wins
     /// the exchange; the other retries against the new total.
     pub fn try_reserve(self: &Arc<Self>, bytes: u64) -> Result<MemoryReservation, MemoryRejected> {
-        self.try_claim(bytes)?;
+        self.reserve_past(bytes, self.reserve)
+    }
+
+    /// [`Self::try_reserve`] for a small job that ends with less memory in use
+    /// than it found: it may take up to half of the reserve kept from a measured
+    /// headroom. Writes stop at the room such a job needs, but there memory
+    /// nobody promised can still grow past that point, and then only the job
+    /// could bring it back. An operator's ceiling counts promises alone.
+    pub(crate) fn try_reserve_to_free(
+        self: &Arc<Self>,
+        bytes: u64,
+    ) -> Result<MemoryReservation, MemoryRejected> {
+        self.reserve_past(bytes, self.reserve.div_ceil(2))
+    }
+
+    /// [`Self::try_reserve`] for a long job that can be done in parts. Its
+    /// promise stays whole while it takes the memory, so under a measured
+    /// headroom the job counts twice at its peak: it starts only where that
+    /// still leaves room for requests. An operator's ceiling counts it once.
+    pub(crate) fn try_reserve_long(
+        self: &Arc<Self>,
+        bytes: u64,
+    ) -> Result<MemoryReservation, MemoryRejected> {
+        if self.source.sees_usage()
+            && let Headroom::Known(k) = self.source.headroom()
+        {
+            let usable = k.saturating_sub(self.reserve);
+            let held = self.outstanding.load(Ordering::Acquire);
+            let promised = held.saturating_sub(self.landed.load(Ordering::Acquire));
+            if promised.saturating_add(bytes.saturating_mul(2)) > usable {
+                return Err(MemoryRejected::NoHeadroom {
+                    reserved: promised,
+                    requested: bytes,
+                    usable,
+                });
+            }
+        }
+        self.try_reserve(bytes)
+    }
+
+    fn reserve_past(
+        self: &Arc<Self>,
+        bytes: u64,
+        margin: u64,
+    ) -> Result<MemoryReservation, MemoryRejected> {
+        self.try_claim(bytes, margin)?;
         Ok(MemoryReservation {
             governor: Arc::clone(self),
             bytes,
@@ -499,7 +568,7 @@ impl MemoryGovernor {
     /// owned by no [`MemoryReservation`] - so what it pays for holds no
     /// reference to the governor.
     pub(crate) fn charge_standing(&self, bytes: u64) -> Result<(), MemoryRejected> {
-        self.try_claim(bytes)
+        self.try_claim(bytes, self.reserve)
     }
 
     /// Give back a standing charge whose memory is already freed.
@@ -546,15 +615,18 @@ impl MemoryGovernor {
     /// How far `held` in all is past the budget, and the figures that say so:
     /// `(excess, held, usable)`.
     ///
+    /// `margin` is what is held back of a measured headroom; an operator's
+    /// ceiling always keeps the whole reserve.
+    ///
     /// Headroom that falls with usage is compared with what is promised and
     /// not in use yet; an operator's ceiling, which does not fall, with all
     /// that is held.
-    fn past(&self, held: u64, usable: u64) -> (u64, u64, u64) {
+    fn past(&self, held: u64, usable: u64, margin: u64) -> (u64, u64, u64) {
         if !self.source.sees_usage() {
             return (held.saturating_sub(usable), held, usable);
         }
         let measured = match self.source.headroom() {
-            Headroom::Known(k) => k.saturating_sub(self.reserve),
+            Headroom::Known(k) => k.saturating_sub(margin),
             Headroom::Unlimited | Headroom::Unknown => u64::MAX,
         };
         let ceiling = self
@@ -565,7 +637,7 @@ impl MemoryGovernor {
         by_measure.max((held.saturating_sub(ceiling), held, ceiling))
     }
 
-    fn try_claim(&self, bytes: u64) -> Result<(), MemoryRejected> {
+    fn try_claim(&self, bytes: u64, margin: u64) -> Result<(), MemoryRejected> {
         let usable = match self.usable() {
             Ok(Some(u)) => u,
             // No budget applies: still tracked, so the counters report
@@ -598,7 +670,7 @@ impl MemoryGovernor {
             let wanted = held
                 .checked_add(bytes)
                 .ok_or(MemoryRejected::ArithmeticOverflow { requested: bytes })?;
-            let (excess, counted, usable) = self.past(wanted, usable);
+            let (excess, counted, usable) = self.past(wanted, usable, margin);
             if excess > 0 {
                 return Err(MemoryRejected::NoHeadroom {
                     reserved: counted.saturating_sub(bytes),
@@ -724,7 +796,8 @@ impl MemoryReservation {
             self.bytes = bytes;
             return Ok(());
         }
-        self.governor.try_claim(bytes - self.bytes)?;
+        self.governor
+            .try_claim(bytes - self.bytes, self.governor.reserve)?;
         self.bytes = bytes;
         Ok(())
     }
@@ -754,7 +827,8 @@ impl MemoryReservation {
         self.bytes = bytes;
         self.land(bytes);
         if let Ok(Some(usable)) = self.governor.usable()
-            && let (excess @ 1.., held, usable) = self.governor.past(held, usable)
+            && let (excess @ 1.., held, usable) =
+                self.governor.past(held, usable, self.governor.reserve)
         {
             let excess = excess.min(grow);
             skeg_telemetry::tick_counter(skeg_telemetry::Counter::MemoryResidentOverBudget);
@@ -1131,6 +1205,46 @@ mod tests {
             (g.reserved_bytes(), g.landed.load(Ordering::Acquire)),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn a_job_that_frees_memory_may_take_half_of_the_measured_reserve() {
+        let (src, _) = cgroup(100 * MIB, None);
+        let source = Arc::clone(&src) as Arc<dyn MemorySource>;
+        let g = Arc::new(MemoryGovernor::new(source, None, Some(20 * MIB)).unwrap());
+        src.used.store(85 * MIB, Ordering::Release);
+        let _index = g.charge_resident(85 * MIB);
+        assert!(g.try_reserve(1).is_err());
+        assert!(g.try_reserve_to_free(5 * MIB + 1).is_err());
+        let job = g.try_reserve_to_free(5 * MIB).expect("half of the reserve");
+        assert!(g.try_reserve_to_free(1).is_err(), "taken twice");
+        drop(job);
+        assert!(g.try_reserve(1).is_err(), "the reserve was lowered");
+    }
+
+    #[test]
+    fn an_operators_ceiling_keeps_the_whole_reserve_from_every_job() {
+        let (src, _) = cgroup(1000 * MIB, None);
+        let source = Arc::clone(&src) as Arc<dyn MemorySource>;
+        let g = Arc::new(MemoryGovernor::new(source, Some(100 * MIB), Some(20 * MIB)).unwrap());
+        src.used.store(70 * MIB, Ordering::Release);
+        let _index = g.charge_resident(70 * MIB);
+        assert!(g.try_reserve_to_free(10 * MIB + 1).is_err());
+        assert!(g.try_reserve_to_free(10 * MIB).is_ok());
+    }
+
+    #[test]
+    fn a_long_job_needs_its_room_twice_only_of_a_measured_headroom() {
+        let (_, g) = cgroup(100 * MIB, None);
+        let other = g.try_reserve(20 * MIB).unwrap();
+        assert!(g.try_reserve_long(40 * MIB + 1).is_err());
+        let job = g.try_reserve_long(40 * MIB).unwrap();
+        assert_eq!(g.reserved_bytes(), 60 * MIB, "only its bytes are promised");
+        drop((job, other));
+
+        let (_, g) = cgroup(1000 * MIB, Some(100 * MIB));
+        assert!(g.try_reserve_long(100 * MIB + 1).is_err());
+        assert!(g.try_reserve_long(100 * MIB).is_ok());
     }
 
     #[test]

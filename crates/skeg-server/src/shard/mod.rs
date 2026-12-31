@@ -1892,6 +1892,15 @@ impl VectorBackend {
         }
     }
 
+    /// Bytes of vector files the graph build of job `label` reads at random.
+    fn maintenance_random_read_bytes(&self, label: &str) -> u64 {
+        match (self, label) {
+            (Self::Disk(i), "consolidate") => i.rebuild_read_bytes(i.len()),
+            (Self::Disk(i), "runs-merge") => i.rebuild_read_bytes(i.run_rows()),
+            _ => 0,
+        }
+    }
+
     /// Additional heap a maintenance operation can hold at its peak,
     /// including the snapshot allocated by its `begin` phase.
     fn maintenance_working_set_bytes(&self, label: &str) -> u64 {
@@ -14526,6 +14535,94 @@ mod tests {
                 let answer = pressure.relieve(&set, dir.path(), 0).await;
                 assert_eq!(answer, useful, "{rows} rows, limit {limit}");
                 assert_eq!(arc.read().backend.delta_len(), left);
+            }
+        }
+
+        /// A rebuild starts only where its heap and the rows it reads at random
+        /// both fit; a flush, which reads none, starts anyway. A flush of a part
+        /// may take half of the reserve, a whole one none of it, and one that
+        /// could go in parts needs its room twice.
+        #[tokio::test]
+        async fn a_rebuild_whose_rows_cannot_stay_cached_is_refused() {
+            #[derive(Debug)]
+            struct Container {
+                headroom: u64,
+                file_room: u64,
+            }
+            impl crate::memory::MemorySource for Container {
+                fn headroom(&self) -> crate::memory::Headroom {
+                    crate::memory::Headroom::Known(self.headroom)
+                }
+                fn sees_usage(&self) -> bool {
+                    true
+                }
+                fn file_room(&self) -> Option<u64> {
+                    Some(self.file_room)
+                }
+            }
+
+            const ROWS: usize = 8;
+            let dir = TempDir::new().unwrap();
+            let open = |name: &str, rows: usize| {
+                let at = dir.path().join(name);
+                let mut idx = DiskVamanaIndex::create_empty(&at, 4, 64).unwrap();
+                idx.set_auto_flush(false);
+                for id in 0..rows as u64 {
+                    idx.insert(id, &[1.0, id as f32, 0.0, 0.0]).unwrap();
+                }
+                VectorBackend::Disk(Box::new(idx))
+            };
+            let heap = open("sized", ROWS).maintenance_working_set_bytes("consolidate");
+            // All but an eighth of them.
+            let rows = (ROWS * 4 * 4 / 8 * 7) as u64;
+            let part = open("part", ROWS).maintenance_working_set_bytes("part-flush");
+            let whole = open("whole", ROWS).maintenance_working_set_bytes("flush");
+            const LONG: usize = FLUSH_ROWS + 1;
+            let long = open("long", LONG).maintenance_working_set_bytes("flush");
+            const RESERVE: u64 = 2 << 20;
+            const AMPLE: u64 = 1 << 40;
+            use MaintenanceOutcome::{BudgetBusy, Ran};
+            for (n, (held, headroom, file_room, label, want)) in [
+                (ROWS, AMPLE, heap + rows, "consolidate", Ran),
+                (ROWS, AMPLE, heap + rows - 1, "consolidate", BudgetBusy),
+                (ROWS, AMPLE, 0, "flush", Ran),
+                (ROWS, part + RESERVE / 2, 0, "part-flush", Ran),
+                (ROWS, part + RESERVE / 2 - 1, 0, "part-flush", BudgetBusy),
+                (ROWS, whole + RESERVE, 0, "flush", Ran),
+                (ROWS, whole + RESERVE - 1, 0, "flush", BudgetBusy),
+                (LONG, 2 * long + RESERVE, 0, "flush", Ran),
+                (LONG, 2 * long + RESERVE - 1, 0, "flush", BudgetBusy),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let backend = open(&format!("case-{n}"), held);
+                let VectorBackend::Disk(idx) = &backend else {
+                    unreachable!()
+                };
+                // Too small to be told from a promise not in use yet.
+                let standing = idx.resident_bytes() as u64;
+                let source = Arc::new(Container {
+                    headroom: headroom + standing,
+                    file_room,
+                });
+                let governor = Arc::new(
+                    crate::memory::MemoryGovernor::new(source, None, Some(RESERVE)).unwrap(),
+                );
+                let arc: VectorEntry = Arc::new(index_lock::IndexLock::new(
+                    "t",
+                    Vindex::new_with_governor(backend, 1, governor),
+                ));
+                let outcome = off_thread_maintenance(
+                    &arc,
+                    label,
+                    0,
+                    |_| Ok(Some(())),
+                    |()| Ok(()),
+                    |_, ()| Ok(skeg_vector::FinishOutcome::Committed),
+                )
+                .await;
+                assert_eq!(outcome, want, "case {n}: {label}");
             }
         }
 

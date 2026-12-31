@@ -1052,17 +1052,41 @@ where
             return Ok(MaintenanceOutcome::NotNeeded);
         }
         let bytes = g.backend.maintenance_working_set_bytes(label);
+        // A graph build reads its rows at random, over and over: with no room
+        // to keep them cached, a container reads the same pages again and again.
+        let files = g.backend.maintenance_random_read_bytes(label);
+        if files > 0 && !g.governor.keeps_cached(bytes, files) {
+            skeg_telemetry::tick_counter(skeg_telemetry::Counter::MaintenanceBudgetSkips);
+            tracing::warn!(
+                job = label,
+                bytes,
+                files,
+                "no room to keep the rows of a rebuild cached"
+            );
+            trace.end("refused: file cache");
+            return Ok(MaintenanceOutcome::BudgetBusy);
+        }
         let memory_permit = if bytes == 0 {
             None
         } else {
             // Refused, once more without the log's page cache: a container's
             // limit counts it, and after a load it is as large as the rows.
-            let admitted = g.governor.try_reserve(bytes).or_else(|_| {
+            let part = super::PART_FLUSHES.iter().any(|(part, _)| *part == label);
+            let reserve = || {
+                if part {
+                    g.governor.try_reserve_to_free(bytes)
+                } else if label == "flush" && g.backend.delta_len() > super::FLUSH_ROWS {
+                    g.governor.try_reserve_long(bytes)
+                } else {
+                    g.governor.try_reserve(bytes)
+                }
+            };
+            let admitted = reserve().or_else(|_| {
                 if let Err(e) = g.backend.release_log_cache() {
                     tracing::warn!(job = label, error = %e, "the delta log's cache was not released");
                 }
                 g.governor.refresh();
-                g.governor.try_reserve(bytes)
+                reserve()
             });
             match admitted {
                 Ok(p) => Some(p),
