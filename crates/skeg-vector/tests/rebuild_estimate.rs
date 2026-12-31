@@ -278,6 +278,11 @@ fn a_rebuild_reserves_what_it_holds_and_no_vectors() {
         row < (dim * 4) as u64,
         "{row} bytes reserved for each row, more than its vector"
     );
+    // A build from nothing holds a byte per dimension to compare rows by.
+    assert!(
+        row > dim as u64,
+        "{row} bytes reserved for each row, less than its codes"
+    );
 
     let tiers = [
         QuantKind::TurboQuant { bits: 2 },

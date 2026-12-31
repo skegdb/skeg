@@ -26,7 +26,7 @@ build makes can differ.
 | variable | what it turns off |
 |---|---|
 | `SKEG_TQ_QI8=0` | the 8-bit query kernels of `tq2`/`tq4` scoring, on aarch64 and on x86 with AVX2: scoring goes back to f32 |
-| `SKEG_BUILD_INT8_WALK=0` | the int8 walk of a graph build: builds walk in f32, slower |
+| `SKEG_BUILD_INT8_WALK=0` | the 8-bit copies a graph build from nothing compares rows by: it reads the vectors, slower |
 | `SKEG_ENTRY_CACHE=0` | the base entry cache that seeds a search from earlier ones: every search starts from the medoid |
 
 ## Tuning under measurement
