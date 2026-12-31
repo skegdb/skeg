@@ -110,7 +110,10 @@ fn a_part_flush_copies_none_of_the_rows_it_leaves() {
     PEAK.store(before, Ordering::SeqCst);
     let job = idx.flush_begin_at_most(part).unwrap().unwrap();
     let built = job.build(&dir).unwrap();
-    // The end alone: it writes the log again with every row left.
+    // The job writes the log of the rows left.
+    let build = PEAK.load(Ordering::SeqCst) - before;
+    assert!(build <= reserved, "held {build}, reserved {reserved}");
+    // The end alone.
     let end = LIVE.load(Ordering::SeqCst);
     PEAK.store(end, Ordering::SeqCst);
     idx.flush_finish(built).unwrap().expect_clean();

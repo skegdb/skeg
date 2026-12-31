@@ -32,7 +32,8 @@ enum VacuumRule {
 
 use super::format::{GRAPH_FILE, HEADER_LEN};
 use super::wal::{
-    DELTA_LOG_FILE, DeltaWalFormat, DeltaWalOp, decode_wal, decode_wal_payload, write_framed_wal,
+    COMPACT_LOG_FILE, DELTA_LOG_FILE, DeltaWalFormat, DeltaWalOp, decode_wal, decode_wal_payload,
+    write_framed_wal,
 };
 use super::{
     BuildDirGuard, ConsolidateBuilt, ConsolidateJob, DeletePatchBuilt, DeletePatchJob,
@@ -1404,6 +1405,19 @@ impl DiskVamanaIndex {
             ids.push(id);
             versions.push(self.flushing_ver.get(&id).copied().unwrap_or(0));
         }
+        // With rows left the WAL is rewritten with them, and they can be many
+        // times what this flush takes: the job writes them, off the lock.
+        let rest =
+            (!self.delta.is_empty() && self.wal_format == DeltaWalFormat::V3Versioned).then(|| {
+                super::WalRest {
+                    ops: self.recoverable_ops(|_| false),
+                    since: super::WalMark {
+                        epoch: self.wal_epoch,
+                        offset: self.wal_len,
+                        records: self.wal_records,
+                    },
+                }
+            });
         let seq = self.run_seq;
         self.run_seq += 1;
         Ok(Some(FlushJob {
@@ -1412,6 +1426,7 @@ impl DiskVamanaIndex {
             rows,
             ids,
             versions,
+            rest,
             dim: self.dim,
             l_search: self.l_search,
             l_build: self.l_build,
@@ -1458,6 +1473,25 @@ impl DiskVamanaIndex {
         if let Err(e) = self.certify_base() {
             return self.flush_failed(e);
         }
+        // Out of the staging before that becomes the run. When another job
+        // replaced the WAL meanwhile, this one is of no use, and it is written
+        // whole below.
+        let rest = match built.rest {
+            Some((records, since)) => {
+                let written = built.staging.path.join(DELTA_LOG_FILE);
+                let current = since.epoch == self.wal_epoch;
+                let moved = if current {
+                    super::fsx::rename(&written, &self.dir.join(COMPACT_LOG_FILE))
+                } else {
+                    super::fsx::remove_file(&written)
+                };
+                if let Err(e) = moved {
+                    return self.flush_failed(e);
+                }
+                current.then_some((records, since))
+            }
+            None => None,
+        };
         if let Err(e) = self
             .check_incarnation()
             .and_then(|()| self.publish_run(&built.staging.path, seq))
@@ -1468,7 +1502,10 @@ impl DiskVamanaIndex {
         // recovery recognises it. If what follows fails, the run is never
         // served - and is not forgotten either: pending, its ids guarding
         // their tombstones until a retry retires it.
-        let wal = match self.mark_run_durable(seq).and_then(|()| self.compact_wal()) {
+        let wal = match self.mark_run_durable(seq).and_then(|()| match rest {
+            Some((records, since)) => self.adopt_wal(records, since),
+            None => self.compact_wal(),
+        }) {
             Ok(wal) => wal,
             Err(e) => {
                 self.retiring.push((seq, Some(built.run.ids.clone())));
@@ -1778,12 +1815,24 @@ impl DiskVamanaIndex {
     /// The rows of every served run leave the log here, so a run still without
     /// its marker gets it first, or a reopen would find them nowhere.
     fn compact_wal_without(&mut self, dropped: impl Fn(u64) -> bool) -> FinishResult {
+        self.mark_unmarked_runs()?;
+        let ops = self.recoverable_ops(dropped);
+        self.replace_wal(&ops)
+    }
+
+    fn mark_unmarked_runs(&mut self) -> io::Result<()> {
         while let Some(&seq) = self.unmarked_runs.last() {
             if self.run_dirs.contains(&seq) {
                 self.mark_run_durable(seq)?;
             }
             self.unmarked_runs.pop();
         }
+        Ok(())
+    }
+
+    /// The records a reopen needs besides the base and the runs, without the
+    /// tombstones of the ids `dropped` names.
+    fn recoverable_ops(&self, dropped: impl Fn(u64) -> bool) -> Vec<DeltaWalOp> {
         let mut ops: Vec<DeltaWalOp> = Vec::with_capacity(self.tombstones.len() + self.delta.len());
         for (&id, &version) in self.tombstones.iter().filter(|&(&id, _)| !dropped(id)) {
             ops.push(DeltaWalOp::Delete {
@@ -1799,7 +1848,25 @@ impl DiskVamanaIndex {
                 vector: Arc::clone(v),
             });
         }
-        self.replace_wal(&ops)
+        ops
+    }
+
+    /// Replace the WAL with the one a flush job wrote, now at
+    /// [`COMPACT_LOG_FILE`], and the records appended since `since`: `records`
+    /// and those are every one a reopen needs, in the order they were made.
+    fn adopt_wal(&mut self, records: usize, since: super::WalMark) -> FinishResult {
+        self.mark_unmarked_runs()?;
+        let mut log = File::open(self.dir.join(DELTA_LOG_FILE))?;
+        log.seek(SeekFrom::Start(since.offset))?;
+        let tail = self.wal_len - since.offset;
+        let mut new_log = super::fsx::open_append(&self.dir.join(COMPACT_LOG_FILE))?;
+        if io::copy(&mut log.take(tail), &mut new_log)? != tail {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the delta WAL is shorter than its records",
+            ));
+        }
+        self.commit_wal(new_log, records + (self.wal_records - since.records))
     }
 
     /// Rewrite the WAL to what a reopen needs, after dropping the tombstones
@@ -1868,10 +1935,16 @@ impl DiskVamanaIndex {
     /// new one is in hand, so a failure at any step leaves the previous WAL
     /// and the previous handle both intact.
     fn replace_wal(&mut self, ops: &[DeltaWalOp]) -> FinishResult {
-        let path = self.dir.join(DELTA_LOG_FILE);
-        let tmp = self.dir.join("delta.log.compact");
+        let tmp = self.dir.join(COMPACT_LOG_FILE);
         write_framed_wal(&tmp, ops)?;
-        let new_log = super::fsx::open_append(&tmp)?;
+        self.commit_wal(super::fsx::open_append(&tmp)?, ops.len())
+    }
+
+    /// Make `new_log`, the file at [`COMPACT_LOG_FILE`] holding `records`
+    /// whole records, the WAL.
+    fn commit_wal(&mut self, new_log: super::fsx::FsFile, records: usize) -> FinishResult {
+        let path = self.dir.join(DELTA_LOG_FILE);
+        let tmp = self.dir.join(COMPACT_LOG_FILE);
         new_log.sync_all()?;
         // The replaced log is synced whole, and it is the log from here on.
         #[cfg(test)]
@@ -1893,11 +1966,11 @@ impl DiskVamanaIndex {
         // acknowledged and invisible to every reopen - with an epoch that did
         // not move under a fold building at that moment.
         self.delta_log = new_log.into_file();
-        self.wal_records = ops.len();
+        self.wal_records = records;
         // A new file holds no failed append: appends are admitted again.
         self.wal_len = new_len;
         self.wal_unrolled = false;
-        // THE PROMOTION POINT. `write_framed_wal` above produced a V3 file, so
+        // THE PROMOTION POINT. `write_framed_wal` produced a V3 file, so
         // from here this index appends versioned records - and a store that
         // opened as V1 or V2 is upgraded by the first thing that rewrites its
         // WAL whole (a flush's compaction, or a fold), never by an open.

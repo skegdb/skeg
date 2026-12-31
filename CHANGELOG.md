@@ -25,6 +25,7 @@ repository.
 - Writes close to the memory limit no longer fill it until nothing can be moved to disk: they get `BACKPRESSURE` a little earlier, a flush starts at once, and the same rows are accepted when sent again. ([@lupodevelop](https://github.com/lupodevelop))
 - Moving new rows to disk asks for less memory with large vectors: about 23 MB instead of 66 MB for 4096 rows of 1024 dimensions. ([@lupodevelop](https://github.com/lupodevelop))
 - Moving new rows to disk no longer builds a copy of the write log in memory, as large as the rows still waiting. ([@lupodevelop](https://github.com/lupodevelop))
+- Searches made while rows are loaded under a tight memory limit wait about half as long at worst: the write log is rewritten before the index is locked, not while it is. ([@lupodevelop](https://github.com/lupodevelop))
 
 ## [0.8.2] - 2026-12-28
 

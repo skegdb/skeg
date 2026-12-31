@@ -1513,12 +1513,7 @@ impl Installed {
 fn install_base_generation(dir: &Path, built_tmp: &Path) -> io::Result<Installed> {
     // Durability: every file in the new base, and the directory entries that
     // name them, must be on disk before the directory can become live.
-    for entry in std::fs::read_dir(built_tmp)? {
-        let path = entry?.path();
-        if path.is_file() {
-            fsx::sync_file(&path)?;
-        }
-    }
+    sync_files(built_tmp)?;
     fsx::sync_dir(built_tmp)?;
     // Certify the CURRENT in place before touching the other slot: after an
     // install whose CURRENT was not certified, that other slot is the
@@ -2936,7 +2931,23 @@ fn open_built(
             space,
         )
     })
-    .map(|(segment, _, _)| segment)
+    .and_then(|(segment, _, _)| {
+        sync_files(dir)?;
+        Ok(segment)
+    })
+}
+
+/// Sync the content of every file in `dir`. A rebuild does it before its
+/// finish, which syncs them again under the index's lock: by then there is
+/// little left to write, and searches do not wait for the disk.
+fn sync_files(dir: &Path) -> io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_file() {
+            fsx::sync_file(&path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Run `f` on a rebuild's `pool`, or right here when it may take every core.
@@ -3426,6 +3437,8 @@ pub struct FlushJob {
     ids: Vec<u64>,
     /// Version per row of `ids`, carried into the run's version column.
     versions: Vec<u64>,
+    /// What the WAL keeps once these rows are in a run.
+    rest: Option<WalRest>,
     dim: usize,
     /// The index's own `L`, written into the header of what this builds.
     l_search: usize,
@@ -3435,6 +3448,21 @@ pub struct FlushJob {
     tier: QuantKind,
     placement: Placement,
     seq: u64,
+}
+
+/// The WAL a flush of part of the delta leaves, as its begin found it: the
+/// job writes it, and the finish adds only the records appended since.
+struct WalRest {
+    ops: Vec<wal::DeltaWalOp>,
+    since: WalMark,
+}
+
+/// A place in the WAL: valid while the file is the one it was taken in.
+#[derive(Clone, Copy)]
+struct WalMark {
+    epoch: u64,
+    offset: u64,
+    records: usize,
 }
 
 /// Output of [`FlushJob::build`]: the run already opened off-thread, ready for
@@ -3448,6 +3476,9 @@ pub struct FlushBuilt {
     seq: u64,
     /// Where the run was built; `finish` renames it to `run-{seq}`.
     staging: BuildDirGuard,
+    /// The WAL written beside the run holds this many records, and lacks
+    /// those from the mark on.
+    rest: Option<(usize, WalMark)>,
 }
 
 /// Snapshot for an OFF-THREAD IVF-router rebuild. `ivf_begin` dups the base
@@ -3528,6 +3559,7 @@ impl FlushJob {
             rows,
             ids,
             versions,
+            rest,
             dim,
             l_search,
             space,
@@ -3563,8 +3595,18 @@ impl FlushJob {
             tier,
             placement,
         )?;
+        // Last: what the graph took while it was built is free by now.
+        let rest = rest
+            .map(|WalRest { ops, since }| {
+                let log = dir.join(DELTA_LOG_FILE);
+                wal::write_framed_wal(&log, &ops)?;
+                fsx::sync_file(&log)?;
+                Ok::<_, io::Error>((ops.len(), since))
+            })
+            .transpose()?;
         Ok(FlushBuilt {
             lease,
+            rest,
             run,
             space,
             tier,
@@ -4271,8 +4313,9 @@ impl DiskVamanaIndex {
     ///
     /// The largest of four phases:
     /// - the build: the job's references to its rows, ids and versions (and,
-    ///   when the begin takes part of the delta, the list of their ids and
-    ///   the staging tables, grown by doubling), with the graph, the pass
+    ///   when the begin takes part of the delta, the list of their ids, the
+    ///   staging tables, grown by doubling, and the records of the WAL it
+    ///   leaves, held through every phase), with the graph, the pass
     ///   order, connectivity repair, and per worker two visited sets with
     ///   their dirty lists and a candidate list (a walk can expand every
     ///   row);
@@ -4313,6 +4356,11 @@ impl DiskVamanaIndex {
                 .saturating_add(mul(n, 8))
                 .saturating_add(tables.saturating_add(tables / 2));
         }
+        let op = std::mem::size_of::<wal::DeltaWalOp>() as u64;
+        let dead = self.tombstones.len().saturating_add(past) as u64;
+        if total.max(written) > limit || self.fold_covered.is_some() {
+            held = held.saturating_add(mul((total.max(written) as u64).saturating_add(dead), op));
+        }
 
         let build = build_bytes(n, Some(self.dim));
 
@@ -4326,10 +4374,9 @@ impl DiskVamanaIndex {
         let left = (total.saturating_sub(n as usize)).max(written) as u64;
         // The WAL's records: an op each, sharing its vector with the delta,
         // the buffer they are written through, and one being encoded.
-        let op = std::mem::size_of::<wal::DeltaWalOp>() as u64;
         let record = wal::insert_record_bytes(self.dim).map_or(u64::MAX, |r| r as u64);
         let finish = mul(left, op)
-            .saturating_add(mul(self.tombstones.len().saturating_add(past) as u64, op))
+            .saturating_add(mul(dead, op))
             .saturating_add(wal::WAL_WRITE_BUFFER as u64)
             .saturating_add(record.saturating_mul(2))
             .saturating_add((self.payload_refs.heap_bytes() as u64).max(table(

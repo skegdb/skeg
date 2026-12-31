@@ -17,6 +17,8 @@ use super::VectorVersion;
 
 /// Append-only WAL of delta inserts/deletes (replayed on open).
 pub(super) const DELTA_LOG_FILE: &str = "delta.log";
+/// The file that is about to replace it.
+pub(super) const COMPACT_LOG_FILE: &str = "delta.log.compact";
 /// V2 vector WAL header.
 const DELTA_WAL_V2_MAGIC: &[u8] = b"SKWL\x02";
 /// V3 vector WAL header: every record carries the row's
@@ -397,16 +399,29 @@ pub(super) fn encode_wal_record(format: DeltaWalFormat, op: &DeltaWalOp) -> Vec<
 /// The buffer a whole WAL is written through.
 pub(super) const WAL_WRITE_BUFFER: usize = 256 << 10;
 
+/// Bytes of a new WAL written between two syncs. What is not on disk yet is
+/// memory the system cannot take back, and a WAL can be most of the memory a
+/// container has.
+const WAL_SYNC_BLOCK: usize = 8 << 20;
+
 /// Write a whole WAL from scratch. This is the ONE place a fresh file is
 /// created, so it is also where the format a store writes in is decided:
-/// everything written from now on is V3. Not synced: each caller makes the
-/// file and its name durable at the point its own protocol needs.
+/// everything written from now on is V3. Not all of it is synced: each caller
+/// makes the file and its name durable at the point its own protocol needs.
 pub(super) fn write_framed_wal(path: &Path, ops: &[DeltaWalOp]) -> io::Result<()> {
     const FORMAT: DeltaWalFormat = DeltaWalFormat::V3Versioned;
     let mut file = BufWriter::with_capacity(WAL_WRITE_BUFFER, super::fsx::create(path)?);
     file.write_all(FORMAT.magic())?;
+    let mut unsynced = 0;
     for op in ops {
-        file.write_all(&encode_wal_record(FORMAT, op))?;
+        let record = encode_wal_record(FORMAT, op);
+        file.write_all(&record)?;
+        unsynced += record.len();
+        if unsynced >= WAL_SYNC_BLOCK {
+            file.flush()?;
+            file.get_ref().sync_all()?;
+            unsynced = 0;
+        }
     }
     file.flush()
 }
@@ -1298,6 +1313,322 @@ mod tests {
             bytes,
             "the recorded writes are not the WAL left on disk"
         );
+    }
+
+    /// An index with `n` rows in its delta, and the model of it.
+    fn delta_of(dir: &Path, n: u64) -> (DiskVamanaIndex, crate::vamana::ref_model::Model) {
+        let mut idx = DiskVamanaIndex::create_empty(dir, 4, 64).unwrap();
+        idx.set_auto_flush(false);
+        let mut model = crate::vamana::ref_model::Model::new([]);
+        for id in 0..n {
+            model.insert(&mut idx, id, &row(id, 1), 1);
+        }
+        (idx, model)
+    }
+
+    fn row(id: u64, ver: u64) -> [f32; 4] {
+        [id as f32 + 1.0, ver as f32, (id % 7) as f32, 1.0]
+    }
+
+    fn assert_is(idx: &DiskVamanaIndex, model: &crate::vamana::ref_model::Model, when: &str) {
+        assert_eq!(idx.len(), model.live.len(), "{when}: live rows");
+        for id in 0..400 {
+            let want = model.live.get(&id);
+            assert_eq!(
+                idx.get(id).unwrap().as_ref(),
+                want.map(|(_, v)| v),
+                "{when}: row {id}"
+            );
+            if let Some((ver, _)) = want {
+                assert_eq!(idx.version_of(id).get(), *ver, "{when}: version of {id}");
+            }
+        }
+    }
+
+    /// Every write made while part of the delta is flushed: to rows the flush
+    /// took, to rows it left, and new ones.
+    fn write_all_kinds(idx: &mut DiskVamanaIndex, model: &mut crate::vamana::ref_model::Model) {
+        for id in (0..300).step_by(5) {
+            model.insert(idx, id, &row(id, 2), 2);
+        }
+        for id in (1..300).step_by(5) {
+            model.delete(idx, id, 3);
+        }
+        for id in (1..300).step_by(15) {
+            model.insert(idx, id, &row(id, 4), 4);
+        }
+        for id in 300..340 {
+            model.insert(idx, id, &row(id, 1), 1);
+        }
+    }
+
+    /// The finish holds the index: it must write what came during the build,
+    /// not every row the flush left in the delta.
+    #[test]
+    fn a_part_flush_writes_the_rows_it_leaves_before_its_finish() {
+        use crate::vamana::crash_model::Op;
+        use crate::vamana::fsx::{Event, record};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (mut idx, mut model) = delta_of(tmp.path(), 300);
+        model.delete(&mut idx, 7, 2);
+        let job = idx.flush_begin_at_most(40).unwrap().unwrap();
+        let before = idx.wal_records();
+        write_all_kinds(&mut idx, &mut model);
+        let late = idx.wal_records() - before;
+        let built = job.build(tmp.path()).unwrap();
+        let left = idx.delta.len();
+        let rec = record(tmp.path());
+        let done = idx.flush_finish(built);
+        let trace = rec.finish();
+        done.unwrap().expect_clean();
+        // A WAL written whole starts from a new file; records added to the one
+        // the job wrote are appended.
+        assert!(
+            !trace.events.iter().any(
+                |e| matches!(e, Event::Did(Op::Create { name, .. }) if name == COMPACT_LOG_FILE)
+            ),
+            "{left} rows written under the lock for {late} that came: {:?}",
+            trace.events.len()
+        );
+        // 299 rows less the 40 taken, and one tombstone; then what came.
+        assert_eq!(idx.wal_records(), 259 + 1 + late);
+        assert_is(&idx, &model, "after the finish");
+        model.insert(&mut idx, 399, &row(399, 1), 1);
+        let records = idx.wal_records();
+        drop(idx);
+        let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
+        assert_is(&idx, &model, "after a reopen");
+        assert_eq!(idx.wal_records(), records, "the count is the file's");
+        assert!(!tmp.path().join(COMPACT_LOG_FILE).exists());
+        assert!(!tmp.path().join("run-0").join(DELTA_LOG_FILE).exists());
+    }
+
+    /// A consolidate that finishes while the flush builds replaces the WAL,
+    /// and the one the flush wrote describes a file that is gone.
+    #[test]
+    fn a_part_flush_drops_the_wal_it_wrote_when_another_job_replaced_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (mut idx, mut model) = delta_of(tmp.path(), 200);
+        let fold = idx.consolidate_begin().unwrap().unwrap();
+        for id in 200..300 {
+            model.insert(&mut idx, id, &row(id, 1), 1);
+        }
+        let flush = idx.flush_begin_at_most(40).unwrap().unwrap();
+        write_all_kinds(&mut idx, &mut model);
+        let folded = fold.build(tmp.path()).unwrap();
+        idx.consolidate_finish(folded).unwrap().expect_clean();
+        model.delete(&mut idx, 299, 9);
+        if let Ok(built) = flush.build(tmp.path()) {
+            let _ = idx.flush_finish(built);
+        }
+        assert_is(&idx, &model, "after both");
+        drop(idx);
+        let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
+        assert_is(&idx, &model, "after a reopen");
+        for e in std::fs::read_dir(tmp.path()).unwrap() {
+            let p = e.unwrap().path();
+            assert!(
+                !p.is_dir() || !p.join(DELTA_LOG_FILE).exists(),
+                "{}",
+                p.display()
+            );
+        }
+    }
+
+    /// A WAL larger than a block goes to disk while it is written.
+    #[test]
+    fn a_large_wal_is_not_left_whole_in_the_file_cache() {
+        use crate::vamana::fsx::{Fault, fail_next, record};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dim = 1024;
+        let op = |id| DeltaWalOp::Insert {
+            id,
+            version: VectorVersion::new(1),
+            payload_ref: PayloadRef::Unchanged,
+            vector: Arc::new(vec![0.5; dim].into()),
+        };
+        let block = (WAL_SYNC_BLOCK / (dim * 4)) as u64;
+        let ops: Vec<_> = (0..2 * block + 9).map(op).collect();
+        let path = tmp.path().join(DELTA_LOG_FILE);
+        let synced = |ops: &[DeltaWalOp]| {
+            let rec = record(tmp.path());
+            fail_next(Fault::Sync);
+            let r = write_framed_wal(&path, ops);
+            drop(rec);
+            r.is_err()
+        };
+        assert!(!synced(&ops[..block as usize / 2]));
+        assert!(synced(&ops));
+        write_framed_wal(&path, &ops).unwrap();
+        let (_, read, _) = decode_wal(&std::fs::read(&path).unwrap(), dim).unwrap();
+        assert_eq!(read.len(), ops.len());
+    }
+
+    /// The rows of a run flushed inline are in the WAL alone until the run has
+    /// its marker, and the WAL a part flush leaves lacks them.
+    #[test]
+    fn a_part_flush_marks_the_runs_whose_rows_its_wal_lacks() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (mut idx, mut model) = delta_of(tmp.path(), 100);
+        idx.flush().unwrap();
+        for id in 100..200 {
+            model.insert(&mut idx, id, &row(id, 1), 1);
+        }
+        let job = idx.flush_begin_at_most(40).unwrap().unwrap();
+        idx.flush_finish(job.build(tmp.path()).unwrap())
+            .unwrap()
+            .expect_clean();
+        assert_eq!(idx.wal_records(), 60);
+        drop(idx);
+        assert_is(
+            &DiskVamanaIndex::open(tmp.path()).unwrap(),
+            &model,
+            "after a reopen",
+        );
+    }
+
+    /// Refused before its rename, the replacement leaves the WAL and the rows
+    /// as they were, and the next flush goes through.
+    #[test]
+    fn a_part_flush_whose_wal_is_refused_loses_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (mut idx, mut model) = delta_of(tmp.path(), 300);
+        let job = idx.flush_begin_at_most(40).unwrap().unwrap();
+        write_all_kinds(&mut idx, &mut model);
+        let built = job.build(tmp.path()).unwrap();
+        let log = std::fs::read(tmp.path().join(DELTA_LOG_FILE)).unwrap();
+        let refused = crate::failpoint::WriteFailpoint::WalReplaceBeforeRename;
+        crate::failpoint::arm(refused);
+        let done = idx.flush_finish(built);
+        crate::failpoint::disarm(refused);
+        assert!(done.is_err());
+        assert_eq!(std::fs::read(tmp.path().join(DELTA_LOG_FILE)).unwrap(), log);
+        assert_is(&idx, &model, "after the refusal");
+        let built = idx
+            .flush_begin_at_most(40)
+            .unwrap()
+            .unwrap()
+            .build(tmp.path())
+            .unwrap();
+        idx.flush_finish(built).unwrap().expect_clean();
+        drop(idx);
+        assert_is(
+            &DiskVamanaIndex::open(tmp.path()).unwrap(),
+            &model,
+            "after a reopen",
+        );
+    }
+
+    /// Parts, one after the other, with writes during each: the delta ends in
+    /// runs and nothing is lost on the way or at a reopen.
+    #[test]
+    fn a_delta_flushed_in_parts_under_writes_is_whole() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (mut idx, mut model) = delta_of(tmp.path(), 300);
+        for ver in 0..8u64 {
+            let Some(job) = idx.flush_begin_at_most(70).unwrap() else {
+                break;
+            };
+            for id in (ver..340).step_by(11) {
+                model.insert(&mut idx, id, &row(id, 10 + ver), 10 + ver);
+            }
+            model.delete(&mut idx, ver * 13, 30);
+            let built = job.build(tmp.path()).unwrap();
+            idx.flush_finish(built).unwrap().expect_clean();
+            assert_is(&idx, &model, "between parts");
+            drop(idx);
+            idx = DiskVamanaIndex::open(tmp.path()).unwrap();
+            idx.set_auto_flush(false);
+            assert_is(&idx, &model, "reopened between parts");
+        }
+        assert!(!idx.runs.is_empty());
+    }
+
+    /// Writes, part flushes, consolidates and reopens in any order, jobs
+    /// overlapping: every row stays what the model says it is.
+    #[test]
+    fn part_flushes_among_writes_and_folds_in_any_order_lose_nothing() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+        let (mut adopted, mut replaced) = (0, 0);
+        for seed in 0..16u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (mut idx, mut model) = delta_of(tmp.path(), 60);
+            let (mut flush, mut fold) = (None, None);
+            for ver in 2..160u64 {
+                let id = rng.random_range(0..90);
+                match rng.random_range(0..20) {
+                    0..=9 => model.insert(&mut idx, id, &row(id, ver), ver),
+                    10..=12 => model.delete(&mut idx, id, ver),
+                    13 | 14 if flush.is_none() => {
+                        let most = rng.random_range(1..30);
+                        if let Ok(Some(job)) = idx.flush_begin_at_most(most) {
+                            flush = Some((job, idx.wal_epoch));
+                        }
+                    }
+                    15 | 16 => {
+                        if let Some((job, epoch)) = flush.take() {
+                            let part = job.rest.is_some();
+                            let current = epoch == idx.wal_epoch;
+                            let done = job.build(tmp.path()).and_then(|b| idx.flush_finish(b));
+                            if part && done.is_ok() {
+                                adopted += usize::from(current);
+                                replaced += usize::from(!current);
+                            }
+                        }
+                    }
+                    17 if fold.is_none() => fold = idx.consolidate_begin().ok().flatten(),
+                    18 => {
+                        if let Some(job) = fold.take() {
+                            let _ = job
+                                .build(tmp.path())
+                                .and_then(|b| idx.consolidate_finish(b));
+                        }
+                    }
+                    19 if rng.random_bool(0.4) => {
+                        (flush, fold) = (None, None);
+                        let records = idx.wal_records();
+                        drop(idx);
+                        idx = DiskVamanaIndex::open(tmp.path()).unwrap();
+                        idx.set_auto_flush(false);
+                        assert_eq!(idx.wal_records(), records, "seed {seed} step {ver}");
+                    }
+                    _ => {}
+                }
+                assert_is(&idx, &model, &format!("seed {seed} step {ver}"));
+            }
+            drop((flush, fold, idx));
+            let idx = DiskVamanaIndex::open(tmp.path()).unwrap();
+            assert_is(&idx, &model, &format!("seed {seed} at the end"));
+        }
+        assert!(
+            adopted > 10 && replaced > 0,
+            "adopted {adopted}, replaced {replaced}"
+        );
+    }
+
+    /// Everything a rebuild made is on disk before its finish locks the index.
+    #[test]
+    fn a_rebuild_syncs_its_files_before_its_finish() {
+        use crate::vamana::fsx::{Fault, fail_next, record};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (mut idx, model) = delta_of(tmp.path(), 120);
+        let refused = |build: &mut dyn FnMut() -> io::Result<()>| {
+            let rec = record(tmp.path());
+            fail_next(Fault::Sync);
+            let r = build();
+            drop(rec);
+            assert!(
+                r.is_err(),
+                "a sync that failed in the build went unreported"
+            );
+        };
+        let mut job = idx.flush_begin().unwrap();
+        refused(&mut || job.take().unwrap().build(tmp.path()).map(|_| ()));
+        let mut job = idx.consolidate_begin().unwrap();
+        refused(&mut || job.take().unwrap().build(tmp.path()).map(|_| ()));
+        assert_is(&idx, &model, "after both refusals");
     }
 
     /// A base with some rows deleted (tombstones that mask base rows), and
