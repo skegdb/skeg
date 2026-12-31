@@ -4179,6 +4179,12 @@ impl DiskVamanaIndex {
             .saturating_add(FIXED)
     }
 
+    /// Bytes of vectors a graph build over `rows` rows reads from their file.
+    #[must_use]
+    pub fn rebuild_read_bytes(&self, rows: usize) -> u64 {
+        (rows as u64).saturating_mul(4 * self.dim as u64)
+    }
+
     /// Upper bound for the additional heap used by one maintenance job of
     /// `kind`, including its `begin` snapshot. Saturating arithmetic turns an
     /// unrepresentable shape into an unreservable `u64::MAX`, never a small

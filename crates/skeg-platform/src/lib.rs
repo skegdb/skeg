@@ -93,6 +93,7 @@ pub fn memory_status() -> MemoryStatus {
             // refusal message names. RSS stays a signal and is still not an
             // accounting: nothing derives a budget from it.
             available: cgroup::Headroom::Unlimited,
+            file_room: None,
         }
     }
 }

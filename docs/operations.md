@@ -14,7 +14,15 @@ On Linux the process reads the tightest cgroup v2 headroom and retains a
 reserve before admitting request buffers, vector delta growth, and maintenance
 working sets. `SKEG_MEMORY_LIMIT_BYTES` may make that headroom smaller, never
 larger. `SKEG_MEMORY_RESERVE_BYTES` overrides the retained margin; the default
-is `max(64 MiB, limit/10)`.
+is `max(64 MiB, limit/10)`. File cache the kernel can drop at once counts as
+free. A flush of part of an index may use up to half of the margin, because it
+ends with less memory in use.
+
+A consolidate or a runs merge also needs room for the file cache of the vectors
+it reads: 4 bytes per dimension for each row, and an eighth may be missing. In
+a container with less it is refused, because it would read the same pages from
+disk over and over. Rows still move to disk and searches still answer; give the
+container more memory to consolidate.
 
 Every flush, runs merge, delete patch, full fold, and IVF rebuild estimates its
 peak transient heap before its snapshot is materialised. The job holds both a
@@ -27,7 +35,9 @@ Writes stop short of the limit: once an index holds enough new rows for a
 flush, a write that would take the memory a flush of part of them needs is refused
 with `BACKPRESSURE`, and the refusal starts that flush without waiting for the
 next maintenance round. Send the refused rows again after a short pause; in a
-`SKEG.VMSET` reply, look at each item. With a limit too small for even one such
+`SKEG.VMSET` reply, look at each item. When there is no memory to read a request
+at all, the whole of it is refused with `BACKPRESSURE` and the connection is
+closed: connect again and send it again. With a limit too small for even one such
 flush, writes go on until the memory ends.
 
 Watch:

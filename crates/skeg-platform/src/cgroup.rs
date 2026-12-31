@@ -128,6 +128,9 @@ pub struct MemoryStatus {
     /// What this process may still allocate before the FIRST cgroup on its
     /// chain is saturated.
     pub available: Headroom,
+    /// The most file cache the cgroup chain can hold beside what is not file
+    /// cache: `None` when no limit was read.
+    pub file_room: Option<u64>,
 }
 
 /// How much room is left, and - when the answer is no number - WHY.
@@ -140,7 +143,8 @@ pub struct MemoryStatus {
 /// through a different door.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Headroom {
-    /// `min(limit - current)` over the whole hierarchy.
+    /// `min(limit - current)` over the whole hierarchy, with the file cache
+    /// the kernel can drop at once counted as room.
     ///
     /// The minimum, because every cgroup from the process's own to the root
     /// applies at once and the one that runs out first is the one with the
@@ -268,6 +272,7 @@ fn v2_at(dir: &Path) -> MemoryStatus {
         current_bytes: read(dir.join("memory.current")).and_then(|s| parse_mem_usage(&s)),
         // One directory cannot know the chain's headroom.
         available: Headroom::Unknown,
+        file_room: None,
     }
 }
 
@@ -277,6 +282,36 @@ fn v1_at(dir: &Path) -> MemoryStatus {
         limit_bytes: read(dir.join("memory.limit_in_bytes")).and_then(|s| parse_mem_limit(&s)),
         current_bytes: read(dir.join("memory.usage_in_bytes")).and_then(|s| parse_mem_usage(&s)),
         available: Headroom::Unknown,
+        file_room: None,
+    }
+}
+
+/// Clean pages of files in `dir`'s cgroup: those nothing has used lately, and
+/// all of them. The kernel drops the first when the limit is reached, before
+/// it ends a process; the rest too, but whoever uses them reads them again.
+///
+/// Zero when the breakdown cannot be read, so all of the usage counts. Pages
+/// not yet written are left out: they must reach the disk first, and which of
+/// them are idle is not told.
+fn clean_file_bytes(dir: &Path, stat: [&str; 4]) -> (u64, u64) {
+    let Some(text) = read(dir.join("memory.stat")) else {
+        return (0, 0);
+    };
+    let [idle, active, dirty, writeback] = stat.map(|name| {
+        text.lines()
+            .filter_map(|line| line.split_once(' '))
+            .find(|(key, _)| *key == name)
+            .and_then(|(_, v)| parse_mem_usage(v))
+    });
+    match (idle, active, dirty, writeback) {
+        (Some(i), Some(a), Some(d), Some(w)) => {
+            let unwritten = d.saturating_add(w);
+            (
+                i.saturating_sub(unwritten),
+                i.saturating_add(a).saturating_sub(unwritten),
+            )
+        }
+        _ => (0, 0),
     }
 }
 
@@ -292,12 +327,32 @@ fn v1_at(dir: &Path) -> MemoryStatus {
 /// Usage comes from the same directory as the limit, so the two numbers
 /// describe one accounting domain rather than two.
 pub(crate) fn memory_status_rooted(proc_self_cgroup: &Path, mount: &Path) -> MemoryStatus {
-    let (mut dir, top, read_at): (_, _, fn(&Path) -> MemoryStatus) =
+    let (mut dir, top, read_at, stat): (_, _, fn(&Path) -> MemoryStatus, _) =
         match self_cgroup_path(proc_self_cgroup) {
-            Some(Membership::V2(rel)) => (mount.join(rel), mount.to_path_buf(), v2_at),
+            Some(Membership::V2(rel)) => (
+                mount.join(rel),
+                mount.to_path_buf(),
+                v2_at,
+                [
+                    "inactive_file",
+                    "active_file",
+                    "file_dirty",
+                    "file_writeback",
+                ],
+            ),
             Some(Membership::V1(rel)) => {
                 let top = mount.join("memory");
-                (top.join(rel), top, v1_at)
+                (
+                    top.join(rel),
+                    top,
+                    v1_at,
+                    [
+                        "total_inactive_file",
+                        "total_active_file",
+                        "total_dirty",
+                        "total_writeback",
+                    ],
+                )
             }
             // No membership to read: not Linux, /proc absent, or a path this
             // build will not follow. The mount root is the honest guess.
@@ -317,6 +372,7 @@ pub(crate) fn memory_status_rooted(proc_self_cgroup: &Path, mount: &Path) -> Mem
     // the limit (invents room that may not exist).
     let mut tightest: Option<(u64, MemoryStatus)> = None;
     let mut headroom: Option<u64> = None;
+    let mut file_room: Option<u64> = None;
     let mut saw_limit = false;
     let mut headroom_unknown = false;
     loop {
@@ -328,7 +384,10 @@ pub(crate) fn memory_status_rooted(proc_self_cgroup: &Path, mount: &Path) -> Mem
             }
             match m.current_bytes {
                 Some(cur) => {
-                    let free = limit.saturating_sub(cur);
+                    let (idle, clean) = clean_file_bytes(&dir, stat);
+                    let free = limit.saturating_sub(cur.saturating_sub(idle));
+                    let cached = limit.saturating_sub(cur.saturating_sub(clean));
+                    file_room = Some(file_room.map_or(cached, |c: u64| c.min(cached)));
                     headroom = Some(headroom.map_or(free, |h: u64| h.min(free)));
                 }
                 None => headroom_unknown = true,
@@ -352,7 +411,11 @@ pub(crate) fn memory_status_rooted(proc_self_cgroup: &Path, mount: &Path) -> Mem
         (false, _, _) => Headroom::Unlimited,
     };
     match tightest {
-        Some((_, m)) => MemoryStatus { available, ..m },
+        Some((_, m)) => MemoryStatus {
+            available,
+            file_room,
+            ..m
+        },
         // Nothing in the chain sets a limit. Report usage from the process's
         // own cgroup, which is the one that describes it.
         None => MemoryStatus {
@@ -386,12 +449,76 @@ pub(crate) fn memory_status_at(root: &Path) -> MemoryStatus {
         current_bytes: current,
         // One directory is not a chain; `memory_status_rooted` computes this.
         available: Headroom::Unknown,
+        file_room: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Clean pages of files nobody is reading are room: the kernel drops them
+    /// before it ends a process. Pages still to be written, or in use, are not,
+    /// and a level without the breakdown counts all of its usage.
+    #[test]
+    fn idle_file_cache_is_room_at_every_level() {
+        let dir = tempfile::tempdir().unwrap();
+        for (proc, base, limit, usage, prefix) in [
+            ("0::/a/b\n", "", "memory.max", "memory.current", ""),
+            (
+                "4:memory:/a/b\n",
+                "memory/",
+                "memory.limit_in_bytes",
+                "memory.usage_in_bytes",
+                "total_",
+            ),
+        ] {
+            let root = dir.path().join(if base.is_empty() { "v2" } else { "v1" });
+            let (dirty, writeback) = if base.is_empty() {
+                ("file_dirty", "file_writeback")
+            } else {
+                ("total_dirty", "total_writeback")
+            };
+            let level = |at: &str, max: u64, used: u64, idle: u64, d: u64, w: u64| {
+                write(&root, &format!("fs/{base}{at}/{limit}"), &max.to_string());
+                write(&root, &format!("fs/{base}{at}/{usage}"), &used.to_string());
+                write(
+                    &root,
+                    &format!("fs/{base}{at}/memory.stat"),
+                    &format!(
+                        "active_file 77\n{prefix}active_file 77\n{prefix}inactive_file {idle}\n\
+                         {dirty} {d}\n{writeback} {w}\n"
+                    ),
+                );
+            };
+            write(&root, "proc", proc);
+            let seen = || memory_status_rooted(&root.join("proc"), &root.join("fs"));
+
+            level("a/b", 1000, 900, 500, 30, 20);
+            level("a", 5000, 1000, 0, 0, 0);
+            assert_eq!(seen().available, Headroom::Known(100 + 450));
+            assert_eq!(seen().current_bytes, Some(900), "usage stays as read");
+            assert_eq!(seen().file_room, Some(100 + 450 + 77));
+            // The parent runs out first once the leaf's cache is room.
+            level("a", 1400, 1200, 100, 0, 0);
+            assert_eq!(seen().available, Headroom::Known(300));
+            // More to write than idle, or more idle than used: no invented room.
+            level("a/b", 1000, 900, 500, 400, 200);
+            assert_eq!(seen().available, Headroom::Known(100));
+            level("a", 5000, 1000, 0, 0, 0);
+            level("a/b", 1000, 900, 5000, 0, 0);
+            assert_eq!(seen().available, Headroom::Known(1000));
+            // Idle pages without the count of those to write: none is room.
+            write(
+                &root,
+                &format!("fs/{base}a/b/memory.stat"),
+                &format!("{prefix}inactive_file 500\n"),
+            );
+            assert_eq!(seen().available, Headroom::Known(100));
+            std::fs::remove_file(root.join(format!("fs/{base}a/b/memory.stat"))).unwrap();
+            assert_eq!(seen().available, Headroom::Known(100));
+        }
+    }
 
     #[test]
     fn parse_cpu_max_numeric_quota() {
