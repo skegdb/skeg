@@ -652,6 +652,19 @@ async fn a_payload_reply_refused_its_frame_nodes_frees_the_hits_before_their_cre
     );
 }
 
+/// The credit held once it stops changing: a reply can reach the client before
+/// the server gives back what its request held.
+async fn settled_credit(class: &crate::ingress::IngressBudget) -> u64 {
+    let (mut held, mut same) = (class.held_bytes(), 0);
+    while same < 20 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let now = class.held_bytes();
+        same = if now == held { same + 1 } else { 0 };
+        held = now;
+    }
+    held
+}
+
 /// Replies to `requests` on one connection of a class of `cap`, and what the
 /// class held before and after them.
 async fn over_a_class(
@@ -683,13 +696,13 @@ async fn over_a_class(
     client.write_all(&command(&[b"HELLO", b"3"])).await.unwrap();
     let mut buf = BytesMut::new();
     let _hello = read_frame(&mut client, &mut buf).await;
-    let before = class.held_bytes();
+    let before = settled_credit(&class).await;
     let mut replies = Vec::new();
     for r in requests {
         client.write_all(r).await.unwrap();
         replies.push(read_frame(&mut client, &mut buf).await);
     }
-    let after = class.held_bytes();
+    let after = settled_credit(&class).await;
     drop(client);
     let _ = server.await;
     (replies, before, after)
