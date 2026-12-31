@@ -2505,7 +2505,11 @@ fn differing_tuning(mine: &IndexContract, theirs: &IndexContract) -> Option<Stri
     .or_else(|| {
         let size = |c: &IndexContract| c.cache_mib.map_or("none".to_owned(), |n| n.to_string());
         (mine.cache_mib != theirs.cache_mib).then(|| {
-            format!("cache size: expected {}, found {}", size(mine), size(theirs))
+            format!(
+                "cache size: expected {}, found {}",
+                size(mine),
+                size(theirs)
+            )
         })
     })
 }
