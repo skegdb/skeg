@@ -2378,8 +2378,7 @@ mod crash_model;
 // sit on the timed path.
 #[cfg(all(test, not(feature = "bench-jemalloc")))]
 mod filtered_trace;
-// Used only by the filtered-search probe's fixtures.
-#[cfg(all(test, not(feature = "bench-jemalloc")))]
+#[cfg(test)]
 mod ref_model;
 
 /// The row out of its shared handle, copying it only if someone else still
