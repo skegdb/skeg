@@ -534,11 +534,11 @@ impl MemoryGovernor {
         bytes: u64,
     ) -> Result<MemoryReservation, MemoryRejected> {
         if self.source.sees_usage()
-            && let Headroom::Known(k) = self.source.headroom()
+            && let (Headroom::Known(k), landed) = self.measured()
         {
             let usable = k.saturating_sub(self.reserve);
             let held = self.outstanding.load(Ordering::Acquire);
-            let promised = held.saturating_sub(self.landed.load(Ordering::Acquire));
+            let promised = held.saturating_sub(landed);
             if promised.saturating_add(bytes.saturating_mul(2)) > usable {
                 return Err(MemoryRejected::NoHeadroom {
                     reserved: promised,
@@ -625,16 +625,26 @@ impl MemoryGovernor {
         if !self.source.sees_usage() {
             return (held.saturating_sub(usable), held, usable);
         }
-        let measured = match self.source.headroom() {
+        let (headroom, landed) = self.measured();
+        let measured = match headroom {
             Headroom::Known(k) => k.saturating_sub(margin),
             Headroom::Unlimited | Headroom::Unknown => u64::MAX,
         };
         let ceiling = self
             .explicit
             .map_or(u64::MAX, |e| e.saturating_sub(self.reserve));
-        let promised = held.saturating_sub(self.landed.load(Ordering::Acquire));
+        let promised = held.saturating_sub(landed);
         let by_measure = (promised.saturating_sub(measured), promised, measured);
         by_measure.max((held.saturating_sub(ceiling), held, ceiling))
+    }
+
+    /// The headroom, and the heap in use the promises may leave out against it:
+    /// the less of what had landed before the reading and after. Heap that
+    /// lands or leaves meanwhile may be on either side of the reading.
+    fn measured(&self) -> (Headroom, u64) {
+        let before = self.landed.load(Ordering::Acquire);
+        let headroom = self.source.headroom();
+        (headroom, before.min(self.landed.load(Ordering::Acquire)))
     }
 
     fn try_claim(&self, bytes: u64, margin: u64) -> Result<(), MemoryRejected> {
@@ -1262,6 +1272,55 @@ mod tests {
             "landed on a stale reading"
         );
         assert!(g.try_reserve(40 * MIB).is_ok());
+    }
+
+    #[test]
+    fn heap_that_moves_during_a_reading_is_not_admitted_twice() {
+        /// Another thread's promise lands, or leaves, on either side of the
+        /// kernel's figure being read.
+        #[derive(Debug, Default)]
+        struct Moving {
+            governor: std::sync::OnceLock<std::sync::Weak<MemoryGovernor>>,
+            rises: std::sync::atomic::AtomicBool,
+            armed: std::sync::atomic::AtomicBool,
+        }
+        impl MemorySource for Moving {
+            fn headroom(&self) -> Headroom {
+                let g = self.governor.get().and_then(std::sync::Weak::upgrade);
+                if let Some(g) = g.filter(|_| self.armed.load(Ordering::Acquire)) {
+                    if self.rises.load(Ordering::Acquire) {
+                        g.landed.store(60 * MIB, Ordering::Release);
+                        return Headroom::Known(100 * MIB);
+                    }
+                    g.landed.store(0, Ordering::Release);
+                }
+                Headroom::Known(100 * MIB)
+            }
+            fn sees_usage(&self) -> bool {
+                true
+            }
+        }
+        for rises in [true, false] {
+            let src = Arc::new(Moving::default());
+            let source = Arc::clone(&src) as Arc<dyn MemorySource>;
+            let g = Arc::new(MemoryGovernor::new(source, None, Some(0)).unwrap());
+            src.governor.set(Arc::downgrade(&g)).unwrap();
+            src.rises.store(rises, Ordering::Release);
+            let _delta = g.try_reserve(60 * MIB).unwrap();
+            for (bytes, long) in [(41 * MIB, false), (21 * MIB, true)] {
+                let before = if rises { 0 } else { 60 * MIB };
+                g.landed.store(before, Ordering::Release);
+                src.armed.store(true, Ordering::Release);
+                let refused = if long {
+                    g.try_reserve_long(bytes).is_err()
+                } else {
+                    g.past(60 * MIB + bytes, 0, 0).0 > 0
+                };
+                src.armed.store(false, Ordering::Release);
+                assert!(refused, "rises: {rises}, long: {long}");
+            }
+            g.landed.store(0, Ordering::Release);
+        }
     }
 
     #[test]
