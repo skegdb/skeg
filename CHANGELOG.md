@@ -9,25 +9,7 @@ repository.
 
 ## [Unreleased]
 
-### Changed
-
-- Disk indexes use 13 to 33% less memory under the default `latency` profile: a graph kept on the heap takes room only for the links it has. Results and files are unchanged. ([@lupodevelop](https://github.com/lupodevelop))
-- A consolidate, a run merge and a cleanup of deleted rows hold less memory while they run: they share the graph being served instead of copying it, and free the new one, returning its memory to the system, before reading it back. They also no longer copy the graph while the index is locked. ([@lupodevelop](https://github.com/lupodevelop))
-- Preparing filtered search after a consolidate, on a shard of 50,000 rows or more, no longer copies every vector into memory: it reads them from their file. The result is the same. ([@lupodevelop](https://github.com/lupodevelop))
-- Under a memory limit, a consolidate, a run merge or a cleanup of deleted rows no longer gets `BACKPRESSURE` for memory it would not use: what it reserves before it starts no longer counts copies of the vectors, which it reads from their files. ([@lupodevelop](https://github.com/lupodevelop))
-- Under a container memory limit, the memory an index already uses is no longer counted twice, so more writes and maintenance fit in the same limit. A limit set with `memory.limit_bytes` counts as before. ([@lupodevelop](https://github.com/lupodevelop))
-- Under a tight memory limit, rows loaded faster than maintenance takes them no longer stay in memory for good with every consolidate refused: they move to disk a part at a time. ([@lupodevelop](https://github.com/lupodevelop))
-- In a container, file cache that Linux can drop at once no longer counts as memory in use, so loading close to the limit is faster and fewer searches are refused meanwhile. A large flush that would leave no room for requests goes in parts. ([@lupodevelop](https://github.com/lupodevelop))
-- A consolidate or a run merge no longer needs room for all its vectors in the file cache: in a container smaller than the vectors it now finishes, where it read the same pages from disk over and over. It compares rows through 8-bit copies in memory, about 1 byte per dimension for each row while it runs. ([@lupodevelop](https://github.com/lupodevelop))
-- Building a graph from nothing is usually faster, with the same recall. With `dot` and `l2` it takes more memory while it runs, about 1 byte per dimension for each row, as `cosine` already did. ([@lupodevelop](https://github.com/lupodevelop))
-- In a container, maintenance is no longer refused because of the write log's file cache: it is given back to the system when a job lacks memory, and the job is tried again at once. ([@lupodevelop](https://github.com/lupodevelop))
-- Flushes and consolidates ask for much less memory: they no longer reserve a second copy of rows already in RAM, so they start sooner under a tight limit. Rows deleted or rewritten while a job still holds them stay counted until it ends. ([@lupodevelop](https://github.com/lupodevelop))
-- Writes close to the memory limit no longer fill it until nothing can be moved to disk: they get `BACKPRESSURE` a little earlier, a flush starts at once, and the same rows are accepted when sent again. ([@lupodevelop](https://github.com/lupodevelop))
-- Moving new rows to disk asks for less memory with large vectors: about 23 MB instead of 66 MB for 4096 rows of 1024 dimensions. ([@lupodevelop](https://github.com/lupodevelop))
-- Moving new rows to disk no longer builds a copy of the write log in memory, as large as the rows still waiting. ([@lupodevelop](https://github.com/lupodevelop))
-- Searches made while rows are loaded under a tight memory limit wait about half as long at worst: the write log is rewritten before the index is locked, not while it is. ([@lupodevelop](https://github.com/lupodevelop))
-
-## [0.8.2] - 2026-12-28
+## [0.8.2] - 2027-01-01
 
 ### Upgrade notes
 
@@ -38,7 +20,7 @@ repository.
 | crate | from | to | why |
 |---|---|---|---|
 | skeg-simd | 0.1.8 | 0.1.9 | additive (L2 kernels, one-pass tq1 scoring); 8-bit queries on x86 |
-| skeg-platform | 0.1.7 | 0.1.8 | additive (`MappedFile::from_file`) |
+| skeg-platform | 0.1.7 | 0.1.8 | additive (`MappedFile::from_file`, `MemoryStatus::file_room`) |
 | skeg-config | 0.1.0 | 0.1.1 | `maintenance.max_threads`; memory sizes in MiB; `dot`, `l2`, `rerank.stop` and `cache.size` in index settings |
 | skeg-resp3 | 0.3.0 | **0.4.0** | `Command` grew `SkegVindexAlter` and is not `non_exhaustive`; `VINDEX_CREATE_KEYWORDS` is longer |
 | skeg-core | 0.3.6 | 0.3.7 | additive (`VLog::live_bytes`) |
@@ -65,6 +47,12 @@ repository.
 - On x86 with AVX2, and with AVX-512 VNNI in builds with the `avx512` feature, tq2 and tq4 indexes and the tq1 asymmetric mode score with an 8-bit query, as ARM already did: lower query latency, recall within 0.003 on the sets measured. `SKEG_TQ_QI8=0` restores the previous kernels. ([#89](https://github.com/skegdb/skeg/pull/89), [@lupodevelop](https://github.com/lupodevelop))
 - Rebuilding a disk index (consolidate, runs merge, delete patch, flush) no longer copies its vectors into memory: it reads them from the file it writes and from the rows already held, and reads only the new part of the write log at the end. On a set of 1.2 million rows peak memory fell by 16%, and a consolidate took about 5% longer. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
 - `BACKEND flat` indexes with `KIND tq4` hold their codes once instead of twice, and codes count towards the memory limit from the first write. ([#109](https://github.com/skegdb/skeg/pull/109), [@lupodevelop](https://github.com/lupodevelop))
+- Disk indexes use 13 to 33% less memory under the default `latency` profile: a graph kept on the heap takes room only for the links it has. Results and files are unchanged. ([@lupodevelop](https://github.com/lupodevelop))
+- A consolidate, a run merge and a cleanup of deleted rows hold less memory while they run: they share the graph being served instead of copying it, and give the built one back to the system before reading it again. ([@lupodevelop](https://github.com/lupodevelop))
+- A consolidate or a run merge compares rows through 8-bit copies, about 1 byte per dimension for each row while it runs, unless the vectors fit in the file cache and most links are kept. In a container smaller than the vectors it now finishes, where it read the same pages from disk over and over. ([@lupodevelop](https://github.com/lupodevelop))
+- Preparing filtered search after a consolidate, on a shard of 50,000 rows or more, reads the vectors from their file instead of copying them all into memory. ([@lupodevelop](https://github.com/lupodevelop))
+- Flushes and rebuilds reserve only the memory they use, so under a limit they start sooner and get `BACKPRESSURE` less often. ([@lupodevelop](https://github.com/lupodevelop))
+- In a container, memory an index already uses is counted once, and file cache that Linux can drop at once is not counted: more writes, searches and maintenance fit in the same limit. A limit set with `memory.limit_bytes` counts as before. ([@lupodevelop](https://github.com/lupodevelop))
 - The Docker image is smaller and contains only skeg and the system libraries it needs. It has no shell: a custom health check that calls `bash` must call `skeg healthcheck`. ([@lupodevelop](https://github.com/lupodevelop))
 - Building from source needs Rust 1.101 (was 1.100); the published binaries and images are unaffected. ([@lupodevelop](https://github.com/lupodevelop))
 - Release binaries no longer contain paths of the machine that built them. ([@lupodevelop](https://github.com/lupodevelop))
@@ -75,6 +63,7 @@ repository.
 
 ### Fixed
 
+- Under a memory limit, new rows could fill it and stay in memory for good, with writes and every consolidate refused, in one large index or in many small ones. Writes now get `BACKPRESSURE` a little earlier, rows move to disk a part at a time, and the same writes are accepted when sent again. ([@lupodevelop](https://github.com/lupodevelop))
 - A disk index keeps its query cache when a consolidate or a runs merge finds the cache full. It could be left without one until the next rebuild or a restart, and read those vectors from the file each time. ([@lupodevelop](https://github.com/lupodevelop))
 - On macOS the server gives memory back after a consolidate or a dropped index instead of keeping it. ([@lupodevelop](https://github.com/lupodevelop))
 - The `skeg_vlog_*`, `skeg_vindex_*` and `skeg_query_cache_*` gauges on `/metrics` stay current without `SKEG.STATS`, and add up all shards instead of showing the last one. `skeg_vlog_live_bytes` now reports live bytes on disk; it reported the value cache. ([@lupodevelop](https://github.com/lupodevelop))
