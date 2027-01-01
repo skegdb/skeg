@@ -209,7 +209,7 @@ impl Space {
 
     /// [`build_metric`](Self::build_metric) that measures between 8-bit codes
     /// of the rows, read once here, and never goes back to `source`. It keeps
-    /// [`CODED_ROW_BYTES`] and a byte per dimension for each row.
+    /// a byte per dimension and a few bytes more for each row.
     #[must_use]
     pub fn coded_build_metric(self, source: &dyn crate::VectorSource, n: u32) -> BuildMetric {
         BuildMetric {
@@ -226,6 +226,10 @@ pub(crate) const CODED_ROW_BYTES: usize = std::mem::size_of::<CodedRow>();
 
 /// Rows sampled for the mean the codes are taken around.
 const MEAN_SAMPLE: usize = 1024;
+
+/// A sampled row whose squared length is past this many times the median one
+/// stays out of the mean: it would carry the mean away from all the others.
+const MEAN_FAR: f32 = 16.0;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct CodedRow {
@@ -258,14 +262,25 @@ impl RowCodes {
         };
         let mut row = vec![0.0f32; dim];
         let mut sum = vec![0.0f64; dim];
-        let sample = len.clamp(1, MEAN_SAMPLE);
-        for i in 0..sample.min(len) {
+        let sample = len.min(MEAN_SAMPLE);
+        let lengths: Vec<f32> = (0..sample)
+            .map(|i| {
+                read((i * len / sample) as u32, &mut row);
+                dot_f32(&row, &row)
+            })
+            .collect();
+        let mut sorted = lengths.clone();
+        sorted.sort_unstable_by(f32::total_cmp);
+        let far = sorted.get(sample / 2).map_or(0.0, |m| m * MEAN_FAR);
+        let mut near = 0.0f64;
+        for (i, _) in lengths.iter().enumerate().filter(|(_, l)| **l <= far) {
             read((i * len / sample) as u32, &mut row);
+            near += 1.0;
             for (s, x) in sum.iter_mut().zip(&row) {
                 *s += f64::from(*x);
             }
         }
-        let mean: Vec<f32> = sum.iter().map(|s| (s / sample as f64) as f32).collect();
+        let mean: Vec<f32> = sum.iter().map(|s| (s / near.max(1.0)) as f32).collect();
 
         let mut codes = vec![0i8; len * dim];
         let mut rows = vec![CodedRow::default(); len];
@@ -717,6 +732,28 @@ mod tests {
             }
             assert!(found >= 58, "{space:?}: {found} of 64 nearest rows kept");
         }
+    }
+
+    /// One row a million times longer than the others does not hide which of
+    /// them are near.
+    #[test]
+    fn the_codes_keep_the_order_of_rows_beside_a_huge_one() {
+        let mut r = rows(18, 64, 32);
+        r[7].iter_mut().for_each(|x| *x *= 1e6);
+        let src = crate::source::InMemoryVectorSource::new(r.concat(), 32);
+        let (exact, coded) = (
+            Space::L2.build_metric(&src, 64),
+            Space::L2.coded_build_metric(&src, 64),
+        );
+        let nearest = |m: &super::BuildMetric, i: u32| {
+            (0..64)
+                .filter(|&j| j != i)
+                .min_by(|&a, &b| m.distance(&src, i, a).total_cmp(&m.distance(&src, i, b)))
+        };
+        let found = (0..64)
+            .filter(|&i| i != 7 && nearest(&exact, i) == nearest(&coded, i))
+            .count();
+        assert!(found >= 58, "{found} of 63 nearest rows kept");
     }
 
     #[test]
