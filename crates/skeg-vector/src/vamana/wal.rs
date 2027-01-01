@@ -1608,6 +1608,26 @@ mod tests {
         );
     }
 
+    /// The rows a flush holds for the log it leaves stay counted when a fold
+    /// ends first and reads them back as new copies.
+    #[test]
+    fn rows_a_flush_holds_stay_counted_when_a_fold_ends_first() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (mut idx, mut model) = delta_of(tmp.path(), 40);
+        let fold = idx.consolidate_begin().unwrap().unwrap();
+        for id in 100..140 {
+            model.insert(&mut idx, id, &row(id, 2), 2);
+        }
+        let flush = idx.flush_begin_at_most(5).unwrap().unwrap();
+        let held = flush.rest.as_ref().unwrap().ops.len();
+        let built = fold.build(tmp.path()).unwrap();
+        idx.consolidate_finish(built).unwrap().expect_clean();
+        assert!(held >= 35 && idx.shed_rows() >= held, "{}", idx.shed_rows());
+        assert_is(&idx, &model, "after the fold");
+        drop(flush);
+        assert_eq!(idx.shed_rows(), 0);
+    }
+
     /// Everything a rebuild made is on disk before its finish locks the index.
     #[test]
     fn a_rebuild_syncs_its_files_before_its_finish() {

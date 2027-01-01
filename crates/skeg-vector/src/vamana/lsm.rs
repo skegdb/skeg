@@ -93,8 +93,7 @@ impl DiskVamanaIndex {
         self.runs.push(run);
         self.run_dirs.push(seq);
         self.unmarked_runs.push(seq);
-        self.delta.clear();
-        self.delta_ver.clear();
+        self.clear_delta();
         self.payload_refs.clear();
         Ok(())
     }
@@ -662,8 +661,7 @@ impl DiskVamanaIndex {
         // the path by name afterwards was the version of this that could grab
         // a different inode than the one the rewrite had installed.
         self.adopt_base(built.base);
-        self.delta.clear();
-        self.delta_ver.clear();
+        self.clear_delta();
         self.payload_refs.clear();
         // Decided here: after the new base is adopted and the folded runs
         // are settled, before the suffix replay below. A tombstone in memory
