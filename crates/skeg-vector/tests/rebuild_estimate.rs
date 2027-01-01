@@ -91,6 +91,32 @@ fn covered(
 }
 
 #[test]
+fn a_part_flush_reserves_the_records_of_the_deletes_it_leaves() {
+    let _turn = TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (dim, rows, part) = (8, 200_u64, 64_usize);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let mut idx =
+        DiskVamanaIndex::create_empty_with_tier(&dir, dim, 64, QuantKind::TurboQuant { bits: 2 })
+            .unwrap();
+    idx.set_auto_flush(false);
+    put(&mut idx, dim, 0..200_000);
+    for id in rows..200_000 {
+        idx.delete(id).unwrap();
+    }
+    let reserved = idx.flush_working_set_bytes(part, rows as usize, 0) as usize;
+    let before = LIVE.load(Ordering::SeqCst);
+    PEAK.store(before, Ordering::SeqCst);
+    let job = idx.flush_begin_at_most(part).unwrap().unwrap();
+    let built = job.build(&dir).unwrap();
+    let build = PEAK.load(Ordering::SeqCst) - before;
+    assert!(build <= reserved, "held {build}, reserved {reserved}");
+    idx.flush_finish(built).unwrap().expect_clean();
+}
+
+#[test]
 fn a_part_flush_copies_none_of_the_rows_it_leaves() {
     let _turn = TURN
         .lock()
