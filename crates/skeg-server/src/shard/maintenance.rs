@@ -387,7 +387,9 @@ async fn maintenance_tick_admitted(
                 // for whole at every tick, a delta loaded under a tight limit
                 // would be refused at every tick and never leave. At most as
                 // many parts as a merge takes, which then gets its turn. A
-                // smaller part when that is all there is room for.
+                // smaller part when that is all there is room for; the
+                // smallest takes a delta no larger than itself whole, for
+                // less than the job above asks.
                 let mut ran = false;
                 for _ in 0..RUNS_MERGE_TRIGGER {
                     if outcome != MaintenanceOutcome::BudgetBusy {
@@ -395,7 +397,9 @@ async fn maintenance_tick_admitted(
                     }
                     let held = arc.with_read(|idx| idx.backend.delta_len()).await;
                     for (label, rows) in super::PART_FLUSHES {
-                        if outcome == MaintenanceOutcome::BudgetBusy && held > rows {
+                        if outcome == MaintenanceOutcome::BudgetBusy
+                            && (held > rows || rows == super::SMALL_FLUSH_ROWS)
+                        {
                             outcome = serving_flush(arc, &d, shard_id, wait, label, rows).await;
                         }
                     }

@@ -632,9 +632,11 @@ impl Vindex {
         Ok(())
     }
 
-    /// Refuse a write that would take the last room a part of the delta needs
-    /// to be flushed: a delta that fills the budget to the end can never
-    /// leave memory again. Not for a delta short of the smallest part, nor
+    /// Refuse a write that would take the last room a flush needs: deltas that
+    /// fill the budget to the end can never leave memory again. A delta past
+    /// the smallest part keeps the room of a part; a smaller one that of the
+    /// smallest, since many small indexes fill the budget as a large one does.
+    /// Not where no flush would fit even with nothing else in memory, nor
     /// while a job of this index runs, whose own room comes back when it ends.
     fn leaves_room_to_flush(
         &self,
@@ -664,6 +666,14 @@ impl Vindex {
                 .saturating_add(MEMORY_CHUNK);
             // Out of reach even with the whole delta on disk: a smaller part.
             if governor.excess(room)? <= index.delta_vector_bytes() {
+                return governor.has_room(grows.saturating_add(room));
+            }
+        }
+        if index.delta_len() <= SMALL_FLUSH_ROWS {
+            let room = index
+                .flush_working_set_bytes_of(SMALL_FLUSH_ROWS)
+                .saturating_add(((SMALL_FLUSH_ROWS as u64) << 11) + MEMORY_CHUNK);
+            if governor.excess(room)? <= governor.reserved_bytes() {
                 return governor.has_room(grows.saturating_add(room));
             }
         }
@@ -14477,11 +14487,28 @@ mod tests {
             drop(job);
             assert!(v.leaves_room_to_flush(&governor, next(&v), None).is_err());
 
-            // Too few rows for the smallest part: nothing to keep room for.
-            // One more, and there is.
+            // Fewer rows than the smallest part keep the room to flush them
+            // all, and so does an index with none yet: many of them fill the
+            // memory as one large index does.
+            for rows in [0, 1, SMALL_FLUSH_ROWS] {
+                let (_dir, v, governor) = made(rows, &|held, _| held + (14 << 20));
+                let other = governor.try_reserve(4 << 20).unwrap();
+                assert!(
+                    v.leaves_room_to_flush(&governor, next(&v), None).is_err(),
+                    "{rows} rows"
+                );
+                drop(other);
+                let (_dir, v, governor) = made(rows, &|held, _| held + (64 << 20));
+                assert!(
+                    v.leaves_room_to_flush(&governor, next(&v), None).is_ok(),
+                    "{rows} rows"
+                );
+            }
+            // One more, and the room is that of a part of them.
             let (_dir, v, governor) = made(SMALL_FLUSH_ROWS + 1, &|held, _| held + (10 << 20));
             assert!(v.leaves_room_to_flush(&governor, next(&v), None).is_err());
-            let (_dir, v, governor) = made(SMALL_FLUSH_ROWS, &|held, _| held + (10 << 20));
+            // Not where no flush fits even with nothing else in memory.
+            let (_dir, v, governor) = made(1, &|held, _| held + (4 << 20));
             assert!(v.leaves_room_to_flush(&governor, next(&v), None).is_ok());
 
             // A part out of reach even with the delta on disk: the room of a
@@ -14501,6 +14528,43 @@ mod tests {
             let (_dir, v, governor) = made(FLUSH_ROWS + 1, &|held, _| held / 8);
             assert_eq!(reach(&v, &governor), [false, false]);
             assert!(v.leaves_room_to_flush(&governor, next(&v), None).is_ok());
+        }
+
+        /// A few rows gone quiet leave memory with the room the writes keep,
+        /// which is less than a whole flush asks for.
+        #[tokio::test]
+        async fn a_small_quiet_delta_is_flushed_in_the_room_writes_leave() {
+            #[derive(Debug)]
+            struct FixedMemory(u64);
+            impl crate::memory::MemorySource for FixedMemory {
+                fn headroom(&self) -> crate::memory::Headroom {
+                    crate::memory::Headroom::Known(self.0)
+                }
+            }
+            for rows in [1, SMALL_FLUSH_ROWS] {
+                let dir = TempDir::new().unwrap();
+                let vdir = dir.path().join("vindex-t");
+                let mut idx = DiskVamanaIndex::create_empty(&vdir, 8, 64).unwrap();
+                idx.set_auto_flush(false);
+                for id in 0..rows as u64 {
+                    idx.insert(id, &[id as f32 + 1.0; 8]).unwrap();
+                }
+                let room = idx.flush_working_set_bytes_of(SMALL_FLUSH_ROWS)
+                    + ((SMALL_FLUSH_ROWS as u64) << 11);
+                let backend = VectorBackend::Disk(Box::new(idx));
+                assert!(room < backend.maintenance_working_set_bytes("flush"));
+                let held = Vindex::chunked_memory(backend.resident_bytes());
+                let memory = Arc::new(FixedMemory(held + room));
+                let governor =
+                    Arc::new(crate::memory::MemoryGovernor::new(memory, None, Some(0)).unwrap());
+                let arc: VectorEntry = Arc::new(index_lock::IndexLock::new(
+                    "t",
+                    Vindex::new_with_governor(backend, 1, governor),
+                ));
+                let ran = maintenance_tick_of(&arc, &vdir, 0, true, FLUSH_ROWS, false).await;
+                assert_eq!(ran, Some(maintenance::Rung::Flush), "{rows} rows");
+                assert_eq!(arc.read().backend.delta_len(), 0);
+            }
         }
 
         /// An index whose writes are refused is flushed from the smallest part

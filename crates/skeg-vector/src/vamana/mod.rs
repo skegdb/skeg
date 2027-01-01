@@ -4339,6 +4339,17 @@ impl DiskVamanaIndex {
     #[must_use]
     pub fn flush_working_set_bytes(&self, limit: usize, written: usize, past: usize) -> u64 {
         let total = self.delta.len().saturating_add(self.flushing.len());
+        self.flush_bytes(total, limit, written, past)
+    }
+
+    /// [`flush_working_set_bytes`](Self::flush_working_set_bytes) of `rows`
+    /// rows, be they in the delta yet or not.
+    #[must_use]
+    pub fn flush_working_set_bytes_of(&self, rows: usize) -> u64 {
+        self.flush_bytes(rows, rows, rows, 0)
+    }
+
+    fn flush_bytes(&self, total: usize, limit: usize, written: usize, past: usize) -> u64 {
         let n = total.min(limit) as u64;
         if n == 0 {
             return 0;
