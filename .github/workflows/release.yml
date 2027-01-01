@@ -149,8 +149,8 @@ jobs:
           python3 -m unittest discover -s scripts/tests
           ruby scripts/check-release-graph.rb
       - name: cargo clippy
-        # `--all-features` is stricter than the CI lint (it also compiles the
-        # avx512, metrics-http, tracing-otlp and live-attach code); `--locked`
+        # `--all-features` also compiles the avx512, metrics-http,
+        # tracing-otlp and live-attach code; `--locked`
         # keeps it on the committed lockfile like every other gate here.
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12

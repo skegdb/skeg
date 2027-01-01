@@ -48,6 +48,8 @@ jobs:
         if: steps.scope.outputs.docs != 'true'
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
         if: steps.scope.outputs.docs != 'true'
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+        if: steps.scope.outputs.docs != 'true'
       - run: bash scripts/check-docker-lock.sh
         if: steps.scope.outputs.docs != 'true'
       - run: bash scripts/check-rustdoc.sh
