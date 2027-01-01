@@ -4829,6 +4829,13 @@ impl DiskVamanaIndex {
             .count();
     }
 
+    /// Empty the delta, noting the rows a job still shares.
+    fn clear_delta(&mut self) {
+        let rows = std::mem::take(&mut self.delta);
+        self.shed(rows.into_iter().map(|(_, row)| row));
+        self.delta_ver.clear();
+    }
+
     /// A job whose lease is `lease` begins to share rows of this index.
     fn share_rows(&mut self, lease: &Arc<JobLease>) {
         self.row_jobs.retain(|job| job.strong_count() > 0);
