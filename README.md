@@ -108,6 +108,7 @@ to add a login, filter by metadata and verify the data after a restart.
 
 ## Documentation
 
+- [Manual](docs/index.md) for guides, concepts and reference.
 - [Configuration](docs/configuration.md) for YAML and TOML examples.
 - [Command reference](docs/reference.md) for syntax and replies.
 - [Multi-tenancy](docs/multi-tenancy.md) for authentication and tenant isolation.
