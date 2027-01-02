@@ -1,0 +1,492 @@
+{
+  "schemaVersion": 1,
+  "productSeries": "0.8",
+  "channel": "development",
+  "chapters": [
+    {
+      "slug": "manual",
+      "file": "index.md",
+      "section": "Start",
+      "order": 0,
+      "title": "Skeg documentation",
+      "description": "Start with a complete example, then find the guide for your task.",
+      "status": "draft"
+    },
+    {
+      "slug": "install",
+      "file": "guides/install.md",
+      "section": "Start",
+      "order": 2,
+      "title": "Install Skeg",
+      "description": "Install the 0.8 server and verify a local start.",
+      "status": "draft"
+    },
+    {
+      "slug": "getting-started",
+      "file": "guides/getting-started.md",
+      "section": "Start",
+      "order": 10,
+      "title": "Your first search",
+      "description": "Start a server, store three help-centre articles and retrieve their titles.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "filtered-search",
+      "file": "guides/filtered-search.md",
+      "section": "Guides",
+      "order": 25,
+      "title": "Payloads and filters",
+      "description": "Store metadata, select eligible rows and understand the filtered response.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "multi-tenancy",
+      "file": "guides/multi-tenancy.md",
+      "section": "Guides",
+      "order": 28,
+      "title": "Authentication and tenants",
+      "description": "Require a login, use tenant namespaces and set logical quotas.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "deployment",
+      "file": "operations/deployment.md",
+      "section": "Operate",
+      "order": 30,
+      "title": "Deployment",
+      "description": "Choose storage and network boundaries for a deployment.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "operations",
+      "file": "operations/operations.md",
+      "section": "Operate",
+      "order": 31,
+      "title": "Operating Skeg",
+      "description": "Operate the store and understand its resource and shutdown boundaries.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "observability",
+      "file": "operations/observability.md",
+      "section": "Operate",
+      "order": 32,
+      "title": "Monitor Skeg and investigate queries",
+      "description": "Read metrics, logs and index diagnostics, then choose what to investigate.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "compatibility",
+      "file": "reference/compatibility.md",
+      "section": "Reference",
+      "order": 35,
+      "title": "Protocol compatibility",
+      "description": "Check the supported RESP and native command contracts.",
+      "status": "imported"
+    },
+    {
+      "slug": "architecture",
+      "file": "concepts/architecture.md",
+      "section": "Concepts",
+      "order": 40,
+      "title": "How Skeg stores and searches data",
+      "description": "Follow an article from application writes to search results and retrieved content.",
+      "status": "draft"
+    },
+    {
+      "slug": "ecosystem",
+      "file": "concepts/ecosystem.md",
+      "section": "Concepts",
+      "order": 42,
+      "title": "Clients and integrations",
+      "description": "Choose a client, embedding integration or operator tool for your application.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "vector-search",
+      "file": "concepts/vector-search.md",
+      "section": "Concepts",
+      "order": 39,
+      "title": "From a question to results",
+      "description": "Follow a help-centre question through vectors, scores and a missed article.",
+      "status": "draft"
+    },
+    {
+      "slug": "search-quality",
+      "file": "guides/search-quality.md",
+      "section": "Guides",
+      "order": 26,
+      "title": "Improve search quality and response time",
+      "description": "Change search effort, check the articles found and choose a setting for your load.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "vector-api",
+      "file": "reference/vector-api.md",
+      "section": "Reference",
+      "order": 36,
+      "title": "Vector commands and capabilities",
+      "description": "Look up creation options, search responses and features advertised by a server.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "quickstart",
+      "file": "guides/quickstart.md",
+      "section": "Start",
+      "order": 5,
+      "title": "Quickstart",
+      "description": "Log in, write and filter vectors, then verify the same index after a restart.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "5bde703298645ab2c02f0ab9dd5dfbd08475411f"
+      }
+    },
+    {
+      "slug": "updating-data",
+      "file": "guides/updating-data.md",
+      "section": "Guides",
+      "order": 22,
+      "title": "Update and delete data",
+      "description": "Replace an article vector, read it by ID and remove its related records.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92"
+      }
+    },
+    {
+      "slug": "backup-and-restore",
+      "file": "operations/backup-and-restore.md",
+      "section": "Operate",
+      "order": 33,
+      "title": "Backup and restore",
+      "description": "Copy a stopped store, reopen a separate copy and check application data.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "configuration",
+      "file": "reference/configuration.md",
+      "section": "Reference",
+      "order": 37,
+      "title": "Server configuration",
+      "description": "Configure a server with YAML or TOML, check the effective settings and preserve the shard layout.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "upgrading",
+      "file": "operations/upgrading.md",
+      "section": "Operate",
+      "order": 34,
+      "title": "Upgrade Skeg",
+      "description": "Move to 0.8.2, or choose the path from 0.7, convert a supported store and check the destination before switching traffic.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "user-manual",
+      "file": "manual.md",
+      "section": "Start",
+      "order": 12,
+      "title": "User manual",
+      "description": "Read the data model, record management, search and administration in order.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "data-model",
+      "file": "concepts/data-model.md",
+      "section": "Concepts",
+      "order": 38,
+      "title": "The data model",
+      "description": "Understand tenants, KV records, vector indexes, row IDs and payloads.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "key-value",
+      "file": "guides/key-value.md",
+      "section": "Guides",
+      "order": 21,
+      "title": "Key-value records",
+      "description": "Store content and binary values, use counters and understand multi-key writes.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "managing-indexes",
+      "file": "guides/managing-indexes.md",
+      "section": "Guides",
+      "order": 20,
+      "title": "Manage vector indexes",
+      "description": "Choose index settings, create and inspect an index, maintain it and remove it.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "bulk-ingestion",
+      "file": "guides/bulk-ingestion.md",
+      "section": "Guides",
+      "order": 23,
+      "title": "Batch ingestion",
+      "description": "Bound batches, inspect per-item outcomes and repair an incomplete import.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "write-outcomes",
+      "file": "guides/write-outcomes.md",
+      "section": "Guides",
+      "order": 27,
+      "title": "Write outcomes and retries",
+      "description": "Distinguish refusals, partial completion and unknown outcomes before retrying.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "searching",
+      "file": "guides/searching.md",
+      "section": "Guides",
+      "title": "Search requests and results",
+      "description": "Supply a query vector, interpret scores and retrieve application records.",
+      "order": 24,
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "troubleshooting-search",
+      "file": "guides/troubleshooting-search.md",
+      "section": "Guides",
+      "title": "Troubleshoot search",
+      "description": "Check stored rows, embeddings, filters and candidate coverage in order.",
+      "order": 29,
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "filters",
+      "file": "reference/filters.md",
+      "section": "Reference",
+      "order": 38,
+      "title": "Payload fields and filters",
+      "description": "Look up payload types, filter syntax, ranges and which rows NOT can match.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "glossary",
+      "file": "reference/glossary.md",
+      "section": "Reference",
+      "order": 39,
+      "title": "Glossary",
+      "description": "Find definitions for the terms used throughout the manual.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "telemetry",
+      "file": "reference/telemetry.md",
+      "section": "Reference",
+      "order": 40,
+      "title": "Metric semantics and coverage",
+      "description": "Check metric types, units, observation boundaries and update cadence.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    },
+    {
+      "slug": "semantic-search",
+      "file": "guides/semantic-search.md",
+      "section": "Start",
+      "order": 15,
+      "title": "Search text with local embeddings",
+      "description": "Embed five articles and a question locally, search Skeg and retrieve the matching text.",
+      "status": "draft",
+      "examples": {
+        "execution": "not-run",
+        "sourceReviewCommit": "9edae45fa615d82bf08b07e241f470e29bc55d92",
+        "sourceReviewDirty": true
+      }
+    }
+  ],
+  "assets": [
+    {
+      "file": "examples/deployment/compose.yaml",
+      "output": "deployment/compose.yaml"
+    },
+    {
+      "file": "examples/configuration/skeg.yaml",
+      "output": "configuration/skeg.yaml"
+    },
+    {
+      "file": "examples/configuration/skeg.toml",
+      "output": "configuration/skeg.toml"
+    },
+    {
+      "file": "assets/vector-search.svg",
+      "output": "vector-search.svg"
+    },
+    {
+      "file": "assets/search-result-flow.svg",
+      "output": "search-result-flow.svg"
+    },
+    {
+      "file": "examples/quickstart/quickstart.py",
+      "output": "durable-quickstart/quickstart.py"
+    },
+    {
+      "file": "examples/quickstart/quickstart.sh",
+      "output": "durable-quickstart/quickstart.sh"
+    },
+    {
+      "file": "examples/quickstart/rust/Cargo.toml",
+      "output": "durable-quickstart/rust/Cargo.toml"
+    },
+    {
+      "file": "examples/quickstart/rust/src/main.rs",
+      "output": "durable-quickstart/rust/src/main.rs"
+    },
+    {
+      "file": "examples/quickstart.py",
+      "output": "quickstart.py"
+    },
+    {
+      "file": "examples/batch_ingestion.py",
+      "output": "batch_ingestion.py"
+    },
+    {
+      "file": "examples/first_search.py",
+      "output": "first_search.py"
+    },
+    {
+      "file": "examples/filter_example.py",
+      "output": "filter_example.py"
+    },
+    {
+      "file": "examples/update_article.py",
+      "output": "update_article.py"
+    },
+    {
+      "file": "examples/key_value.py",
+      "output": "key_value.py"
+    },
+    {
+      "file": "examples/tenant_namespaces.py",
+      "output": "tenant_namespaces.py"
+    },
+    {
+      "file": "examples/haproxy.cfg",
+      "output": "haproxy.cfg"
+    },
+    {
+      "file": "examples/haproxy-client.cfg",
+      "output": "haproxy-client.cfg"
+    },
+    {
+      "file": "examples/semantic_search.py",
+      "output": "semantic_search.py"
+    }
+  ]
+}

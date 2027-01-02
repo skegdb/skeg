@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 390" role="img" aria-labelledby="title desc">
+  <title id="title">Three vectors and a query on a unit quarter circle</title>
+  <desc id="desc">A and query q point horizontally to (1,0). B points vertically to (0,1). C points to (0.8,0.6). The horizontal projection of C is 0.8, its cosine score against q.</desc>
+  <rect width="760" height="390" rx="12" fill="#10140f"/>
+  <g font-family="system-ui,sans-serif" fill="#eceee7">
+    <text x="32" y="36" font-size="20">Which item points along the query?</text>
+    <g transform="translate(100 310)">
+      <path d="M0 -230 A230 230 0 0 1 230 0" fill="none" stroke="#65715b" stroke-dasharray="5 6"/>
+      <path d="M0 -245V15M-15 0H250" stroke="#8a9580" fill="none"/>
+      <path d="M0 0V-230" stroke="#b5c6ff" stroke-width="4"/>
+      <path d="M0 0H230" stroke="#d5fd71" stroke-width="5"/>
+      <path d="M0 0L184 -138" stroke="#f5bc79" stroke-width="4"/>
+      <path d="M184 -138V0" stroke="#f5bc79" stroke-dasharray="5 5"/>
+      <circle cy="-230" r="6" fill="#b5c6ff"/>
+      <circle cx="230" r="6" fill="#d5fd71"/>
+      <circle cx="184" cy="-138" r="6" fill="#f5bc79"/>
+      <text x="12" y="-224" font-size="16">B (0, 1)</text>
+      <text x="193" y="-150" font-size="16">C (0.8, 0.6)</text>
+      <text x="195" y="30" font-size="16">A = q (1, 0)</text>
+      <text x="146" y="-10" font-size="14" fill="#f5bc79">0.8</text>
+      <text x="-24" y="26" font-size="14">0</text>
+    </g>
+    <text x="450" y="112" font-size="17">Scores against q</text>
+    <text x="450" y="152" font-size="17" fill="#d5fd71">A: 1 — same direction</text>
+    <text x="450" y="190" font-size="17" fill="#f5bc79">C: 0.8 — partly aligned</text>
+    <text x="450" y="228" font-size="17" fill="#b5c6ff">B: 0 — perpendicular</text>
+  </g>
+</svg>
